@@ -28,8 +28,10 @@
 #       --pattern SHA256SUMS --dir /tmp/ob
 #   (cd /tmp/ob && sha256sum -c <(grep -F onebridge-x86_64-unknown-linux-gnu.tar.gz SHA256SUMS))
 #   tar -xzf /tmp/ob/onebridge-x86_64-unknown-linux-gnu.tar.gz -C ~/apps/onebridge
-#   ~/apps/onebridge/onebridge key export ~/apps/onebridge/master.key   # 0600
-#   printf 'ONEBRIDGE_TZ=Asia/Makassar\n' > ~/apps/onebridge/onebridge.env
+#   umask 077   # the master key is 32 raw bytes, 0600; only this one copy exists
+#   head -c 32 /dev/urandom > ~/apps/onebridge/master.key
+#   printf 'ONEBRIDGE_TZ=Asia/Jayapura\nONEBRIDGE_ADMIN_KEY=%s\n' "$(openssl rand -hex 32)" \
+#       > ~/apps/onebridge/onebridge.env
 #   chmod 0600 ~/apps/onebridge/onebridge.env ~/apps/onebridge/master.key
 #   # from the Mac: scp deploy/onebridge.service bbserver:/tmp/ &&
 #   #   ssh bbserver 'sudo install -m 0644 /tmp/onebridge.service /etc/systemd/system/'
