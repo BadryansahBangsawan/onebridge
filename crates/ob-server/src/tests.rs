@@ -807,6 +807,38 @@ async fn settings_roundtrip_through_the_store() {
 }
 
 #[tokio::test]
+async fn settings_reject_security_and_locked_keys() {
+    let (router, _dir, _) = router();
+
+    for key in [
+        "ONEBRIDGE_ADMIN_KEY",
+        "ONEBRIDGE_MASTER_KEY_FILE",
+        "ONEBRIDGE_BROWSER_LOGIN",
+        "ONEBRIDGE_CF_ACCESS_AUD",
+        "ONEBRIDGE_CF_ACCESS_TEAM",
+        "ONEBRIDGE_HOST",
+        "ONEBRIDGE_PORT",
+        "ONEBRIDGE_HOME",
+    ] {
+        let req = with_json(
+            request(Method::PUT, &format!("/api/admin/settings/{key}"), LOOPBACK),
+            "{\"value\":true}",
+        );
+        let (status, _, body) = call(&router, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "PUT {key}");
+        assert_eq!(error_code(&body), "setting_not_allowed", "PUT {key}");
+
+        let (status, _, body) = call(
+            &router,
+            request(Method::GET, &format!("/api/admin/settings/{key}"), LOOPBACK),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "GET {key}");
+        assert_eq!(error_code(&body), "setting_not_allowed", "GET {key}");
+    }
+}
+
+#[tokio::test]
 async fn api_keys_are_created_listed_and_revoked() {
     let (router, _dir, _) = router();
 

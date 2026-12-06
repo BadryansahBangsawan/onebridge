@@ -133,10 +133,40 @@ pub(crate) async fn logout(
 
 // --- settings -----------------------------------------------------------------------------
 
+/// Environment settings that control security or where the process listens/reads. The generic
+/// key/value route has no typed schema yet, so it must never write these in plaintext or let
+/// a client flip a fail-closed flag (PRD §5.11, §5.12, §8).
+const LOCKED_SETTING_PREFIXES: [&str; 7] = [
+    "ONEBRIDGE_ADMIN_KEY",
+    "ONEBRIDGE_MASTER_KEY_FILE",
+    "ONEBRIDGE_BROWSER_LOGIN",
+    "ONEBRIDGE_CF_ACCESS_",
+    "ONEBRIDGE_HOST",
+    "ONEBRIDGE_PORT",
+    "ONEBRIDGE_HOME",
+];
+
+fn check_setting_key(key: &str) -> Result<(), Response> {
+    let upper = key.to_ascii_uppercase();
+    if LOCKED_SETTING_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+    {
+        return Err(envelope(
+            StatusCode::BAD_REQUEST,
+            "this setting cannot be read or changed through the API",
+            "invalid_request_error",
+            "setting_not_allowed",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn get_setting(
     State(ctx): State<Ctx>,
     Path(key): Path<String>,
 ) -> Result<Response, Response> {
+    check_setting_key(&key)?;
     match ctx.store.setting(&key) {
         Ok(Some(value)) => Ok(Json(value).into_response()),
         Ok(None) => Err(not_found_response()),
@@ -149,6 +179,7 @@ pub(crate) async fn put_setting(
     Path(key): Path<String>,
     Json(value): Json<Value>,
 ) -> Result<Response, Response> {
+    check_setting_key(&key)?;
     ctx.store.set_setting(&key, &value).map_err(store_error)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
