@@ -1178,6 +1178,9 @@ impl Router {
             // Sticky never reaches this sort: `sticky_admission` picks one account.
             Strategy::Sticky => {}
         }
+        // PRD §5.16 smooth drain: an account forecast to hit its limit within 15 minutes moves
+        // behind the accounts that are not draining, so new requests leave before the hard 429.
+        ready.sort_by_key(|(_, view)| view.drain_eta.is_some());
     }
 
     fn cursor(&self, provider: &str) -> usize {

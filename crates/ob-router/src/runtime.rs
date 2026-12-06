@@ -12,6 +12,8 @@ use std::{
 use ob_core::{Account, AccountStatus, ChatError, Kind, Quota};
 use tokio::{sync::Semaphore, time::Instant};
 
+use crate::forecast::{self, Sample};
+
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
@@ -38,6 +40,8 @@ pub(crate) struct State {
     pub account: Arc<Account>,
     pub status: AccountStatus,
     pub quota: Quota,
+    /// Burn-rate readings per bucket, for the smooth-drain forecast (PRD §5.16).
+    pub quota_samples: HashMap<String, Vec<Sample>>,
     pub cooldowns: HashMap<String, Cooldown>,
     pub tokens: f64,
     pub tokens_at: Instant,
@@ -54,6 +58,14 @@ pub(crate) struct State {
 
 /// Time constant of the TTFT EWMA: a sample an hour old weighs `e^-1` of a fresh one.
 const TTFT_TAU_SECS: f64 = 3600.0;
+
+/// Smooth drain (PRD §5.16): demote an account whose bucket is forecast to hit zero within
+/// this horizon, so new requests leave before the hard limit.
+const DRAIN_HORIZON: Duration = Duration::from_secs(15 * 60);
+/// Forecast readings older than one hour no longer describe the current burn rate.
+const SAMPLE_WINDOW: Duration = Duration::from_secs(60 * 60);
+/// Hard cap per bucket; one reading a minute needs 60, the rest is headroom.
+const MAX_SAMPLES: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TtftEwma {
@@ -79,6 +91,9 @@ pub(crate) struct View {
     /// Lowest remaining fraction of the buckets that cover this model; `None` when nothing is
     /// known. Sticky routing switches at `ProviderPolicy::reserve`.
     pub quota_remaining: Option<f64>,
+    /// Forecast instant a bucket covering this model reaches zero before its reset, when that
+    /// is within 15 minutes (PRD §5.16 smooth drain); `None` when not draining.
+    pub drain_eta: Option<Instant>,
     pub last_fail: Option<Instant>,
     /// A permit is free and `min_interval` has elapsed: the account can start a request now.
     pub startable: bool,
@@ -97,6 +112,7 @@ impl Runtime {
                 status: account.status,
                 account: Arc::new(account),
                 quota: Quota::default(),
+                quota_samples: HashMap::new(),
                 cooldowns: HashMap::new(),
                 tokens,
                 tokens_at: now,
@@ -131,7 +147,26 @@ impl Runtime {
     }
 
     pub(crate) fn set_quota(&self, quota: Quota) {
-        lock(&self.state).quota = quota;
+        let now = Instant::now();
+        let mut state = lock(&self.state);
+        for bucket in &quota.buckets {
+            let samples = state
+                .quota_samples
+                .entry(bucket.bucket.clone())
+                .or_default();
+            samples.push(Sample {
+                at: now,
+                remaining: bucket.remaining,
+            });
+            // One reading per minute per bucket fills the forecast window; the hard cap keeps
+            // a misbehaving pusher from growing memory without bound.
+            samples.retain(|sample| now.duration_since(sample.at) <= SAMPLE_WINDOW);
+            let excess = samples.len().saturating_sub(MAX_SAMPLES);
+            if excess > 0 {
+                samples.drain(..excess);
+            }
+        }
+        state.quota = quota;
     }
 
     /// Milliseconds until the bucket holds one token, or `None` when it can serve now.
@@ -179,6 +214,7 @@ impl Runtime {
             cooldown_until,
             quota_reset_ms: quota_block(&state.quota, model, free_unlimited, now_ms()),
             quota_remaining: quota_remaining(&state.quota, model, free_unlimited, now_ms()),
+            drain_eta: drain_eta(&state, model, free_unlimited, now_ms(), now),
             last_fail: state.last_fail,
             startable,
             ttft_ewma: state
@@ -351,4 +387,50 @@ fn quota_block(quota: &Quota, model: &str, free_unlimited: bool, now_ms: i64) ->
         return Some(bucket.reset_at_ms.unwrap_or(0));
     }
     None
+}
+
+/// Earliest forecast exhaustion among the buckets that cover this model, when it lands within
+/// the 15-minute horizon and before the bucket's own reset (PRD §5.16 smooth drain). `None`
+/// also when a bucket is already empty: that is a quota block, not a drain.
+fn drain_eta(
+    state: &State,
+    model: &str,
+    free_unlimited: bool,
+    now_ms: i64,
+    now: Instant,
+) -> Option<Instant> {
+    let model_bucket = format!("sub:{model}");
+    let mut earliest: Option<Instant> = None;
+    for bucket in &state.quota.buckets {
+        if bucket.remaining <= 0.0 {
+            continue;
+        }
+        if bucket.reset_at_ms.is_some_and(|reset| reset <= now_ms) {
+            continue;
+        }
+        let covers_model = bucket.bucket == model_bucket;
+        let covers_account = !bucket.bucket.starts_with("sub:") && !free_unlimited;
+        if !covers_model && !covers_account {
+            continue;
+        }
+        let Some(samples) = state.quota_samples.get(&bucket.bucket) else {
+            continue;
+        };
+        let Some(eta) = forecast::eta_exhausted(samples, now) else {
+            continue;
+        };
+        let horizon = eta.saturating_duration_since(now);
+        if eta <= now || horizon > DRAIN_HORIZON {
+            continue;
+        }
+        if let Some(reset_ms) = bucket.reset_at_ms {
+            // The reset refills the bucket before the forecast empties it.
+            let reset_in = Duration::from_millis((reset_ms - now_ms).max(0) as u64);
+            if eta >= now + reset_in {
+                continue;
+            }
+        }
+        earliest = Some(earliest.map_or(eta, |current| current.min(eta)));
+    }
+    earliest
 }
