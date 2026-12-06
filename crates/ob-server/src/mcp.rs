@@ -94,6 +94,9 @@ pub struct Hooks {
     pub media: Option<Arc<dyn MediaProvider>>,
     pub agy: Option<Arc<dyn AgyAdmin>>,
     pub peers: Option<Arc<dyn PeerStatus>>,
+    /// Combo storage the admin API already uses. Without it, combos live in the
+    /// `router.combos` setting (see [`SettingsComboStore`]).
+    pub combos: Option<Arc<dyn ComboStore>>,
 }
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
@@ -195,7 +198,9 @@ fn build_service(ctx: &Ctx, key: &McpKey) -> McpHttp {
         media: optional.and_then(|hooks| hooks.media.clone()),
         agy: optional.and_then(|hooks| hooks.agy.clone()),
         peers: optional.and_then(|hooks| hooks.peers.clone()),
-        combos: Arc::new(SettingsComboStore::new(ctx.store.clone())),
+        combos: optional
+            .and_then(|hooks| hooks.combos.clone())
+            .unwrap_or_else(|| Arc::new(SettingsComboStore::new(ctx.store.clone()))),
     };
     // SEP-2567: no legacy sessions, so every call is self-contained. The tool list still
     // depends on the key, which is why one service is kept per key.
