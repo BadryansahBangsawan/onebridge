@@ -668,34 +668,36 @@ fn remove_trailing_commas(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut in_string = false;
     let mut escaped = false;
-    let bytes = raw.as_bytes();
-    for (index, byte) in bytes.iter().enumerate() {
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
         if in_string {
-            out.push(*byte as char);
+            out.push(ch);
             if escaped {
                 escaped = false;
-            } else if *byte == b'\\' {
+            } else if ch == '\\' {
                 escaped = true;
-            } else if *byte == b'"' {
+            } else if ch == '"' {
                 in_string = false;
             }
             continue;
         }
-        if *byte == b'"' {
+        if ch == '"' {
             in_string = true;
             out.push('"');
             continue;
         }
-        if *byte == b',' {
-            let mut next = index + 1;
-            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-                next += 1;
+        if ch == ',' {
+            // Walk characters, not bytes: a comma can be followed by multibyte whitespace
+            // and a multi-byte argument must survive the repair unchanged.
+            let mut next = chars.clone();
+            while next.peek().is_some_and(|ch| ch.is_ascii_whitespace()) {
+                next.next();
             }
-            if next < bytes.len() && matches!(bytes[next], b'}' | b']') {
+            if matches!(next.peek(), Some('}' | ']')) {
                 continue;
             }
         }
-        out.push(*byte as char);
+        out.push(ch);
     }
     out
 }
@@ -1362,5 +1364,14 @@ mod tests {
         assert_eq!(strip_guard(guarded), "Answer.");
         assert!(has_tool_marker("```json\n{\"tool_calls\":[]}"));
         assert_eq!(safe_streamable_prefix("short"), "");
+    }
+
+    #[test]
+    fn trailing_comma_repair_keeps_multibyte_text() {
+        let raw = r#"{"path":"/tmp/—","note":"halo 👋 dunia","x":1,}"#;
+        assert_eq!(
+            remove_trailing_commas(raw),
+            r#"{"path":"/tmp/—","note":"halo 👋 dunia","x":1}"#
+        );
     }
 }
