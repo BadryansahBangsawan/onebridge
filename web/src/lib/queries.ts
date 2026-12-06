@@ -1,5 +1,5 @@
 import { queryOptions } from "@tanstack/react-query";
-import { api, type RequestFilters } from "./api";
+import { api, type PromptTargetKind, type RequestFilters, type SettingsKey, type SettingsMap } from "./api";
 
 export const capabilitiesQuery = queryOptions({
   queryKey: ["capabilities"],
@@ -44,6 +44,29 @@ export function usageQuery(days: 7 | 30 | 112, provider?: string) {
     staleTime: 30_000,
   });
 }
+
+export const combosQuery = queryOptions({ queryKey: ["combos"], queryFn: api.combos.list });
+
+export const aliasesQuery = queryOptions({ queryKey: ["aliases"], queryFn: api.aliases.list });
+
+/** Prompts for one target (the model panel) or the whole list (the Models tab). */
+export function systemPromptsQuery(filters: { target_kind?: PromptTargetKind; target?: string } = {}) {
+  return queryOptions({
+    queryKey: ["system-prompts", filters.target_kind ?? "", filters.target ?? ""],
+    queryFn: () => api.systemPrompts.list(filters),
+  });
+}
+
+export function settingQuery<K extends SettingsKey>(key: K) {
+  return queryOptions({
+    queryKey: ["settings", key],
+    queryFn: () => api.settings.get(key) as Promise<SettingsMap[K]>,
+  });
+}
+
+export const systemQuery = queryOptions({ queryKey: ["system"], queryFn: api.system });
+
+export const peersQuery = queryOptions({ queryKey: ["peers"], queryFn: api.peers.list });
 
 /** One page of the request log; the Logs page keeps the pages in an infinite query. */
 export function requestsQuery(filters: RequestFilters) {
