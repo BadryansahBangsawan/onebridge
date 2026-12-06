@@ -498,6 +498,42 @@ async fn concurrent_requests_share_one_refresh() {
 }
 
 #[tokio::test]
+async fn in_stream_error_fails_before_trailing_frames() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 200)
+            .header("content-type", "text/event-stream")
+            .chunk(
+                sse("data: {\"error\":{\"code\":500,\"message\":\"boom\"}}\n\n"),
+                0,
+            )
+            .chunk(
+                sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"after error\"}]}}]}\n\n"),
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("token-1", 3_600_000));
+    let mut stream = provider.chat(&account, chat_request("m")).await.unwrap();
+    let mut events = Vec::new();
+    while let Some(item) = stream.next().await {
+        events.push(item);
+        if events.last().is_some_and(Result::is_err) {
+            break;
+        }
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Ok(ChatEvent::Delta(_)))),
+        "a frame after the upstream error was processed: {events:?}"
+    );
+    assert_eq!(events.len(), 2, "error after Start only: {events:?}");
+    assert_eq!(events[1].as_ref().unwrap_err().kind, Kind::Upstream);
+}
+
+#[tokio::test]
 async fn onboarding_provisions_project_and_caches_an_empty_answer() {
     let upstream = ob_core::testkit::FakeUpstream::start(vec![
         Fixture::new("POST", "/v1internal:loadCodeAssist", 200)

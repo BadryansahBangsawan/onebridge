@@ -82,6 +82,9 @@ where
                     let events = this.parser.feed(&bytes);
                     for event in events {
                         this.handle(event);
+                        if this.failed {
+                            break;
+                        }
                     }
                     if this.failed {
                         return Poll::Ready(Some(Err(this.take_error())));
@@ -120,6 +123,9 @@ impl<S> StreamWithState<S> {
                         .and_then(Value::as_u64)
                         .unwrap_or(500) as u16;
                     self.error = Some(crate::error::from_upstream(status, data.as_bytes()));
+                    // An error frame ends the turn even when upstream keeps the SSE
+                    // connection open for keepalives; poll_next must not process more.
+                    self.failed = true;
                     return;
                 }
                 let payload = value.get("response").cloned().unwrap_or(value);
