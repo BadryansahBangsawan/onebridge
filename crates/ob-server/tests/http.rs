@@ -1704,3 +1704,99 @@ async fn a_bench_run_is_queued_and_its_result_is_listed() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(filtered.as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn the_peer_proxy_forwards_with_the_sealed_key_and_guards_ssrf() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = axum::Router::new().route(
+        "/api/admin/ping",
+        axum::routing::get(|headers: HeaderMap| async move {
+            let key = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            axum::Json(json!({"authorized": key == "Bearer peer-secret"}))
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, peer).await;
+    });
+
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/peers",
+        Some(&json!({
+            "name": "local",
+            "url": format!("http://{addr}"),
+            "admin_key": "peer-secret",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let peer_id = value["id"].as_str().unwrap().to_string();
+
+    let (status, body) = admin_call(
+        &harness,
+        Method::GET,
+        &format!("/api/admin/peers/{peer_id}/ping"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["authorized"], true);
+
+    // Link-local targets are refused before a request is attempted.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/peers",
+        Some(&json!({
+            "name": "metadata",
+            "url": "http://169.254.169.254",
+            "admin_key": "k",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+
+    // Three failures open the breaker for 30 s, without another connection attempt.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = closed.local_addr().unwrap();
+    drop(closed);
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/peers",
+        Some(&json!({
+            "name": "dead",
+            "url": format!("http://{dead}"),
+            "admin_key": "k",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let dead_id = value["id"].as_str().unwrap().to_string();
+    for _ in 0..3 {
+        let (status, _) = admin_call(
+            &harness,
+            Method::GET,
+            &format!("/api/admin/peers/{dead_id}/ping"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+    let (status, value) = admin_call(
+        &harness,
+        Method::GET,
+        &format!("/api/admin/peers/{dead_id}/ping"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(value["error"]["code"], "peer_circuit_open");
+}

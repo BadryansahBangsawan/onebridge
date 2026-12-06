@@ -44,6 +44,7 @@ mod http_error;
 mod jwt;
 pub mod mcp;
 mod openai;
+pub mod peers;
 pub mod surface;
 mod ui;
 
@@ -314,6 +315,7 @@ fn build(ctx: Ctx) -> Router {
         )
         .route("/api/admin/peers/{id}", delete(admin::delete_peer))
         .route("/api/admin/peers/{id}/test", post(admin::test_peer))
+        .route("/api/admin/peers/{id}/{*rest}", any(peers::proxy))
         .route("/api/admin/auto-profiles", get(auto::list))
         .route(
             "/api/admin/auto-profiles/{name}",
