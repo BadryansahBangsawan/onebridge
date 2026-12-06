@@ -6,18 +6,20 @@ Isi: 1 Masalah · 2 Tujuan · 3 Bukan tujuan · 4 Pengguna · 5 Arsitektur · 6 
 
 ## 1. Masalah
 
-Sekarang ada enam proyek terpisah, empat bahasa, enam folder state, dan beberapa proses yang harus dijaga:
+Sekarang ada enam proyek terpisah, empat bahasa, enam state store, dan beberapa proses yang harus dijaga:
 
 | Proyek | Bahasa | Fungsi | Port / proses saat ini | State |
 |---|---|---|---|---|
-| `freecode-bridge` (milik owner) | Go, stdlib, ~5,8k baris | Akun freecode.sh → OpenAI API. OAuth device code + DPoP ES256, terjemah OpenAI ⇄ Anthropic Messages | `:8788`, di Mac (IP bbserver diblok upstream; dipakai lewat SSH reverse tunnel) | `~/.freecode-bridge` |
-| `freepi-bridge` (ihsan-ramadhan, GPL-3.0) | Rust, ~4,4k baris | Akun FreePi → OpenAI API. Lapor impresi iklan otomatis, antre 1 request per akun, reset session slot, fallback `model_at_capacity` | `:8787` (Mac), `:8787` + `:8790` (bbserver, 2 akun = 2 service) | `~/.freepi-bridge` |
-| `gemini-stealth-bridge` / `gsb` (azrinaldi, MIT) | Go, ~58k baris | Gemini Web (cookie) → Chat Completions, Responses, gambar, video, MCP `web_search`. Pool multi-akun, kuota 5 jam/mingguan, failover, Web UI `/ui` | `:20133`, bbserver | `~/.gemini-stealth-bridge` |
+| `freecode-bridge` (milik owner) | Go, stdlib, ~4,2k baris produksi (5.825 termasuk tes) | Akun freecode.sh → OpenAI API. OAuth device code + DPoP ES256, terjemah OpenAI ⇄ Anthropic Messages | `:8788`, di Mac (IP bbserver diblok upstream; dipakai lewat SSH reverse tunnel) | `~/.freecode-bridge` |
+| `freepi-bridge` (ihsan-ramadhan, GPL-3.0) | Rust, ~3,6k baris produksi (4.438 termasuk tes) | Akun FreePi → OpenAI API. Lapor impresi iklan otomatis, antre 1 request per akun, reset session slot, fallback `model_at_capacity` | `:8787` (Mac), `:8787` + `:8790` (bbserver, 2 akun = 2 service) | `~/.freepi-bridge` |
+| `gemini-stealth-bridge` / `gsb` (azrinaldi, MIT) | Go, ~28k baris produksi (58.160 termasuk tes) | Gemini Web (cookie) → Chat Completions, Responses, gambar, video, MCP `web_search`. Pool multi-akun, kuota 5 jam/mingguan, failover, Web UI `/ui` | `:20133`, bbserver | `~/.gemini-stealth-bridge` |
 | `dsh-our-free-model` / OFM (Ebony-Vinyl, MIT) | JavaScript | Plugin dsh + mode standalone: free lane OpenCode tanpa login, Kilo free pool, combo/fallback chain, gateway 3 protokol, dashboard token & kecepatan | `:18900`, bbserver (`ofm.service`) | `~/.our-free-model` |
-| `CommandCode-Bridge` (Agoy, MIT) | Go, plugin `c-shared` untuk CLIProxyAPI | Akun Command Code (API key `user_…`, plan owner: **Go**) → OpenAI API. Terjemah request ke `alpha/generate`, stream NDJSON → SSE, prioritas per plan, pilihan model + alias per akun | Dimuat oleh CLIProxyAPI, bukan proses sendiri | Auth file CPA `commandcode-bridge-<fingerprint>.json` |
-| `agy-profiler` / `agyp` (milik owner) | TypeScript, ~5k baris, 100 tes | Bukan bridge: multi-akun untuk CLI `agy`, profil di keyring, kuota lewat `agy usage --json`, auto-switch dengan reserve 5% per grup label | CLI, di Mac | `~/.agy-profiler` |
+| `CommandCode-Bridge` (Agoy, MIT) | Go, plugin `c-shared` CPA | Akun Command Code (API key `user_…`, plan owner: **Go**) → OpenAI API. Terjemah request ke `alpha/generate`, stream NDJSON → SSE, prioritas per plan, pilihan model + alias per akun | Bukan proses sendiri; omp memakai provider bawaan `commandcode`, 9router memakai provider native `cmc` | `~/.commandcode/auth.json`; auth file CPA `commandcode-bridge-*.json` hanya bila ada |
+| `agy-profiler` / `agyp` (milik owner) | TypeScript, ~3,6k baris produksi + 1,4k tes, 100 tes | Bukan bridge: multi-akun untuk CLI `agy`, profil di keyring, kuota lewat `agy usage --json`, auto-switch dengan reserve global 5%; kandidat dibatasi ke grup label yang sama | CLI, di Mac | `~/.agy-profiler` + keyring OS |
 
 Akibatnya: tiap bridge punya CLI, config, log, dan UI sendiri. Cek kesehatan, kuota, dan error harus buka banyak tempat. 9router-go menyimpan banyak provider node yang masing-masing menunjuk port berbeda.
+
+Catatan inventory 2026-12-06: `freecode-bridge` berhenti di Mac dan node `freecode` sudah dihapus dari 9router-go (4 Des 2026); CPA tidak terpasang di mesin mana pun, jadi `CommandCode-Bridge` tidak dimuat oleh apa pun.
 
 ## 2. Tujuan
 
@@ -25,7 +27,7 @@ Akibatnya: tiap bridge punya CLI, config, log, dan UI sendiri. Cek kesehatan, ku
 2. **Lebih cepat dan lebih ringan dari bridge aslinya.** Overhead proxy terhadap TTFT di bawah 5 ms p95, token/s sama dengan upstream (proxy tidak boleh menahan stream), RAM idle kecil. Dasar pemilihan Rust: benchmark 2026-12-06 (ADR 0001).
 3. **Satu dashboard** web yang tertanam di binary itu, untuk semua provider, akun, kuota, model, log, dan pemakaian, termasuk akun agy.
 4. **Satu port, satu API key, satu folder state, satu systemd unit** per mesin.
-5. **Klien lama tidak perlu diubah** saat pindah: model id yang sekarang dipakai omp dan 9router (`gsb/...`, `freepi/...`) tetap jalan.
+5. **Klien lama tidak perlu diubah** saat pindah: model id yang sekarang dipakai omp dan 9router (`gsb/...`, `freepi/...`, `fpi/...`, `fp/...`, `ofm/...`, `cmc/...`) tetap jalan sebagai alias di `/v1`; node 9router juga bisa pindah ke `/p/<provider>/v1`, yang menerima id tanpa prefiks.
 6. **Kode yang rapi dan mudah dirawat**: tiap provider adalah crate sendiri di balik satu trait, sehingga menambah, memperbaiki, atau mematikan satu provider tidak menyentuh yang lain. Batas antar modul dijaga oleh compiler, bukan oleh disiplin.
 
 ## 3. Bukan tujuan
@@ -33,7 +35,8 @@ Akibatnya: tiap bridge punya CLI, config, log, dan UI sendiri. Cek kesehatan, ku
 - **Menyalin kode sumber bridge lama.** Yang diambil hanya cara kerjanya: endpoint, header, alur auth, format stream, kode error, dan quirk upstream. Implementasinya ditulis baru untuk OneBridge dan dioptimasi untuk arsitektur ini. Satu pengecualian: `agyp` milik owner sendiri, jadi logikanya di-port langsung ke Rust lalu disesuaikan (§5.7).
 - Menggantikan **9router-go**. 9router tetap gateway utama; OneBridge adalah *upstream*-nya.
 - Mem-port seluruh OFM: 10 account channel (Qoder, TRAE, Cline, dst.), 77 aggregator provider, plugin center, EAC, Magpie, updater bertanda tangan. 9router sudah mengurus key-based provider.
-- Tetap menjadi plugin CLIProxyAPI. Command Code menjadi provider biasa di OneBridge; ABI plugin CPA tidak dibawa.
+- Membawa ABI plugin CPA. Command Code menjadi provider biasa di OneBridge; CPA tidak terpasang di mesin mana pun, jadi tidak ada plugin yang perlu dipertahankan.
+- **`/v1/messages` (Anthropic Messages)**: tidak disediakan. Inventory 2026-12-06 menemukan 0 request dalam 7 hari di 9router-go, OFM, gsb, FreePi, bansos, dan journal nginx; 3.644 request historis terakhir 2026-10-21, dan Claude Code di Mac tidak memakai `ANTHROPIC_BASE_URL`. Tidak ada klien aktif.
 - Multi-user / tenant. Ini alat pribadi owner.
 - Menyembunyikan risiko ToS. Lihat §11.
 
@@ -88,7 +91,7 @@ OneBrige/
 ├── deploy/                       # onebridge.service (systemd), dev.onebridge.plist (LaunchAgent)
 ├── design/                       # onebridge-dashboard.fig (Pairdraw)
 ├── docs/specs/ · docs/adr/ · docs/behavior/
-├── Makefile                      # check, web, build, release
+├── Makefile                      # check, web, build, release, deploy
 └── rust-toolchain.toml           # versi Rust dikunci
 ```
 
@@ -167,11 +170,24 @@ Kontrak yang wajib dipatuhi setiap provider (dicek oleh `ob_core::testkit::contr
 
 | Provider | Perilaku yang diambil | Yang dibuat lebih baik di OneBridge |
 |---|---|---|
-| `gemini` | Cookie `__Secure-1PSID*`, rotasi cookie, parser stream Gemini Web, gambar/video, grounding untuk MCP `web_search`, tool bridge, alias model gsb | Parser stream inkremental (event keluar per potongan, bukan per respons); koneksi `wreq` dihangatkan saat start; kuota dan cooldown di memori |
-| `freecode` | Device code OAuth, kunci DPoP ES256 per instalasi, terjemah OpenAI ⇄ Anthropic Messages | Token di-refresh di belakang sebelum kedaluwarsa, bukan saat request; egress per provider (§13.1) |
-| `freepi` | Versi klien, lapor impresi iklan saat `403 ads_required`, antre 1 request per akun, `/session/reset` saat 409, fallback `model_at_capacity` | Lapor iklan terjadwal sebelum dibutuhkan; antrean dengan batas waktu yang terlihat di dashboard |
-| `freelane` | OpenCode tanpa login dan Kilo free pool dari OFM, probe ketersediaan | Model yang gagal probe disembunyikan dari `/v1/models` sampai pulih |
-| `commandcode` | API key `user_…` atau impor `~/.commandcode/auth.json`; `POST https://api.commandcode.ai/alpha/generate` dengan header `x-command-code-version` dan `x-cli-environment`; stream NDJSON (`text-delta`, `reasoning-*`, `tool-input-*`, `tool-call`, `finish-step`, `finish`, `error`) → `ChatEvent`; katalog `GET /provider/v1/models`; pilihan model dan alias per akun; prioritas per plan (Go 7, GOAT 6, Pro 5, Team 4, Max 10x 3, Max 20x 2, Provider 1) | Berjalan sebagai provider biasa, tanpa CLIProxyAPI. Id model boleh berisi `:` sehingga model gratis `stealth/glyph-cluster:free` dan `thinkingmachines/inkling-2-small:free` bisa dipakai (batasan bridge asli dihapus). Usage lengkap selalu tercatat di Logs. |
+| `gemini` | Jar sesi Google lengkap (23 cookie, termasuk `OSID`, `LSID`, `SIDCC`; urutan dipertahankan), rotasi dua jalur 9 mnt (60 dtk–1 jam), parser stream JSPB Gemini Web, kode `1016` → akun `expired` + login ulang, kuota 5 jam/mingguan dengan bucket sintetis per model, gambar/video, grounding untuk MCP `web_search`, tool bridge, alias model gsb | Koneksi `wreq` dihangatkan saat start; kuota dan cooldown per model di memori; status akun yang lebih rinci tampil di dashboard |
+| `freecode` | Device code OAuth, kunci DPoP ES256 per login/kredensial, header identitas klien (`x-freecode-version/-platform/-architecture/-device-label/-installation` + payload machine identity), terjemah OpenAI ⇄ Anthropic Messages, batas body 8 MiB, refresh lazy 60 dtk sebelum kedaluwarsa (single-flight), alias `deepseek-4.1-flash-10-17` → `free` | Egress per provider (§13.1); state refresh terlihat di dashboard |
+| `freepi` | Versi klien (`x-client-version`, fallback `0.6.28`), lapor impresi iklan hanya saat `FREEPI_AUTO_AD=on` (default on) pada `403 ads_required` dan `409 model_at_capacity` dengan throttle 10 dtk; antre 1 request per akun (`FREEPI_MAX_INFLIGHT`, `0` = mati) tunggu 30 dtk; `/session/reset` hanya pada `409 concurrent_session` lalu retry sekali; fallback `model_at_capacity` → lapor iklan → retry sekali → `default_model` (nama model ditulis balik) | Lapor iklan terjadwal sebelum dibutuhkan; antrean dengan batas waktu yang terlihat di dashboard |
+| `freelane` | OpenCode tanpa login dan Kilo free pool dari OFM; probe ketersediaan opt-in (default mati); combo `fallback`/`round-robin` dengan stickiness; id `opencode/...` dan `kilo-auto/free` | Model yang gagal probe (saat probe aktif) disembunyikan dari `/v1/models` sampai pulih |
+| `commandcode` | API key `user_…` atau impor `~/.commandcode/auth.json`; `POST https://api.commandcode.ai/alpha/generate` dengan `Authorization: Bearer`, `X-Cli-Environment: production`, `X-Command-Code-Version: 1.26.0`, `X-Session-Id` baru tiap request; stream NDJSON (`text-delta`, `reasoning-*`, `tool-input-*`, `tool-call`, `finish-step`, `finish`, `error`) → `ChatEvent`; akun tanpa model terpilih tidak mengekspos model (request 400); katalog `GET /provider/v1/models`; pilihan model dan alias per akun; prioritas preset plan (Go 7, GOAT 6, Pro 5, Team 4, Max 10x 3, Max 20x 2, Provider 1) + override 1–10; usage di terminal chunk hanya bila `stream_options.include_usage` | Berjalan sebagai provider biasa, tanpa CPA. Id model boleh berisi `:` sehingga model gratis `stealth/glyph-cluster:free` dan `thinkingmachines/inkling-2-small:free` bisa dipakai (batasan `:` pada alias di bridge asli dihapus). Usage lengkap dicatat di Logs; ke klien dikirim sesuai `stream_options.include_usage`. |
+
+### 5.6.1 Perilaku yang wajib ditiru
+
+Rincian endpoint, header, dan kode error per provider disimpan di `docs/behavior/<provider>.md`, bukan di PRD. Tabel ini kontrak minimum yang harus ditiru, atau sengaja diubah dengan alasan tertulis.
+
+| Provider | Perilaku wajib |
+|---|---|
+| `freecode` | Header identitas tiap request: `user-agent: FreeCode/<versi>` dan `x-freecode-version`, `-platform`, `-architecture`, `-device-label`, `-installation`, plus payload machine identity; installation id `h1_<64 hex>` di `installation.json`. Refresh lazy 60 dtk sebelum expiry, single-flight, refresh token diputar dan dibaca ulang. Terjemah OpenAI → Anthropic (messages, tools, `tool_choice`, `thinking`/`redacted_thinking`, `tool_use`); `n>1` ditolak, `response_format` dicek, `stream_options.include_usage` dihormati. Batas body 8 MiB; `x-freecode-request-id` diteruskan; katalog cache 5 mnt + alias `deepseek-4.1-flash-10-17` → `free`. Error Anthropic/OAuth dipetakan; status 401/403/429 dipertahankan, 5xx → 502, `code`/`type` asli disimpan. |
+| `freepi` | Header `x-client-version` (cache 60 dtk, fallback `0.6.28`), `x-client-os`, `-arch`, `-timezone`, `-locale`, `x-session-id`, `x-turn-id` per request. Ad report hanya `FREEPI_AUTO_AD=on`, pada `403 ads_required` dan `409 model_at_capacity`, throttle 10 dtk: `GET /ads/next?slot=banner` + `x-ad-trigger: user_message` + `x-ad-context` base64url (1.000 char per pesan, 4 KiB), ikuti pixel `imp_url`, lalu `POST /ads/impression`. `/session/reset` hanya pada `409 concurrent_session`, retry sekali. `model_at_capacity`: lapor iklan, retry model yang sama sekali, lalu `default_model` dan tulis balik nama model yang diminta. Antre `FREEPI_MAX_INFLIGHT=1` (0 = mati), tunggu 30 dtk, timeout → 429 + `Retry-After: 5`. SSE diteruskan apa adanya. Kode yang dipertahankan: `ads_required`, `concurrent_session`, `model_at_capacity`, `429 concurrent`, `hourly_ceiling`, `premium_allowance`, `image_input_not_allowed`, `reward_required`, `context_ceiling`, `daily_cap`, `rolling_cap`, `global_cap`, `upgrade_required`. |
+| `gemini` | Jar 23 cookie (`SID`, `HSID`, `SSID`, `APISID`, `SAPISID`, `OSID`, `__Secure-OSID`, `__Secure-1PSID`, `__Secure-1PAPISID`, `__Secure-3PSID`, `__Secure-3PAPISID`, `__Secure-1PSIDTS`, `__Secure-3PSIDTS`, `SIDCC`, `__Secure-1PSIDCC`, `__Secure-3PSIDCC`, `NID`, `AEC`, `LSID`, `__Host-1PLSID`, `__Host-3PLSID`, `__Host-GAPS`, `ACCOUNT_CHOOSER`), urutan dipertahankan, marker hapus ditangani. Rotasi dua jalur: sentinel `[000,"-0000000000000000000"]` ke `/RotateCookies` (min 60 dtk) dan iframe `/RotateCookiesPage?og_pid=658` untuk SIDCC; default 9 mnt, clamp 60 dtk–1 jam. Kode Google `1016` → akun `expired` + login ulang. Kuota 5 jam + mingguan, preflight `strict`, bucket sintetis per model (`sub:<model>`), refresh cooldown 45 dtk dengan backoff maks 15 mnt. Failover `BRIDGE_MAX_ATTEMPTS=3` (termasuk percobaan pertama), `BRIDGE_MAX_UPSTREAM_ATTEMPTS=3`, budget 150 dtk; hanya sebelum konten/tool call, delta reasoning tidak menghalangi. Status `ok`, `cooling`, `expired`, `exhausted`, `quarantined`, `degraded`, `unknown`, `disabled`. Stream: early SSE + grace, keepalive, stall/first-byte/no-frame timeout, session cache/continuation, guard tool block. Rute: `/v1/chat/completions`, `/v1/responses` + `/responses`, `/v1/images/generations`, `/v1/videos/generations`, `/v1/media/<id>`, `/mcp` + `/v1/mcp`, `/v1/accounts`, `/v1/quota`, `/v1/sessions`, `/v1/refresh`, `/ui`, `/dashboard`. |
+| `commandcode` | Header `Authorization: Bearer`, `Content-Type`, `X-Cli-Environment: production`, `X-Command-Code-Version: 1.26.0`, `X-Session-Id` baru tiap request. Akun tanpa model terpilih tidak mengekspos model; request ke model tak terpilih 400. Alias client-visible ditulis ke model upstream; bridge lama menolak `:` di alias/model — OneBridge menghapus batasan itu (keputusan, bukan bug). Prioritas preset (Go 7, GOAT 6, Pro 5, Team 4, Max 10x 3, Max 20x 2, Provider 1, unspecified 0) + override 1–10. NDJSON `text-delta`, `reasoning-delta`, `tool-input-start/delta/end`, `tool-call`, `finish-step`, `finish`, `error`; `finish-step` membawa usage, `finish` menutup stream. Usage lengkap di non-stream dan terminal chunk hanya bila `stream_options.include_usage`. Error: `invalid_credentials` 401, model tak terpilih 400, upstream/stream 502, malformed 502, shutdown 503. |
+| `freelane` | OpenCode: `https://opencode.ai/inference/v1/chat/completions`, `authorization: Bearer public`, `x-opencode-session-id` = `x-opencode-session`, id sesi `ses_` + 12 hex, UA tanpa `deepseek-harness`, tool `bash` dan `read` wajib punya minimal satu properti schema; 403 region, 429 kuota (buka window lokal 6 jam). Kilo: `https://api.kilo.ai/api/gateway/chat/completions`, daftar `isFree: true` termasuk `kilo-auto/free`, tanpa key; prompt bisa dicatat upstream. Probe opt-in dan disimpan; run pertama tidak probe; model tak tersedia dibuang dari picker; cache bertahan saat upstream gagal. Combo `fallback` selalu mulai dari head; `round-robin` dengan stickiness N putaran; langkah yang gagal sebelum body delta dibuang, thinking tidak dihitung body. |
+| `agy` | Bukan provider `/v1`; perilaku perintah dan exit ada di §5.7. |
 
 ### 5.7 Modul agy (`ob-agy`)
 
@@ -180,12 +196,14 @@ Kontrak yang wajib dipatuhi setiap provider (dicek oleh `ob_core::testkit::contr
 | Fitur agyp | Di OneBridge |
 |---|---|
 | `adopt`, `login` (jendela Chrome guest terisolasi), `list`, `use`, `run` | `onebridge agy <perintah>`; binary yang dipanggil dengan nama `agyp` (symlink) menjalankan perintah yang sama, jadi kebiasaan lama tetap jalan |
-| Profil di keyring OS, entri aktif `-s gemini -a antigravity`, profil tersimpan di service `agy-profiler` | Sama, lewat crate `keyring`; fallback file 0600 di Linux tanpa Secret Service |
-| Kuota lewat `agy usage --json` (tidak memanggil API Google langsung); cache 1 mnt aktif / 5 mnt lainnya; `--all` memasang profil sementara lalu mengembalikan | Sama; hasilnya juga masuk `quota_buckets` sehingga tampil di halaman Accounts |
-| `best`, `auto`, `autorun`, `use best`: tetap di akun aktif selama skor (bucket terendah di semua grup kuota) di atas reserve; kalau tidak, pindah ke skor tertinggi di grup label yang sama (`PRO-*`, `TRIAL-*`) | Sama persis; ke-100 test case agyp ditulis ulang sebagai tes Rust dan wajib lulus |
+| Metadata profil di `~/.agy-profiler/profiles.json` + katalog; refresh token di keyring OS service `agy-profiler`, fallback file 0600 di `~/.agy-profiler/secrets/` bila Secret Service tidak ada | Sama, lewat crate `keyring`; bukan satu folder biasa |
+| Kuota lewat `agy usage --json` (tidak memanggil API Google langsung); output bisa terbungkus log chatter dan diekstrak dengan brace scanning; cache 1 mnt aktif / 5 mnt lainnya; `--all` memasang profil sementara lalu mengembalikan | Sama; hasilnya juga masuk `quota_buckets` sehingga tampil di halaman Accounts |
+| `best` = `autorun` (pindah lalu menjalankan `agy`); `auto` = `use best` (pindah tanpa menjalankan); `run best` juga menjalankan; `use <target>` eksplisit mengabaikan grup/kuota; `--force` melewati guard proses berjalan. Selama skor (bucket terendah di semua grup kuota) di atas reserve, tetap di akun aktif. Bila tidak ada kandidat di grup label: `auto`/`use best` tetap di kredensial sekarang; `best`/`autorun` cetak reset terdekat lalu keluar tanpa menjalankan `agy` | Sama persis; ke-100 test case agyp ditulis ulang sebagai tes Rust dan wajib lulus |
 | `min` (reserve global, default 5%) | Tetap; juga bisa diubah dari Settings |
-| Pengaman proses: tidak menukar kredensial saat `agy` berjalan; fingerprint kredensial; token yang di-refresh ditulis balik saat sesi selesai | Sama |
-| `doctor`, deteksi perubahan katalog model | Masuk `onebridge doctor` dan event dashboard |
+| Pengaman proses: tidak menukar kredensial saat `agy` berjalan; fingerprint kredensial (SHA-256 prefix refresh token); kredensial live yang bukan profil tersimpan tidak disentuh; token yang di-refresh ditulis balik saat sesi selesai | Sama |
+| `doctor`, deteksi perubahan katalog model (tambah/hapus/ganti nama) | Masuk `onebridge doctor` dan event dashboard |
+
+Catatan 2026-12-06: koneksi 9router `ag` dan `agcpy` sudah dihapus (5–6 Des). Preset omp yang dulu memakainya kehilangan upstream; `ob-agy` tetap Mac-only dan agy belum menjadi provider `/v1` sampai dinilai ulang di M5.
 
 agy bukan `Provider`: ia tidak melayani `/v1`. Ia mengelola akun untuk CLI `agy` dan tampil di Accounts bersama akun provider lain.
 
@@ -202,9 +220,9 @@ POST /v1/chat/completions  {model:"gemini/gemini-4-hydrogen", stream:true}
                 akun pemilik cache percakapan didahulukan
  6. ob-router   ambil slot concurrency akun (antre maks N detik, lalu 429 + Retry-After)
  7. provider    chat(...) → EventStream
- 8. ob-router   gagal SEBELUM event pertama dan Kind boleh failover → cooldown bertingkat
-                (1m → 5m → 15m → 1h → 6h → 24h), coba akun/langkah berikutnya
-                gagal SESUDAH event pertama → kirim error SSE + [DONE], tidak ganti akun
+ 8. ob-router   gagal SEBELUM delta konten/tool call pertama dan Kind boleh failover → cooldown per akun+model
+                (1m → 5m → 15m → 1h → 6h → 24h), coba akun/langkah berikutnya; delta reasoning tidak menghalangi
+                gagal SESUDAH konten/tool call → kirim error SSE + [DONE], tidak ganti akun
  9. ob-server   tulis tiap event sebagai chunk SSE OpenAI begitu datang; header X-OneBridge-Request-Id,
                 -Provider, -Account-Id
 10. ob-store    satu baris log (tanpa isi prompt) dikirim ke antrean penulis; event → dashboard live
@@ -214,13 +232,16 @@ POST /v1/chat/completions  {model:"gemini/gemini-4-hydrogen", stream:true}
 
 | Fitur | Perilaku |
 |---|---|
-| Penamaan model | `/v1`: `<provider>/<model>` atau `combo:<nama>`. `/p/<provider>/v1`: id upstream tanpa prefiks. Alias lama gsb (`gsb/`, `google/`, `models/`, `@think=`) tetap diterima di `/p/gemini`. |
+| Penamaan model | `/v1`: `<provider>/<model>`, alias prefiks lama (`gsb/` → `gemini`, `fpi/` + `fp/` → `freepi`, `ofm/` → `free`, `cmc/` → `commandcode`), atau `combo:<nama>`. `/p/<provider>/v1`: id upstream tanpa prefiks. Alias lama gsb (`gsb/`, `google/`, `models/`, `vx/`, `vertex/`, `@think=`) tetap diterima di `/p/gemini`. |
 | Strategi | `rotate` (default), `lru`, `fill-first` (dari gsb), `priority` (dari Command Code: prioritas tertinggi yang sehat dulu, round-robin di dalam prioritas yang sama). Per provider. |
-| Gerbang per akun | RPM (token bucket) dan concurrency (semaphore dengan antrean). Default: gemini 24 RPM / 2 paralel, freepi 1 paralel / antre 30 dtk, freecode 2 paralel, commandcode 4 paralel. |
-| Failover | Hanya sebelum token pertama; maksimal 3 akun per request; tidak pernah melewati batas scope key. |
+| Gerbang per akun | RPM (token bucket) dan concurrency (semaphore dengan antrean). Default: gemini 24 RPM / 2 paralel dan freepi 1 paralel / antre 30 dtk (dari bridge lama); freecode 2 paralel dan commandcode 4 paralel adalah kebijakan baru OneBridge yang belum divalidasi ke upstream, bisa diubah dari Settings. |
+| Cooldown | Per akun+model lewat bucket sintetis `sub:<model>`: 1 mnt → 5 mnt → 15 mnt → 1 j → 6 j → 24 j. Satu model habis tidak membekukan akun; cooldown akun-wide hanya untuk error auth/akun. |
+| Failover | Hanya sebelum delta konten atau tool call pertama; delta reasoning tidak menghalangi. Maksimal 3 percobaan total (akun pertama termasuk); tidak pernah melewati batas scope key. |
 | Combo chain | Urutan model lintas provider (dari OFM). Langkah berikutnya dicoba hanya untuk `Kind` Quota, RateLimit, Capacity, Upstream. |
-| Status akun | `active`, `cooling`, `expired`, `paused`, `quarantined`. Berubah → event. |
+| Status akun | `active` (`ok`), `cooling`, `expired`, `exhausted`, `degraded`, `quarantined`, `paused` (`disabled`), `unknown`. Berubah → event. |
 | Snapshot | Daftar akun dan statusnya dibaca dari snapshot yang di-swap atomik (`arc-swap`); request tidak pernah mengunci daftar akun. |
+
+9router-go memotong prefiks node sebelum memanggil upstream: `resolveModelEntry` membagi id di `/` pertama, `resolvePrefixProvider` memetakan prefiks ke provider node, dan `wireModelForNode` menghapus `<prefix>/` yang tersisa. Jadi node 9router yang diarahkan ke `/p/<provider>/v1` mengirim id tanpa prefiks, sesuai kontrak jalur kompatibel.
 
 ### 5.10 Tugas latar
 
@@ -230,15 +251,18 @@ Satu penjadwal (task tokio) di dalam proses; tidak perlu message broker.
 |---|---|---|
 | Refresh kuota akun aktif / lainnya | 1 mnt / 5 mnt | router lewat `Provider::quota` |
 | Hangatkan koneksi upstream (keep-alive) | 30 dtk saat ada trafik | router |
-| Rotasi cookie Google | ikut perilaku gsb | `gemini` |
-| Lapor impresi iklan FreePi | 10 mnt (min 30 dtk) | `freepi` |
-| Refresh token freecode sebelum kedaluwarsa | sesuai `expires_in` | `freecode` |
-| Probe model free lane | 15 mnt | `freelane` |
+| Rotasi cookie Google | 9 mnt (60 dtk–1 jam), dua jalur sentinel + iframe SIDCC | `gemini` |
+| Lapor impresi iklan FreePi | 10 mnt (min 30 dtk; hanya bila `FREEPI_AUTO_AD=on`) | `freepi` |
+| Probe model free lane | opt-in, default mati; manual atau interval yang disetel | `freelane` |
 | Refresh katalog model | 5 mnt | router |
 | Cache kuota agy | 1 mnt aktif / 5 mnt lainnya | `ob-agy` |
 | Rollup `usage_daily` dan hapus log > retensi | harian 03:00 | `ob-store` |
+| Snapshot `VACUUM INTO` + `quick_check` | harian 03:15 | `ob-store` |
+| Kirim notifikasi Telegram | event-driven, dedupe 1 pesan per `event_key` per jam | worker notifikasi (M3) |
 
 Setiap tugas punya timeout, jitter ±10%, satu eksekusi per akun pada satu waktu, dan hasilnya dicatat sebagai event. Tugas yang gagal tidak menghentikan tugas lain.
+
+Notifikasi Telegram (M3) dipicu `acct:cooldown24h:<account_id>`, `quota:low:<account_id>:<bucket>`, `backup:failed`, dan `provider:down:<provider>`. Worker mengirim `POST https://api.telegram.org/bot<token>/sendMessage` (`parse_mode: HTML`, timeout 5 dtk), maksimal 1 pesan per `event_key` per jam (`notification_state`), menghormati `429 retry_after`, dan menyensor path `/bot<token>/` di log. Bot token disegel; Settings punya input ter-masking dan tombol Test notification.
 
 ### 5.11 Penyimpanan (SQLite)
 
@@ -255,17 +279,21 @@ Satu file `onebridge.db`, mode WAL, satu thread penulis dan pool pembaca. Migras
 | `requests` | `id`, `ts`, `key_id`, `model`, `provider`, `account_id`, `status`, `error_code`, `ttft_ms`, `duration_ms`, `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_reasoning`, `failovers`; indeks `ts`, `(provider, ts)` |
 | `usage_daily` | rollup per hari × provider × model untuk heatmap dan tren |
 | `events` | `ts`, `level`, `kind`, `provider`, `account_id`, `message`, `data` |
-| `settings` | setting yang bisa diubah dari dashboard (strategi, RPM, auto-ad, reserve agy, retensi) |
+| `settings` | setting yang bisa diubah dari dashboard (strategi, RPM, auto-ad, reserve agy, retensi, Telegram, R2) |
+| `peers` | `id`, `name`, `url`, `admin_key_enc`, `cf_client_id_enc`, `cf_client_secret_enc`, `last_seen_at`, `status` |
+| `notification_state` | `event_key`, `last_sent_at` |
 
 Log request dikirim lewat channel ber-batas ke satu thread penulis yang menulis per batch (maks 1 dtk atau 500 baris per transaksi). Kalau channel penuh, baris dibuang dan dihitung; inference tidak pernah menunggu disk.
+
+Backup: task `ob-store` pukul 03:15 menjalankan `VACUUM INTO '<file>.tmp'` ke file baru, `PRAGMA quick_check`, lalu rename atomik ke `~/.onebridge/backups/onebridge-YYYYMMDD.db` (`0600`). `VACUUM INTO` membaca snapshot konsisten tanpa mengubah DB sumber, jadi penulis log batch di WAL tetap jalan. Retensi lokal 7 snapshot; upload opsional ke R2 lewat S3 API (`https://<ACCOUNT_ID>.r2.cloudflarestorage.com`, region `auto`) dengan token tulis-objek minimum, retensi 30 hari lewat R2 Object Lifecycles. `onebridge key export` menulis kunci master ke file 0600; jangan pernah unggah kunci polos ke R2.
 
 ### 5.12 Konfigurasi dan siklus hidup
 
 - Urutan prioritas: flag CLI > environment > `~/.onebridge/config.env` > default. Setting runtime dari dashboard disimpan di tabel `settings`.
-- Variabel utama: `ONEBRIDGE_HOME`, `ONEBRIDGE_HOST` (default `127.0.0.1`), `ONEBRIDGE_PORT` (`20140`), `ONEBRIDGE_ADMIN_KEY`, `ONEBRIDGE_MASTER_KEY_FILE`, `ONEBRIDGE_PROVIDERS` (provider yang aktif di mesin ini), `ONEBRIDGE_EGRESS_<PROVIDER>` (proxy keluar per provider).
+- Variabel utama: `ONEBRIDGE_HOME`, `ONEBRIDGE_HOST` (default `127.0.0.1`), `ONEBRIDGE_PORT` (`20140`), `ONEBRIDGE_ADMIN_KEY`, `ONEBRIDGE_MASTER_KEY_FILE`, `ONEBRIDGE_PROVIDERS` (provider yang aktif di mesin ini), `ONEBRIDGE_EGRESS_<PROVIDER>` (proxy keluar per provider), `ONEBRIDGE_CF_ACCESS_AUD` (validasi JWT Access dashboard), `ONEBRIDGE_R2_ACCOUNT_ID`/`ONEBRIDGE_R2_BUCKET`/`ONEBRIDGE_R2_ACCESS_KEY_ID`/`ONEBRIDGE_R2_SECRET_ACCESS_KEY` (backup), `ONEBRIDGE_RECORD_DIR` (mode rekam fixture).
 - Start: baca config → ambil lock folder → buka DB + migrasi → muat kunci master → bangun provider yang aktif → hangatkan koneksi → router → jobs → HTTP. Gagal di langkah mana pun = keluar dengan pesan yang menyebut langkahnya.
 - Stop (SIGTERM): berhenti menerima request, tunggu stream berjalan maks 30 dtk, hentikan jobs, flush antrean log, tutup DB.
-- `onebridge doctor` menjalankan langkah yang sama tanpa membuka port, lalu probe tiap akun dan cek agy.
+- `onebridge key export` mengekspor kunci master ke file 0600; `onebridge doctor` menjalankan langkah start tanpa membuka port, probe tiap akun, cek agy, dan cek umur backup terakhir (`< 26 j` OK, `26–48 j` WARN, `> 48 j` atau gagal FAIL).
 
 ### 5.13 Build dan rilis
 
@@ -275,6 +303,10 @@ Log request dikirim lewat channel ber-batas ke satu thread penulis yang menulis 
 | `make check` | `cargo fmt --check`, `cargo clippy --workspace -- -D warnings`, `cargo test --workspace`, `bun run typecheck && bun run lint && bun run test` di `web/` |
 | `make build` | `cargo build --release` (LTO penuh, `codegen-units = 1`), satu file `onebridge` |
 | `make release` | GitHub Actions dengan runner asli: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` + checksum. Build Linux dari Mac lewat `cargo-zigbuild` hanya untuk uji cepat |
+| `make deploy-bbserver` | Unduh artefak + `SHA256SUMS` ke `~/apps/onebridge/`, verifikasi `sha256sum -c`, simpan `onebridge.prev` + snapshot `VACUUM INTO`, tukar atomik `mv -f`, lalu `sudo systemctl restart onebridge.service`. Poll `/readyz` tiap 1 dtk maks 30 dtk; bila gagal, `mv -f onebridge.prev onebridge` + restart + `journalctl -n 50`, exit non-nol. |
+| `make deploy-mac` | Alur unduh dan `shasum -a 256 -c` sama; tukar biner atomik, restart `launchctl kickstart -kp gui/$(id -u)/dev.onebridge`; poll `/readyz` 1 dtk maks 30 dtk, gagal → pulihkan `onebridge.prev` dan kickstart ulang. |
+
+`mv -f` pada direktori yang sama adalah `rename(2)`, jadi proses yang berjalan tidak kena `ETXTBSY`. Unit `onebridge.service` memakai `Restart=on-failure` dan `TimeoutStopSec=35s`; LaunchAgent memakai `KeepAlive` (`SuccessfulExit: false`) dan `ExitTimeOut` ≥ 35 dtk, lebih panjang dari drain SIGTERM 30 dtk (§5.12). Rollback biner aman karena migrasi SQLite expand-only (§5.11). `/readyz` hanya mengecek proses siap melayani, bukan kesehatan provider/akun, jadi akun yang sedang cooldown tidak memicu rollback deploy.
 
 BoringSSL (dipakai `wreq`) butuh `cmake` dan compiler C/C++ saat build; dicatat di README dan image CI. CI menjalankan `make check` di setiap PR.
 
@@ -285,10 +317,11 @@ BoringSSL (dipakai `wreq`) butuh `cmake` dan compiler C/C++ saat build; dicatat 
 | Provider | Upstream palsu (server axum di tes) yang memutar ulang rekaman trafik asli yang sudah disensor, termasuk fixture NDJSON Command Code dan kasus FreePi (iklan, reset session, capacity, antre 429). |
 | Kesetaraan dengan bridge lama | Harness yang mengirim request yang sama ke bridge lama dan ke OneBridge di depan upstream palsu yang sama, lalu membandingkan event yang keluar. Wajib lulus sebelum bridge lama dimatikan. |
 | Kontrak provider | `ob_core::testkit::contract(&provider)` untuk setiap provider: urutan event, pemetaan error, pembatalan saat stream di-drop. |
-| Router | Provider palsu di memori: failover sebelum/sesudah token pertama, combo, cooldown, scope key, prioritas, antrean concurrency. |
+| Router | Provider palsu di memori: failover sebelum/sesudah delta konten, combo, cooldown per model, scope key, prioritas, antrean concurrency. |
 | agy | Ke-100 test case agyp ditulis ulang; keyring dan `agy` dipalsukan. |
 | API | Golden test (`insta`) bentuk JSON dan SSE OpenAI, termasuk error envelope. |
 | Performa | Benchmark tetap di `benches/`: overhead TTFT, throughput event/dtk, RAM, dengan upstream palsu. Regresi > 20% gagal di CI. |
+| Mode rekam | Flag `--record-fixtures <dir>` atau `ONEBRIDGE_RECORD_DIR` (default mati) menyadap transport `ob-core::http` (reqwest dan wreq): method, path, header, body, status, header respons, potongan stream + `delay_ms`. Redaksi in-memory fail-closed sebelum tulis (auth, cookie, token, query sensitif, PII; scan akhir terhadap rahasia aktif → batal tulis). Replay di `ob_core::testkit` mencocokkan method/path/kunci body tanpa header auth atau timestamp. |
 | Live | Tes dengan akun asli di balik fitur cargo `live`; dijalankan manual, tidak di CI. |
 | Dashboard | Vitest untuk logika, Playwright klik semua halaman di ukuran desktop dan HP. |
 
@@ -296,13 +329,16 @@ BoringSSL (dipakai `wreq`) butuh `cmake` dan compiler C/C++ saat build; dicatat 
 
 | Dipakai | Alasan |
 |---|---|
-| Timeout di setiap panggilan upstream, retry terbatas hanya sebelum token pertama | Upstream sering lambat atau 5xx; request yang sudah mengalir tidak boleh diulang |
+| Timeout di setiap panggilan upstream, retry terbatas hanya sebelum delta konten/tool call pertama | Upstream sering lambat atau 5xx; request yang sudah mengalir tidak boleh diulang |
 | Rate limit dan concurrency gate per akun dengan antrean | FreePi 1 request per akun, Gemini dibatasi RPM; mencegah ban |
-| Cooldown bertingkat per akun (fungsi circuit breaker) | Akun yang rusak tidak dicoba terus-menerus |
+| Cooldown bertingkat per akun+model (fungsi circuit breaker) | Model yang rusak tidak dicoba terus-menerus tanpa membekukan akun |
 | Enkripsi kredensial di DB, kunci di luar DB | Cookie Google dan token = akses penuh ke akun |
 | Semua endpoint diautentikasi; admin terpisah dari API key | Dashboard bisa menghapus akun |
 | Log terstruktur `tracing` dengan request id | Satu id menyambungkan header, log, dan baris di halaman Logs |
 | Migrasi bergantian dengan service lama + jalur rollback (§9) | Dipakai setiap hari oleh omp dan 9router |
+| Backup `VACUUM INTO` + `quick_check` + retensi R2 | Snapshot konsisten tanpa menghentikan penulis WAL |
+| Deploy `mv` atomik + rollback otomatis dari `/readyz` | Rilis tanpa platform tambahan dan tanpa rollback manual |
+| Cloudflare Access untuk dashboard; `/v1` tetap loopback | Hanya dashboard yang perlu dijangkau dari luar |
 
 Tidak dipakai: microservices, message broker, CQRS, event sourcing, OpenTelemetry, DI container, Postgres. Satu proses, satu pemilik, volume kecil; SQLite cukup.
 
@@ -321,16 +357,50 @@ Tidak dipakai: microservices, message broker, CQRS, event sourcing, OpenTelemetr
 
 | Method | Path | Catatan |
 |---|---|---|
-| `GET` | `/health`, `/readyz` | Liveness; `readyz` = minimal satu akun sehat per provider yang aktif |
-| `GET` | `/v1/models` | Semua model, id berprefiks provider: `gemini/…`, `freecode/…`, `freepi/…`, `free/…`, `commandcode/…`, `combo:…` |
+| `GET` | `/health`, `/readyz` | Liveness. `readyz` = proses siap melayani: DB terbuka, router terbangun, HTTP menerima koneksi. Tidak mengecek kesehatan provider/akun. |
+| `GET` | `/v1/models` | Semua model, id kanonik berprefiks provider: `gemini/…`, `freecode/…`, `freepi/…`, `free/…`, `commandcode/…`, `combo:…`. Alias lama diterima untuk request, tidak dipublikasikan ganda. |
 | `POST` | `/v1/chat/completions` | JSON dan SSE, semua provider |
 | `POST` | `/v1/responses` | Native untuk gemini; provider lain lewat adapter Responses → Chat |
 | `POST` | `/v1/images/generations`, `/v1/videos/generations`; `GET /v1/media/<id>` | Hanya gemini |
 | `POST` | `/mcp` | `web_search`, plus `onebridge_status` dan `onebridge_quota` |
-| `*` | `/p/<provider>/v1/*` | **Jalur kompatibel**: id model tanpa prefiks, perilaku sama dengan bridge lama. 9router cukup ganti base URL node lama ke sini. |
-| `*` | `/api/admin/*` | Dipakai dashboard; loopback atau admin key. `GET /api/admin/stream` = SSE untuk event, status akun, dan live tail log |
+| `*` | `/p/<provider>/v1/*` | **Jalur kompatibel**: id model tanpa prefiks, perilaku sama dengan bridge lama. Hanya rute `/v1`; rute gsb di luar itu (`/responses`, `/mcp`, `/v1/media`, `/ui`) tidak dipetakan, padanannya ada di `/v1` OneBridge. 9router memotong prefiks node sebelum memanggil upstream, jadi cukup ganti base URL node ke sini. |
+| `*` | `/api/admin/*` | Dipakai dashboard; loopback atau admin key. `GET /api/admin/stream` = SSE untuk event, status akun, dan live tail log. `GET/POST/DELETE /api/admin/peers/*` dan SSE `/api/admin/peers/{id}/stream` mem-proxy ke instance peer. |
 
-Error selalu envelope OpenAI `{"error":{"message","type","code"}}`; kode upstream (`ads_required`, `hourly_ceiling`, `model_at_capacity`, kuota Gemini, error Command Code) diteruskan di `code` dan dicatat di log.
+Error selalu envelope OpenAI `{"error":{"message","type","code"}}`; kode upstream (`ads_required`, `hourly_ceiling`, `model_at_capacity`, kuota Gemini, error Command Code) diteruskan di `code` dan dicatat di log. Field `code` selalu diisi OneBridge; di bridge lama sebagian error hanya punya `message`/`type`, jadi ini tambahan, bukan paritas.
+
+### 6.1 Kompatibilitas model id
+
+Tabel ini daftar id yang benar-benar dipakai omp dan 9router-go per 2026-12-06, beserta id OneBridge. Baris yang tidak menyebut OneBridge tetap di 9router atau omp.
+
+| current id | served by | used by | OneBridge id |
+|---|---|---|---|
+| `gsb/gemini-4-carbon` | gsb | omp `hack`/`POWER-1`/`POWER-2`, 9router `OMP` | `gemini/gemini-4-carbon` (alias `/v1`: `gsb/`) |
+| `gsb/gemini-4-neon` | gsb | omp `POWER-2`, 9router `putra` | `gemini/gemini-4-neon` (alias `/v1`: `gsb/`) |
+| `gsb/gemini-4-hydrogen` | gsb | 9router `kv.customModels`, `LAYOUT` | `gemini/gemini-4-hydrogen` (alias `/v1`: `gsb/`) |
+| `gsb/gemini-adapts-to-your-needs` | gsb | 9router `LAYOUT`; disabled di `gsb` | `gemini/gemini-adapts-to-your-needs` (alias `gemini-auto`) |
+| `gsb/` lain, `google/`, `models/`, `vx/`, `vertex/` | gsb | katalog dan fallback gsb | `gemini/<model>`; semua prefiks diterima di `/p/gemini` |
+| `deepseek-v4.1-flash`, `glm-5.3-flash`, `particle` (omp langsung) | freepi | omp `default`/`POWER-2`, extension `glm-model-prompt` | `freepi/<model>` |
+| `fpi/deepseek-v4.1-flash`, `fpi/glm-5.3-flash` | freepi | 9router `OMP`, `BMJ` | `freepi/<model>` (alias `/v1`: `fpi/`) |
+| `fp/deepseek-v4.1-flash`, `fp/deepseek-v4-flash`, `fp/glm-5.3-flash`, `fp/qwen3.7-flash` | freepi | 9router legacy `BMJ`/`agentku` | `freepi/<model>` (alias `/v1`: `fp/`) |
+| 25 model dinamis FreePi (`abliterated-*`, `deepseek-*`, `qwen*`, `glm-*`, dst.) | freepi | omp cache, `usageHistory` | `freepi/<model>` dari `GET /v1/models` |
+| `freecode/gemini-neon`, `freecode/deepseek-v4.1-flash-free`, `freecode/free`, `freecode/deepseek-4.1-flash-10-17` | freecode | 9router legacy (node sudah dihapus) | `freecode/<model>`; alias builtin `deepseek-4.1-flash-10-17` → `free` |
+| `ofm/moonshotai/kimi-k3.1-pro` + 23 `sealIds` lain | OFM EAC | 9router `ofm`, OFM stats | **tidak dilayani**; EAC di luar §3 |
+| `ofm/opencode/big-pickle`, `ofm/opencode/flint-40b-free`, `ofm/opencode/hy4-flash-free`, `ofm/opencode/iceman-free`, `ofm/nvidia/*:free`, `ofm/kilo-auto/free` | OFM free lane | 9router `kv.customModels`, usage | `free/<model>` (alias `/v1`: `ofm/`) |
+| `ofm/combo:recommended-free` | OFM | 9router (disabled) | `combo:recommended-free` |
+| `agcpy/gemini-4-hydrogen-high`, `ag/gemini-4-hydrogen-high` | 9router `agy-acp` / `antigravity` | omp `SUPER-1`/`SUPER-2`/`hack` (historis) | **tidak dilayani**; koneksi sudah dihapus, lihat §5.7 |
+| `commandcode/z-ai/glm-5.3-flash`, `commandcode/deepseek/deepseek-v4-pro`, `commandcode/google/gemini-3.1-flash-lite` | commandcode | omp provider bawaan | `commandcode/<model>` |
+| `commandcode/thinkingmachines/inkling-2-small:free`, `commandcode/stealth/glyph-cluster:free` | commandcode | omp provider bawaan, 9router `cmc` | `commandcode/<model>`; `:` dipertahankan |
+| `cmc/deepseek/deepseek-v4.1-flash`, `cmc/z-ai/glm-5.3-flash`, `cmc/*` (±73–113 model) | commandcode | 9router `cmc` | `commandcode/<model>` (alias `/v1`: `cmc/`) |
+| `hms/*`, `bansos/*`, `zen/*`, `inferway/*`, `oneai/*`, `numes/*`, `nvidia-nim/*`, `fenrir/*`, `openai-codex/*` | 9router / omp langsung | omp, 9router | tidak berubah; tetap di 9router/omp |
+| `xpl/*`, `sophea/*` | node 9router sudah dihapus | omp masih menunjuk `xpl` | tidak dilayani; perbaiki config omp |
+
+9router-go memotong prefiks sebelum upstream: `resolveModelEntry` membagi id di `/` pertama, `resolvePrefixProvider` memetakan prefiks node ke provider, dan `wireModelForNode` menghapus `<prefix>/` yang tersisa. Karena itu klien 9router tidak berubah: base URL node cukup diarahkan ke `/p/<provider>/v1`, dan id yang tersimpan (`gsb/...`, `fpi/...`, `fp/...`, `ofm/...`, `cmc/...`) tetap sama. Alias `/v1` (`gsb/`, `fpi/`, `fp/`, `ofm/`, `cmc/`) hanya untuk klien yang memanggil OneBridge langsung; 9router tidak pernah mengirim prefiksnya.
+
+`cmc` dan `fp` adalah alias registry 9router; `gsb`, `fpi`, dan `ofm` adalah prefiks provider node. `agcpy` dan `ag` adalah alias registry untuk `agy-acp`/`antigravity`, yang koneksinya sudah dihapus. omp membuang suffix thinking `:max`, `:xhigh`, `:high`, `:medium`, `:low` sebelum request; `:free` adalah bagian id dan tidak boleh dipotong.
+
+`freecode/gemini-neon` dan `freecode/deepseek-v4.1-flash-free` adalah alias lama pada node 9router yang sudah dihapus, bukan alias OneBridge; yang dipertahankan hanya alias builtin `deepseek-4.1-flash-10-17` → `free`.
+
+Model EAC: 24 `sealIds` OFM (termasuk `moonshotai/kimi-k3.1-pro`) tidak dibawa. Setelah `ofm` dimatikan di M5, model itu hilang; klien yang memakainya harus pindah provider. Ini konsekuensi sadar dari §3.
 
 ## 7. Dashboard
 
@@ -346,21 +416,23 @@ Desain: `design/onebridge-dashboard.fig` (Pairdraw). Page **v2 — Modern** adal
 | Models | Katalog (konteks, kemampuan, TTFT, status, Test), panel test, editor combo | Daftar model dengan status dan Test |
 | Logs | Tabel request live tail + panel detail dengan timeline failover | Daftar request dengan kode status |
 | Usage | KPI, heatmap token per hari, porsi per provider, token harian bertumpuk, performa per model | KPI 2×2, heatmap 16 minggu, porsi per provider |
-| Settings | API keys, server (bind, port, admin key, master key), egress per provider, retensi, import dari bridge lama, System + `doctor` | API keys, server, retensi |
+| Settings | API keys, server (bind, port, admin key, master key), egress per provider, retensi, import dari bridge lama, peers, Telegram, R2, System + `doctor` | API keys, server, retensi, peers, backup |
 
-Sidebar (desktop dan drawer mobile) berbentuk jalur rute, sesuai tema bridge: kartu **live pulse** (req/menit, TTFT, sparkline, endpoint siap salin), menu dikelompokkan Monitor (Overview, Logs, Usage) · Manage (Providers, Accounts, Models) · System (Settings) dengan tiap menu sebagai titik di satu garis dan titik aktif menyala lime, angka kecil di kanan (log per menit, provider sehat, akun bermasalah, jumlah model), **dock upstream** berisi logo tiap provider dengan titik status, dan pilihan host **Mac / bbserver**.
+Sidebar (desktop dan drawer mobile) berbentuk jalur rute, sesuai tema bridge: kartu **live pulse** (req/menit, TTFT, sparkline, endpoint siap salin), menu dikelompokkan Monitor (Overview, Logs, Usage) · Manage (Providers, Accounts, Models) · System (Settings) dengan tiap menu sebagai titik di satu garis dan titik aktif menyala lime, angka kecil di kanan (log per menit, provider sehat, akun bermasalah, jumlah model), **dock upstream** berisi logo tiap provider dengan titik status, dan pilihan host dari daftar peer (default Mac / bbserver).
 
 Ikon provider memakai logo asli aplikasinya: Gemini, FreePi, freecode, Antigravity untuk agy, dan gabungan OpenCode + Kilo untuk Free lane. Board **Brand logos** di atas Overview menyimpan logo itu sebagai komponen. Command Code belum ada di desain; ia masuk sebagai provider keenam dengan pola kartu dan baris yang sama. Page **v1 — Light** adalah draf pertama, disimpan untuk pembanding.
 
 | Halaman | Isi |
 |---|---|
-| **Overview** | Status tiap provider (sehat/terbatas/mati), total request & token hari ini, error rate, akun yang hampir habis kuota, kejadian terakhir (ads dilaporkan, failover, cookie rotate gagal) |
+| **Overview** | Status tiap provider (sehat/terbatas/mati), total request & token hari ini, error rate, akun yang hampir habis kuota, kejadian terakhir (ads dilaporkan, failover, cookie rotate gagal, backup gagal) |
 | **Providers** | Kartu per provider: on/off, base URL kompatibel siap salin, model aktif, setting khusus (auto-ad FreePi, strategi pool Gemini, plan dan prioritas Command Code, egress proxy) |
 | **Accounts** | Satu tabel untuk semua akun lintas provider termasuk agy: provider, label/grup, plan, status, bar kuota (5 jam & mingguan untuk Gemini/agy, credits untuk FreePi), reset berikutnya, aksi (probe, pause, prioritas ↑↓, rotate, login ulang, pilih model, hapus dengan konfirmasi). Tombol **Tambah akun** dengan alur per provider (device code freecode, cookie/browser Gemini, token FreePi, API key atau impor CLI Command Code, login agy) |
 | **Models** | Katalog gabungan, filter per provider/kemampuan, tombol test per model (latency + jawaban), editor combo chain |
 | **Logs** | Per request: waktu, klien/key, model, provider, akun, status, TTFT, durasi, token in/out/cached/reasoning, kode error; filter dan detail; live tail |
 | **Usage** | Heatmap token per hari, tren token, TTFT dan kecepatan per model, rasio sukses |
-| **Settings** | API key klien (buat/rotasi/cabut), admin key, port/bind, retensi log, reserve agy, impor state lama, versi |
+| **Settings** | API key klien (buat/rotasi/cabut), admin key, port/bind, retensi log, reserve agy, impor state lama, peer (URL, kunci ter-masking), Telegram, R2, umur backup, versi |
+
+Pilihan host dan peer: sidebar dan Settings menyimpan daftar peer (`id`, `name`, `url`, `admin_key`, `cf_client_id`/`cf_client_secret`) di tabel `peers`; kunci disegel dan API hanya mengembalikan 4 karakter terakhir. Dashboard tidak fetch lintas-origin: `ob-server` mem-proxy `/api/admin/peers/{id}/*` dan SSE `/api/admin/peers/{id}/stream`, mengirim admin key + header Cloudflare Access service token bila ada. Timeout 2 dtk koneksi / 5 dtk request, circuit breaker 30 dtk setelah 3 gagal; `POST`/`DELETE` tidak di-retry. Guard SSRF menolak link-local `169.254.0.0/16` dan URL non-HTTPS selain loopback. Peer unreachable menampilkan waktu sehat terakhir + Retry, tanpa mengganggu host lokal.
 
 Perilaku standar (`app-completeness`): sidebar dengan tombol buka/tutup dan drawer di HP, state loading/kosong/error di tiap halaman, konfirmasi sebelum hapus akun, pencarian/sort/paginasi di tabel akun dan log, tabel Logs tervirtualisasi (TanStack Virtual), keyboard dan fokus dialog benar, judul halaman per route.
 
@@ -378,21 +450,30 @@ web/src/
 
 ## 8. Data dan keamanan
 
-- Satu folder `~/.onebridge/` (override `ONEBRIDGE_HOME`): `onebridge.db`, `config.env`, `media/`, `.lock`. Folder 0700, file 0600. Satu daemon per folder.
-- Kredensial (cookie Google, token freecode/FreePi, API key Command Code, token agy) disegel AES-256-GCM per baris dengan `account.id` sebagai AAD. Kunci master 32 byte di macOS Keychain (service `onebridge`) atau file 0600 yang ditunjuk `ONEBRIDGE_MASTER_KEY_FILE` (systemd `LoadCredential` di bbserver). Kunci tidak pernah ada di DB.
+- Satu folder `~/.onebridge/` (override `ONEBRIDGE_HOME`): `onebridge.db`, `config.env`, `media/`, `backups/`, `.lock`. Folder 0700, file 0600. Satu daemon per folder.
+- Kredensial (cookie Google, token freecode/FreePi, API key Command Code, token agy, `peers.admin_key`, `cf_client_*`, bot token Telegram) disegel AES-256-GCM per baris dengan AAD masing-masing (`account.id`, `peer.id`, `setting:telegram_bot_token`). Kunci master 32 byte di macOS Keychain (service `onebridge`) atau file 0600 yang ditunjuk `ONEBRIDGE_MASTER_KEY_FILE` (systemd `LoadCredential` di bbserver). Kunci tidak pernah ada di DB.
 - Profil agy tetap di keyring OS seperti agyp (bukan di DB), supaya `agy` membaca entri yang sama.
 - API key klien disimpan sebagai hash SHA-256, dibandingkan constant-time (`subtle`), ditampilkan penuh sekali saat dibuat.
 - Bind default `127.0.0.1`. Bind non-loopback tanpa API key ditolak saat start.
+- **Akses publik**: tidak ada hostname API publik. `/v1`, `/p/*`, `/mcp` hanya loopback di bbserver; 9router di host yang sama memanggil `127.0.0.1:20140`. Satu-satunya hostname publik adalah dashboard `onebridge.badry.engineer` lewat Cloudflare Tunnel yang sudah ada, Cloudflare Access (policy `Allow` email owner saja) + admin key OneBridge → cookie `HttpOnly; SameSite=Strict`. Peer Mac → bbserver `/api/admin` memakai Cloudflare Access service token + admin key; keduanya disegel seperti kredensial lain. Bila `ONEBRIDGE_CF_ACCESS_AUD` disetel, `ob-server` memvalidasi `Cf-Access-Jwt-Assertion` terhadap JWK tim Access.
 - Admin: loopback bebas; remote wajib admin key → cookie sesi `HttpOnly; SameSite=Strict`; rate limit 5 gagal/60 dtk per IP; tolak `Sec-Fetch-Site: cross-site`.
 - Token, cookie, dan key tidak pernah muncul di log, response admin (hanya 4 karakter terakhir), atau dashboard. Lapisan HTTP meredaksi header `Authorization`, `Cookie`, `DPoP` di log.
+- `onebridge key export` adalah satu-satunya cara backup manual kunci master: file 0600, tidak pernah diunggah polos ke R2.
 - Request log menyimpan metadata saja, bukan isi prompt. Retensi default 14 hari.
 
 ## 9. Migrasi
 
-1. `onebridge import` membaca `~/.gemini-stealth-bridge/accounts/*.json`, `~/.freecode-bridge/credentials.json` + `installation.json`, token FreePi (`~/.free-pi/agent/credentials.json` atau `FREEPI_TOKEN` dari unit lama), `~/.commandcode/auth.json` dan auth file CPA `commandcode-bridge-*.json` (plan, prioritas, model, alias ikut), profil `~/.agy-profiler`, lalu menulis ke DB. File lama tidak diubah atau dihapus. Import bisa diulang: akun yang sama (provider + nama) diperbarui, tidak digandakan.
-2. bbserver: jalankan `onebridge.service` di `:20140` berdampingan dengan service lama. Arahkan node 9router satu per satu ke `/p/<provider>/v1`, tes `/api/models/test`, lalu matikan service lama (`freepi-bridge`, `freepi-bridge-2`, `gemini-stealth-bridge`, `ofm`). Service lama dan foldernya disimpan 14 hari untuk rollback (rollback = arahkan node 9router kembali ke port lama dan start service lama), setelah itu dihapus bersih.
+1. `onebridge import` membaca state lama lalu menulis ke DB:
+   - gsb: `~/.gemini-stealth-bridge/accounts/*.json`, `web-credentials.json` (akun `default`), dan opsional cookie DB Chrome bila dulu dipakai `--import-chrome`;
+   - freecode: `~/.freecode-bridge/credentials.json` + `installation.json` (override `FREECODE_BRIDGE_HOME`);
+   - FreePi: `~/.free-pi/agent/credentials.json`, `FREEPI_TOKEN`, atau config unit lama (override `FREEPI_BRIDGE_DIR` / `FREEPI_CREDENTIALS`); akun kedua dari `config2.env`;
+   - Command Code: `~/.commandcode/auth.json`; auth file CPA `commandcode-bridge-*.json` hanya bila ada (CPA tidak terpasang di Mac; direktori auth CPA bisa di-override);
+   - agy: `~/.agy-profiler/profiles.json` + katalog + keyring OS service `agy-profiler` (fallback `~/.agy-profiler/secrets/`).
+
+   File lama tidak diubah atau dihapus. Import bisa diulang: akun yang sama (provider + nama) diperbarui, tidak digandakan.
+2. bbserver: jalankan `onebridge.service` di `:20140` (dicek bebas di bbserver 2026-12-06) berdampingan dengan service lama. Arahkan node 9router satu per satu ke `/p/<provider>/v1` (id model tersimpan tidak berubah; 9router memotong prefiks node sebelum upstream), tes `/api/models/test`, lalu matikan service lama (`freepi-bridge`, `freepi-bridge-2`, `gemini-stealth-bridge`, `ofm`). Service lama dan foldernya disimpan 14 hari untuk rollback (rollback = arahkan node 9router kembali ke port lama dan start service lama), setelah itu dihapus bersih. Saat `ofm` dimatikan, 24 model EAC `sealIds` hilang; klien yang memakainya harus pindah provider.
 3. Mac: satu `onebridge` via LaunchAgent menggantikan freepi-bridge lokal, freecode-bridge, dan perintah `agyp` (symlink `agyp` → `onebridge`). agyp TypeScript tetap terpasang sampai tes kesetaraan §5.14 lulus.
-4. Command Code: setelah provider `commandcode` lulus tes kesetaraan, plugin `commandcode-bridge` dicabut dari CLIProxyAPI.
+4. Command Code: setelah provider `commandcode` lulus tes kesetaraan (fixture NDJSON dan perbandingan dengan provider bawaan omp), tidak ada plugin CPA yang dicabut karena CPA tidak terpasang. Provider bawaan omp dan node 9router `cmc` diarahkan ke OneBridge.
 5. freecode: instance Mac tetap menjadi jalur keluar freecode (egress SOCKS, §13 keputusan 1).
 
 ## 10. Tahapan
@@ -402,36 +483,42 @@ web/src/
 | M0 | Skeleton: workspace, config, store + migrasi, segel kredensial, auth, bus event, server, trait Provider + testkit, benchmark dasar, dashboard shell | `onebridge`, `ob-core`, `ob-store`, `ob-server`, `web/` | `/health` jalan, `make check` hijau, dashboard terbuka di desktop dan HP, benchmark overhead < 5 ms p95 | 3–4 hari |
 | M1 | Router + provider `freecode`, `freepi`, `commandcode` + jalur `/p/*`; catatan perilaku ketiganya | `ob-router`, `providers/freecode`, `providers/freepi`, `providers/commandcode` | Tes kesetaraan dengan bridge lama lulus; kasus FreePi (ads, reset session, capacity, antre 429) dan fixture NDJSON Command Code lulus; kontrak lulus | 5–7 hari |
 | M2 | Provider `gemini` + Responses + media + MCP | `providers/gemini`, `ob-server` (`/mcp`) | Tes kesetaraan dengan gsb lulus; chat, responses, gambar, MCP `web_search` jalan dengan akun asli | 7–10 hari |
-| M3 | `freelane` + combo chain + jobs + halaman Logs & Usage | `providers/freelane`, `onebridge` (jobs), `web/features/logs,usage` | Model free lane muncul dan menjawab; combo pindah model saat upstream 429 | 4–5 hari |
+| M3 | `freelane` + combo chain + jobs + halaman Logs & Usage + notifikasi Telegram | `providers/freelane`, `onebridge` (jobs), `web/features/logs,usage` | Model free lane muncul dan menjawab; combo pindah model saat upstream 429; notifikasi terkirim dengan dedupe 1/jam | 4–5 hari |
 | M4 | Modul agy | `ob-agy` | Ke-100 test case agyp lulus dalam Rust; `onebridge agy use best` memilih akun yang sama dengan `agyp use best` pada data yang sama | 4–6 hari |
-| M5 | Import + migrasi bbserver + Mac | `onebridge` (`import`), `deploy/` | Semua node 9router lewat OneBridge 7 hari tanpa regresi; service lama dihapus | 3–4 hari + 7 hari observasi |
+| M5 | Import + migrasi bbserver + Mac + skrip deploy/rollback otomatis + backup R2 | `onebridge` (`import`), `deploy/` | Semua node 9router lewat OneBridge 7 hari tanpa regresi; deploy/rollback diuji di bbserver dan Mac; service lama dihapus | 3–4 hari + 7 hari observasi |
 
 Perkiraan dihitung untuk owner + agent paruh waktu: total sekitar 5–7 minggu sampai service lama dimatikan. M2 (gemini) paling berisiko molor karena perilaku gsb paling banyak. Fase berikutnya mulai hanya bila kriteria "Selesai bila" fase sebelumnya terbukti.
+
+**Perkiraan.** Sanity check ukuran: angka LOC memakai baris produksi — gsb ~28k (58.160 termasuk tes), freecode ~4,2k, freepi ~3,6k, agyp ~3,6k + 1,4k tes. M2 tetap 7–10 hari (tidak diubah) karena yang mahal bukan jumlah baris, tapi quirk stream, cookie, dan kuota gsb; total 5–7 minggu tetap.
 
 ## 11. Risiko
 
 - **ToS dan akun**: Gemini Web via cookie, auto-report iklan FreePi ("klaim iklan yang tidak dilihat", bisa memicu review akun), rotasi akun agy (Google menyebut rotasi multi-akun bisa terlihat seperti pooling), Command Code tidak resmi (ToS Command Code berlaku). OneBridge tidak menambah risiko baru, tapi menyatukan semuanya di satu tempat. Auto-ad dan auto-switch agy tetap bisa dimatikan per provider.
 - **Upstream berubah tanpa pemberitahuan** (nama model Gemini, versi klien FreePi, versi CLI Command Code di header, endpoint OFM). Mitigasi: tiap provider crate sendiri; satu provider rusak tidak menjatuhkan yang lain, dan dashboard menandainya. Nilai yang sering berubah (versi klien) ada di config, bukan di kode.
-- **Ukuran pekerjaan**: semua bridge ditulis baru di Rust; perilaku gsb (~58k baris Go) paling besar dan paling banyak quirk. Mitigasi: catatan perilaku per provider sebelum menulis kode, rekaman trafik asli sebagai fixture, dan tes kesetaraan dengan bridge lama sebelum mematikannya.
+- **Ukuran pekerjaan**: semua bridge ditulis baru di Rust; perilaku gsb (~28k baris Go produksi; 58.160 termasuk tes) paling besar dan paling banyak quirk. Mitigasi: catatan perilaku per provider sebelum menulis kode, rekaman trafik asli sebagai fixture, dan tes kesetaraan dengan bridge lama sebelum mematikannya.
+- **Model EAC hilang**: 24 `sealIds` OFM, termasuk `moonshotai/kimi-k3.1-pro`, tidak dibawa. Setelah `ofm` dimatikan, model itu tidak tersedia lagi; ini konsekuensi sadar dari §3.
 - **Build lebih berat**: compile Rust lebih lama dan BoringSSL butuh `cmake` + compiler C/C++. Mitigasi: cache CI, build release di runner asli per target.
 - **Lisensi**: freepi-bridge GPL-3.0. Karena ditulis ulang dari perilaku dan hanya dipakai pribadi, aman. gsb, OFM, dan CommandCode-Bridge MIT. Jika binary OneBridge nanti dibagikan, port freepi perlu dicek ulang.
 
 ## 12. Metrik keberhasilan
 
-- Jumlah proses bridge di bbserver: 4 → 1. Di Mac: freepi, freecode, agyp → 1. Plugin Command Code di CLIProxyAPI → dicabut.
+- Jumlah proses bridge di bbserver: 4 → 1. Di Mac: freepi, freecode, agyp → 1. Tidak ada jalur Command Code terpisah: omp dan 9router lewat provider `commandcode` OneBridge.
 - Semua cek harian (status, kuota, error) dari satu halaman dalam < 10 detik.
 - Overhead OneBridge terhadap TTFT upstream < 5 ms p95 (diukur di log dan di benchmark CI).
 - Token/s yang diterima klien = token/s upstream (selisih < 1%).
 - RAM idle `onebridge` di bbserver < 30 MB.
-- Tidak ada perubahan config di omp untuk model yang sudah dipakai.
+- Tidak ada perubahan config di omp untuk model yang sudah dipakai; prefix `gsb/`, `fpi/`, `fp/`, `ofm/`, `cmc/` tetap diterima.
 - Menambah provider baru = satu crate baru di `crates/providers/` + satu baris di registry, tanpa mengubah router atau API.
 
 ## 13. Keputusan (owner, 2026-12-06)
 
 1. **freecode di bbserver**: OneBridge bbserver memakai egress proxy per provider (`ONEBRIDGE_EGRESS_FREECODE`, SOCKS lewat Mac), supaya dashboard tetap satu. Mac tetap menjadi jalur keluar freecode.
-2. **agy**: modul `ob-agy` hanya di Mac dulu. bbserver sudah punya agy CLI untuk provider 9router `agcpy`; itu tidak disentuh sampai M5 selesai, lalu dinilai ulang.
+2. **agy**: modul `ob-agy` hanya di Mac dulu. Koneksi 9router `agcpy`/`ag` di bbserver sudah dihapus (§5.7), jadi tidak ada yang perlu dipindah; agy di bbserver dinilai ulang setelah M5.
 3. **Fitur OFM lain** (token saver, Headroom, account channel): tidak dibawa.
 4. **Port**: `20140`, berdampingan dengan service lama selama migrasi.
 5. **Command Code**: provider `commandcode` jalan di bbserver.
 6. **Repo**: `badrylabs/onebridge`, private, tanpa lisensi publik (lihat §11 Lisensi).
 7. **Target deploy**: bbserver (Debian 12, x86_64, 2 vCPU / 4 GB RAM, swap sudah terpakai, jadi RAM idle kecil penting) sebagai instance utama, ditambah Mac (LaunchAgent) untuk agy dan egress freecode.
+8. **Akses publik**: tidak ada hostname API publik. `/v1/*`, `/p/*`, `/mcp` loopback-only di bbserver; 9router memanggil `127.0.0.1:20140`. Hanya dashboard `onebridge.badry.engineer` yang publik lewat Cloudflare Tunnel + Access (email owner) + admin key. Peer Mac → bbserver `/api/admin` memakai service token Access + admin key, keduanya disegel.
+9. **`/readyz`**: proses siap melayani (DB terbuka, router terbangun, HTTP up); tidak bergantung pada kesehatan provider/akun, supaya akun yang cooldown tidak memicu rollback deploy.
+10. **Telegram**: notifikasi masuk milestone M3.
