@@ -1,1 +1,326 @@
-//! Command Code provider: alpha/generate, NDJSON events, catalog, plan (PRD §5.6).
+//! Command Code provider: `alpha/generate`, NDJSON events, catalog, plan (PRD §5.6).
+//!
+//! The upstream API key lives in `Account::secret`; plan, priority and the account's selected
+//! models are parsed from the credential JSON or the account row. A request for a model the
+//! account has not selected is rejected with `400 invalid_request` before any network call,
+//! allowlist first even in passthrough mode (PRD §5.6.1).
+
+mod catalog;
+mod credential;
+mod request;
+mod stream;
+
+use std::collections::VecDeque;
+use std::time::SystemTime;
+
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
+use ob_core::http::{self, HttpOpts};
+use ob_core::{
+    Account, ChatError, ChatEvent, ChatRequest, EventStream, Kind, Model, Provider, Quota,
+};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+
+pub use catalog::CATALOG_PATH;
+pub use credential::plan_priority;
+pub use credential::{Credential, CredentialModel, MAX_PRIORITY_OVERRIDE, MIN_PRIORITY_OVERRIDE};
+pub use request::{Built, utc_date};
+
+/// Upstream endpoints and client identity. The CLI version is data, not code: upstream moves it
+/// (PRD §11), so a config value can follow without a rebuild.
+#[derive(Clone, Debug)]
+pub struct CommandcodeConfig {
+    pub generate_url: String,
+    pub catalog_url: String,
+    pub cli_version: String,
+    /// Sent as `config.environment` in the generate envelope (`<os>-<arch>`).
+    pub environment: String,
+    pub http: HttpOpts,
+}
+
+impl Default for CommandcodeConfig {
+    fn default() -> Self {
+        Self {
+            generate_url: "https://api.commandcode.ai/alpha/generate".to_string(),
+            catalog_url: "https://api.commandcode.ai/provider/v1/models".to_string(),
+            cli_version: "1.26.0".to_string(),
+            environment: default_environment(),
+            http: HttpOpts::default(),
+        }
+    }
+}
+
+pub struct CommandcodeProvider {
+    config: CommandcodeConfig,
+    client: reqwest::Client,
+}
+
+impl CommandcodeProvider {
+    pub fn new(config: CommandcodeConfig) -> Result<Self, ChatError> {
+        let client = http::client(&config.http).map_err(|error| {
+            ChatError::new(
+                Kind::Upstream,
+                format!("invalid CommandCode client config: {error}"),
+            )
+        })?;
+        Ok(Self { config, client })
+    }
+
+    /// The account's parsed credential. `chat` and `models` both start here.
+    pub fn credential(account: &Account) -> Result<Credential, ChatError> {
+        Credential::from_account(account)
+    }
+
+    async fn fetch_catalog(&self, api_key: &[u8]) -> Result<Vec<Model>, ChatError> {
+        let request = self
+            .client
+            .get(&self.config.catalog_url)
+            .header(ACCEPT, "application/json")
+            .header(AUTHORIZATION, bearer(api_key))
+            .build()
+            .map_err(http::from_reqwest_error)?;
+        let response =
+            http::send_with_header_timeout(&self.client, request, self.config.http.header_timeout)
+                .await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(status_error(status.as_u16()));
+        }
+        let body = tokio::time::timeout(self.config.http.idle_timeout, response.text())
+            .await
+            .map_err(|_| ChatError::new(Kind::Upstream, "CommandCode catalog body timed out"))?
+            .map_err(http::from_reqwest_error)?;
+        catalog::parse_models(body.as_bytes())
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for CommandcodeProvider {
+    fn id(&self) -> &str {
+        "commandcode"
+    }
+
+    async fn models(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
+        let credential = Credential::from_account(account)?;
+        if credential.models.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Live catalog only enriches context length; every live failure keeps the selected
+        // models visible, as the old bridge does (`models.go:handleModelForAuth`).
+        let live = self.fetch_catalog(credential.api_key()).await.ok();
+        Ok(credential
+            .models
+            .iter()
+            .map(|selected| {
+                let id = selected
+                    .alias
+                    .clone()
+                    .unwrap_or_else(|| selected.name.clone());
+                let mut flags = serde_json::Map::new();
+                if selected.alias.is_some() {
+                    flags.insert(
+                        "upstream_model".into(),
+                        serde_json::Value::String(selected.name.clone()),
+                    );
+                }
+                Model {
+                    display: Some(id.clone()),
+                    id,
+                    context: live.as_ref().and_then(|models| {
+                        models
+                            .iter()
+                            .find(|model| model.id == selected.name)
+                            .and_then(|model| model.context)
+                    }),
+                    caps: ob_core::Caps {
+                        flags,
+                        ..ob_core::Caps::default()
+                    },
+                }
+            })
+            .collect())
+    }
+
+    async fn chat(&self, account: &Account, req: ChatRequest) -> Result<EventStream, ChatError> {
+        let credential = Credential::from_account(account)?;
+        let upstream_model = credential.resolve_model(&req.model).ok_or_else(|| {
+            ChatError::new(Kind::BadRequest, "model is not enabled for this account")
+                .with_code("invalid_request")
+                .with_status(400)
+        })?;
+        let built = request::build(
+            &req,
+            &upstream_model,
+            SystemTime::now(),
+            &uuid::Uuid::new_v4().to_string(),
+            &self.config.environment,
+        )?;
+
+        let body = serde_json::to_vec(&built.body)
+            .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?;
+        let upstream_request = self
+            .client
+            .post(&self.config.generate_url)
+            .header(AUTHORIZATION, bearer(credential.api_key()))
+            .header(CONTENT_TYPE, "application/json")
+            .header("X-Cli-Environment", "production")
+            .header("X-Command-Code-Version", &self.config.cli_version)
+            .header("X-Session-Id", uuid::Uuid::new_v4().to_string())
+            .body(body)
+            .build()
+            .map_err(http::from_reqwest_error)?;
+        let response = http::send_with_header_timeout(
+            &self.client,
+            upstream_request,
+            self.config.http.header_timeout,
+        )
+        .await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(status_error(status.as_u16()));
+        }
+
+        let raw = Box::pin(
+            response
+                .bytes_stream()
+                .map(|chunk| chunk.map_err(http::from_reqwest_error)),
+        );
+        let bytes = http::with_idle_timeout(raw, self.config.http.idle_timeout);
+        Ok(pump(
+            bytes,
+            stream::Decoder::new(built.include_usage),
+            upstream_model,
+        ))
+    }
+
+    async fn quota(&self, _account: &Account) -> Result<Quota, ChatError> {
+        // The old bridge exposes no quota endpoint; Command Code's `alpha/whoami` limits are not
+        // needed by M1. An empty quota means "unknown" and the router never fails over for it.
+        Ok(Quota::default())
+    }
+}
+
+/// Splits the upstream body into NDJSON events as bytes arrive.
+struct Pump<S> {
+    bytes: S,
+    decoder: stream::Decoder,
+    pending: VecDeque<Result<ChatEvent, ChatError>>,
+    done: bool,
+}
+
+fn pump<S>(bytes: S, decoder: stream::Decoder, served_model: String) -> EventStream
+where
+    S: Stream<Item = Result<Bytes, ChatError>> + Send + Unpin + 'static,
+{
+    let mut pending = VecDeque::new();
+    pending.push_back(Ok(ChatEvent::Start { served_model }));
+    let state = Pump {
+        bytes,
+        decoder,
+        pending,
+        done: false,
+    };
+    Box::pin(futures::stream::unfold(state, |mut state| async move {
+        loop {
+            if let Some(event) = state.pending.pop_front() {
+                if event.is_err() {
+                    state.done = true;
+                }
+                return Some((event, state));
+            }
+            if state.done {
+                return None;
+            }
+            match state.bytes.next().await {
+                Some(Ok(chunk)) => state.pending.extend(state.decoder.feed(&chunk)),
+                Some(Err(error)) => {
+                    state.pending.push_back(Err(error));
+                    state.done = true;
+                }
+                None => {
+                    state.pending.extend(state.decoder.finish());
+                    state.done = true;
+                }
+            }
+        }
+    }))
+}
+
+fn bearer(api_key: &[u8]) -> String {
+    format!("Bearer {}", String::from_utf8_lossy(api_key))
+}
+
+/// Status mapping of the old bridge (`commandcode.go:upstreamStatusError`), plus `Kind` so the
+/// router knows whether another account may help.
+fn status_error(status: u16) -> ChatError {
+    let error = match status {
+        401 => ChatError::new(Kind::Auth, "CommandCode rejected the credential")
+            .with_code("invalid_credentials"),
+        403 => ChatError::new(Kind::Upstream, "CommandCode rejected the request")
+            .with_code("upstream_forbidden"),
+        429 => ChatError::new(Kind::RateLimit, "CommandCode rate limit exceeded")
+            .with_code("upstream_rate_limited"),
+        _ => ChatError::new(
+            Kind::Upstream,
+            format!("CommandCode returned HTTP {status}"),
+        )
+        .with_code("upstream_error"),
+    };
+    error.with_status(status)
+}
+
+fn default_environment() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "windows",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        other => other,
+    };
+    format!("{os}-{arch}")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn status_mapping_keeps_retry_meaning() {
+        assert_eq!(status_error(401).kind, Kind::Auth);
+        assert_eq!(status_error(403).kind, Kind::Upstream);
+        assert_eq!(status_error(429).kind, Kind::RateLimit);
+        assert_eq!(status_error(500).kind, Kind::Upstream);
+        assert_eq!(status_error(500).upstream_status, Some(500));
+        assert!(!status_error(401).message.contains("user_"));
+    }
+
+    #[test]
+    fn environment_is_go_style() {
+        let environment = default_environment();
+        assert!(
+            environment.starts_with("darwin-") || environment.starts_with("linux-"),
+            "{environment}"
+        );
+        assert!(!environment.contains("aarch64"));
+    }
+
+    #[test]
+    fn config_defaults_match_the_old_bridge() {
+        let config = CommandcodeConfig::default();
+        assert_eq!(config.cli_version, "1.26.0");
+        assert_eq!(
+            config.generate_url,
+            "https://api.commandcode.ai/alpha/generate"
+        );
+        assert_eq!(
+            config.catalog_url,
+            "https://api.commandcode.ai/provider/v1/models"
+        );
+    }
+}
