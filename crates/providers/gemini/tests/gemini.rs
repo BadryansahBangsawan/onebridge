@@ -676,6 +676,45 @@ async fn second_turn_reuses_the_gemini_conversation_and_sends_only_the_new_turn(
 }
 
 #[tokio::test]
+async fn web_search_returns_the_grounded_answer_and_sources() {
+    let inner = json!([
+        null,
+        ["c_123", "r_456"],
+        null,
+        null,
+        [["rc_789", ["Searched answer"], [null, [[null, null, [["https://example.com/a#:~:text=x", "Example A", "favicon", "snippet"]]]]], null, null, null, null, null, [2]]],
+        {"26": "ctx", "40": "954c0abcba24364", "43": "4 Hydrogen"}
+    ]);
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(100_001, &inner),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let answer = provider
+        .web_search(&account, "what is new", "gemini-4-hydrogen")
+        .await
+        .unwrap();
+    assert_eq!(answer.answer, "Searched answer");
+    assert_eq!(answer.sources.len(), 1);
+    assert_eq!(answer.sources[0].url, "https://example.com/a");
+    assert_eq!(answer.sources[0].title, "Example A");
+    let formatted = ob_gemini::grounding::format_search_result(&answer.answer, &answer.sources);
+    assert!(formatted.contains("1. Example A — https://example.com/a"));
+    assert!(formatted.contains("   snippet"));
+
+    let body = String::from_utf8(upstream.requests()[2].body.clone()).unwrap();
+    let f_req = form_value(&body, "f.req");
+    let wrapper: Value = serde_json::from_str(&f_req).unwrap();
+    let inner: Value = serde_json::from_str(wrapper[1].as_str().unwrap()).unwrap();
+    assert_eq!(inner[45], 1, "a search is a temporary conversation");
+}
+
+#[tokio::test]
 async fn missing_core_cookies_are_auth_without_network() {
     let upstream = FakeUpstream::start(vec![]).await.unwrap();
     let provider = provider(upstream.base_url(), GeminiDeps::default());

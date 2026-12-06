@@ -24,6 +24,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::{
     catalog::ModelInfo,
     error::classify_rpc_code,
+    grounding::{self, GroundingSource},
     session::{Continuation, SessionSaver},
     toolbridge::{self, Contract},
 };
@@ -36,11 +37,13 @@ pub struct ParsedFrame {
     pub text: String,
     pub thoughts: String,
     pub done: bool,
+    pub grounding: Vec<GroundingSource>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedLine {
     pub cid: String,
+    pub grounding: Vec<GroundingSource>,
     pub rid: String,
     pub context_token: String,
     pub answered_model_id: String,
@@ -131,6 +134,7 @@ pub fn parse_value(value: &Value) -> Result<Option<ParsedLine>, ChatError> {
                 if let Some(candidate) = candidate.as_array()
                     && let Some(frame) = parse_candidate(candidate)
                 {
+                    result.grounding = grounding::merge(result.grounding, frame.grounding.clone());
                     result.frames.push(frame);
                 }
             }
@@ -167,6 +171,7 @@ fn parse_candidate(candidate: &[Value]) -> Option<ParsedFrame> {
     {
         frame.done = true;
     }
+    frame.grounding = grounding::from_candidate(candidate);
     let (text, extra_thoughts) = sanitize_inline_thinking(&frame.text);
     frame.text = text;
     if !extra_thoughts.is_empty() {
@@ -420,6 +425,9 @@ impl Scanner {
 
 /// Builds the event stream from the response body. `Start` is emitted only once the answered
 /// model is known and accepted, so a downgrade fails before the router commits.
+// The turn needs its model identity, tool contract, response format, continuation saver and
+// grounding handles; bundling them would add a struct used once and hide the call sites.
+#[allow(clippy::too_many_arguments)]
 pub fn events(
     body: Pin<Box<dyn Stream<Item = Result<Bytes, ChatError>> + Send>>,
     model: ModelInfo,
@@ -428,6 +436,8 @@ pub fn events(
     tools: Option<Contract>,
     json_object: bool,
     saver: Option<Arc<SessionSaver>>,
+    grounding_out: Option<Arc<std::sync::Mutex<Vec<GroundingSource>>>>,
+    append_citations: bool,
 ) -> EventStream {
     let buffered = tools.as_ref().is_some_and(Contract::enabled) || json_object;
     Box::pin(Events {
@@ -456,6 +466,9 @@ pub fn events(
         continuation: Continuation::default(),
         saver,
         session_failed: false,
+        grounding: Vec::new(),
+        grounding_out,
+        append_citations,
     })
 }
 
@@ -488,6 +501,9 @@ struct Events {
     continuation: Continuation,
     saver: Option<Arc<SessionSaver>>,
     session_failed: bool,
+    grounding: Vec<GroundingSource>,
+    grounding_out: Option<Arc<std::sync::Mutex<Vec<GroundingSource>>>>,
+    append_citations: bool,
 }
 
 impl Events {
@@ -518,6 +534,7 @@ impl Events {
         {
             self.continuation.rcid = frame.rcid.clone();
         }
+        self.grounding = grounding::merge(self.grounding.clone(), line.grounding.clone());
         let meaningful = !line.answered_model_id.is_empty()
             || !line.frames.is_empty()
             || !line.activity.is_empty();
@@ -676,6 +693,9 @@ impl Events {
         if self.json_object {
             text = json_object_text(&text);
         }
+        if self.append_citations {
+            text = grounding::append_citations(&text, &self.grounding);
+        }
         if text.len() > self.gate_emitted {
             let suffix = text[self.gate_emitted..].to_string();
             self.pending.push_back(Ok(ChatEvent::Delta(suffix)));
@@ -707,9 +727,19 @@ impl Events {
         }
         self.done_emitted = true;
         if self.started {
+            if let Some(out) = &self.grounding_out {
+                *out.lock().unwrap_or_else(|e| e.into_inner()) = self.grounding.clone();
+            }
             if !self.buffered {
                 let text = self.emitted_text.clone();
                 self.persist_session(&text, &[]);
+                if self.append_citations && !self.grounding.is_empty() {
+                    self.pending
+                        .push_back(Ok(ChatEvent::Delta(grounding::append_citations(
+                            "",
+                            &self.grounding,
+                        ))));
+                }
             }
             self.pending.push_back(Ok(ChatEvent::Done(reason)));
         } else {
@@ -992,6 +1022,7 @@ mod tests {
                 text: "Hello".into(),
                 thoughts: "thinking".into(),
                 done: true,
+                grounding: Vec::new(),
             }]
         );
     }
@@ -1096,6 +1127,8 @@ mod tests {
             None,
             false,
             None,
+            None,
+            true,
         );
         let events = collect(events).await;
         let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
@@ -1128,6 +1161,8 @@ mod tests {
             None,
             false,
             None,
+            None,
+            true,
         );
         let events = collect(events).await;
         match events.into_iter().next().unwrap() {
@@ -1160,6 +1195,8 @@ mod tests {
             None,
             false,
             None,
+            None,
+            true,
         ))
         .await;
         assert!(events.into_iter().next().unwrap().is_ok());
@@ -1182,6 +1219,8 @@ mod tests {
             None,
             false,
             None,
+            None,
+            true,
         ))
         .await;
         assert_eq!(
@@ -1227,6 +1266,8 @@ mod tests {
             Some(tool_contract()),
             false,
             None,
+            None,
+            true,
         ))
         .await;
         let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
@@ -1285,6 +1326,8 @@ mod tests {
             None,
             true,
             None,
+            None,
+            true,
         ))
         .await;
         let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
@@ -1298,5 +1341,56 @@ mod tests {
                 ChatEvent::Done(FinishReason::Stop),
             ]
         );
+    }
+
+    fn grounded_inner(text: &str, url: &str) -> String {
+        json!([
+            null,
+            ["c_123", "r_456"],
+            null,
+            null,
+            [["rc_789", [text], [null, [[null, null, [[url, "Example", "favicon", "snippet"]]]]], null, null, null, null, null, [2]]],
+            {"26": "ctx_tok_1", "40": "954c0abcba24364", "43": "4 Hydrogen"}
+        ])
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn grounding_sources_are_parsed_deduplicated_and_appended() {
+        let first = format!(
+            "{}\n",
+            line(&grounded_inner("answer", "https://example.com/a#:~:text=x"))
+        );
+        let second = format!(
+            "{}\n",
+            line(&grounded_inner("answer", "https://example.com/a"))
+        );
+        let events = collect(events(
+            body(vec![first, second]),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ))
+        .await;
+        let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+        let text = events
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::Delta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(text.contains("answer"));
+        assert_eq!(
+            text.matches("example.com/a").count(),
+            1,
+            "one citation: {text}"
+        );
+        assert!(text.contains("1. Example — https://example.com/a"));
     }
 }

@@ -12,6 +12,7 @@ pub mod client;
 pub mod config;
 pub mod cookies;
 pub mod error;
+pub mod grounding;
 pub mod request;
 pub mod rotate;
 pub mod session;
@@ -46,6 +47,7 @@ use crate::{
     catalog::{ModelInfo, fetch_models, fetch_quota},
     client::{Clients, USER_AGENT},
     error::classify_http_status,
+    grounding::{GroundedAnswer, GroundingSource},
     session::{SessionCache, SessionSaver},
     stream::events,
     toolbridge::Contract,
@@ -291,65 +293,78 @@ impl GeminiProvider {
     }
 }
 
-#[async_trait]
-impl Provider for GeminiProvider {
-    fn id(&self) -> &str {
-        "gemini"
-    }
-
-    async fn models(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
-        let state = self.state(account)?;
-        let client = self.client(account)?;
-        let tokens = self.tokens(&client, &account.id, &state).await?;
-        let catalog = self
-            .fetch_catalog(&client, account, &state, &tokens)
-            .await?;
-        Ok(catalog.iter().map(ModelInfo::to_model).collect())
-    }
-
-    async fn quota(&self, account: &Account) -> Result<Quota, ChatError> {
-        let state = self.state(account)?;
-        let client = self.client(account)?;
-        let tokens = self.tokens(&client, &account.id, &state).await?;
-        let (mut jar, auth_user) = {
-            let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
-            (credential.jar.clone(), credential.auth_user)
-        };
-        let before = jar.header();
-        let quota =
-            match fetch_quota(&client, &self.inner.config, &mut jar, &tokens, auth_user).await {
-                Ok(quota) => quota,
-                Err(error) if error.kind == Kind::Auth => {
-                    self.invalidate_tokens(&state);
-                    let tokens = self.tokens(&client, &account.id, &state).await?;
-                    let (next_jar, next_auth_user) = {
-                        let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
-                        (credential.jar.clone(), credential.auth_user)
-                    };
-                    jar = next_jar;
-                    fetch_quota(
-                        &client,
-                        &self.inner.config,
-                        &mut jar,
-                        &tokens,
-                        next_auth_user,
-                    )
-                    .await?
-                }
-                Err(error) => return Err(error),
-            };
-        if jar.header() != before {
-            let snapshot = {
-                let mut credential = state.credential.write().unwrap_or_else(|e| e.into_inner());
-                credential.jar = jar;
-                credential.clone()
-            };
-            self.persist(&account.id, &snapshot).await;
+impl GeminiProvider {
+    /// Runs a grounded web search as a temporary Gemini chat so the research thread never
+    /// lands in the account's conversation list and never enters the continuation cache.
+    /// `model` empty means the account's first catalog entry (the router can pass an override).
+    pub async fn web_search(
+        &self,
+        account: &Account,
+        query: &str,
+        model: &str,
+    ) -> Result<GroundedAnswer, ChatError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(ChatError::new(Kind::BadRequest, "query is required")
+                .with_code("invalid_request_error")
+                .with_status(400));
         }
-        Ok(quota)
+        let request = ChatRequest {
+            model: model.to_string(),
+            messages: vec![ob_core::Message {
+                role: ob_core::Role::User,
+                content: serde_json::Value::String(query.to_string()),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }],
+            tools: None,
+            tool_choice: None,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            stop: None,
+            response_format: None,
+            reasoning_effort: None,
+            extra: Default::default(),
+            allow_model_fallback: false,
+            conversation_key: None,
+        };
+        let (mut stream, grounding) = self.send_turn(account, request, true).await?;
+        use futures::StreamExt;
+        let mut answer = String::new();
+        while let Some(event) = stream.next().await {
+            match event? {
+                ob_core::ChatEvent::Delta(text) => answer.push_str(&text),
+                ob_core::ChatEvent::Reasoning(_) => {}
+                ob_core::ChatEvent::Done(_) => break,
+                ob_core::ChatEvent::Start { .. }
+                | ob_core::ChatEvent::ToolCall { .. }
+                | ob_core::ChatEvent::Usage(_) => {}
+            }
+        }
+        if answer.trim().is_empty() {
+            return Err(ChatError::new(
+                Kind::Upstream,
+                "upstream returned no content for the search",
+            )
+            .with_code("empty_upstream_response")
+            .with_status(502));
+        }
+        let sources = grounding
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        Ok(GroundedAnswer { answer, sources })
     }
 
-    async fn chat(&self, account: &Account, req: ChatRequest) -> Result<EventStream, ChatError> {
+    async fn send_turn(
+        &self,
+        account: &Account,
+        req: ChatRequest,
+        temporary: bool,
+    ) -> Result<(EventStream, Arc<Mutex<Vec<GroundingSource>>>), ChatError> {
         let state = self.state(account)?;
         let contract = Contract::parse(req.tools.as_deref(), req.tool_choice.as_ref())?;
         let json_object = json_object_requested(&req)?;
@@ -357,7 +372,14 @@ impl Provider for GeminiProvider {
         let (clean_model, inline_think) = parse_model_request(&req.model);
         let tokens = self.tokens(&client, &account.id, &state).await?;
         let catalog = self.catalog_for(&client, account, &state, &tokens).await?;
-        let model = catalog
+        let model = if clean_model.is_empty() {
+            catalog.first().cloned().ok_or_else(|| {
+                ChatError::new(Kind::Upstream, "gemini catalog is empty")
+                    .with_code("model_not_found")
+                    .with_status(404)
+            })?
+        } else {
+            catalog
             .iter()
             .find(|model| model.matches(&clean_model))
             .cloned()
@@ -370,12 +392,14 @@ impl Provider for GeminiProvider {
                 )
                 .with_code("model_not_found")
                 .with_status(404)
-            })?;
+            })?
+        };
 
         let mut prompt_start = 0usize;
         let mut metadata = None;
         let mut lookup_key = None;
-        if self.inner.config.session_ttl > std::time::Duration::ZERO
+        if !temporary
+            && self.inner.config.session_ttl > std::time::Duration::ZERO
             && let Some((key, continuation)) = self.inner.sessions.find(
                 &account.id.0,
                 &model.name,
@@ -407,6 +431,7 @@ impl Provider for GeminiProvider {
             &self.inner.config.locale,
             &uuid,
             metadata,
+            temporary,
         );
         let body = request::form_body(&tokens.at, &inner);
         let query = request::stream_query(
@@ -543,14 +568,8 @@ impl Provider for GeminiProvider {
 
         let body = client::body_stream(response, self.inner.config.idle_timeout);
         let model_name = model.name.clone();
-        Ok(events(
-            Box::pin(body),
-            model,
-            clean_model,
-            self.inner.config.no_frame_timeout,
-            Some(contract),
-            json_object,
-            Some(Arc::new(SessionSaver::new(
+        let saver = (!temporary).then(|| {
+            Arc::new(SessionSaver::new(
                 Arc::clone(&self.inner.sessions),
                 account.id.0.clone(),
                 model_name,
@@ -558,8 +577,86 @@ impl Provider for GeminiProvider {
                 req.tools.clone(),
                 req.tool_choice.clone(),
                 lookup_key,
-            ))),
-        ))
+            ))
+        });
+        let grounding_out = Arc::new(Mutex::new(Vec::new()));
+        let stream = events(
+            Box::pin(body),
+            model,
+            clean_model,
+            self.inner.config.no_frame_timeout,
+            Some(contract),
+            json_object,
+            saver,
+            Some(Arc::clone(&grounding_out)),
+            !temporary,
+        );
+        Ok((stream, grounding_out))
+    }
+}
+
+#[async_trait]
+impl Provider for GeminiProvider {
+    fn id(&self) -> &str {
+        "gemini"
+    }
+
+    async fn models(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
+        let state = self.state(account)?;
+        let client = self.client(account)?;
+        let tokens = self.tokens(&client, &account.id, &state).await?;
+        let catalog = self
+            .fetch_catalog(&client, account, &state, &tokens)
+            .await?;
+        Ok(catalog.iter().map(ModelInfo::to_model).collect())
+    }
+
+    async fn quota(&self, account: &Account) -> Result<Quota, ChatError> {
+        let state = self.state(account)?;
+        let client = self.client(account)?;
+        let tokens = self.tokens(&client, &account.id, &state).await?;
+        let (mut jar, auth_user) = {
+            let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
+            (credential.jar.clone(), credential.auth_user)
+        };
+        let before = jar.header();
+        let quota =
+            match fetch_quota(&client, &self.inner.config, &mut jar, &tokens, auth_user).await {
+                Ok(quota) => quota,
+                Err(error) if error.kind == Kind::Auth => {
+                    self.invalidate_tokens(&state);
+                    let tokens = self.tokens(&client, &account.id, &state).await?;
+                    let (next_jar, next_auth_user) = {
+                        let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
+                        (credential.jar.clone(), credential.auth_user)
+                    };
+                    jar = next_jar;
+                    fetch_quota(
+                        &client,
+                        &self.inner.config,
+                        &mut jar,
+                        &tokens,
+                        next_auth_user,
+                    )
+                    .await?
+                }
+                Err(error) => return Err(error),
+            };
+        if jar.header() != before {
+            let snapshot = {
+                let mut credential = state.credential.write().unwrap_or_else(|e| e.into_inner());
+                credential.jar = jar;
+                credential.clone()
+            };
+            self.persist(&account.id, &snapshot).await;
+        }
+        Ok(quota)
+    }
+
+    async fn chat(&self, account: &Account, req: ChatRequest) -> Result<EventStream, ChatError> {
+        self.send_turn(account, req, false)
+            .await
+            .map(|(stream, _)| stream)
     }
 
     fn jobs(&self) -> Vec<JobSpec> {

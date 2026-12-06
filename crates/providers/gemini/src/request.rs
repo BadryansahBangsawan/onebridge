@@ -397,6 +397,7 @@ pub fn inner_request(
     locale: &str,
     uuid: &str,
     metadata: Option<Value>,
+    temporary: bool,
 ) -> Value {
     let mut inner = vec![Value::Null; 81];
     inner[0] = json!([prompt, 0, null, null, null, null, 0]);
@@ -412,6 +413,9 @@ pub fn inner_request(
     inner[27] = json!(1); // return_request_routing_early
     inner[30] = json!([4]);
     inner[41] = json!([1]);
+    if temporary {
+        inner[45] = json!(1);
+    }
     inner[53] = json!(0);
     if let Some(metadata) = inner[2].as_array().cloned() {
         let cid = metadata.first().and_then(Value::as_str).unwrap_or_default();
@@ -621,7 +625,7 @@ mod tests {
     #[test]
     fn inner_request_sets_the_slots_gsb_sets() {
         let m = model();
-        let inner = inner_request("Hi", &m, 2, "en", "UUID", None);
+        let inner = inner_request("Hi", &m, 2, "en", "UUID", None, false);
         let arr = inner.as_array().unwrap();
         assert_eq!(arr.len(), 81);
         assert_eq!(arr[0], json!(["Hi", 0, null, null, null, null, 0]));
@@ -647,7 +651,7 @@ mod tests {
     #[test]
     fn form_and_query_encoding_match_go() {
         assert_eq!(encode_component("a b&c/d"), "a+b%26c%2Fd");
-        let inner = inner_request("x", &model(), 1, "en", "U", None);
+        let inner = inner_request("x", &model(), 1, "en", "U", None, false);
         let body = form_body("at tok", &inner);
         assert!(body.starts_with("at=at+tok&f.req=%5Bnull%2C"));
         let query = stream_query("en", 42, 2, "bl", "fs");
