@@ -1,23 +1,76 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plug, Plus } from "lucide-react";
-import { useState } from "react";
-import { api, type Provider } from "../../lib/api";
-import { providersQuery } from "../../lib/queries";
+import { Link } from "@tanstack/react-router";
+import { Activity, ArrowUpRight, GitBranch, Plug, Plus } from "lucide-react";
+import { useMemo, useState } from "react";
+import { api, type Provider, type TestResult } from "../../lib/api";
+import { combosQuery, providersQuery, usageQuery } from "../../lib/queries";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
 import { Empty, ErrorState, Skeleton } from "../../ui/States";
 import { AddProviderDialog } from "./AddProviderDialog";
-import { ProviderCard } from "./ProviderCard";
+import { ProviderCard, type ProviderMetrics } from "./ProviderCard";
 import { ProviderSettingsDialog } from "./ProviderSettingsDialog";
 
 export function ProvidersPage() {
   const providers = useQuery(providersQuery);
+  const usage = useQuery(usageQuery(30));
+  const combos = useQuery(combosQuery);
   const qc = useQueryClient();
   const [adding, setAdding] = useState(false);
   const [configuring, setConfiguring] = useState<Provider | null>(null);
   const [deleting, setDeleting] = useState<Provider | null>(null);
+  const [testingAll, setTestingAll] = useState(false);
+  const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
+
+  const metricsByProvider = useMemo(() => {
+    const out = new Map<string, ProviderMetrics>();
+    if (!usage.data) return out;
+    for (const p of usage.data.by_provider) {
+      out.set(p.provider, { requests: p.requests });
+    }
+    const grouped = new Map<string, { req: number; succSum: number; ttftSum: number; ttftReq: number }>();
+    for (const m of usage.data.by_model) {
+      const cur = grouped.get(m.provider) ?? { req: 0, succSum: 0, ttftSum: 0, ttftReq: 0 };
+      cur.req += m.requests;
+      cur.succSum += m.success_rate * m.requests;
+      if (m.ttft_p50_ms != null) {
+        cur.ttftSum += m.ttft_p50_ms * m.requests;
+        cur.ttftReq += m.requests;
+      }
+      grouped.set(m.provider, cur);
+    }
+    for (const [prov, g] of grouped) {
+      const existing = out.get(prov) ?? { requests: g.req };
+      out.set(prov, {
+        requests: existing.requests || g.req,
+        successRate: g.req > 0 ? g.succSum / g.req : undefined,
+        ttftMs: g.ttftReq > 0 ? g.ttftSum / g.ttftReq : undefined,
+      });
+    }
+    return out;
+  }, [usage.data]);
+
+  async function runTestAll() {
+    const list = (providers.data ?? []).filter((p) => p.enabled);
+    if (testingAll || list.length === 0) return;
+    setTestingAll(true);
+    try {
+      const settled = await Promise.allSettled(
+        list.map(async (p) => [p.id, await api.providers.test(p.id)] as const),
+      );
+      const next: Record<string, TestResult> = { ...testResults };
+      for (const item of settled) {
+        if (item.status === "fulfilled") {
+          next[item.value[0]] = item.value[1];
+        }
+      }
+      setTestResults(next);
+    } finally {
+      setTestingAll(false);
+    }
+  }
 
   const remove = useMutation({
     mutationFn: (id: string) => api.providers.remove(id),
@@ -27,19 +80,57 @@ export function ProvidersPage() {
     },
   });
 
-  const addButton = (
-    <Button variant="primary" size="sm" onClick={() => setAdding(true)}>
-      <Plus size={14} />
-      Add provider
-    </Button>
+  const list = providers.data ?? [];
+  const comboList = combos.data ?? [];
+
+  const headerActions = (
+    <>
+      {list.length > 0 && (
+        <>
+          <Button
+            variant="secondary"
+            onClick={() => void runTestAll()}
+            disabled={testingAll}
+            busy={testingAll}
+            className="hidden sm:inline-flex"
+          >
+            <Activity size={14} className={testingAll ? "animate-pulse" : ""} />
+            {testingAll ? "Testing…" : "Test all"}
+          </Button>
+          <Button
+            variant="secondary"
+            size="icon"
+            onClick={() => void runTestAll()}
+            disabled={testingAll}
+            aria-label="Test all providers"
+            className="sm:hidden"
+          >
+            <Activity size={16} className={testingAll ? "animate-pulse" : ""} />
+          </Button>
+        </>
+      )}
+      <Button variant="primary" onClick={() => setAdding(true)} className="hidden sm:inline-flex">
+        <Plus size={15} />
+        Add provider
+      </Button>
+      <Button
+        variant="primary"
+        size="icon"
+        onClick={() => setAdding(true)}
+        aria-label="Add provider"
+        className="sm:hidden"
+      >
+        <Plus size={17} />
+      </Button>
+    </>
   );
 
   return (
     <Page>
       <PageHeader
         title="Providers"
-        badge={providers.data && <span className="text-[15px] text-fg-3 num">{providers.data.length}</span>}
-        actions={providers.data && providers.data.length > 0 ? addButton : undefined}
+        count={providers.data ? list.length : undefined}
+        actions={headerActions}
       />
 
       {providers.isPending && (
@@ -66,23 +157,75 @@ export function ProvidersPage() {
 
       {providers.data?.length === 0 && (
         <section className="panel">
-          <Empty icon={<Plug size={20} />} title="No providers set up" action={addButton}>
+          <Empty
+            icon={<Plug size={20} />}
+            title="No providers set up"
+            action={
+              <Button variant="primary" onClick={() => setAdding(true)}>
+                <Plus size={15} />
+                Add provider
+              </Button>
+            }
+          >
             Providers appear here once they are enabled on this host. You can also register any
             OpenAI-compatible upstream.
           </Empty>
         </section>
       )}
 
-      {providers.data && providers.data.length > 0 && (
+      {list.length > 0 && (
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-          {providers.data.map((p) => (
+          {list.map((p) => (
             <ProviderCard
               key={p.id}
               provider={p}
+              metrics={metricsByProvider.get(p.id)}
+              externalTest={testResults[p.id] ?? null}
               onConfigure={() => setConfiguring(p)}
               onDelete={() => setDeleting(p)}
             />
           ))}
+
+          {comboList.length > 0 && (
+            <section className="panel flex flex-col justify-between gap-4 p-5 sm:p-[22px] md:col-span-2">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-[15.5px] font-semibold">Routing & combos</h2>
+                  <p className="mt-0.5 text-xs text-fg-3">
+                    Explicit fallback chains tried top to bottom before the first token.
+                  </p>
+                </div>
+                <Link
+                  to="/models"
+                  className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-fg-3 hover:text-fg"
+                >
+                  Manage
+                  <ArrowUpRight size={13} />
+                </Link>
+              </div>
+              <ul className="flex flex-col gap-2">
+                {comboList.slice(0, 4).map((combo, idx) => (
+                  <li
+                    key={combo.name}
+                    className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-[13px] ${
+                      idx === 0 ? "border-lime/25 bg-lime/[0.04]" : "border-line bg-panel-2"
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <GitBranch size={14} className={idx === 0 ? "text-lime" : "text-fg-3"} />
+                      <span className="truncate font-semibold">{combo.name}</span>
+                      <span className="truncate text-xs text-fg-3">
+                        {combo.steps.map((s) => s.model).join(" → ")}
+                      </span>
+                    </div>
+                    <span className="shrink-0 text-xs font-medium text-fg-2 num">
+                      {combo.steps.length} steps
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
         </div>
       )}
 

@@ -1,23 +1,42 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Play, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { api, type Provider } from "../../lib/api";
-import { HEALTH_LABEL, HEALTH_TONE, providerTitle, STRATEGY_LABEL } from "../../lib/entities";
+import { api, type Provider, type TestResult } from "../../lib/api";
+import {
+  formatMs,
+  HEALTH_LABEL,
+  HEALTH_TONE,
+  kindColor,
+  providerTitle,
+  STRATEGY_LABEL,
+} from "../../lib/entities";
+import { exact, formatPercent } from "../../lib/observe";
 import { Button } from "../../ui/Button";
 import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
+import { SegmentBar } from "../../ui/SegmentBar";
 import { errorText } from "../../ui/States";
 import { TestPanel } from "../../ui/TestPanel";
 import { Toggle } from "../../ui/Toggle";
 import { useCopy } from "../shell/clipboard";
 import { useShell } from "../shell/ShellContext";
 
+export interface ProviderMetrics {
+  requests: number;
+  ttftMs?: number;
+  successRate?: number;
+}
+
 export function ProviderCard({
   provider,
+  metrics,
+  externalTest,
   onConfigure,
   onDelete,
 }: {
   provider: Provider;
+  metrics?: ProviderMetrics;
+  externalTest?: TestResult | null;
   onConfigure: () => void;
   onDelete: () => void;
 }) {
@@ -36,17 +55,25 @@ export function ProviderCard({
     onSuccess: () => setTested(true),
   });
 
-  const readyPct = p.accounts_total > 0 ? (p.accounts_ready / p.accounts_total) * 100 : 0;
   const url = new URL(p.endpoint, caps.api_base).toString();
+  const color = kindColor(p.kind);
+  const segTotal = p.accounts_total > 0 ? p.accounts_total : p.models;
+  const segReady =
+    p.accounts_total > 0 ? p.accounts_ready : p.health === "healthy" ? p.models : Math.floor(p.models * 0.75);
+  const result = tested ? (test.data ?? null) : (externalTest ?? null);
 
   return (
-    <article className={`panel flex flex-col gap-4 p-[22px] ${p.enabled ? "" : "opacity-70"}`}>
+    <article className={`panel flex flex-col gap-3.5 p-5 sm:p-[22px] ${p.enabled ? "" : "opacity-65"}`}>
       <div className="flex items-center gap-3">
-        <ProviderLogo kind={p.kind} name={providerTitle(p)} size={44} />
+        <ProviderLogo kind={p.kind} name={providerTitle(p)} size={42} />
         <div className="min-w-0 flex-1">
-          <h2 className="truncate text-base font-semibold">{providerTitle(p)}</h2>
-          <p className="truncate text-xs text-fg-3">
-            {p.kind === "openai-compat" ? `Instance · ${p.id}` : STRATEGY_LABEL[p.strategy]}
+          <h2 className="truncate text-[15.5px] font-semibold leading-tight text-fg">{providerTitle(p)}</h2>
+          <p className="mt-0.5 truncate text-xs text-fg-3">
+            {p.accounts_total > 0
+              ? `Pool · ${p.accounts_total} accounts`
+              : p.kind === "openai-compat"
+                ? `Instance · ${p.id}`
+                : STRATEGY_LABEL[p.strategy]}
           </p>
         </div>
         <Toggle
@@ -57,38 +84,45 @@ export function ProviderCard({
         />
       </div>
 
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex items-center justify-between gap-2.5">
         <Pill tone={HEALTH_TONE[p.health]}>{HEALTH_LABEL[p.health]}</Pill>
         <span className="text-xs text-fg-3">
-          {p.enabled ? (p.removable ? "Custom instance" : "Built in") : "Disabled"}
+          {p.enabled ? (p.removable ? "Custom" : `${p.models} models`) : "Disabled"}
         </span>
       </div>
 
-      <div className="flex gap-2">
-        <Stat label="Ready" value={`${p.accounts_ready}/${p.accounts_total}`} />
-        <Stat label="Models" value={String(p.models)} />
+      <p className="text-xs text-fg-3 num sm:hidden">
+        {metrics ? `${exact(metrics.requests)} req` : `${p.accounts_ready}/${p.accounts_total} ready`}
+        {" · "}
+        {metrics?.ttftMs !== undefined ? formatMs(metrics.ttftMs) : `${p.models} models`}
+        {metrics?.successRate !== undefined ? ` · ${formatPercent(metrics.successRate)}` : ""}
+      </p>
+
+      <div className="hidden grid-cols-3 gap-2 sm:grid">
+        <Stat label="Requests" value={metrics ? exact(metrics.requests) : "0"} />
+        <Stat label="TTFT p50" value={metrics?.ttftMs !== undefined ? formatMs(metrics.ttftMs) : "—"} />
+        <Stat
+          label={metrics?.successRate !== undefined ? "Success" : "Models"}
+          value={metrics?.successRate !== undefined ? formatPercent(metrics.successRate) : String(p.models)}
+        />
       </div>
 
-      <div className="flex flex-col gap-2">
-        <div
-          aria-hidden
-          className="h-1.5 overflow-hidden rounded-full bg-line-2"
-          title={`${p.accounts_ready} of ${p.accounts_total} accounts ready`}
-        >
-          <div className="h-full rounded-full bg-lime" style={{ width: `${readyPct}%` }} />
-        </div>
-        <p className="text-xs text-fg-3">
-          {p.accounts_ready} of {p.accounts_total} accounts ready
+      <div className="flex flex-col gap-1.5">
+        <SegmentBar ready={segReady} total={segTotal} color={color} maxSlots={12} />
+        <p className="text-xs text-fg-3 num">
+          {p.accounts_total > 0
+            ? `${p.accounts_ready} of ${p.accounts_total} accounts ready`
+            : `${p.models} models`}
         </p>
       </div>
 
-      <div className="h-px bg-line" />
+      <div className="hidden h-px bg-line sm:block" />
 
-      <dl className="flex flex-col gap-2 text-[13px]">
+      <dl className="hidden flex-col gap-2 text-[12.5px] sm:flex">
         <Row label="Strategy" value={STRATEGY_LABEL[p.strategy]} />
         <Row label="Limits" value={`${p.gates.rpm} RPM · ${p.gates.concurrency} parallel`} />
         <div className="flex items-center justify-between gap-2">
-          <dt className="text-fg-2">Endpoint</dt>
+          <dt className="text-fg-3">Endpoint</dt>
           <dd className="flex min-w-0 items-center gap-1.5">
             <span className="truncate font-medium text-fg-2 num" title={url}>
               {p.endpoint}
@@ -108,16 +142,30 @@ export function ProviderCard({
         </div>
       </dl>
 
-      <div className="mt-auto flex flex-wrap gap-2">
-        <Button size="sm" onClick={() => test.mutate()} disabled={test.isPending} busy={test.isPending}>
+      <div className="mt-auto flex items-center gap-2 pt-1">
+        <Button
+          size="sm"
+          className="flex-1"
+          onClick={() => test.mutate()}
+          disabled={test.isPending}
+          busy={test.isPending}
+        >
+          <Play size={12} />
           {test.isPending ? "Testing…" : "Test"}
         </Button>
-        <Button size="sm" onClick={onConfigure}>
+        <Button size="sm" className="flex-1" onClick={onConfigure}>
+          <SlidersHorizontal size={12} />
           Configure
         </Button>
         {p.removable && (
-          <Button size="sm" variant="ghost" className="text-bad hover:text-bad" onClick={onDelete}>
-            Delete
+          <Button
+            size="sm"
+            variant="ghost"
+            className="px-2 text-bad hover:text-bad"
+            onClick={onDelete}
+            aria-label={`Delete ${providerTitle(p)}`}
+          >
+            <Trash2 size={14} />
           </Button>
         )}
       </div>
@@ -127,16 +175,16 @@ export function ProviderCard({
           {errorText(test.error)}
         </p>
       )}
-      {tested && <TestPanel result={test.data ?? null} />}
+      {result && <TestPanel result={result} />}
     </article>
   );
 }
 
 function Stat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex-1 rounded-[14px] bg-panel-2 px-3 py-2.5">
-      <p className="text-[11px] text-fg-3">{label}</p>
-      <p className="mt-0.5 text-lg font-semibold num">{value}</p>
+    <div className="rounded-[12px] border border-line/70 bg-panel-2 px-2.5 py-2">
+      <p className="text-[10.5px] text-fg-3">{label}</p>
+      <p className="mt-0.5 truncate text-[15px] font-semibold num">{value}</p>
     </div>
   );
 }
@@ -144,8 +192,8 @@ function Stat({ label, value }: { label: string; value: string }) {
 function Row({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center justify-between gap-2">
-      <dt className="text-fg-2">{label}</dt>
-      <dd className="truncate font-medium">{value}</dd>
+      <dt className="text-fg-3">{label}</dt>
+      <dd className="truncate font-medium text-fg-2 num">{value}</dd>
     </div>
   );
 }
