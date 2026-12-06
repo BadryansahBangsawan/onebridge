@@ -1826,7 +1826,16 @@ dependencies = [
 name = "ob-freepi"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "base64",
+ "bytes",
+ "futures",
  "ob-core",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

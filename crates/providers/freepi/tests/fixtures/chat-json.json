@@ -1,0 +1,12 @@
+{
+  "id": "c2",
+  "model": "deepseek/deepseek-v4-flash",
+  "choices": [
+    {
+      "index": 0,
+      "message": { "role": "assistant", "content": "pong" },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": { "prompt_tokens": 5, "completion_tokens": 2 }
+}

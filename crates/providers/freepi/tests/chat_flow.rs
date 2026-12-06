@@ -1,0 +1,484 @@
+#![allow(clippy::unwrap_used)]
+//! Headers, per-account session ids, the in-flight gate, client-version caching, and error
+//! taxonomy (PRD §5.6.1).
+
+mod common;
+
+use std::{sync::Arc, time::Duration};
+
+use common::*;
+use ob_core::testkit::FakeUpstream;
+use ob_core::{ChatEvent, Kind, Provider};
+use serde_json::json;
+
+#[tokio::test]
+async fn request_headers_are_per_account_and_turn_ids_are_per_attempt() {
+    let upstream = FakeUpstream::start(vec![chat_stream("model-a"), chat_stream("model-a")])
+        .await
+        .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let acc = account(
+        "acc-1",
+        "token-1",
+        json!({"session_id": "session-fixed", "auto_ad": false}),
+    );
+
+    let first = ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("model-a", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert!(finishes(&first));
+    let second = ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("model-a", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert!(finishes(&second));
+
+    let chats: Vec<_> = upstream
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .collect();
+    assert_eq!(chats.len(), 2);
+    for chat in &chats {
+        assert_eq!(chat.headers["authorization"], "Bearer token-1");
+        assert_eq!(chat.headers["x-session-id"], "session-fixed");
+        assert_eq!(chat.headers["x-client-version"], "0.6.28");
+        assert!(!chat.headers["x-turn-id"].is_empty());
+    }
+    assert_ne!(chats[0].headers["x-turn-id"], chats[1].headers["x-turn-id"]);
+}
+
+#[tokio::test]
+async fn a_missing_session_id_is_generated_once_and_saved() {
+    let upstream = FakeUpstream::start(vec![chat_stream("model-b"), chat_stream("model-b")])
+        .await
+        .unwrap();
+    let sink = Arc::new(TestSink::new());
+    let freepi = provider(upstream.base_url(), Arc::clone(&sink), |_| {});
+    let acc = account("acc-2", "token-2", json!({ "auto_ad": false }));
+
+    ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("model-b", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("model-b", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+
+    let chats: Vec<_> = upstream
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .collect();
+    assert_eq!(chats.len(), 2);
+    let session = chats[0].headers["x-session-id"].clone();
+    assert!(!session.is_empty());
+    assert_eq!(session, chats[1].headers["x-session-id"]);
+
+    let session_saves: Vec<_> = sink
+        .saves()
+        .into_iter()
+        .filter(|save| {
+            save.meta_patch
+                .as_ref()
+                .is_some_and(|patch| patch.get("session_id").is_some())
+        })
+        .collect();
+    assert_eq!(
+        session_saves.len(),
+        1,
+        "the session id is saved exactly once"
+    );
+    assert_eq!(session_saves[0].account.0, "acc-2");
+    assert_eq!(
+        session_saves[0].meta_patch.as_ref().unwrap()["session_id"],
+        json!(session)
+    );
+}
+
+#[tokio::test]
+async fn a_busy_account_answers_429_after_the_queue_wait() {
+    let upstream = FakeUpstream::start(vec![
+        sse_fixture(
+            "POST",
+            "/v1/chat/completions",
+            &fixture_text("chat-sse.txt"),
+        )
+        .request_body(json!({"model": "held"}))
+        .stall(),
+        chat_stream("after-drop"),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
+        config.max_inflight = 1;
+        config.queue_wait = Duration::from_millis(100);
+    });
+    let acc = account("acc-gate", "token-gate", json!({"session_id": "s"}));
+
+    let held = freepi
+        .chat(&acc, request("held", true, false))
+        .await
+        .unwrap();
+    let error = match freepi.chat(&acc, request("queued", true, false)).await {
+        Ok(_) => panic!("the queued request must be rejected"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert_eq!(error.code.as_deref(), Some("queue_wait"));
+    assert_eq!(error.retry_after, Some(Duration::from_secs(5)));
+
+    drop(held);
+    let after = ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("after-drop", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert!(finishes(&after));
+}
+
+#[tokio::test]
+async fn client_version_is_stale_while_revalidate_and_single_flight() {
+    let upstream = FakeUpstream::start(vec![
+        client_version(r#"{"latest":"0.6.25","models":[]}"#),
+        client_version(r#"{"latest":"0.6.30","models":[]}"#),
+        chat_stream("v1").request_header("x-client-version", "0.0.1"),
+        chat_stream("v2").request_header("x-client-version", "0.6.25"),
+        chat_stream("v3").request_header("x-client-version", "0.6.25"),
+        chat_stream("v4").request_header("x-client-version", "0.6.30"),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
+        config.fallback_client_version = "0.0.1".to_string();
+        config.client_version_ttl = Duration::from_millis(50);
+    });
+    let acc = account("acc-version", "t", json!({"session_id": "s"}));
+
+    // First request uses the fallback immediately; the fetch happens in the background.
+    ok_events(collect(freepi.chat(&acc, request("v1", true, false)).await.unwrap()).await);
+    let _ = freepi.models(&acc).await.unwrap();
+
+    ok_events(collect(freepi.chat(&acc, request("v2", true, false)).await.unwrap()).await);
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Stale: the request keeps the old value while a refresh runs in the background.
+    ok_events(collect(freepi.chat(&acc, request("v3", true, false)).await.unwrap()).await);
+    let _ = freepi.models(&acc).await.unwrap();
+
+    ok_events(collect(freepi.chat(&acc, request("v4", true, false)).await.unwrap()).await);
+
+    let versions: Vec<String> = upstream
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .map(|request| request.headers["x-client-version"].clone())
+        .collect();
+    assert_eq!(versions, vec!["0.0.1", "0.6.25", "0.6.25", "0.6.30"]);
+    let fetches = upstream
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/client-version")
+        .count();
+    assert_eq!(fetches, 2, "each stale window fetched once");
+}
+
+#[tokio::test]
+async fn client_version_falls_back_when_the_endpoint_is_down() {
+    let upstream = FakeUpstream::start(vec![chat_stream("fallback")])
+        .await
+        .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let acc = account("acc-fallback", "t", json!({"session_id": "s"}));
+    ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("fallback", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    let chat = upstream
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/v1/chat/completions")
+        .unwrap();
+    assert_eq!(chat.headers["x-client-version"], "0.6.28");
+}
+
+#[tokio::test]
+async fn upgrade_required_refreshes_the_version_and_retries_once() {
+    let upstream = FakeUpstream::start(vec![
+        chat_error("new-model", 426, r#"{"code":"upgrade_required"}"#)
+            .request_header("x-client-version", "0.6.28"),
+        client_version(r#"{"latest":"0.6.30","models":[]}"#),
+        chat_stream("new-model").request_header("x-client-version", "0.6.30"),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
+        config.client_version_ttl = Duration::from_secs(3600);
+    });
+    let acc = account("acc-upgrade", "t", json!({"session_id": "s"}));
+
+    let events = ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("new-model", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert!(finishes(&events));
+    let chat_versions: Vec<String> = upstream
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .map(|request| request.headers["x-client-version"].clone())
+        .collect();
+    assert_eq!(chat_versions, vec!["0.6.28", "0.6.30"]);
+}
+
+#[tokio::test]
+async fn structured_errors_map_to_router_kinds() {
+    let cases = vec![
+        (
+            "hourly",
+            429,
+            r#"{"code":"hourly_ceiling","retry_after_seconds":3600}"#,
+            Kind::RateLimit,
+            Some(Duration::from_secs(3600)),
+        ),
+        ("daily", 429, r#"{"code":"daily_cap"}"#, Kind::Quota, None),
+        (
+            "review",
+            403,
+            r#"{"code":"account_review","message":"under review"}"#,
+            Kind::Banned,
+            None,
+        ),
+        (
+            "expired",
+            401,
+            r#"{"code":"expired","message":"re-login"}"#,
+            Kind::Auth,
+            None,
+        ),
+        (
+            "client",
+            400,
+            r#"{"code":"context_ceiling","message":"too long"}"#,
+            Kind::BadRequest,
+            None,
+        ),
+        (
+            "concurrent429",
+            429,
+            r#"{"code":"concurrent"}"#,
+            Kind::RateLimit,
+            Some(Duration::from_secs(5)),
+        ),
+        (
+            "retry-header",
+            429,
+            r#"{"code":"rate_limit_exceeded"}"#,
+            Kind::RateLimit,
+            Some(Duration::from_secs(30)),
+        ),
+        (
+            "server",
+            500,
+            r#"{"code":"upstream_error","message":"boom"}"#,
+            Kind::Upstream,
+            None,
+        ),
+        (
+            "ads-off",
+            403,
+            r#"{"code":"ads_required"}"#,
+            Kind::RateLimit,
+            Some(Duration::from_secs(300)),
+        ),
+    ];
+
+    let mut fixtures = Vec::new();
+    for (model, status, body, _, _) in &cases {
+        let mut fixture = chat_error(model, *status, body);
+        if *model == "retry-header" {
+            fixture = fixture.header("retry-after", "30");
+        }
+        fixtures.push(fixture);
+    }
+    let upstream = FakeUpstream::start(fixtures).await.unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
+        config.auto_ad = false;
+    });
+    let acc = account("acc-errors", "t", json!({"session_id": "s"}));
+
+    for (model, _, _, kind, retry_after) in cases {
+        let error = match freepi.chat(&acc, request(model, true, false)).await {
+            Ok(_) => panic!("case {model} must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, kind, "case {model}");
+        if let Some(expected) = retry_after {
+            assert_eq!(error.retry_after, Some(expected), "case {model}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn quota_reads_me_stats() {
+    let upstream = FakeUpstream::start(vec![
+        json_fixture("GET", "/me/stats", 200, &fixture_text("me-stats.json"))
+            .request_header("authorization", "Bearer quota-token"),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let acc = account("acc-quota", "quota-token", json!({"session_id": "s"}));
+    let quota = freepi.quota(&acc).await.unwrap();
+    let day = quota
+        .buckets
+        .iter()
+        .find(|bucket| bucket.bucket == "day")
+        .unwrap();
+    assert!((day.remaining - (1.0 - 0.0123 / 0.5)).abs() < 1e-9);
+    let credits = quota
+        .buckets
+        .iter()
+        .find(|bucket| bucket.bucket == "credits")
+        .unwrap();
+    assert!((credits.remaining - 380.0 / 400.0).abs() < 1e-9);
+    assert!(credits.reset_at_ms.is_some());
+}
+
+#[tokio::test]
+async fn credit_only_models_are_only_offered_to_accounts_with_credits() {
+    let upstream = FakeUpstream::start(vec![client_version(&fixture_text("client-version.json"))])
+        .await
+        .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let broke = account("acc-broke", "t", json!({"session_id": "s", "credits": 0}));
+    let funded = account(
+        "acc-funded",
+        "t",
+        json!({"session_id": "s", "credits": 100}),
+    );
+
+    let broke_models = freepi.models(&broke).await.unwrap();
+    let broke_ids: Vec<&str> = broke_models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(
+        broke_ids,
+        vec!["deepseek/deepseek-v4-flash", "qwen3.7-flash"]
+    );
+
+    let funded_ids: Vec<String> = freepi
+        .models(&funded)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|model| model.id)
+        .collect();
+    assert_eq!(
+        funded_ids,
+        vec![
+            "deepseek/deepseek-v4-flash",
+            "deepseek/deepseek-v4-pro",
+            "qwen3.7-flash"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn non_stream_json_answers_become_events() {
+    let upstream = FakeUpstream::start(vec![chat_json("json-model")])
+        .await
+        .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let acc = account("acc-json", "t", json!({"session_id": "s"}));
+    let events = ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("json-model", false, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert!(
+        matches!(&events[0], ChatEvent::Start { served_model } if served_model == "deepseek/deepseek-v4-flash")
+    );
+    assert!(events.contains(&ChatEvent::Delta("pong".to_string())));
+    assert!(finishes(&events));
+}
+
+#[tokio::test]
+async fn concurrent_requests_share_one_client_version_fetch() {
+    let mut fixtures = vec![client_version(&fixture_text("client-version.json"))];
+    for _ in 0..6 {
+        fixtures.push(chat_stream("shared"));
+    }
+    let upstream = FakeUpstream::start(fixtures).await.unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
+        config.client_version_ttl = Duration::from_secs(3600);
+    });
+    let acc = account("acc-shared-version", "t", json!({"session_id": "s"}));
+
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let freepi = freepi.clone();
+        let acc = acc.clone();
+        tasks.push(tokio::spawn(async move {
+            collect(
+                freepi
+                    .chat(&acc, request("shared", true, false))
+                    .await
+                    .unwrap(),
+            )
+            .await
+        }));
+    }
+    for task in tasks {
+        let events = ok_events(task.await.unwrap());
+        assert!(finishes(&events));
+    }
+
+    assert_eq!(
+        upstream
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/client-version")
+            .count(),
+        1,
+        "single-flight refresh"
+    );
+}

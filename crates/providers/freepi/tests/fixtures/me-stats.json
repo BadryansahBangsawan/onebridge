@@ -1,0 +1,13 @@
+{
+  "_source": "9router-go internal/providers/testdata/freepi/me-stats.json",
+  "tier": "free",
+  "spent_usd_today": 0.0123,
+  "cap_usd_today": 0.5,
+  "prompt_tokens_today": 41234,
+  "completion_tokens_today": 8192,
+  "credit_credits": 120,
+  "remaining_credits_today": 380,
+  "allowance_credits": 400,
+  "refill_at": "2026-11-09T00:00:00.000Z",
+  "lane": "fallback"
+}
