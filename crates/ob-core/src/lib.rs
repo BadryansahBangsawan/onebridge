@@ -13,6 +13,7 @@ pub mod model;
 pub mod provider;
 pub mod secret;
 pub mod sink;
+pub mod sse;
 
 #[cfg(feature = "testkit")]
 pub mod testkit;
