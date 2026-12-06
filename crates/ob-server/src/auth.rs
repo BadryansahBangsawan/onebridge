@@ -435,6 +435,15 @@ pub(crate) async fn require_admin(
 ) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().copied();
     let headers = req.headers();
+
+    // Direct loopback is already trusted, so it is never rate-limited: when `cf_access` is
+    // unset, tunnel traffic arrives from 127.0.0.1 and shares the loopback bucket, so a
+    // remote brute force must not be able to lock the owner out of their own machine.
+    if is_direct_loopback(peer, headers) {
+        req.extensions_mut().insert(AuthMethod::Loopback);
+        return next.run(req).await;
+    }
+
     let ip = client_ip(peer, headers, ctx.config.cf_access.is_some());
     if let Some(wait) = ctx.limiter.blocked_for(ip) {
         return http_error::too_many(wait);
@@ -443,27 +452,23 @@ pub(crate) async fn require_admin(
     // A failure counts only when a presented credential failed: an unauthenticated probe
     // (the dashboard asks for capabilities while signed out) or a stale session cookie is
     // not a login attempt. A wrong bearer token or Access assertion is.
-    let (method, failed_credential) = if is_direct_loopback(peer, headers) {
-        (Some(AuthMethod::Loopback), false)
-    } else {
-        match tunnel_check(&ctx, headers).await {
-            TunnelCheck::Ok => match bearer(headers) {
-                Some(token) if admin_key_matches(&ctx.config, token) => {
-                    (Some(AuthMethod::Bearer), false)
-                }
-                Some(_) => (None, true),
-                // Session ids are 256-bit and expire after 12 h, so an unknown or expired
-                // one is normal (restart, old tab) rather than a guess to throttle.
-                None => (
-                    session_id(headers)
-                        .filter(|id| ctx.sessions.valid(id))
-                        .map(|_| AuthMethod::Session),
-                    false,
-                ),
-            },
-            TunnelCheck::Invalid => (None, true),
-            TunnelCheck::Missing => (None, false),
-        }
+    let (method, failed_credential) = match tunnel_check(&ctx, headers).await {
+        TunnelCheck::Ok => match bearer(headers) {
+            Some(token) if admin_key_matches(&ctx.config, token) => {
+                (Some(AuthMethod::Bearer), false)
+            }
+            Some(_) => (None, true),
+            // Session ids are 256-bit and expire after 12 h, so an unknown or expired
+            // one is normal (restart, old tab) rather than a guess to throttle.
+            None => (
+                session_id(headers)
+                    .filter(|id| ctx.sessions.valid(id))
+                    .map(|_| AuthMethod::Session),
+                false,
+            ),
+        },
+        TunnelCheck::Invalid => (None, true),
+        TunnelCheck::Missing => (None, false),
     };
 
     match method {

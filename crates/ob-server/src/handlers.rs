@@ -82,8 +82,12 @@ pub(crate) async fn login(
     Json(body): Json<LoginBody>,
 ) -> Response {
     let peer = Some(ConnectInfo(peer));
+    // Direct loopback is already trusted, so the limiter never applies to it; otherwise
+    // remote tunnel failures could lock the owner out of the login route (see
+    // `auth::require_admin`).
+    let loopback = auth::is_direct_loopback(peer, &headers);
     let ip = auth::client_ip(peer, &headers, ctx.config.cf_access.is_some());
-    if let Some(wait) = ctx.limiter.blocked_for(ip) {
+    if !loopback && let Some(wait) = ctx.limiter.blocked_for(ip) {
         return crate::http_error::too_many(wait);
     }
 
@@ -95,7 +99,9 @@ pub(crate) async fn login(
 
     // Tunnel traffic must present a valid Access assertion before the key is even looked at.
     if !auth::tunnel_ok(&ctx, &headers).await || !auth::admin_key_matches(&ctx.config, token) {
-        ctx.limiter.record_failure(ip);
+        if !loopback {
+            ctx.limiter.record_failure(ip);
+        }
         return crate::http_error::invalid_admin_key();
     }
 

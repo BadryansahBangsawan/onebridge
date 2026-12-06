@@ -435,6 +435,42 @@ async fn unknown_session_cookie_does_not_burn_the_login_budget() {
 }
 
 #[tokio::test]
+async fn direct_loopback_is_not_locked_out_by_tunnel_failures() {
+    let (router, _dir, _) = router(); // no Cloudflare Access: forwarded IPs are not trusted
+
+    // Tunnel traffic reaches the process from 127.0.0.1, so these failures fill the
+    // loopback bucket. A request straight from the owner's browser must stay trusted.
+    for _ in 0..5 {
+        let req = with_header(
+            with_header(
+                request(Method::GET, "/api/admin/capabilities", LOOPBACK),
+                "cf-connecting-ip",
+                "198.51.100.7",
+            ),
+            "authorization",
+            "Bearer wrong",
+        );
+        let (status, _, _) = call(&router, req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    let (status, _, body) = call(
+        &router,
+        request(Method::GET, "/api/admin/capabilities", LOOPBACK),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["auth"], "loopback");
+
+    let req = with_json(
+        request(Method::POST, "/api/admin/session", LOOPBACK),
+        &format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}"),
+    );
+    let (status, _, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn cross_site_and_non_json_writes_are_refused() {
     let (router, _dir, _) = router();
 
