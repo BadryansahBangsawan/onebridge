@@ -551,6 +551,62 @@ async fn dropping_the_stream_cancels_the_upstream_and_frees_the_slot() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_success_clears_the_fill_first_demotion() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start(), Err(upstream("upstream_stalled"))]);
+    provider.ok("b");
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            strategy: Strategy::FillFirst,
+            concurrency: 1,
+            max_queue: 4,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = router_for(config, Arc::clone(&provider), &["a", "b"]);
+
+    // `a` fails model m and carries a recent fail mark; `b` serves it.
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    support::collect(routed.stream).await;
+
+    // `a` is cooling for m, so `b` takes m again and keeps its only slot open.
+    provider.script("b", vec![start(), delta()]);
+    provider.hold("b");
+    let held = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(held.account.0, "b");
+
+    // Another model: `a` is idle, `b` is busy, so fill-first borrows `a` and its success
+    // clears the fail mark.
+    provider.ok("a");
+    let other = Target {
+        provider: "fake".to_string(),
+        model: "n".to_string(),
+    };
+    let routed = router
+        .chat(&other, &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    support::collect(routed.stream).await;
+
+    // With `b` free again the healthy primary still wins; a stale fail mark would pick `b`.
+    drop(held);
+    let routed = router
+        .chat(&other, &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+}
+
+#[tokio::test(start_paused = true)]
 async fn usage_after_the_commit_point_still_reaches_the_client() {
     let provider = Arc::new(Scripted::new("fake"));
     provider.script(

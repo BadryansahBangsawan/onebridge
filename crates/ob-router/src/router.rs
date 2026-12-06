@@ -431,9 +431,9 @@ impl Router {
                     let failed = view.last_fail.is_some_and(|at| {
                         now.duration_since(at) < self.config.fill_first_fail_demotion
                     });
-                    // Idle accounts first, so a busy primary borrows a sibling; then the
-                    // configured order (account list order from the store) decides.
-                    (failed, !view.startable, view.order)
+                    // Idle accounts first so a busy primary borrows a sibling; a recently
+                    // failed account loses to an idle one but not to a busy one (gsb rank).
+                    (!view.startable, failed, view.order)
                 };
                 key(&a.1).cmp(&key(&b.1))
             }),

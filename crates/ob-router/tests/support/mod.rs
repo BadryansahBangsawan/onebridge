@@ -4,6 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use ob_core::{
     Account, AccountId, AccountStatus, ChatEvent, ChatRequest, Event, EventSink, Kind, Model,
     Provider, Quota, Secret,
@@ -154,6 +155,7 @@ type Script = Vec<Result<ChatEvent, ob_core::ChatError>>;
 pub struct Scripted {
     id: String,
     scripts: Arc<Mutex<std::collections::HashMap<AccountId, Script>>>,
+    held: Arc<Mutex<std::collections::HashSet<AccountId>>>,
     shared: Arc<Mutex<Option<Account>>>,
     calls: Arc<Mutex<Vec<(AccountId, String)>>>,
 }
@@ -163,9 +165,19 @@ impl Scripted {
         Self {
             id: id.to_string(),
             scripts: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            held: Arc::new(Mutex::new(std::collections::HashSet::new())),
             shared: Arc::new(Mutex::new(None)),
             calls: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Keep the account's stream open after its scripted events, holding its slot.
+    pub fn hold(&self, account: &str) {
+        lock(&self.held).insert(AccountId(account.to_string()));
+    }
+
+    pub fn release(&self, account: &str) {
+        lock(&self.held).remove(&AccountId(account.to_string()));
     }
 
     /// The free lane serves without account rows; the provider hands the router one account.
@@ -242,6 +254,11 @@ impl Provider for Scripted {
                     Ok(ChatEvent::Done(ob_core::FinishReason::Stop)),
                 ]
             });
+        if lock(&self.held).contains(&acc.id) {
+            return Ok(Box::pin(
+                futures::stream::iter(items).chain(futures::stream::pending()),
+            ));
+        }
         Ok(Box::pin(futures::stream::iter(items)))
     }
 

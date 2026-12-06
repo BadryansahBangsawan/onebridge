@@ -221,6 +221,9 @@ impl Runtime {
         let mut state = lock(&self.state);
         state.last_used = Some(now);
         state.cooldowns.remove(model);
+        // A success ends the fill-first demotion window too; otherwise a healthy primary
+        // keeps losing to idle siblings until the old failure ages out.
+        state.last_fail = None;
     }
 }
 
