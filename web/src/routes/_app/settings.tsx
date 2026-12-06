@@ -27,7 +27,7 @@ function Settings() {
   return (
     <Page>
       <PageHeader title="Settings" />
-      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
+      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
         <KeysPanel />
         <section className="panel p-[22px]" aria-labelledby="server-title">
           <h2 id="server-title" className="text-[15px] font-semibold">

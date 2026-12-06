@@ -67,7 +67,7 @@ export function KeysPanel() {
                 key={k.id}
                 className={`flex flex-wrap items-center gap-x-4 gap-y-2 rounded-2xl px-3.5 py-3 hover:bg-panel-2 ${revoked ? "opacity-60" : ""}`}
               >
-                <div className="min-w-0 flex-1 basis-48">
+                <div className="min-w-0 flex-1 basis-48 overflow-hidden">
                   <p className="truncate text-sm font-semibold">{k.name}</p>
                   <p className="mt-0.5 text-xs text-fg-3">
                     Created {formatDate(k.created_at_ms)} ·{" "}
