@@ -477,10 +477,26 @@ fn url_host(url: &str) -> Option<String> {
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
     let authority = rest.split(['/', '#', '?']).next()?;
-    let host = authority
-        .rsplit_once(':')
-        .map_or(authority, |(host, _)| host);
-    Some(host.trim_matches(['[', ']']).to_string())
+    // A URL may carry `user:password@`; the host is what follows the last `@`.
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(literal) = authority.strip_prefix('[') {
+        // Bracketed IPv6 literal: `[::1]` or `[::1]:443`.
+        literal.split_once(']').map(|(host, _)| host)?
+    } else {
+        authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, port)| {
+                // Only a numeric port is stripped; a non-numeric tail is part of the host.
+                if port.bytes().all(|byte| byte.is_ascii_digit()) {
+                    host
+                } else {
+                    authority
+                }
+            })
+    };
+    Some(host.trim().to_ascii_lowercase())
 }
 
 fn host_of(url: &str) -> Option<String> {
@@ -518,10 +534,10 @@ fn resolve_url(base: &str, location: &str) -> Option<String> {
     }
 }
 
-/// `FetchRemoteImage`: remote `image_url` input with an SSRF filter at dial time.
-pub async fn fetch_remote_image(raw_url: &str, index: usize) -> Result<ImageInput, ChatError> {
-    let raw_url = raw_url.trim();
-    if let Some(host) = url_host(raw_url)
+/// Blocks a URL whose literal address is private or special-use. Hostnames are checked by
+/// the dialer's resolver; a redirect target must pass this before it is dialed.
+fn ensure_public_image_target(url: &str) -> Result<(), ChatError> {
+    if let Some(host) = url_host(url)
         && let Ok(address) = host.parse::<IpAddr>()
         && !is_public_image_address(address)
     {
@@ -529,6 +545,12 @@ pub async fn fetch_remote_image(raw_url: &str, index: usize) -> Result<ImageInpu
             "blocked private or special-use image address {address}"
         )));
     }
+    Ok(())
+}
+
+/// `FetchRemoteImage`: remote `image_url` input with an SSRF filter at dial time.
+pub async fn fetch_remote_image(raw_url: &str, index: usize) -> Result<ImageInput, ChatError> {
+    let raw_url = raw_url.trim();
     let client = wreq::Client::builder()
         .dns_resolver(PublicOnlyResolver)
         .redirect(wreq::redirect::Policy::none())
@@ -542,6 +564,9 @@ pub async fn fetch_remote_image(raw_url: &str, index: usize) -> Result<ImageInpu
         if !current.starts_with("http://") && !current.starts_with("https://") {
             return Err(invalid("invalid remote image URL"));
         }
+        // An IP literal is dialed without the DNS resolver, so both the first URL and every
+        // redirect target need this check before the request goes out.
+        ensure_public_image_target(&current)?;
         let response = client
             .get(&current)
             .header("user-agent", USER_AGENT)
@@ -1165,6 +1190,44 @@ mod tests {
         assert_eq!(parsed.filename, "image_1.png");
         assert!(parse_data_url("data:text/plain;base64,aGk=", 0).is_ok());
         assert!(parse_data_url("data:image/png,notbase64", 0).is_err());
+    }
+
+    #[test]
+    fn ssrf_filter_reads_ipv6_literals_and_userinfo() {
+        for (url, host) in [
+            ("https://[::ffff:127.0.0.1]/x", "::ffff:127.0.0.1"),
+            ("https://[fe80::1]:443/x", "fe80::1"),
+            ("http://user@127.0.0.1:8080/x", "127.0.0.1"),
+            ("http://[::1]/x", "::1"),
+        ] {
+            assert_eq!(url_host(url).as_deref(), Some(host), "{url}");
+        }
+        for url in [
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[fc00::1]/",
+            "http://user@127.0.0.1/x",
+        ] {
+            assert!(ensure_public_image_target(url).is_err(), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_image_fetch_blocks_ipv6_and_userinfo_loopback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for url in [
+            format!("http://[::ffff:127.0.0.1]:{port}/image.png"),
+            format!("http://user@127.0.0.1:{port}/image.png"),
+            format!("http://[::1]:{port}/image.png"),
+        ] {
+            let error = fetch_remote_image(&url, 0).await.unwrap_err();
+            assert_eq!(error.kind, Kind::BadRequest, "{url}: {error}");
+            assert!(
+                error.message.contains("blocked"),
+                "{url}: {}",
+                error.message
+            );
+        }
     }
 
     #[tokio::test]
