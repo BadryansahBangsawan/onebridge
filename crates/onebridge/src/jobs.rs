@@ -70,6 +70,56 @@ impl Job for RollupJob {
     }
 }
 
+pub struct FreelaneProbeJob {
+    provider: std::sync::Arc<ob_freelane::FreelaneProvider>,
+    store: Store,
+}
+
+impl FreelaneProbeJob {
+    pub fn new(provider: std::sync::Arc<ob_freelane::FreelaneProvider>, store: Store) -> Self {
+        Self { provider, store }
+    }
+}
+
+#[async_trait]
+impl Job for FreelaneProbeJob {
+    async fn run(&self) -> Result<(), ChatError> {
+        // The owner's switch is read every run, so flipping it in Settings works without a
+        // restart (the probe schedule itself stays the job runner's).
+        let enabled = self
+            .store
+            .setting("provider.free.settings")
+            .ok()
+            .flatten()
+            .and_then(|value| value.get("probe_enabled").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+        self.provider.set_probe_enabled(enabled);
+        if !enabled {
+            return Ok(());
+        }
+        let reports = self.provider.probe_all().await?;
+        let rows: Vec<ob_store::ProbeReportRow> = reports
+            .iter()
+            .map(|report| ob_store::ProbeReportRow {
+                provider: "free".to_string(),
+                model: report.model.clone(),
+                state: match report.state {
+                    ob_freelane::ProbeState::Available => "available",
+                    ob_freelane::ProbeState::Unavailable => "unavailable",
+                    ob_freelane::ProbeState::Unknown => "unknown",
+                }
+                .to_string(),
+                detail: report.detail.clone(),
+                checked_at_ms: report.checked_at_ms,
+            })
+            .collect();
+        self.store
+            .save_probe_reports("free", &rows)
+            .map_err(|error| local_error("saving probe reports", error))?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ob_store::{MasterKey, MasterKeySource};

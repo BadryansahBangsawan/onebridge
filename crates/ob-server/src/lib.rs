@@ -20,7 +20,7 @@ use axum::{
     http::{HeaderName, Request, StatusCode},
     middleware,
     response::Response,
-    routing::{any, delete, get, post},
+    routing::{any, delete, get, post, put},
 };
 use ob_core::{Event, EventSink, Secret};
 use ob_store::{AccountPatch, Store};
@@ -83,6 +83,12 @@ impl EventBus {
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
         self.tx.subscribe()
+    }
+
+    /// Publishes an event to SSE subscribers without writing an `events` row. The request log
+    /// already stores the row; the dashboard's live tail must see it without a second row.
+    pub fn publish(&self, event: Event) {
+        let _ = self.tx.send(event);
     }
 }
 
@@ -196,6 +202,7 @@ pub(crate) struct Ctx {
     pub(crate) limiter: auth::RateLimiter,
     pub(crate) jwt: jwt::Validator,
     pub(crate) surface: surface::Surface,
+    pub(crate) started: std::time::Instant,
 }
 
 impl Ctx {
@@ -211,6 +218,7 @@ impl Ctx {
             limiter: auth::RateLimiter::new(),
             jwt,
             surface,
+            started: std::time::Instant::now(),
         }
     }
 }
@@ -227,6 +235,7 @@ pub fn app(state: AppState) -> Router {
         sessions: auth::Sessions::new(),
         limiter: auth::RateLimiter::new(),
         surface: state.surface,
+        started: std::time::Instant::now(),
     };
     build(ctx)
 }
@@ -274,6 +283,36 @@ fn build(ctx: Ctx) -> Router {
         .route("/api/admin/models", get(admin::list_models))
         .route("/api/admin/models/sync", post(admin::sync_models))
         .route("/api/admin/models/test", post(admin::test_model))
+        .route("/api/admin/requests", get(admin::list_requests))
+        .route("/api/admin/requests/{id}", get(admin::request_detail))
+        .route("/api/admin/usage", get(admin::usage))
+        .route("/api/admin/overview", get(admin::overview))
+        .route("/api/admin/combos", get(admin::list_combos))
+        .route(
+            "/api/admin/combos/{name}",
+            put(admin::put_combo).delete(admin::delete_combo),
+        )
+        .route(
+            "/api/admin/aliases",
+            get(admin::list_aliases).post(admin::create_alias),
+        )
+        .route("/api/admin/aliases/{id}", delete(admin::delete_alias))
+        .route(
+            "/api/admin/system-prompts",
+            get(admin::list_prompts).post(admin::create_prompt),
+        )
+        .route(
+            "/api/admin/system-prompts/{id}",
+            put(admin::update_prompt).delete(admin::delete_prompt),
+        )
+        .route("/api/admin/system", get(admin::system_info))
+        .route(
+            "/api/admin/peers",
+            get(admin::list_peers).post(admin::create_peer),
+        )
+        .route("/api/admin/peers/{id}", delete(admin::delete_peer))
+        .route("/api/admin/peers/{id}/test", post(admin::test_peer))
+        .route("/api/admin/telegram/test", post(admin::telegram_test))
         .route_layer(middleware::from_fn_with_state(
             ctx.clone(),
             auth::require_admin,

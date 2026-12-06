@@ -66,6 +66,12 @@ pub enum Command {
         #[arg(long)]
         path: Option<PathBuf>,
     },
+    /// The agy profile manager (macOS only), same arguments as `agyp`.
+    Agy {
+        /// Passed to `ob_agy::run_cli` as written.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Print the version.
     Version,
 }
@@ -172,6 +178,15 @@ mod tests {
                 assert!(dry_run);
                 assert_eq!(path.as_deref(), Some(std::path::Path::new("/tmp/old")));
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agy_takes_its_arguments_verbatim() {
+        let cli = Cli::parse_from(["onebridge", "agy", "use", "--all", "--force"]);
+        match cli.command_or_serve() {
+            Command::Agy { args } => assert_eq!(args, ["use", "--all", "--force"]),
             other => panic!("unexpected command: {other:?}"),
         }
     }

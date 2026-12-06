@@ -209,6 +209,10 @@ pub(crate) async fn get_setting(
     Path(key): Path<String>,
 ) -> Result<Response, Response> {
     check_setting_key(&key)?;
+    if let Some(section) = ctx.surface.settings_section(&key) {
+        let value = section.map_err(api_error_response)?;
+        return Ok(Json(value).into_response());
+    }
     match ctx.store.setting(&key) {
         Ok(Some(value)) => Ok(Json(value).into_response()),
         Ok(None) => Err(not_found_response()),
@@ -222,8 +226,17 @@ pub(crate) async fn put_setting(
     AdminJson(value): AdminJson<Value>,
 ) -> Result<Response, Response> {
     check_setting_key(&key)?;
+    if let Some(section) = ctx.surface.put_settings_section(&key, value.clone()) {
+        section.map_err(api_error_response)?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     ctx.store.set_setting(&key, &value).map_err(store_error)?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+fn api_error_response(error: crate::surface::ApiError) -> Response {
+    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    envelope(status, &error.message, "invalid_request_error", &error.code)
 }
 
 // --- API keys -----------------------------------------------------------------------------

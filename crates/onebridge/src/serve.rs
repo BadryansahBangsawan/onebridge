@@ -1,6 +1,7 @@
 //! The start and stop sequence (PRD §5.12) and the commands that touch the store.
 
 use std::{
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -11,11 +12,17 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use futures::future::BoxFuture;
-use ob_core::{Account, AccountId, ChatError, CredentialSink, EventSink, Kind, Provider, Secret};
+use ob_core::{
+    Account, AccountId, AccountLease, ChatError, CredentialSink, EventSink, JobSpec, Kind,
+    Provider, Secret,
+};
 use ob_router::RouterConfig;
 use ob_server::{
     AppState, CfAccess, EventBus, ServerConfig,
-    surface::{Assembly, BuiltinProvider, InstanceFactory, InstanceSpec, SessionReset, Surface},
+    surface::{
+        AccountImporter, Assembly, BuiltinProvider, ImportedAccount, InstanceFactory, InstanceSpec,
+        SessionReset, Surface,
+    },
 };
 use ob_store::{AccountPatch, AccountRow, ApiKey, MasterKey, MasterKeySource, Scope, Store};
 use tokio::{net::TcpListener, sync::watch};
@@ -24,7 +31,7 @@ use crate::{
     cli::{AccountsCommand, Cli, KeysCommand},
     config::{Config, SettingsLookup},
     home::Home,
-    jobs::{BackupJob, RollupJob},
+    jobs::{BackupJob, FreelaneProbeJob, RollupJob},
     schedule::Scheduler,
 };
 
@@ -127,11 +134,20 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     let credential_sink: Arc<dyn CredentialSink> = Arc::new(StoreCredentials {
         store: store.clone(),
     });
-    let builtins = build_providers(&config, &store, credential_sink)?;
+    let event_sink: Arc<dyn EventSink> = Arc::new(events.clone());
+    let (builtins, extra_jobs) = build_providers(
+        &config,
+        &store,
+        Arc::clone(&credential_sink),
+        Arc::clone(&event_sink),
+    )?;
     let provider_jobs: Vec<Arc<dyn Provider>> = builtins
         .iter()
         .map(|builtin| Arc::clone(&builtin.provider))
         .collect();
+    let mut importers: BTreeMap<String, Arc<dyn AccountImporter>> = BTreeMap::new();
+    importers.insert("gemini".to_string(), Arc::new(GeminiImport));
+    importers.insert("antigravity".to_string(), Arc::new(AntigravityImport));
     let session_reset: Arc<dyn SessionReset> = Arc::new(FreepiSessionReset {
         base_url: "https://api.freepi.ai".to_string(),
         provider_proxy: config.egress.get("freepi").map(|value| value.value.clone()),
@@ -143,7 +159,9 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         providers: builtins,
         enabled: config.providers.value.clone(),
         instance_factory: Some(Arc::new(OpenaiInstances)),
+        importers,
         session_reset: Some(session_reset),
+        notifier: None,
     })
     .await
     .map_err(anyhow::Error::msg)
@@ -174,6 +192,9 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         Arc::new(RollupJob::new(store.clone())),
     );
     for spec in surface.jobs() {
+        scheduler.add(spec);
+    }
+    for spec in extra_jobs {
         scheduler.add(spec);
     }
     for provider in provider_jobs {
@@ -219,12 +240,14 @@ fn build_providers(
     config: &Config,
     store: &Store,
     sink: Arc<dyn CredentialSink>,
-) -> Result<Vec<BuiltinProvider>> {
+    events: Arc<dyn EventSink>,
+) -> Result<(Vec<BuiltinProvider>, Vec<JobSpec>)> {
     let http_for = |provider: &str| ob_core::http::HttpOpts {
         proxy: config.egress.get(provider).map(|value| value.value.clone()),
         ..ob_core::http::HttpOpts::default()
     };
     let mut builtins: Vec<BuiltinProvider> = Vec::new();
+    let mut extra_jobs: Vec<JobSpec> = Vec::new();
 
     let freecode = ob_freecode::FreecodeProvider::new(
         ob_freecode::FreecodeConfig {
@@ -270,10 +293,81 @@ fn build_providers(
         display: "Command Code".to_string(),
     });
 
+    let gemini = ob_gemini::GeminiProvider::new(
+        ob_gemini::GeminiConfig::default(),
+        ob_gemini::GeminiDeps {
+            sink: Some(Arc::clone(&sink)),
+            events: Some(Arc::clone(&events)),
+        },
+    )
+    .map_err(|error| anyhow::anyhow!("gemini provider: {error}"))?;
+    builtins.push(BuiltinProvider {
+        provider: Arc::new(gemini),
+        kind: "gemini".to_string(),
+        display: "Gemini".to_string(),
+    });
+
+    let probe_enabled = store
+        .setting("provider.free.settings")
+        .ok()
+        .flatten()
+        .and_then(|value| {
+            value
+                .get("probe_enabled")
+                .and_then(serde_json::Value::as_bool)
+        })
+        .unwrap_or(false);
+    let freelane = Arc::new(
+        ob_freelane::FreelaneProvider::new(ob_freelane::FreelaneConfig {
+            probe_enabled,
+            http: http_for("free"),
+            ..ob_freelane::FreelaneConfig::default()
+        })
+        .map_err(|error| anyhow::anyhow!("free lane provider: {error}"))?,
+    );
+    extra_jobs.push(JobSpec {
+        name: "freelane_probe",
+        every: Duration::from_secs(60 * 60),
+        timeout: Duration::from_secs(10 * 60),
+        job: Arc::new(FreelaneProbeJob::new(Arc::clone(&freelane), store.clone())),
+    });
+    builtins.push(BuiltinProvider {
+        provider: freelane,
+        kind: "free".to_string(),
+        display: "Free lane".to_string(),
+    });
+
+    // Antigravity must not start without a residential egress off the Mac (PRD §5.6.1
+    // safeguard 5), and it is not in the default provider list. Build it only when asked for.
+    if config.providers.value.iter().any(|id| id == "antigravity")
+        || config.egress.contains_key("antigravity")
+    {
+        let mut antigravity_config = ob_antigravity::AntigravityConfig::from_env();
+        if let Some(egress) = config.egress.get("antigravity") {
+            antigravity_config.egress = Some(egress.value.clone());
+        }
+        antigravity_config.allow_direct = cfg!(target_os = "macos");
+        let antigravity = ob_antigravity::AntigravityProvider::new(antigravity_config)
+            .map_err(|error| anyhow::anyhow!("antigravity provider: {error}"))?
+            .with_credential_sink(Arc::clone(&sink))
+            .with_lease(Arc::new(build_agy_lease(store)));
+        builtins.push(BuiltinProvider {
+            provider: Arc::new(antigravity),
+            kind: "antigravity".to_string(),
+            display: "Antigravity".to_string(),
+        });
+    }
+
     for provider in &config.providers.value {
         if !matches!(
             provider.as_str(),
-            "freecode" | "freepi" | "commandcode" | "openai-compat"
+            "freecode"
+                | "freepi"
+                | "commandcode"
+                | "openai-compat"
+                | "gemini"
+                | "free"
+                | "antigravity"
         ) {
             tracing::warn!(
                 provider = %provider,
@@ -281,7 +375,7 @@ fn build_providers(
             );
         }
     }
-    Ok(builtins)
+    Ok((builtins, extra_jobs))
 }
 
 /// `openai-compat` instances registered from the dashboard, built without a restart.
@@ -325,6 +419,167 @@ impl InstanceFactory for OpenaiInstances {
         let provider = ob_openai_compat::OpenaiCompatProvider::new(config)?;
         Ok(Arc::new(provider))
     }
+}
+
+/// Pasted Gemini cookies (a raw `Cookie` header or the gsb credential JSON). The provider
+/// crate owns the format; this only reads public identity facts for the account row.
+struct GeminiImport;
+
+impl AccountImporter for GeminiImport {
+    fn inspect(
+        &self,
+        provider: &str,
+        secret: &Secret,
+    ) -> std::result::Result<ImportedAccount, ChatError> {
+        if provider != "gemini" {
+            return Err(ChatError::new(
+                Kind::BadRequest,
+                "this importer only reads Gemini credentials",
+            ));
+        }
+        let account = Account {
+            id: AccountId("pending".to_string()),
+            provider: "gemini".to_string(),
+            name: "pending".to_string(),
+            label: None,
+            group: None,
+            plan: None,
+            priority: 0,
+            status: ob_core::AccountStatus::Active,
+            proxy_url: None,
+            secret: secret.clone(),
+            meta: serde_json::json!({}),
+        };
+        let credential = ob_gemini::Credential::from_account(&account)?;
+        let mut meta = serde_json::json!({});
+        if let Some(email) = &credential.email {
+            meta["email"] = serde_json::json!(email);
+        }
+        if credential.auth_user > 0 {
+            meta["auth_user"] = serde_json::json!(credential.auth_user);
+        }
+        Ok(ImportedAccount {
+            identity: credential.email.clone(),
+            meta,
+            name: credential.email,
+        })
+    }
+}
+
+/// Pasted Antigravity refresh-token JSON (the shape `agy` and the login flow write).
+struct AntigravityImport;
+
+impl AccountImporter for AntigravityImport {
+    fn inspect(
+        &self,
+        provider: &str,
+        secret: &Secret,
+    ) -> std::result::Result<ImportedAccount, ChatError> {
+        if provider != "antigravity" {
+            return Err(ChatError::new(
+                Kind::BadRequest,
+                "this importer only reads Antigravity credentials",
+            ));
+        }
+        let credential = ob_antigravity::Credential::from_secret(secret, &serde_json::json!({}))?;
+        if !credential.can_refresh() {
+            return Err(ChatError::new(
+                Kind::Auth,
+                "the Antigravity credential has no refresh token",
+            )
+            .with_code("credential_rejected"));
+        }
+        let mut meta = serde_json::json!({});
+        if let Some(email) = &credential.email {
+            meta["email"] = serde_json::json!(email);
+        }
+        if let Some(project) = &credential.project_id {
+            meta["project_id"] = serde_json::json!(project);
+        }
+        let identity = credential
+            .email
+            .clone()
+            .or_else(|| credential.refresh_token.as_deref().map(ob_agy::fingerprint));
+        Ok(ImportedAccount {
+            identity,
+            meta,
+            name: credential.email,
+        })
+    }
+}
+
+/// Accounts the `agy` CLI owns: flagged `linked_to_agy`, or (on the Mac) carrying the refresh
+/// token of a saved agy profile. Leased accounts are never used or refreshed (PRD §5.7).
+struct AgyLease {
+    leased: HashSet<AccountId>,
+}
+
+impl AccountLease for AgyLease {
+    fn is_leased(&self, account: &AccountId) -> bool {
+        self.leased.contains(account)
+    }
+}
+
+fn build_agy_lease(store: &Store) -> AgyLease {
+    let vault_dir = if cfg!(target_os = "macos") {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        Some(
+            std::env::var_os("AGYP_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".agy-profiler")),
+        )
+    } else {
+        None
+    };
+    build_agy_lease_with(store, vault_dir)
+}
+
+fn build_agy_lease_with(store: &Store, vault_dir: Option<PathBuf>) -> AgyLease {
+    let mut fingerprints = HashSet::new();
+    if let Some(dir) = vault_dir {
+        let vault = ob_agy::Vault::new(dir, &ob_agy::keyring::SystemKeyring);
+        if let Ok(index) = vault.load_index() {
+            for profile in index.profiles {
+                if !profile.fingerprint.trim().is_empty() {
+                    fingerprints.insert(profile.fingerprint.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let mut leased = HashSet::new();
+    for row in store.list_accounts().unwrap_or_default() {
+        if row.provider != "antigravity" {
+            continue;
+        }
+        if row
+            .meta
+            .get("linked_to_agy")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            leased.insert(row.id.clone());
+            continue;
+        }
+        if fingerprints.is_empty() {
+            continue;
+        }
+        let Ok(account) = store.load_account(&row.id) else {
+            continue;
+        };
+        let Ok(credential) =
+            ob_antigravity::Credential::from_secret(&account.secret, &account.meta)
+        else {
+            continue;
+        };
+        if let Some(token) = credential.refresh_token
+            && fingerprints.contains(&ob_agy::fingerprint(&token).to_ascii_lowercase())
+        {
+            leased.insert(row.id.clone());
+        }
+    }
+    AgyLease { leased }
 }
 
 /// Persists every credential a provider rotates (PRD §5.5, §8).
@@ -649,5 +904,65 @@ mod tests {
     fn a_secret_is_never_printed() {
         let secret = Secret::new(b"super-secret".to_vec());
         assert_eq!(format!("{secret:?}"), "Secret(12 bytes)");
+    }
+
+    fn test_store(dir: &Path) -> Store {
+        let key =
+            MasterKey::load_or_create(MasterKeySource::File(&dir.join("master.key"))).unwrap();
+        Store::open(&dir.join("onebridge.db"), key).unwrap()
+    }
+
+    #[test]
+    fn linked_antigravity_accounts_are_leased() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let id = store
+            .upsert_account(ob_store::NewAccount {
+                provider: "antigravity".to_string(),
+                name: "linked".to_string(),
+                identity: None,
+                label: None,
+                group: None,
+                plan: None,
+                proxy_url: None,
+                secret: Secret::new(br#"{"refresh_token":"refresh-1"}"#.to_vec()),
+                meta: serde_json::json!({"linked_to_agy": true}),
+            })
+            .unwrap();
+        let lease = build_agy_lease_with(&store, None);
+        assert!(lease.is_leased(&id));
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn pasted_credentials_are_inspected_without_a_network() {
+        let gemini = GeminiImport
+            .inspect(
+                "gemini",
+                &Secret::new(
+                    br#"{"cookies":"SID=a; __Secure-1PSID=b; SAPISID=c; __Secure-OSID=d","email":"owner@example.com"}"#
+                        .to_vec(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(gemini.identity.as_deref(), Some("owner@example.com"));
+        assert_eq!(gemini.meta["email"], "owner@example.com");
+
+        let antigravity = AntigravityImport
+            .inspect(
+                "antigravity",
+                &Secret::new(
+                    br#"{"access_token":"a","refresh_token":"refresh-1","expires_at_ms":0,"email":"owner@example.com"}"#
+                        .to_vec(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(antigravity.identity.as_deref(), Some("owner@example.com"));
+        assert_eq!(antigravity.meta["email"], "owner@example.com");
+        assert!(
+            AntigravityImport
+                .inspect("antigravity", &Secret::new(b"{}".to_vec()))
+                .is_err()
+        );
     }
 }

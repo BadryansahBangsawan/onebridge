@@ -13,7 +13,7 @@ use crate::{
     Ctx,
     handlers::AdminJson,
     http_error::envelope,
-    surface::{AccountQuery, ApiError},
+    surface::{AccountQuery, ApiError, RequestQuery},
 };
 
 fn ok(value: Value) -> Response {
@@ -205,4 +205,146 @@ pub(crate) async fn test_model(
         return failure(ApiError::new(400, "model_required", "model is required"));
     }
     ok(ctx.surface.test_model(&body.model).await)
+}
+
+// --- observe (.briefs/m3-observe-contract.md) ----------------------------------------------
+
+pub(crate) async fn list_requests(
+    State(ctx): State<Ctx>,
+    Query(query): Query<RequestQuery>,
+) -> Response {
+    result(ctx.surface.admin_requests(&query), false)
+}
+
+pub(crate) async fn request_detail(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
+    result(ctx.surface.admin_request(&id), false)
+}
+
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct UsageQuery {
+    #[serde(default)]
+    days: Option<u32>,
+    #[serde(default)]
+    provider: Option<String>,
+}
+
+pub(crate) async fn usage(State(ctx): State<Ctx>, Query(query): Query<UsageQuery>) -> Response {
+    let days = query.days.unwrap_or(7);
+    if !matches!(days, 7 | 30 | 112) {
+        return failure(ApiError::invalid("days must be 7, 30 or 112"));
+    }
+    result(
+        ctx.surface.usage_json(days, query.provider.as_deref()),
+        false,
+    )
+}
+
+pub(crate) async fn overview(State(ctx): State<Ctx>) -> Response {
+    result(ctx.surface.overview_json(), false)
+}
+
+// --- manage (.briefs/m3-manage-contract.md) ------------------------------------------------
+
+pub(crate) async fn list_combos(State(ctx): State<Ctx>) -> Response {
+    result(ctx.surface.combos_json(), false)
+}
+
+pub(crate) async fn put_combo(
+    State(ctx): State<Ctx>,
+    Path(name): Path<String>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    result(ctx.surface.put_combo(&name, body), false)
+}
+
+pub(crate) async fn delete_combo(State(ctx): State<Ctx>, Path(name): Path<String>) -> Response {
+    empty(ctx.surface.delete_combo(&name))
+}
+
+pub(crate) async fn list_aliases(State(ctx): State<Ctx>) -> Response {
+    result(ctx.surface.aliases_json(), false)
+}
+
+pub(crate) async fn create_alias(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    result(ctx.surface.add_alias(body), true)
+}
+
+pub(crate) async fn delete_alias(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
+    let Ok(id) = id.parse::<i64>() else {
+        return failure(ApiError::not_found(&id));
+    };
+    empty(ctx.surface.delete_alias(id))
+}
+
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct PromptQuery {
+    #[serde(default)]
+    target_kind: Option<String>,
+    #[serde(default)]
+    target: Option<String>,
+}
+
+pub(crate) async fn list_prompts(
+    State(ctx): State<Ctx>,
+    Query(query): Query<PromptQuery>,
+) -> Response {
+    result(
+        ctx.surface
+            .system_prompts_json(query.target_kind.as_deref(), query.target.as_deref()),
+        false,
+    )
+}
+
+pub(crate) async fn create_prompt(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    result(ctx.surface.put_system_prompt(None, body), true)
+}
+
+pub(crate) async fn update_prompt(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    result(ctx.surface.put_system_prompt(Some(&id), body), false)
+}
+
+pub(crate) async fn delete_prompt(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
+    empty(ctx.surface.delete_system_prompt(&id))
+}
+
+pub(crate) async fn system_info(State(ctx): State<Ctx>) -> Response {
+    let mut value = ctx.surface.system_json();
+    value["uptime_s"] = serde_json::json!(ctx.started.elapsed().as_secs());
+    ok(value)
+}
+
+pub(crate) async fn list_peers(State(ctx): State<Ctx>) -> Response {
+    result(ctx.surface.peers_json(), false)
+}
+
+pub(crate) async fn create_peer(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    result(ctx.surface.add_peer(body), true)
+}
+
+pub(crate) async fn delete_peer(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
+    empty(ctx.surface.delete_peer(&id))
+}
+
+pub(crate) async fn test_peer(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
+    match ctx.surface.test_peer(&id).await {
+        Ok(value) => ok(value),
+        Err(error) => failure(error),
+    }
+}
+
+pub(crate) async fn telegram_test(State(ctx): State<Ctx>) -> Response {
+    ok(ctx.surface.telegram_test().await)
 }
