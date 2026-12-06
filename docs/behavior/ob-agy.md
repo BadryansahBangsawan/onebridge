@@ -287,3 +287,9 @@ resolve cases are one parameterized Rust test; the table below maps every case.
 | built CLI prints version | `prints_its_version`, `run_cli_with_returns_the_process_exit_code` |
 | built CLI passes doctor | `passes_doctor_without_touching_real_state`, `run_cli_with_returns_the_process_exit_code` |
 | compiled macOS binary | `run_cli_with_returns_the_process_exit_code` (binary/symlink packaging is the lead's wiring; the library entry is tested) |
+
+## Review fixes (2026-12-07)
+
+- Item 6: the live slot is now installed by temp file + atomic rename (0600), never truncating in place; a symlink at the token path is replaced, not followed. Test: `agy::tests::installs_the_live_credential_without_following_a_symlink`.
+- Item 9: after `agy` exits, if the live fingerprint matches no saved profile, the token goes back to the profile written before launch (rotation fallback, PRD §5.7), and its fingerprint is refreshed. Tests: the two `falls_back_…` tests above.
+- Item 8/CLI: a signal-terminated `agy` now exits `128+signal`. Test: `backend::tests::reports_a_signal_terminated_child_as_a_failure`.
