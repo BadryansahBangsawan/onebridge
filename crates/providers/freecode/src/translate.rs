@@ -35,7 +35,7 @@ pub fn anthropic_request(req: &ChatRequest, model: &str) -> Result<Value, ChatEr
             .ok_or_else(|| bad_request("invalid_request_error", "n must be a positive integer"))?;
         if n != 1 {
             return Err(bad_request(
-                "invalid_request_error",
+                "unsupported_input",
                 format!("n = {n} is not supported: the upstream returns a single completion"),
             ));
         }
@@ -776,9 +776,18 @@ mod tests {
 
     #[test]
     fn rejects_counts_it_cannot_honour() {
+        // PRD §6: `n != 1` is `unsupported_input`, not a generic bad request.
         for raw in [
             json!({"model": "m", "n": 2, "messages": [{"role": "user", "content": "hi"}]}),
             json!({"model": "m", "n": 0, "messages": [{"role": "user", "content": "hi"}]}),
+        ] {
+            let req = request(raw.clone());
+            let error = anthropic_request(&req, "m").unwrap_err();
+            assert_eq!(error.kind, Kind::Unsupported, "{raw}");
+            assert_eq!(error.code.as_deref(), Some("unsupported_input"), "{raw}");
+        }
+        for raw in [
+            json!({"model": "m", "n": "two", "messages": [{"role": "user", "content": "hi"}]}),
             json!({"model": "m", "max_tokens": 0, "messages": [{"role": "user", "content": "hi"}]}),
             json!({"model": "m", "max_completion_tokens": 0, "messages": [{"role": "user", "content": "hi"}]}),
             json!({"model": "m", "messages": []}),
