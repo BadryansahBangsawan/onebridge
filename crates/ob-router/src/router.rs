@@ -717,7 +717,17 @@ impl Router {
                 }
             };
 
-            match first_commit(stream).await {
+            let first_byte = self.first_byte_timeout(&target.provider, &target.model);
+            let commit = match tokio::time::timeout(first_byte, first_commit(stream)).await {
+                Ok(result) => result,
+                // The upstream stalled after its headers: cancel it and fail over (PRD §5.9).
+                Err(_) => Err(ChatError::new(
+                    Kind::Upstream,
+                    "upstream produced no answer within the first-byte budget",
+                )
+                .with_code("upstream_first_byte_timeout")),
+            };
+            match commit {
                 Ok((prefix, rest)) => {
                     let now = Instant::now();
                     admission
@@ -750,6 +760,24 @@ impl Router {
         Err(last_error.unwrap_or_else(|| {
             ChatError::new(Kind::RateLimit, "all attempts used").with_code("rate_limited")
         }))
+    }
+
+    /// PRD §5.9: the first byte may take twice the model's p95 TTFT from the request log,
+    /// clamped to 10–60 s. Without a measurement the M0 header budget (30 s) applies.
+    fn first_byte_timeout(&self, provider: &str, model: &str) -> Duration {
+        let stats = self.model_stats.load();
+        stats
+            .iter()
+            .find_map(|((p, m), stat)| {
+                (p == provider && m == model)
+                    .then_some(stat.ttft_p95_ms)
+                    .flatten()
+            })
+            .filter(|ms| *ms > 0.0)
+            .map(|ms| {
+                Duration::from_secs_f64(2.0 * ms / 1000.0).clamp(MIN_FIRST_BYTE, MAX_FIRST_BYTE)
+            })
+            .unwrap_or(DEFAULT_FIRST_BYTE)
     }
 
     fn provider(&self, id: &str) -> Option<Arc<dyn Provider>> {
@@ -1279,6 +1307,11 @@ const SWITCH_BUDGET: usize = 2;
 /// router moves on.
 const ABANDON_WAIT: Duration = Duration::from_secs(1);
 
+/// Adaptive first-byte budget (PRD §5.9): `2 ×` the model's p95 TTFT, clamped.
+const DEFAULT_FIRST_BYTE: Duration = Duration::from_secs(30);
+const MIN_FIRST_BYTE: Duration = Duration::from_secs(10);
+const MAX_FIRST_BYTE: Duration = Duration::from_secs(60);
+
 /// Accounts with no `group_name` form a group of one, so sticky never borrows across them.
 fn group_key(account: &Account) -> String {
     account
@@ -1474,4 +1507,62 @@ async fn first_commit(mut stream: EventStream) -> Result<(Vec<ChatEvent>, EventS
         }
     }
     Err(upstream_empty_stream())
+}
+
+#[cfg(test)]
+mod first_byte_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[derive(Default)]
+    struct NullSink;
+
+    impl EventSink for NullSink {
+        fn emit(&self, _event: Event) {}
+    }
+
+    fn bare_router() -> Router {
+        Router::new(
+            RouterConfig::default(),
+            Vec::new(),
+            Arc::new(NullSink),
+            None,
+        )
+    }
+
+    #[test]
+    fn the_first_byte_budget_is_twice_p95_clamped() {
+        let router = bare_router();
+        let stat = |model: &str, p95_ms: Option<f64>| ModelStats {
+            provider: "fake".to_string(),
+            model: model.to_string(),
+            success_rate: None,
+            ttft_p50_ms: None,
+            ttft_p95_ms: p95_ms,
+            bench_score: None,
+        };
+        router.set_model_stats(vec![
+            stat("min", Some(1_000.0)),
+            stat("mid", Some(6_000.0)),
+            stat("max", Some(100_000.0)),
+        ]);
+
+        assert_eq!(
+            router.first_byte_timeout("fake", "min"),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            router.first_byte_timeout("fake", "mid"),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            router.first_byte_timeout("fake", "max"),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            router.first_byte_timeout("fake", "unmeasured"),
+            Duration::from_secs(30)
+        );
+    }
 }

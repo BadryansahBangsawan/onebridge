@@ -99,6 +99,9 @@ pub struct ModelStats {
     pub success_rate: Option<f64>,
     /// Median time to first token, milliseconds.
     pub ttft_p50_ms: Option<f64>,
+    /// 95th percentile time to first token, milliseconds. Drives the adaptive first-byte
+    /// timeout (PRD §5.9): `2 × p95`, clamped to 10–60 s.
+    pub ttft_p95_ms: Option<f64>,
     /// Benchmark total, 0–100.
     pub bench_score: Option<f64>,
 }
