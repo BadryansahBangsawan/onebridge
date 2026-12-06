@@ -431,7 +431,7 @@ Desain: `design/onebridge-dashboard.fig` (Pairdraw). Page **v2 — Modern** adal
 |---|---|---|
 | Overview | Grafik request, Needs attention, provider, activity | Kartu ringkas + drawer navigasi terbuka |
 | Providers | Kartu per provider (status, statistik, akun siap, setting khusus, endpoint `/p/<provider>/v1`, Test/Configure) + kartu urutan failover + tombol **Add provider** (form instance `openai-compat`, §5.6.2) | Daftar kartu provider dengan toggle |
-| Accounts | Tabel dengan bar kuota dan toolbar bulk mengambang, dialog Add account | Kartu akun dengan bar kuota dan tombol Log in |
+| Accounts | Grid kartu akun (4 kolom; logo, status, provider · grup, bar kuota, reset, Log in, checkbox untuk aksi bulk) dengan toolbar bulk mengambang, dialog Add account | Kartu akun dengan bar kuota dan tombol Log in |
 | Models | Katalog dinamis (konteks, kemampuan atau `unknown`, TTFT, status, Test; penanda **New** dan **Gone**; tab provider dibangun dari data, bukan tetap), Sync catalog, override kemampuan, panel test, editor combo | Daftar model dengan status dan Test |
 | Logs | Tabel request live tail + panel detail dengan timeline failover | Daftar request dengan kode status |
 | Usage | KPI, heatmap token per hari, porsi per provider, token harian bertumpuk, performa per model | KPI 2×2, heatmap 16 minggu, porsi per provider |
