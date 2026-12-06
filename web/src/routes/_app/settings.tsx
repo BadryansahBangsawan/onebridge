@@ -14,17 +14,19 @@ function Settings() {
   return (
     <Page>
       <PageHeader title="Settings" />
-      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
-        <div className="xl:col-span-2">
+      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_400px]">
+        <div className="flex flex-col gap-4">
           <KeysPanel />
+          <EgressSection />
+          <TelegramSection />
+          <R2Section />
+          <PeersSection />
         </div>
-        <SystemSection />
-        <RetentionSection />
-        <AgySection />
-        <EgressSection />
-        <TelegramSection />
-        <R2Section />
-        <PeersSection />
+        <div className="flex flex-col gap-4">
+          <RetentionSection />
+          <AgySection />
+          <SystemSection />
+        </div>
       </div>
     </Page>
   );

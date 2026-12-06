@@ -3,18 +3,33 @@ import { useState } from "react";
 import { type AgySettings, api, type RetentionSettings } from "../../lib/api";
 import { settingQuery } from "../../lib/queries";
 import { Field, TextInput } from "../../ui/Fields";
+import { Segmented } from "../../ui/Segmented";
 import { Skeleton } from "../../ui/States";
 import { agyErrors, retentionErrors } from "./form";
 import { FormFooter, LoadError, Section } from "./Section";
 
+const REQ_PRESETS = [
+  { value: "7", label: "7 d" },
+  { value: "14", label: "14 d" },
+  { value: "30", label: "30 d" },
+] as const;
+
+const EVT_PRESETS = [
+  { value: "7", label: "7 d" },
+  { value: "30", label: "30 d" },
+  { value: "90", label: "90 d" },
+] as const;
+
+const BACKUP_PRESETS = [
+  { value: "7", label: "7" },
+  { value: "14", label: "14" },
+  { value: "30", label: "30" },
+] as const;
+
 export function RetentionSection() {
   const q = useQuery(settingQuery("retention"));
   return (
-    <Section
-      id="retention"
-      title="Retention"
-      description="Request metadata, events and local backups age out on their own."
-    >
+    <Section id="retention" title="Retention" description="Older rows are pruned automatically every night.">
       {q.isPending ? (
         <Skeleton className="h-24" />
       ) : q.isError ? (
@@ -24,6 +39,16 @@ export function RetentionSection() {
       )}
     </Section>
   );
+}
+
+function mergePreset(
+  presets: readonly { value: string; label: string }[],
+  current: number,
+  suffix: string,
+): { value: string; label: string }[] {
+  const s = String(current);
+  if (presets.some((p) => p.value === s)) return [...presets];
+  return [...presets, { value: s, label: `${s}${suffix}` }].sort((a, b) => Number(a.value) - Number(b.value));
 }
 
 function RetentionForm({ initial }: { initial: RetentionSettings }) {
@@ -43,50 +68,45 @@ function RetentionForm({ initial }: { initial: RetentionSettings }) {
 
   return (
     <>
-      <div className="grid gap-4 sm:grid-cols-3">
-        <Field label="Requests (days)" error={attempted ? errors.request_days : undefined}>
-          {({ id, described, invalid }) => (
-            <TextInput
-              id={id}
-              described={described}
-              invalid={invalid}
-              type="number"
-              min={1}
-              max={365}
-              value={draft.request_days}
-              onChange={(e) => update({ request_days: Number(e.target.value) })}
-            />
-          )}
-        </Field>
-        <Field label="Events (days)" error={attempted ? errors.events_days : undefined}>
-          {({ id, described, invalid }) => (
-            <TextInput
-              id={id}
-              described={described}
-              invalid={invalid}
-              type="number"
-              min={1}
-              max={365}
-              value={draft.events_days}
-              onChange={(e) => update({ events_days: Number(e.target.value) })}
-            />
-          )}
-        </Field>
-        <Field label="Backups kept" error={attempted ? errors.backup_keep : undefined}>
-          {({ id, described, invalid }) => (
-            <TextInput
-              id={id}
-              described={described}
-              invalid={invalid}
-              type="number"
-              min={1}
-              max={60}
-              value={draft.backup_keep}
-              onChange={(e) => update({ backup_keep: Number(e.target.value) })}
-            />
-          )}
-        </Field>
+      <div className="flex flex-col divide-y divide-line">
+        <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0">
+          <span className="text-[13px] font-medium">Request logs</span>
+          <Segmented
+            size="sm"
+            ariaLabel="Request logs retention"
+            value={String(draft.request_days)}
+            onChange={(v) => update({ request_days: Number(v) })}
+            options={mergePreset(REQ_PRESETS, initial.request_days, " d")}
+          />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+          <span className="text-[13px] font-medium">Events</span>
+          <Segmented
+            size="sm"
+            ariaLabel="Events retention"
+            value={String(draft.events_days)}
+            onChange={(v) => update({ events_days: Number(v) })}
+            options={mergePreset(EVT_PRESETS, initial.events_days, " d")}
+          />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 last:pb-0">
+          <span className="text-[13px] font-medium">Backups kept</span>
+          <Segmented
+            size="sm"
+            ariaLabel="Backups kept"
+            value={String(draft.backup_keep)}
+            onChange={(v) => update({ backup_keep: Number(v) })}
+            options={mergePreset(BACKUP_PRESETS, initial.backup_keep, "")}
+          />
+        </div>
       </div>
+
+      {attempted && (errors.request_days || errors.events_days || errors.backup_keep) && (
+        <p role="alert" className="mt-2 text-xs text-bad">
+          {errors.request_days ?? errors.events_days ?? errors.backup_keep}
+        </p>
+      )}
+
       <FormFooter
         saved={save.isSuccess}
         error={save.error}
@@ -134,7 +154,7 @@ function AgyForm({ initial }: { initial: AgySettings }) {
       <Field
         label="Reserve (%)"
         error={attempted ? errors.reserve_percent : undefined}
-        hint="0–50. Accounts are drained smoothly before they hit this share of quota."
+        hint="0–50. Accounts drain smoothly before hitting this quota share."
       >
         {({ id, described, invalid }) => (
           <TextInput
@@ -149,7 +169,7 @@ function AgyForm({ initial }: { initial: AgySettings }) {
               setDraft({ reserve_percent: Number(e.target.value) });
               save.reset();
             }}
-            className="sm:max-w-[160px]"
+            className="sm:max-w-[140px]"
           />
         )}
       </Field>
