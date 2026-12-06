@@ -49,6 +49,11 @@ async fn run() {
     };
     let state = AppState {
         events: EventBus::new(store.clone(), 64),
+        surface: ob_server::surface::Surface::for_test(
+            store.clone(),
+            Arc::new(EventBus::new(store.clone(), 64)),
+            Default::default(),
+        ),
         store,
         config: Arc::new(config),
         ready: Arc::new(AtomicBool::new(true)),

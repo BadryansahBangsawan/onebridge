@@ -298,21 +298,39 @@ pub(crate) async fn revoke_key(
 pub(crate) async fn stream(
     State(ctx): State<Ctx>,
 ) -> Sse<impl futures::Stream<Item = Result<SseEvent, Infallible>>> {
-    let stream = BroadcastStream::new(ctx.events.subscribe()).filter_map(|item| async move {
-        match item {
-            Ok(event) => {
-                let data = serde_json::to_string(&event).ok()?;
-                Some(Ok(SseEvent::default().event("event").data(data)))
+    let stream = BroadcastStream::new(ctx.events.subscribe())
+        .filter_map(|item| async move {
+            match item {
+                Ok(event) => Some(sse_events(&event)),
+                // A lagging subscriber loses old events, never the server (PRD §7).
+                Err(_) => None,
             }
-            // A lagging subscriber loses old events, never the server (PRD §7).
-            Err(_) => None,
-        }
-    });
+        })
+        .flat_map(futures::stream::iter)
+        .map(Ok);
     Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("ping"),
     )
+}
+
+/// Every event is published twice: the M0 `event` envelope the existing dashboard reads, and
+/// the named event (`account.status`, `catalog.changed`, …) the M1 dashboard listens for.
+fn sse_events(event: &ob_core::Event) -> Vec<SseEvent> {
+    let mut out = Vec::with_capacity(2);
+    if let Ok(data) = serde_json::to_string(event) {
+        out.push(SseEvent::default().event("event").data(data));
+    }
+    let payload = if event.kind == "account.status" {
+        crate::surface::account_status_payload(event)
+    } else {
+        event.data.clone()
+    };
+    if let Ok(data) = serde_json::to_string(&payload) {
+        out.push(SseEvent::default().event(event.kind.clone()).data(data));
+    }
+    out
 }
 
 // --- helpers ------------------------------------------------------------------------------

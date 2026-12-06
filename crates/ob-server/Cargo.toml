@@ -13,7 +13,10 @@ webui = ["dep:rust-embed"]
 
 [dependencies]
 ob-core.workspace = true
+ob-router.workspace = true
 ob-store.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 futures.workspace = true
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }

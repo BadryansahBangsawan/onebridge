@@ -17,14 +17,21 @@ webui = ["ob-server/webui"]
 
 [dependencies]
 ob-core.workspace = true
+ob-router.workspace = true
 ob-store.workspace = true
+ob-freecode.workspace = true
+ob-freepi.workspace = true
+ob-commandcode.workspace = true
+ob-openai-compat.workspace = true
 ob-server = { workspace = true, default-features = false }
 anyhow.workspace = true
 async-trait.workspace = true
 clap.workspace = true
 fd-lock.workspace = true
+futures.workspace = true
 jiff = "1.1"
 rand.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
