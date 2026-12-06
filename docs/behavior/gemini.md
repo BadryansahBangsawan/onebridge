@@ -1,4 +1,4 @@
-# Gemini provider behaviour (slice 1)
+# Gemini provider behaviour
 
 Copied from gemini-stealth-bridge (gsb, Go) into `crates/providers/gemini`: Gemini Web chat, catalog, quota and cookie rotation. Each row names the gsb source and the test that pins it.
 
@@ -40,7 +40,6 @@ Copied from gemini-stealth-bridge (gsb, Go) into `crates/providers/gemini`: Gemi
 
 ## Deliberate differences from gsb
 
-- `tools` and `response_format` are rejected with `Kind::Unsupported`, code `unsupported_input`, before any upstream call. Tool bridging is explicitly out of slice 1; silently ignoring a tool schema would produce a plausible but unusable answer.
 - An unknown model returns `Kind::Unsupported` / `model_not_found` even in passthrough mode. Gemini Web needs the registry model id and number to build `x-goog-ext-525001261-jspb`; there is no honest passthrough. PRD §5.6.2's passthrough rule cannot be met for this provider without inventing a registry id. Test: `unknown_model_is_rejected_without_sending_a_turn`.
 - `quota()` reports the real `5h`/`week` windows only. Synthetic `sub:<model>` buckets are router state (already implemented by `m1-router`); the provider signals a substitution with `Kind::Quota` code `model_substitution` so the router creates/extends that bucket. Duplicating the ladder inside the provider would create two sources of truth.
 - The provider never mutates account status. A chat `Auth` error is how the router marks `expired`; rotation 401/403 emits `account.expired` for the dashboard but the scheduler cannot change the DB row.
@@ -51,6 +50,76 @@ Copied from gemini-stealth-bridge (gsb, Go) into `crates/providers/gemini`: Gemi
 
 `wreq` builds BoringSSL (`btls-sys`), so `cmake` and a C toolchain must be installed, also on CI.
 
-## Not in slice 1
+## Slice 2: tools, continuation, grounding, media, Login with Google
 
-Responses API, image and video media, grounding `web_search`, tool bridge, session/continuation cache, Login with Google, peers. No live Google call was made; every test runs on a loopback `FakeUpstream` or a pure function.
+| Quirk implemented | gsb source | Test |
+|---|---|---|
+| Tool definitions/`tool_choice` are validated (array, unique 1–128-char names, `auto`/`none`/`required`/function, unknown forced tool 400); `tools` are no longer rejected | `internal/toolbridge/contract.go:254-378` | `toolbridge::tests::validates_tools_and_choice` |
+| Prompt-level protocol: tool JSON lines, exact `{"tool_calls":[…]}` envelope, no batch limit, forced/required clauses, cached instructions and reminder; continuation reminder repeats required arg names | `contract.go:419-560` | `instructions_and_reminders_carry_the_envelope_and_no_batch_limit` |
+| Assistant `tool_calls` render as the same JSON block; tool results become `[Harness tool result for name (id)]`; names resolve from the prior assistant turn | `prompt.go:389-660` | `request::tests::system_becomes_a_header_and_tool_output_is_a_user_turn` |
+| Reply parsing: fenced ```json, `<tool_call>`, top-level array, bare call with preamble; repairs trailing commas and the `<Foo Bar \|>` HTML-sanitizer pipe; unknown tool and schema violations are `tool_call_error` 502 | `parser.go:1140-1323`, `schema.go` | `parses_fenced_xml_array_and_bare_envelopes`, `repairs_trailing_commas_and_sanitized_pipes`, `rejects_unknown_tools_and_schema_violations` |
+| Schema coercion (string→integer/number/boolean, number→string) before validation; required/min/max/enum/additionalProperties | `schema.go:14-560` | `coerces_string_numbers_and_rejects_out_of_range` |
+| Hallucinated tool-budget/availability refusal and `<prohibit_tool_calling>` are retryable `tool_call_error`; guard text is stripped from answers | `parser.go:91-270,1140-1290` | `refusal_and_guard_are_detected_and_stripped`; `stream` tool test |
+| Tool turns buffer text until it is proven not to be an envelope, then emit `ChatEvent::ToolCall` header+arguments and `Done(ToolCalls)` | `streamer.go`, `server/chat.go` gate | `stream::tests::tool_envelope_becomes_tool_call_events_not_deltas` |
+| `response_format` `json_object`/`json_schema` (and `text.format`) accepted and the markdown fence unwrapped; other formats 400 `unsupported_input`; `stop` rejected 400 because Gemini Web cannot express it | `server/native_compat.go:17-77,204`; PRD §6 | `response_format_json_object_unwraps_the_markdown_fence` |
+| Continuation: 10-slot metadata `[cid,rid,rcid,null×5,context]` in `inner[2]` and `inner[71]`, only new turns sent, key hashes account+model+normalised history+tools+choice, 30 min TTL, 256 LRU, failed continuation evicted | `server/cache.go:19-31,203-350`; `server/accounts.go:1968-2000`; `prompt.go:926-1000`; `gemini/stream.go:329-337` | `second_turn_reuses_the_gemini_conversation_and_sends_only_the_new_turn`; `session::tests::cache_is_bounded_lru_and_expires`, `failed_continuation_evicts_the_entry…` |
+| Grounding: candidate `[2][1]` chunks, source `[url,title,favicon,snippet]`, strip `#:~:text=`, dedupe by URL, chat answer gets the numbered source list | `gemini/grounding.go:11-96`; `server/grounding.go:11-31` | `stream::tests::grounding_sources_are_parsed_deduplicated_and_appended`; `grounding::tests` |
+| `web_search`: temporary chat, no continuation cache entry, returns answer + sources; MCP formatting adds the snippet line | `server/mcp.go:448-555` | `web_search_returns_the_grounded_answer_and_sources` |
+| Media generation: prompt wrapper `Generate an image/video (aspect ratio …): …`, temporary flag `inner[45]=1`, images `candidate[12][7][0]`, videos `candidate[12][59]`, Google URL `=s0-d` / PNG `=s0-rp` / GIF original | `server/media.go:499-666`; `gemini/parser.go:1081-1207` | `media::tests::generated_images_and_videos_are_extracted`; `media_generation_downloads_bytes_and_hands_them_to_the_store` |
+| Async video: `hNvQHb` payload `[cid,10,null,1,[1],[4],null,1]`, candidates at `payload[0][0][3][0]`, 4 s poll | `gemini/stream.go:881-987` | `media::tests::conversation_poll_payload_yields_generated_videos`; end-to-end polling not exercised |
+| Media download: HTTPS Google media origins only, default port, ≤10 redirects, `text/plain` body as redirect, 64 MiB cap, cookies only on `.google.com` and dropped when a redirect leaves it | `gemini/media_download.go:15-121`; PRD §5.6.1 | `media_hosts_are_allowlisted_and_ports_restricted`; download path covered by the generation test |
+| Image input: data URL and remote URL parts, `[Attached image #n]` placeholder, upload to `content-push.googleapis.com/upload` multipart, resumable fallback, `inner[0][3]` file slot | `prompt.go:117-360`; `stream.go:77-240` | `image_input_is_uploaded_and_referenced_in_the_inner_request` |
+| Remote `image_url` SSRF: dial-time resolver rejects loopback/RFC1918/CGNAT/link-local/ULA/documentation/special-use, IPv6 limited to `2000::/3`, IP literals rejected before connecting, https→http redirect refused, 20 MiB, raster magic required | `prompt.go:255-360`; PRD §8 | `ssrf_filter_denies_private_ranges_and_special_use`, `remote_image_fetch_blocks_loopback_at_dial`, `data_urls_decode_and_require_raster_magic` |
+| Login with Google: one attempt at a time (`409 login_busy`), 5 min deadline, `0700` temp profile, exact Chrome flags with the six DBSC features, never headless/guest/automation/pipe; CDP requires a `gemini.google.com` page, base cookies (SAPISID, `__Secure-1PSID`, `__Secure-1PSIDTS`), rotation cookies; stable 1.8 s or 12 s grace; browser closed and profile removed | `internal/cookies/isolated_login.go:121-527`; PRD §5.6.3 | `login::tests::chrome_flags_match_the_gsb_isolation_contract`, `cookie_selection_requires_the_core_groups_and_the_rotation_set`, `selection_prefers_dot_google_com…`; `login_with_google_returns_a_verified_credential_and_cleans_the_profile`, `login_verify_runs_bootstrap_models_and_quota_before_saving` |
+| Login verification runs bootstrap + models + quota before a credential is handed over; identity is the Google email | PRD §5.6.3 | `login_verify_runs_bootstrap_models_and_quota_before_saving` |
+
+### Public API added for the server
+
+```rust
+GeminiProvider::new(config: GeminiConfig, deps: GeminiDeps) -> Result<Self, ChatError>
+GeminiProvider::config(&self) -> &GeminiConfig
+GeminiProvider::web_search(&self, account, query: &str, model: &str)
+    -> Result<GroundedAnswer, ChatError>          // temporary grounded turn; model "" = first catalog entry
+Provider::media(&self) -> Option<&dyn MediaMaker> // Some(GeminiProvider)
+Provider::login(&self) -> Option<&dyn Loginer>    // Some(GeminiProvider)
+```
+
+`GeminiDeps` gained two optional fields:
+
+```rust
+pub media_store: Option<Arc<dyn ob_gemini::media::MediaStore>>,
+pub browser: Option<Arc<dyn ob_gemini::login::BrowserLauncher>>,
+```
+
+Small new interfaces (in this crate; listed because the server implements them):
+
+```rust
+#[async_trait] pub trait MediaStore: Send + Sync {
+    async fn save(&self, kind: MediaKind, mime: &str, bytes: Bytes) -> Result<String, ChatError>;
+}
+
+#[async_trait] pub trait BrowserLauncher: Send + Sync {
+    async fn launch(&self, profile: &Path, port: u16) -> Result<Box<dyn BrowserSession>, ChatError>;
+}
+#[async_trait] pub trait BrowserSession: Send + Sync {
+    async fn poll(&self, port: u16) -> Result<Option<BrowserCookies>, ChatError>;
+    fn exited(&self) -> bool;
+    async fn close(&mut self);
+}
+```
+
+`GeminiConfig` gained `session_ttl` (30 min), `session_max_entries` (256), `upload_url`, `upload_resumable_url`, `media_base_url` (CDN/mirror override; tests use the fake upstream, production `None`), `video_poll_attempts` (45; 0 disables), `video_poll_interval` (4 s).
+
+Internal pub signatures that changed: `request::flatten_prompt` now takes `Option<&Contract>`; new `request::flatten_prompt_from(messages, contract, start, continuation)`; `request::inner_request` now takes `temporary` and `files`; `stream::events` takes tool contract, JSON mode, `SessionSaver`, grounding/media/continuation outputs, and an append-citations flag. No external caller outside this crate.
+
+New crate dependencies: `sha2`, `base64` (both already in the workspace dependency table; only `crates/providers/gemini/Cargo.toml` changed). No root manifest line was needed.
+
+## Not verified / server work
+
+- No live Google or real Chrome run: login uses a fake launcher in tests; a real login needs a manual run on a Mac with Chrome.
+- Video polling end to end is not exercised; the poll sends `source-path=/app` where gsb sends `/app/<cid short>` (parity risk for the live check).
+- Tool calls are emitted once the envelope is complete, not incrementally like gsb's live streamer.
+- The continuation cache is in memory only (gsb persisted it); a restart starts a fresh conversation.
+- `stop` is rejected 400; `max_tokens` and `n` are not enforced by the provider.
+- Responses API: `responder` stays `None`; the server can adapt Responses to Chat.
+- The server must implement `ob_gemini::media::MediaStore`, wire `/v1/images/generations`, `/v1/videos/generations`, `GET /v1/media/<id>` and MCP `generate_image`/`generate_video`, and render the `Popup` login flow (Mac instance only).
