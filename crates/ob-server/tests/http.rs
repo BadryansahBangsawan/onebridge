@@ -1129,6 +1129,29 @@ async fn images_are_generated_stored_and_fetched_with_a_key_or_signature() {
         "a URL lives at most an hour"
     );
 
+    // The dashboard holds an admin session cookie, not an API key.
+    let req = json_request(
+        Method::POST,
+        "/api/admin/session",
+        &json!({"admin_key": ADMIN_KEY}),
+    );
+    let (status, session_headers, _) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let cookie = session_headers[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let mut req = request(Method::GET, &url);
+    req.headers_mut().insert(
+        header::COOKIE,
+        header::HeaderValue::from_str(&cookie).unwrap(),
+    );
+    let (status, _, _) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "an admin session cookie is enough");
+
     let mut tunnel = request(Method::GET, &url);
     tunnel
         .headers_mut()

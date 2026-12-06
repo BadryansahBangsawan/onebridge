@@ -288,6 +288,24 @@ mod tests {
     }
 
     #[test]
+    fn bytes_past_their_ttl_are_not_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MediaStore::new(
+            dir.path().to_path_buf(),
+            [7u8; 32],
+            1024,
+            Duration::from_millis(1),
+        );
+        let bytes = Bytes::from_static(b"png-bytes");
+        let id = store.save("image", "image/png", &bytes).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(store.load(&id).unwrap().is_none());
+        // The sweep also removed the sidecar, so saving the same bytes again starts clean.
+        assert_eq!(store.save("image", "image/png", &bytes).unwrap(), id);
+        assert!(store.load(&id).unwrap().is_some());
+    }
+
+    #[test]
     fn signed_urls_expire_and_never_outlive_an_hour() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
