@@ -147,18 +147,67 @@ pub fn normalize_json_one_line(raw: &str) -> String {
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+    // Write a fresh 0600 file beside the target and rename it into place. A crash,
+    // a full disk or a symlink planted at the target then never leaves partial
+    // bytes in the file `agy` reads.
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|file| file.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "credential".to_string());
+    let mut last_error = String::new();
+    for attempt in 0..8u32 {
+        let temp = dir.join(format!(".{name}.{}.{attempt}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&temp) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = err.to_string();
+                continue;
+            }
+            Err(err) => {
+                return Err(Error::internal(format!(
+                    "cannot write {}: {err}",
+                    temp.display()
+                )));
+            }
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(err) = written {
+            let _ = std::fs::remove_file(&temp);
+            return Err(Error::internal(format!(
+                "cannot write {}: {err}",
+                path.display()
+            )));
+        }
+        #[cfg(windows)]
+        {
+            // std::fs::rename refuses to replace an existing file on Windows.
+            let _ = std::fs::remove_file(path);
+        }
+        if let Err(err) = std::fs::rename(&temp, path) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(Error::internal(format!(
+                "cannot write {}: {err}",
+                path.display()
+            )));
+        }
+        return Ok(());
     }
-    let mut file = options
-        .open(path)
-        .map_err(|err| Error::internal(format!("cannot write {}: {err}", path.display())))?;
-    file.write_all(bytes)?;
-    Ok(())
+    Err(Error::internal(format!(
+        "cannot write {}: {last_error}",
+        path.display()
+    )))
 }
 
 fn set_dir_mode(path: &Path) {
@@ -269,6 +318,49 @@ mod tests {
         assert!(parse_blob("not json").is_err());
         assert!(parse_blob(r#"{"token":{"access_token":"x"}}"#).is_err());
         assert!(!is_agy_blob(&serde_json::json!({ "token": null })));
+    }
+
+    #[test]
+    fn installs_the_live_credential_without_following_a_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = dir.path().join("antigravity-oauth-token");
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep me").expect("victim");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, &token).expect("symlink");
+
+        let blob = r#"{"token":{"access_token":"ya29.x","refresh_token":"1//abc"}}"#;
+        let keyring = crate::keyring::MemoryKeyring::failing();
+        Live::new(token.clone(), true)
+            .write_raw(&keyring, blob)
+            .expect("write");
+
+        assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "keep me");
+        let meta = std::fs::symlink_metadata(&token).expect("token");
+        assert!(
+            meta.file_type().is_file(),
+            "token path must be a plain file"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "a temporary file was left behind: {names:?}"
+        );
     }
 
     #[test]

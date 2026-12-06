@@ -319,6 +319,18 @@ fn resolve_email(
 }
 
 fn sync_back(rt: &mut Runtime, index: VaultIndex) -> Result<VaultIndex> {
+    sync_back_after_session(rt, index, None)
+}
+
+/// `session_email` is the profile written to the live slot before `agy` launched.
+/// Google can rotate the refresh token mid-session, so the live fingerprint then
+/// matches no saved profile; that profile is the only place the new token belongs
+/// (PRD §5.7: fall back to the last profile written).
+fn sync_back_after_session(
+    rt: &mut Runtime,
+    index: VaultIndex,
+    session_email: Option<&str>,
+) -> Result<VaultIndex> {
     let Some(raw) = rt.live().read_raw(rt.keyring) else {
         return Ok(index);
     };
@@ -334,7 +346,8 @@ fn sync_back(rt: &mut Runtime, index: VaultIndex) -> Result<VaultIndex> {
         .profiles
         .iter()
         .find(|profile| profile.fingerprint == print)
-        .cloned();
+        .cloned()
+        .or_else(|| session_email.and_then(|email| index.find(email).cloned()));
     let Some(profile) = matched else {
         let prefix = &print[..print.len().min(8)];
         rt.warn(format!(
@@ -345,6 +358,7 @@ fn sync_back(rt: &mut Runtime, index: VaultIndex) -> Result<VaultIndex> {
     rt.vault().set_secret(&profile.email, &raw)?;
     let email = profile.email.clone();
     let mut updated = profile;
+    updated.fingerprint = print;
     updated.last_used = Some(iso_from_ms(rt.now_ms()));
     let mut next = upsert(&index, updated);
     next.active = Some(email);
@@ -1021,7 +1035,7 @@ fn cmd_run(
     default_browser: bool,
     agy_args: &[String],
 ) -> Result<i32> {
-    rt.with_lock(|rt| {
+    let session = rt.with_lock(|rt| {
         let index = sync_back(rt, rt.vault().load_index()?)?;
         if let Some(target) = target {
             require_idle(rt, force)?;
@@ -1031,15 +1045,16 @@ fn cmd_run(
                 .install(&rt.live(), &index, &profile, rt.now_ms())?;
             rt.vault().save_index(&next)?;
             rt.info(format!("running as {}", profile.email))?;
+            Ok(Some(profile.email))
         } else {
             let active = active_email(&rt.live(), rt.keyring, &index);
-            if let Some(active) = active {
-                let profile = rt.vault().resolve(&index, &active)?.clone();
+            if let Some(active) = active.as_deref() {
+                let profile = rt.vault().resolve(&index, active)?.clone();
                 require_enabled(&profile)?;
             }
             rt.vault().save_index(&index)?;
+            Ok(active)
         }
-        Ok(())
     })?;
 
     let env = if default_browser {
@@ -1052,7 +1067,7 @@ fn cmd_run(
         .launch(agy_args, env.as_ref())
         .map_err(Error::internal)?;
     rt.with_lock(|rt| {
-        let index = sync_back(rt, rt.vault().load_index()?)?;
+        let index = sync_back_after_session(rt, rt.vault().load_index()?, session.as_deref())?;
         rt.vault().save_index(&index)?;
         Ok(())
     })?;
@@ -1105,7 +1120,7 @@ fn cmd_autorun(
     default_browser: bool,
     agy_args: &[String],
 ) -> Result<i32> {
-    rt.with_lock(|rt| {
+    let session = rt.with_lock(|rt| {
         let index = sync_back(rt, rt.vault().load_index()?)?;
         rt.vault().save_index(&index)?;
         require_known_live(rt, &index)?;
@@ -1134,7 +1149,7 @@ fn cmd_autorun(
             .install(&rt.live(), &latest, &profile, rt.now_ms())?;
         rt.vault().save_index(&next)?;
         print_active_profile(rt, &profile, &selected.1)?;
-        Ok(())
+        Ok(profile.email)
     })?;
 
     let env = if default_browser {
@@ -1147,7 +1162,7 @@ fn cmd_autorun(
         .launch(agy_args, env.as_ref())
         .map_err(Error::internal)?;
     rt.with_lock(|rt| {
-        let index = sync_back(rt, rt.vault().load_index()?)?;
+        let index = sync_back_after_session(rt, rt.vault().load_index()?, Some(&session))?;
         rt.vault().save_index(&index)?;
         Ok(())
     })?;
