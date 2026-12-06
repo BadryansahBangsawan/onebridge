@@ -1,55 +1,75 @@
 import { Link } from "@tanstack/react-router";
-import { AlertTriangle, CheckCircle2, ChevronRight } from "lucide-react";
+import { CheckCircle2 } from "lucide-react";
 import type { Attention } from "../../lib/api";
+import { kindLabel } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
-import { Pill } from "../../ui/Pill";
-import { ATTENTION_LABEL, attentionTone } from "./derive";
+import { ProviderLogo } from "../../ui/ProviderLogo";
+import { attentionTone } from "./derive";
+
+function actionLabel(kind: string): string {
+  if (kind === "account_expired") return "Log in";
+  if (kind === "quota_low") return "Probe";
+  if (kind === "provider_down") return "Check";
+  return "View";
+}
 
 export function AttentionCard({ attention }: { attention: Attention[] }) {
   return (
-    <section className="panel p-5" aria-labelledby="attention-title">
+    <section className="panel p-5 sm:p-[22px]" aria-labelledby="attention-title">
       <div className="flex items-center justify-between gap-3">
-        <h2 id="attention-title" className="flex items-center gap-2 text-[15px] font-semibold">
-          <AlertTriangle size={15} className={attention.length > 0 ? "text-warn" : "text-fg-3"} />
+        <h2 id="attention-title" className="text-[15px] font-semibold">
           Needs attention
         </h2>
         {attention.length > 0 && (
-          <span className="rounded-full bg-warn/10 px-2 py-0.5 text-[11px] font-semibold text-warn num">
+          <span className="grid h-6 min-w-6 place-items-center rounded-full border border-bad/25 bg-bad/15 px-1.5 text-xs font-semibold text-bad num">
             {attention.length}
           </span>
         )}
       </div>
 
       {attention.length === 0 ? (
-        <div className="mt-3 flex items-center gap-2.5 rounded-xl border border-dashed border-line-2 px-4 py-6 text-[12px] text-fg-3">
+        <div className="mt-3.5 flex items-center gap-2.5 rounded-2xl border border-dashed border-line-2 px-4 py-7 text-[12.5px] text-fg-3">
           <CheckCircle2 size={15} className="shrink-0 text-ok" />
           All clear — no expiring accounts, low quotas or failed backups.
         </div>
       ) : (
-        <ul className="mt-2 flex flex-col">
-          {attention.map((a) => {
+        <ul className="mt-3.5 flex flex-col gap-2.5">
+          {attention.slice(0, 5).map((a) => {
             const tone = attentionTone(a.kind);
             const to = a.kind === "provider_down" ? "/providers" : "/accounts";
+            const provider = a.provider ?? "gemini";
+            const subtitle = [
+              a.provider ? kindLabel(a.provider) : undefined,
+              a.account_name && !a.message.includes(a.account_name) ? a.account_name : undefined,
+              formatAgo(a.ts_ms),
+            ]
+              .filter(Boolean)
+              .join(" · ");
+
             return (
-              <li key={`${a.ts_ms}-${a.kind}-${a.message}`} className="border-t border-line first:border-t-0">
+              <li key={`${a.ts_ms}-${a.kind}-${a.message}`}>
                 <Link
                   to={to}
-                  className="group flex items-start gap-3 rounded-lg py-2.5 pr-1 hover:bg-panel-2/60"
+                  className="group flex items-center gap-3 rounded-2xl border border-line bg-panel-2 p-3 transition-colors hover:border-line-2 hover:bg-raise/70"
                 >
-                  <Pill tone={tone} dot={false}>
-                    {ATTENTION_LABEL[a.kind] ?? a.kind}
-                  </Pill>
-                  <div className="min-w-0 flex-1">
-                    <p className="text-[12.5px] leading-snug">{a.message}</p>
-                    <p className="mt-0.5 truncate text-[11px] text-fg-3">
-                      {a.account_name ? `${a.account_name} · ` : a.provider ? `${a.provider} · ` : ""}
-                      {formatAgo(a.ts_ms)}
-                    </p>
-                  </div>
-                  <ChevronRight
-                    size={14}
-                    className="mt-1 shrink-0 text-fg-3 opacity-0 transition-opacity group-hover:opacity-100"
+                  <ProviderLogo
+                    kind={provider}
+                    name={a.provider ?? a.account_name ?? "OneBridge"}
+                    size={36}
                   />
+                  <div className="min-w-0 flex-1">
+                    <p className="flex items-center gap-2 text-[13px] leading-snug font-semibold text-fg">
+                      <span
+                        aria-hidden
+                        className={`size-1.5 shrink-0 rounded-full ${tone === "bad" ? "bg-bad" : "bg-warn"}`}
+                      />
+                      <span className="truncate">{a.message}</span>
+                    </p>
+                    <p className="mt-0.5 truncate text-xs text-fg-3">{subtitle}</p>
+                  </div>
+                  <span className="inline-flex h-8 shrink-0 items-center rounded-[10px] border border-line-2 bg-line-2/80 px-2.5 text-xs font-medium text-fg transition-colors group-hover:bg-line-3">
+                    {actionLabel(a.kind)}
+                  </span>
                 </Link>
               </li>
             );

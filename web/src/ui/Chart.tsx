@@ -42,12 +42,16 @@ export function Sparkline({
  */
 export function AreaChart({
   values,
+  errors,
+  ticks,
   labelFor,
   format = (v) => String(v),
-  height = 220,
+  height = 240,
   name,
 }: {
   values: number[];
+  errors?: number[];
+  ticks?: string[];
   labelFor: (index: number) => string;
   format?: (value: number) => string;
   height?: number;
@@ -57,92 +61,143 @@ export function AreaChart({
   const [hover, setHover] = useState<number | null>(null);
   const W = 1000;
   const H = 240;
-  const g = areaGeometry(values, W, H, 6);
+  const g = areaGeometry(values, W, H, 10);
   const point = hover === null ? null : g.points[hover];
   const peak = values.length > 0 ? Math.max(...values) : 0;
+  const maxErr = errors && errors.length > 0 ? Math.max(0, ...errors) : 0;
+  const errorBars =
+    errors && errors.length > 0
+      ? errors.map((err, i) => {
+          const step = errors.length > 1 ? W / (errors.length - 1) : W / 2;
+          const cx = errors.length > 1 ? i * step : W / 2;
+          const barH = maxErr > 0 ? Math.max(err > 0 ? 12 : 4, Math.round((err / maxErr) * 48)) : 4;
+          return { x: Math.round((cx - 2.5) * 10) / 10, barH, err };
+        })
+      : [];
   const label = `${name} chart, ${values.length} points, peak ${format(peak)}`;
+  const hoveredErr = hover !== null && errors ? (errors[hover] ?? 0) : undefined;
 
   return (
-    <div className="relative" style={{ height }}>
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        preserveAspectRatio="none"
-        role="img"
-        aria-label={label}
-        className="block h-full w-full"
-        onPointerMove={(e) => {
-          if (values.length === 0) return;
-          const rect = e.currentTarget.getBoundingClientRect();
-          const x = ((e.clientX - rect.left) / rect.width) * W;
-          const step = values.length > 1 ? W / (values.length - 1) : W;
-          setHover(Math.max(0, Math.min(values.length - 1, Math.round(x / step))));
-        }}
-        onPointerLeave={() => setHover(null)}
-      >
-        <defs>
-          <linearGradient id={`fill-${id}`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--color-lime)" stopOpacity="0.28" />
-            <stop offset="100%" stopColor="var(--color-lime)" stopOpacity="0" />
-          </linearGradient>
-        </defs>
-        {[0.25, 0.5, 0.75, 1].map((f) => (
-          <line
-            key={f}
-            x1="0"
-            x2={W}
-            y1={H * f}
-            y2={H * f}
-            stroke="var(--color-line)"
-            strokeWidth="1"
-            vectorEffect="non-scaling-stroke"
-          />
-        ))}
-        {g.area && <path d={g.area} fill={`url(#fill-${id})`} />}
-        {g.line && (
-          <path
-            d={g.line}
-            fill="none"
-            stroke="var(--color-lime)"
-            strokeWidth="2"
-            strokeLinejoin="round"
-            strokeLinecap="round"
-            vectorEffect="non-scaling-stroke"
-          />
-        )}
-        {point && (
-          <line
-            x1={point.x}
-            x2={point.x}
-            y1="0"
-            y2={H}
-            stroke="var(--color-ring-off)"
-            strokeWidth="1"
-            strokeDasharray="3 3"
-            vectorEffect="non-scaling-stroke"
-          />
-        )}
-        {point && (
-          <circle
-            cx={point.x}
-            cy={point.y}
-            r="4"
-            fill="var(--color-bg)"
-            stroke="var(--color-lime)"
-            strokeWidth="2"
-            vectorEffect="non-scaling-stroke"
-          />
-        )}
-      </svg>
-      {hover !== null && values[hover] !== undefined && (
-        <div
-          className="pointer-events-none absolute top-1 rounded-lg border border-line-2 bg-raise px-2.5 py-1.5 text-[11px] shadow-lg"
-          style={{
-            left: `clamp(0px, ${(hover / Math.max(1, values.length - 1)) * 100}%, 100%)`,
-            transform: hover < values.length / 2 ? "translateX(0)" : "translateX(-100%)",
+    <div className="flex flex-col gap-2">
+      <div className="relative" style={{ height }}>
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          preserveAspectRatio="none"
+          role="img"
+          aria-label={label}
+          className="block h-full w-full"
+          onPointerMove={(e) => {
+            if (values.length === 0) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const x = ((e.clientX - rect.left) / rect.width) * W;
+            const step = values.length > 1 ? W / (values.length - 1) : W;
+            setHover(Math.max(0, Math.min(values.length - 1, Math.round(x / step))));
           }}
+          onPointerLeave={() => setHover(null)}
         >
-          <p className="text-fg-3">{labelFor(hover)}</p>
-          <p className="font-semibold num">{format(values[hover] as number)}</p>
+          <defs>
+            <linearGradient id={`fill-${id}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="var(--color-lime)" stopOpacity="0.28" />
+              <stop offset="100%" stopColor="var(--color-lime)" stopOpacity="0" />
+            </linearGradient>
+          </defs>
+          {[0.25, 0.5, 0.75, 1].map((f) => (
+            <line
+              key={f}
+              x1="0"
+              x2={W}
+              y1={H * f}
+              y2={H * f}
+              stroke="var(--color-line)"
+              strokeWidth="1"
+              vectorEffect="non-scaling-stroke"
+            />
+          ))}
+          {g.area && <path d={g.area} fill={`url(#fill-${id})`} />}
+          {errorBars.map((b) => (
+            <rect
+              key={`bar-${b.x}`}
+              x={Math.max(0, b.x)}
+              y={H - b.barH}
+              width={5}
+              height={b.barH}
+              rx={2.5}
+              fill="var(--color-bad)"
+              fillOpacity={b.err > 0 ? 0.65 : 0.25}
+            />
+          ))}
+          {g.line && (
+            <path
+              d={g.line}
+              fill="none"
+              stroke="var(--color-lime)"
+              strokeWidth="2"
+              strokeLinejoin="round"
+              strokeLinecap="round"
+              vectorEffect="non-scaling-stroke"
+            />
+          )}
+          {point && (
+            <line
+              x1={point.x}
+              x2={point.x}
+              y1="0"
+              y2={H}
+              stroke="var(--color-ring-off)"
+              strokeWidth="1"
+              strokeDasharray="3 3"
+              vectorEffect="non-scaling-stroke"
+            />
+          )}
+          {point && (
+            <circle
+              cx={point.x}
+              cy={point.y}
+              r="4.5"
+              fill="var(--color-bg)"
+              stroke="var(--color-lime)"
+              strokeWidth="2"
+              vectorEffect="non-scaling-stroke"
+            />
+          )}
+        </svg>
+        {hover !== null && values[hover] !== undefined && (
+          <div
+            className="pointer-events-none absolute top-3 rounded-xl border border-line-3 bg-elevated/90 px-3 py-2 text-[11px] shadow-xl backdrop-blur-md"
+            style={{
+              left: `clamp(0px, ${(hover / Math.max(1, values.length - 1)) * 100}%, 100%)`,
+              transform: hover < values.length / 2 ? "translateX(8px)" : "translateX(calc(-100% - 8px))",
+            }}
+          >
+            <p className="text-[11px] text-fg-3">{labelFor(hover)}</p>
+            <div className="mt-1 flex items-baseline gap-3.5">
+              <div>
+                <p className="text-sm leading-tight font-semibold text-fg num">
+                  {format(values[hover] as number)}
+                </p>
+                <p className="text-[10px] text-fg-3">requests</p>
+              </div>
+              {hoveredErr !== undefined && (
+                <div>
+                  <p
+                    className={`text-sm leading-tight font-semibold num ${
+                      hoveredErr > 0 ? "text-bad" : "text-fg-2"
+                    }`}
+                  >
+                    {hoveredErr}
+                  </p>
+                  <p className="text-[10px] text-fg-3">errors</p>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+      {ticks && ticks.length > 0 && (
+        <div className="flex items-center justify-between text-[11px] text-fg-3 num">
+          {ticks.map((t) => (
+            <span key={t}>{t}</span>
+          ))}
         </div>
       )}
     </div>

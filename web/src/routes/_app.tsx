@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Outlet, redirect, useRouterState } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { CommandPalette } from "../features/shell/CommandPalette";
 import { OfflineBanner } from "../features/shell/OfflineBanner";
 import { ShellContext } from "../features/shell/ShellContext";
 import { Sidebar } from "../features/shell/Sidebar";
@@ -53,10 +54,22 @@ function AppShell() {
   const [stream, setStream] = useState<StreamStatus>("connecting");
   const { collapsed, toggle } = useCollapsed();
   const [drawer, setDrawer] = useState(false);
+  const [command, setCommand] = useState(false);
   const drawerRef = useRef<HTMLDialogElement>(null);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
 
   useEffect(() => connectStream(qc, setStream), [qc]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommand((c) => !c);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   useEffect(() => {
     const el = drawerRef.current;
@@ -76,10 +89,12 @@ function AppShell() {
   }, []);
 
   const openDrawer = useCallback(() => setDrawer(true), []);
+  const openCommand = useCallback(() => setCommand(true), []);
   if (!caps) return <Booting />;
 
   return (
-    <ShellContext.Provider value={{ caps, stream, openDrawer }}>
+    <ShellContext.Provider value={{ caps, stream, openDrawer, openCommand }}>
+      <CommandPalette open={command} onClose={() => setCommand(false)} />
       <div className="relative isolate flex min-h-dvh">
         <div
           aria-hidden

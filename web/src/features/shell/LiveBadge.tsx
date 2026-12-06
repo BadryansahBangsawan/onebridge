@@ -10,7 +10,7 @@ const TONE: Record<StreamStatus, Tone> = {
   down: "bad",
 };
 
-export function LiveBadge() {
+export function LiveBadge({ label }: { label?: string } = {}) {
   const { stream } = useShell();
-  return <Pill tone={TONE[stream]}>{streamLabel(stream)}</Pill>;
+  return <Pill tone={TONE[stream]}>{label ?? streamLabel(stream)}</Pill>;
 }
