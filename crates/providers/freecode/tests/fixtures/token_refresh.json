@@ -1,0 +1,11 @@
+{
+  "method": "POST",
+  "path": "/api/auth/oauth2/token",
+  "status": 200,
+  "chunks": [
+    {
+      "data": "{\"access_token\":\"new-token\",\"refresh_token\":\"rotated-refresh\",\"expires_in\":3600,\"token_type\":\"DPoP\"}",
+      "delay_ms": 0
+    }
+  ]
+}
