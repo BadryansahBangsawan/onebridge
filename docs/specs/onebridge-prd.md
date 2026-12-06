@@ -387,7 +387,7 @@ Satu penjadwal (task tokio) di dalam proses; tidak perlu message broker.
 | Probe model free lane | opt-in, default mati; manual atau interval yang disetel | `freelane` |
 | Refresh katalog model (`catalog_sync`) | 6 jam + saat start dan saat akun ditambah (§5.6.2) | router |
 | Cache kuota agy | 1 mnt untuk profil aktif, dilewati saat `agy` berjalan; profil lain hanya on-demand (tanpa rotasi profil di latar) | `ob-agy` |
-| Rollup `usage_daily` dan hapus log > retensi | harian 03:00 | `ob-store` |
+| Rollup `usage_daily` dan hapus log > retensi (hanya hari UTC utuh sebelum batas retensi; baris dihitung ke `usage_daily` dalam transaksi yang sama sebelum dihapus) | harian 03:00 | `ob-store` |
 | Snapshot `VACUUM INTO` + `quick_check` | harian 03:15 | `ob-store` |
 | Kirim notifikasi Telegram | event-driven, dedupe 1 pesan per `event_key` per jam | worker notifikasi (M3) |
 
@@ -426,8 +426,8 @@ Backup: task `ob-store` pukul 03:15 menjalankan `VACUUM INTO '<file>.tmp'` ke fi
 
 ### 5.12 Konfigurasi dan siklus hidup
 
-- Urutan prioritas: flag CLI > environment > `~/.onebridge/config.env` > tabel `settings` > default. Nilai yang disetel lewat CLI/env/config tampil terkunci di dashboard; sisanya diubah dari dashboard dan disimpan di `settings`.
-- Variabel utama: `ONEBRIDGE_HOME`, `ONEBRIDGE_HOST` (default `127.0.0.1`), `ONEBRIDGE_PORT` (`20140`), `ONEBRIDGE_ADMIN_KEY`, `ONEBRIDGE_MASTER_KEY_FILE`, `ONEBRIDGE_PROVIDERS` (provider yang aktif di mesin ini; default semua provider bawaan kecuali `antigravity`), `ONEBRIDGE_TZ`, `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID`/`_SECRET`, `ONEBRIDGE_EGRESS_<PROVIDER>` (proxy keluar per provider), `ONEBRIDGE_CF_ACCESS_AUD` + `ONEBRIDGE_CF_ACCESS_TEAM` (validasi JWT Access dashboard terhadap `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`), `ONEBRIDGE_R2_ACCOUNT_ID`/`ONEBRIDGE_R2_BUCKET`/`ONEBRIDGE_R2_ACCESS_KEY_ID`/`ONEBRIDGE_R2_SECRET_ACCESS_KEY` (backup), `ONEBRIDGE_RECORD_DIR` (mode rekam fixture).
+- Urutan prioritas: flag CLI > environment > `~/.onebridge/config.env` > tabel `settings` > default. Nilai yang disetel lewat CLI/env/config tampil terkunci di dashboard; sisanya diubah dari dashboard dan disimpan di `settings`. Tabel `settings` tidak pernah dipakai untuk `ONEBRIDGE_ADMIN_KEY`, `ONEBRIDGE_MASTER_KEY_FILE`, `ONEBRIDGE_BROWSER_LOGIN`, `ONEBRIDGE_CF_ACCESS_*`, `ONEBRIDGE_HOST`, `ONEBRIDGE_PORT`, `ONEBRIDGE_HOME`, dan API admin menolak membaca/menulis key itu.
+- Variabel utama: `ONEBRIDGE_HOME`, `ONEBRIDGE_HOST` (default `127.0.0.1`), `ONEBRIDGE_PORT` (`20140`), `ONEBRIDGE_ADMIN_KEY`, `ONEBRIDGE_MASTER_KEY_FILE`, `ONEBRIDGE_PROVIDERS` (provider yang aktif di mesin ini; default semua provider bawaan kecuali `antigravity`), `ONEBRIDGE_TZ`, `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID`/`_SECRET`, `ONEBRIDGE_EGRESS_<PROVIDER>` (proxy keluar per provider), `ONEBRIDGE_CF_ACCESS_AUD` + `ONEBRIDGE_CF_ACCESS_TEAM` (validasi JWT Access dashboard terhadap `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`; harus diset berdua atau tidak sama sekali, satu saja = start gagal), `ONEBRIDGE_R2_ACCOUNT_ID`/`ONEBRIDGE_R2_BUCKET`/`ONEBRIDGE_R2_ACCESS_KEY_ID`/`ONEBRIDGE_R2_SECRET_ACCESS_KEY` (backup), `ONEBRIDGE_RECORD_DIR` (mode rekam fixture).
 - Start: baca config → ambil lock folder → buka DB + migrasi → muat kunci master → bangun provider yang aktif → hangatkan koneksi → router → jobs → HTTP. Gagal di langkah mana pun = keluar dengan pesan yang menyebut langkahnya.
 - Stop (SIGTERM): berhenti menerima request, tunggu stream berjalan maks 30 dtk, hentikan jobs, flush antrean log, tutup DB.
 - `onebridge key export` mengekspor kunci master ke file 0600; `onebridge doctor` menjalankan langkah start tanpa membuka port, probe tiap akun, cek agy, dan cek umur backup terakhir (`< 26 j` OK, `26–48 j` WARN, `> 48 j` atau gagal FAIL).
