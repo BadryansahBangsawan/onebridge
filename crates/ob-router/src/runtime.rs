@@ -1,0 +1,293 @@
+//! Per-account in-memory state: status, quota, cooldowns, RPM tokens and TTFT EWMA.
+//!
+//! One small mutex per account, never one around the account list: a request locks the few
+//! accounts it looks at, for microseconds, and never waits on disk (PRD §5.1, §5.9).
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use ob_core::{Account, AccountStatus, ChatError, Kind, Quota};
+use tokio::{sync::Semaphore, time::Instant};
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        // A panic elsewhere while holding this lock must not take the router down.
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Cooldown {
+    pub until: Instant,
+    /// Ladder index already consumed; the next failure moves one step down.
+    pub step: usize,
+}
+
+pub(crate) struct State {
+    pub account: Arc<Account>,
+    pub status: AccountStatus,
+    pub quota: Quota,
+    pub cooldowns: HashMap<String, Cooldown>,
+    pub tokens: f64,
+    pub tokens_at: Instant,
+    pub last_admit: Option<Instant>,
+    pub last_used: Option<Instant>,
+    pub last_fail: Option<Instant>,
+    /// Requests waiting for a concurrency slot; capped by `ProviderPolicy::max_queue`.
+    pub waiting: usize,
+    /// Position in the account snapshot, used by fill-first and rotate.
+    pub order: usize,
+}
+
+pub(crate) struct Runtime {
+    pub(crate) provider: String,
+    pub(crate) permits: Arc<Semaphore>,
+    state: Mutex<State>,
+}
+
+/// What the selection pass needs, read in one lock per account.
+#[derive(Clone, Debug)]
+pub(crate) struct View {
+    pub order: usize,
+    pub priority: i32,
+    pub status: AccountStatus,
+    pub last_used: Option<Instant>,
+    pub cooldown_until: Option<Instant>,
+    pub quota_reset_ms: Option<i64>,
+    pub last_fail: Option<Instant>,
+    /// A permit is free and `min_interval` has elapsed: the account can start a request now.
+    pub startable: bool,
+}
+
+impl Runtime {
+    pub(crate) fn new(account: Account, concurrency: usize, order: usize, now: Instant) -> Self {
+        // Infinity means "full": the first refill clamps to the configured RPM capacity.
+        let tokens = f64::INFINITY;
+        Self {
+            provider: account.provider.clone(),
+            permits: Arc::new(Semaphore::new(concurrency.max(1))),
+            state: Mutex::new(State {
+                status: account.status,
+                account: Arc::new(account),
+                quota: Quota::default(),
+                cooldowns: HashMap::new(),
+                tokens,
+                tokens_at: now,
+                last_admit: None,
+                last_used: None,
+                last_fail: None,
+                waiting: 0,
+                order,
+            }),
+        }
+    }
+
+    pub(crate) fn account(&self) -> Arc<Account> {
+        Arc::clone(&lock(&self.state).account)
+    }
+
+    pub(crate) fn order(&self) -> usize {
+        lock(&self.state).order
+    }
+
+    /// The store is the source of truth for identity fields and status; runtime gates
+    /// (cooldowns, quota, tokens) survive an account refresh.
+    pub(crate) fn update(&self, account: &Account) {
+        let mut state = lock(&self.state);
+        state.account = Arc::new(account.clone());
+        state.status = account.status;
+    }
+
+    pub(crate) fn set_order(&self, order: usize) {
+        lock(&self.state).order = order;
+    }
+
+    pub(crate) fn set_quota(&self, quota: Quota) {
+        lock(&self.state).quota = quota;
+    }
+
+    /// Milliseconds until the bucket holds one token, or `None` when it can serve now.
+    /// Read-only: the token is spent only by an admitted request.
+    pub(crate) fn rpm_retry_after(&self, rpm: u32, now: Instant) -> Option<Duration> {
+        let state = lock(&self.state);
+        let capacity = f64::from(rpm);
+        let elapsed = now.duration_since(state.tokens_at).as_secs_f64();
+        let tokens = (state.tokens + elapsed * (capacity / 60.0)).min(capacity);
+        if tokens >= 1.0 {
+            None
+        } else {
+            Some(Duration::from_secs_f64(
+                ((1.0 - tokens) / (capacity / 60.0)).max(0.001),
+            ))
+        }
+    }
+
+    pub(crate) fn lock_state(&self) -> MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+
+    pub(crate) fn view(
+        &self,
+        model: &str,
+        free_unlimited: bool,
+        min_interval: Duration,
+        now: Instant,
+    ) -> View {
+        let state = lock(&self.state);
+        let cooldown_until = state
+            .cooldowns
+            .get(model)
+            .map(|c| c.until)
+            .filter(|until| *until > now);
+        let startable = self.permits.available_permits() > 0
+            && state
+                .last_admit
+                .is_none_or(|last| now.duration_since(last) >= min_interval);
+        View {
+            order: state.order,
+            priority: state.account.priority,
+            status: state.status,
+            last_used: state.last_used,
+            cooldown_until,
+            quota_reset_ms: quota_block(&state.quota, model, free_unlimited, now_ms()),
+            last_fail: state.last_fail,
+            startable,
+        }
+    }
+
+    /// Record one failed attempt. Returns the cooldown snapshot for stall rollback and the
+    /// status change that must be emitted and persisted.
+    pub(crate) fn apply_failure(
+        self: &Arc<Self>,
+        model: &str,
+        err: &ChatError,
+        ladder: &[Duration],
+        rate_limit_max: Duration,
+        now: Instant,
+    ) -> (Option<FailureSnapshot>, Option<StatusChange>) {
+        let mut state = lock(&self.state);
+        let previous_fail = state.last_fail;
+        state.last_fail = Some(now);
+        let change = match err.kind {
+            Kind::Auth => transition(&mut state.status, AccountStatus::Expired),
+            Kind::Banned => transition(&mut state.status, AccountStatus::Quarantined),
+            _ => None,
+        };
+        let snapshot = if matches!(err.kind, Kind::Quota | Kind::RateLimit | Kind::Upstream) {
+            let previous = state.cooldowns.get(model).cloned();
+            let step = previous.as_ref().map_or(0, |c| c.step + 1);
+            let ladder_step = ladder
+                .get(step.min(ladder.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(Duration::from_secs(60));
+            let mut duration = err.retry_after.unwrap_or(ladder_step);
+            if err.kind == Kind::RateLimit {
+                duration = duration.min(rate_limit_max);
+            }
+            // The step is stored even when the cooldown is short: the ladder is per
+            // account+model and only a successful answer resets it.
+            state.cooldowns.insert(
+                model.to_string(),
+                Cooldown {
+                    until: now + duration,
+                    step,
+                },
+            );
+            Some(FailureSnapshot {
+                runtime: Arc::clone(self),
+                model: model.to_string(),
+                previous,
+                previous_fail,
+            })
+        } else {
+            None
+        };
+        (snapshot, change)
+    }
+
+    /// The answer committed: this account serves the model again.
+    pub(crate) fn mark_served(&self, model: &str, now: Instant) {
+        let mut state = lock(&self.state);
+        state.last_used = Some(now);
+        state.cooldowns.remove(model);
+        // A success ends the fill-first demotion window too; otherwise a healthy primary
+        // keeps losing to idle siblings until the old failure ages out.
+        state.last_fail = None;
+    }
+}
+
+pub(crate) struct FailureSnapshot {
+    runtime: Arc<Runtime>,
+    model: String,
+    previous: Option<Cooldown>,
+    previous_fail: Option<Instant>,
+}
+
+impl FailureSnapshot {
+    /// Undo the cooldown this failed attempt recorded (stall tracker).
+    pub(crate) fn rollback(&self) {
+        let mut state = lock(&self.runtime.state);
+        state.last_fail = self.previous_fail;
+        match &self.previous {
+            Some(cooldown) => {
+                state.cooldowns.insert(self.model.clone(), cooldown.clone());
+            }
+            None => {
+                state.cooldowns.remove(&self.model);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StatusChange {
+    pub from: AccountStatus,
+    pub to: AccountStatus,
+}
+
+fn transition(current: &mut AccountStatus, to: AccountStatus) -> Option<StatusChange> {
+    if *current == to {
+        return None;
+    }
+    let from = *current;
+    *current = to;
+    Some(StatusChange { from, to })
+}
+
+/// Why the account cannot serve this model right now, as the upstream reset time when known.
+/// `None` means it can.
+fn quota_block(quota: &Quota, model: &str, free_unlimited: bool, now_ms: i64) -> Option<i64> {
+    let model_bucket = format!("sub:{model}");
+    for bucket in &quota.buckets {
+        if bucket.remaining > 0.0 {
+            continue;
+        }
+        if bucket.reset_at_ms.is_some_and(|reset| reset <= now_ms) {
+            continue;
+        }
+        if bucket.bucket == model_bucket {
+            return Some(bucket.reset_at_ms.unwrap_or(0));
+        }
+        if bucket.bucket.starts_with("sub:") {
+            // Another model's synthetic bucket says nothing about this one.
+            continue;
+        }
+        if free_unlimited {
+            // FreePi models marked free keep working on an account out of paid credits.
+            continue;
+        }
+        return Some(bucket.reset_at_ms.unwrap_or(0));
+    }
+    None
+}

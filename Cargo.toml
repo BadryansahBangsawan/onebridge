@@ -30,6 +30,7 @@ ob-openai-compat = { path = "crates/providers/openai-compat" }
 ob-freelane = { path = "crates/providers/freelane" }
 
 anyhow = "1"
+arc-swap = "1.7"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["macros"] }
 base64 = "0.23"

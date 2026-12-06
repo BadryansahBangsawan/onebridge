@@ -8,10 +8,16 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+arc-swap.workspace = true
+futures.workspace = true
 ob-core.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
+async-trait.workspace = true
 ob-core = { workspace = true, features = ["testkit"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true
