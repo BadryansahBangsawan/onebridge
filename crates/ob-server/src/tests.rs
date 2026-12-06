@@ -582,6 +582,48 @@ async fn body_limit_is_enforced() {
 }
 
 #[tokio::test]
+async fn configured_body_limit_applies_to_json_extraction() {
+    let mut config = config();
+    config.body_limit = 3 * 1024 * 1024;
+    let (_dir, ctx) = ctx(config);
+    let router = build(ctx);
+
+    // Larger than Axum's 2 MiB `Json` default but inside the configured limit: the extractor
+    // must read it and reach the handler, which rejects the (wrong) key with 401.
+    let body = format!("{{\"admin_key\":\"{}\"}}", "x".repeat(2_400_000));
+    let req = with_json(request(Method::POST, "/api/admin/session", REMOTE), &body);
+    let (status, _, response) = call(&router, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(error_code(&response), "invalid_admin_key");
+}
+
+#[tokio::test]
+async fn malformed_json_gets_the_error_envelope() {
+    let (router, _dir, _) = router();
+    let req = with_json(
+        request(Method::POST, "/api/admin/keys", LOOPBACK),
+        "{\"name\":",
+    );
+    let (status, _, body) = call(&router, req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "invalid_request");
+}
+
+#[tokio::test]
+async fn oversize_json_gets_the_error_envelope() {
+    let mut config = config();
+    config.body_limit = 1024;
+    let (_dir, ctx) = ctx(config);
+    let router = build(ctx);
+
+    let body = format!("{{\"name\":\"{}\",\"scopes\":[]}}", "x".repeat(2048));
+    let req = with_json(request(Method::POST, "/api/admin/keys", LOOPBACK), &body);
+    let (status, _, response) = call(&router, req).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error_code(&response), "payload_too_large");
+}
+
+#[tokio::test]
 async fn panics_become_a_500_envelope() {
     let (_dir, ctx) = default_ctx();
     let router = crate::finish(

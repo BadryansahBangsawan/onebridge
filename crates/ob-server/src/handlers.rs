@@ -5,8 +5,9 @@ use std::{convert::Infallible, time::Duration};
 
 use axum::{
     Json,
-    extract::{Extension, Path, State},
-    http::{HeaderMap, StatusCode, header},
+    body::Body,
+    extract::{Extension, FromRequest, Path, State},
+    http::{HeaderMap, Request, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -14,7 +15,7 @@ use axum::{
 };
 use futures::StreamExt;
 use ob_store::{ApiKey, Scope, StoreError};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio_stream::wrappers::BroadcastStream;
 
@@ -23,6 +24,48 @@ use crate::{
     auth::{self, AuthMethod},
     http_error::envelope,
 };
+
+/// `Json` whose rejections use the OpenAI envelope. Axum's default is plain text, and the
+/// dashboard reads `error.code` (PRD §6).
+pub(crate) struct AdminJson<T>(pub(crate) T);
+
+impl<T, S> FromRequest<S> for AdminJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(rejection) => Err(json_rejection(rejection.status())),
+        }
+    }
+}
+
+fn json_rejection(status: StatusCode) -> Response {
+    match status {
+        StatusCode::PAYLOAD_TOO_LARGE => envelope(
+            status,
+            "request body too large",
+            "invalid_request_error",
+            "payload_too_large",
+        ),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => envelope(
+            status,
+            "request body must be application/json",
+            "invalid_request_error",
+            "unsupported_content_type",
+        ),
+        _ => envelope(
+            StatusCode::BAD_REQUEST,
+            "invalid JSON request body",
+            "invalid_request_error",
+            "invalid_request",
+        ),
+    }
+}
 
 pub(crate) async fn health() -> impl IntoResponse {
     Json(json!({"status": "ok"}))
@@ -79,7 +122,7 @@ pub(crate) async fn login(
     State(ctx): State<Ctx>,
     auth::Peer(peer): auth::Peer,
     headers: HeaderMap,
-    Json(body): Json<LoginBody>,
+    AdminJson(body): AdminJson<LoginBody>,
 ) -> Response {
     // Direct loopback is already trusted, so the limiter never applies to it; otherwise
     // remote tunnel failures could lock the owner out of the login route (see
@@ -176,7 +219,7 @@ pub(crate) async fn get_setting(
 pub(crate) async fn put_setting(
     State(ctx): State<Ctx>,
     Path(key): Path<String>,
-    Json(value): Json<Value>,
+    AdminJson(value): AdminJson<Value>,
 ) -> Result<Response, Response> {
     check_setting_key(&key)?;
     ctx.store.set_setting(&key, &value).map_err(store_error)?;
@@ -198,7 +241,7 @@ pub(crate) async fn list_keys(State(ctx): State<Ctx>) -> Result<Json<Vec<ApiKey>
 
 pub(crate) async fn create_key(
     State(ctx): State<Ctx>,
-    Json(body): Json<KeyBody>,
+    AdminJson(body): AdminJson<KeyBody>,
 ) -> Result<Response, Response> {
     if body.name.trim().is_empty() || body.scopes.is_empty() {
         return Err(envelope(
