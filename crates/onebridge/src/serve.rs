@@ -187,6 +187,9 @@ async fn shutdown_signal() {
 pub fn export_key(cli: &Cli, file: &Path) -> Result<()> {
     let config = Config::load(cli, None)?;
     let home = Home::ensure(&config.home.value)?;
+    if file.exists() {
+        bail!("refusing to overwrite {}", file.display());
+    }
     key_source(&config, &home)
         .load_or_create()
         .context("loading the master key")?
