@@ -1,0 +1,40 @@
+; OneBridge on bbserver. Install by hand until `make deploy-bbserver` lands (M5):
+;   sudo install -m 0644 deploy/onebridge.service /etc/systemd/system/
+;   sudo systemctl daemon-reload && sudo systemctl enable --now onebridge
+; The master key is a root-owned 0400 file at /etc/onebridge/master.key; systemd exposes
+; it to the service through LoadCredential instead of the environment.
+[Unit]
+Description=OneBridge - one binary for every AI bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=admin
+Group=admin
+WorkingDirectory=/home/admin/apps/onebridge
+Environment=ONEBRIDGE_HOME=/home/admin/.onebridge
+Environment=ONEBRIDGE_MASTER_KEY_FILE=%d/onebridge-master-key
+ExecStart=/home/admin/apps/onebridge/onebridge serve --host 127.0.0.1 --port 20140
+LoadCredential=onebridge-master-key:/etc/onebridge/master.key
+
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+; Longer than the 30 s drain in PRD §5.12.
+TimeoutStopSec=35s
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/admin/.onebridge
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
