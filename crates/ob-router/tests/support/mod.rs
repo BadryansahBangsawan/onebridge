@@ -224,6 +224,11 @@ impl Scripted {
             .map(|(id, _)| id)
             .collect()
     }
+
+    /// Every `(account, requested model)` the router dialled, in order.
+    pub fn calls(&self) -> Vec<(AccountId, String)> {
+        lock(&self.calls).clone()
+    }
 }
 
 #[async_trait]

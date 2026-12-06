@@ -4,7 +4,11 @@ use std::collections::BTreeMap;
 
 use ob_core::{ChatError, Kind};
 
-use crate::config::RouterConfig;
+use crate::{alias::Aliases, combo::Combo};
+
+/// `Target::provider` used for a combo chain; `Target::model` is the combo name. A combo is a
+/// virtual model, so it must not collide with a real provider id (`combo:` is reserved).
+pub(crate) const COMBO_PROVIDER: &str = "combo";
 
 /// Which compatibility surface the request arrived on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,11 +29,26 @@ pub struct Target {
 /// Provider ids the router serves, mapped to their index in the snapshot.
 pub(crate) type ProviderIds = BTreeMap<String, usize>;
 
+/// Longest alias chain followed; a table that aliases itself must not spin.
+const MAX_ALIAS_DEPTH: usize = 8;
+
 pub(crate) fn resolve(
     entry: &Entry,
     model_id: &str,
-    config: &RouterConfig,
+    aliases: &Aliases,
+    combos: &[Combo],
     known: &ProviderIds,
+) -> Result<Target, ChatError> {
+    resolve_at(entry, model_id, aliases, combos, known, 0)
+}
+
+fn resolve_at(
+    entry: &Entry,
+    model_id: &str,
+    aliases: &Aliases,
+    combos: &[Combo],
+    known: &ProviderIds,
+    depth: usize,
 ) -> Result<Target, ChatError> {
     if model_id.is_empty() {
         return Err(
@@ -48,12 +67,28 @@ pub(crate) fn resolve(
             })
         }
         Entry::V1 => {
-            if model_id.starts_with("combo:") {
+            if let Some(name) = model_id.strip_prefix("combo:") {
+                if name.is_empty() {
+                    return Err(ChatError::new(Kind::BadRequest, "combo name is required")
+                        .with_code("model_required"));
+                }
+                if combos.iter().any(|combo| combo.name == name) {
+                    return Ok(Target {
+                        provider: COMBO_PROVIDER.to_string(),
+                        model: name.to_string(),
+                    });
+                }
                 return Err(ChatError::new(
                     Kind::Unsupported,
-                    "combo chains are not available yet",
+                    format!("combo `{name}` is not configured"),
                 )
                 .with_code("combo_not_available"));
+            }
+            // A model alias is a whole id (`gemini-auto`), accepted exactly like a canonical id.
+            if depth < MAX_ALIAS_DEPTH
+                && let Some(target) = aliases.models.get(model_id)
+            {
+                return resolve_at(&Entry::V1, target, aliases, combos, known, depth + 1);
             }
             let Some((head, model)) = model_id.split_once('/') else {
                 return Err(
@@ -65,25 +100,34 @@ pub(crate) fn resolve(
                 return Err(ChatError::new(Kind::BadRequest, "model id is required")
                     .with_code("model_required"));
             }
-            if let Some(provider) = config.prefixes.get(head) {
-                return Ok(Target {
-                    provider: provider.clone(),
-                    model: model.to_string(),
-                });
+            let provider = if let Some(provider) = aliases.prefixes.get(head) {
+                provider.clone()
+            } else if known.contains_key(head) {
+                // A canonical provider id is a prefix too, so
+                // `commandcode/z-ai/glm-5.3-flash` keeps everything after the first slash.
+                head.to_string()
+            } else {
+                return Err(ChatError::new(
+                    Kind::Unsupported,
+                    format!("unknown provider prefix `{head}`"),
+                )
+                .with_code("unknown_provider"));
+            };
+            // `gemini/gemini-auto` and the bare alias mean the same thing; only an alias whose
+            // target lives on the prefix's provider applies, so one provider's data cannot
+            // silently redirect another provider's request.
+            if depth < MAX_ALIAS_DEPTH
+                && let Some(target) = aliases.models.get(model)
+                && target
+                    .split_once('/')
+                    .is_some_and(|(target_provider, _)| target_provider == provider)
+            {
+                return resolve_at(&Entry::V1, target, aliases, combos, known, depth + 1);
             }
-            // A canonical provider id is a prefix too, so `commandcode/z-ai/glm-5.3-flash`
-            // keeps everything after the first slash as the upstream model.
-            if known.contains_key(head) {
-                return Ok(Target {
-                    provider: head.to_string(),
-                    model: model.to_string(),
-                });
-            }
-            Err(ChatError::new(
-                Kind::Unsupported,
-                format!("unknown provider prefix `{head}`"),
-            )
-            .with_code("unknown_provider"))
+            Ok(Target {
+                provider,
+                model: model.to_string(),
+            })
         }
     }
 }

@@ -4,7 +4,7 @@
 //! pushes account, quota and catalog snapshots in; status changes go back out as events.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -23,9 +23,11 @@ use tokio::time::Instant;
 
 use crate::{
     admission::{self, Admission, AdmitError},
+    alias::{Alias, AliasKind, Aliases},
     catalog::{Catalog, CatalogEntry},
+    combo::{Combo, ComboChain, ComboSet, Rotations},
     config::{ProviderPolicy, RouterConfig, Strategy},
-    resolve::{self, Entry, ProviderIds, Target},
+    resolve::{self, COMBO_PROVIDER, Entry, ProviderIds, Target},
     runtime::{FailureSnapshot, Runtime, StatusChange, View, lock, now_ms},
     stream::{self, Routed},
 };
@@ -53,6 +55,13 @@ struct Affinity {
     at: Instant,
 }
 
+/// One group's active account under the `sticky` strategy, plus the automatic switches it has
+/// used this hour (PRD §5.9: at most two).
+struct StickyState {
+    account: AccountId,
+    switches: Vec<Instant>,
+}
+
 /// Model resolution, account selection, admission and failover. One instance per process.
 pub struct Router {
     config: RouterConfig,
@@ -60,6 +69,14 @@ pub struct Router {
     provider_ids: ProviderIds,
     accounts: ArcSwap<Snapshot>,
     catalog: ArcSwap<Catalog>,
+    /// Legacy prefixes plus every prefix alias; one snapshot per request.
+    aliases: ArcSwap<Aliases>,
+    combos: ArcSwap<ComboSet>,
+    /// `(provider, model)` pairs the catalog marks `gone`; combo steps naming them are skipped.
+    gone: ArcSwap<HashSet<(String, String)>>,
+    rotations: Rotations,
+    /// `provider + group_name` → active account.
+    sticky: Mutex<HashMap<String, StickyState>>,
     events: Arc<dyn EventSink>,
     lease: Option<Arc<dyn AccountLease>>,
     /// Round-robin position per provider, an index into the account snapshot.
@@ -84,12 +101,21 @@ impl Router {
             entries.push(ProviderEntry { provider });
         }
         let cursors = (0..entries.len()).map(|_| AtomicUsize::new(0)).collect();
+        let aliases = Aliases {
+            models: Default::default(),
+            prefixes: config.prefixes.clone(),
+        };
         Self {
             config,
             providers: entries,
             provider_ids,
             accounts: ArcSwap::from_pointee(Snapshot::default()),
             catalog: ArcSwap::from_pointee(Catalog::default()),
+            aliases: ArcSwap::from_pointee(aliases),
+            combos: ArcSwap::from_pointee(ComboSet::default()),
+            gone: ArcSwap::from_pointee(HashSet::new()),
+            rotations: Rotations::default(),
+            sticky: Mutex::new(HashMap::new()),
             events,
             lease,
             cursors,
@@ -160,6 +186,48 @@ impl Router {
         self.catalog.store(Arc::new(catalog));
     }
 
+    /// Replace the alias table: model aliases plus prefix aliases (PRD §5.6.2). Prefix
+    /// aliases add to the configured legacy prefixes; the snapshot swap is atomic per request.
+    pub fn set_aliases(&self, aliases: Vec<Alias>) {
+        let mut next = Aliases {
+            models: Default::default(),
+            prefixes: self.config.prefixes.clone(),
+        };
+        for alias in aliases {
+            match alias.kind {
+                AliasKind::Model => {
+                    next.models.insert(alias.from, alias.to);
+                }
+                AliasKind::Prefix => {
+                    next.prefixes.insert(alias.from, alias.to);
+                }
+            }
+        }
+        self.aliases.store(Arc::new(next));
+    }
+
+    /// Replace the combo chains (PRD §5.9 combo row). Combos without steps are dropped: a
+    /// chain with no link cannot answer. Duplicate names keep the last row.
+    pub fn set_combos(&self, combos: Vec<Combo>) {
+        let mut next: Vec<Combo> = Vec::with_capacity(combos.len());
+        for combo in combos {
+            if combo.steps.is_empty() {
+                continue;
+            }
+            match next.iter_mut().find(|existing| existing.name == combo.name) {
+                Some(existing) => *existing = combo,
+                None => next.push(combo),
+            }
+        }
+        self.combos.store(Arc::new(next));
+    }
+
+    /// Models the catalog marks `gone` (PRD §5.6.2): combo steps naming them are skipped and
+    /// logged instead of being tried.
+    pub fn set_gone_models(&self, models: Vec<(String, String)>) {
+        self.gone.store(Arc::new(models.into_iter().collect()));
+    }
+
     /// Push the latest quota snapshot of one account.
     pub fn set_quota(&self, account: &AccountId, quota: Quota) {
         if let Some(runtime) = self.accounts.load().by_id.get(account) {
@@ -167,29 +235,164 @@ impl Router {
         }
     }
 
-    /// Public ids for `/v1/models`: `<provider>/<model>`, sorted.
+    /// Public ids for `/v1/models`: `<provider>/<model>` plus every `combo:<name>`, sorted.
     pub fn catalog(&self) -> Vec<CatalogEntry> {
-        self.catalog.load().entries()
+        let mut entries = self.catalog.load().entries();
+        for combo in self.combos.load().iter() {
+            let public_id = format!("combo:{}", combo.name);
+            entries.push(CatalogEntry {
+                provider: COMBO_PROVIDER.to_string(),
+                model: Model {
+                    id: public_id.clone(),
+                    display: Some(combo.name.clone()),
+                    context: None,
+                    caps: Default::default(),
+                },
+                public_id,
+            });
+        }
+        entries
     }
 
     // -----------------------------------------------------------------------------------------
     // Resolve and route
     // -----------------------------------------------------------------------------------------
 
-    /// `Entry::V1` accepts `<provider>/<model>` and the old client prefixes (PRD §5.9);
-    /// `Entry::Provider` accepts the bare upstream id, as 9router sends it to `/p/<provider>`.
+    /// `Entry::V1` accepts `<provider>/<model>`, the old client prefixes, aliases and
+    /// `combo:<name>` (PRD §5.9); `Entry::Provider` accepts the bare upstream id, as 9router
+    /// sends it to `/p/<provider>`. A combo target carries [`COMBO_PROVIDER`] as its
+    /// provider; [`Router::chat`] expands it into the chain.
     pub fn resolve(&self, entry: Entry, model_id: &str) -> Result<Target, ChatError> {
-        resolve::resolve(&entry, model_id, &self.config, &self.provider_ids)
+        resolve::resolve(
+            &entry,
+            model_id,
+            &self.aliases.load(),
+            &self.combos.load(),
+            &self.provider_ids,
+        )
     }
 
     /// Admit an account and start the answer. Returns once the first delta arrived, so a
     /// failure before that point (up to `max_attempts` accounts) is still a plain error that
     /// `ob-server` can map to a JSON status; a failure after it is forwarded on the stream.
+    ///
+    /// A combo walks its steps in order, sharing one request-wide attempt budget; the first
+    /// step that commits wins and [`Routed`] names it. BadRequest/Unsupported end the walk.
     pub async fn chat(
         &self,
         target: &Target,
         filter: &AccountFilter,
+        request: ChatRequest,
+    ) -> Result<Routed, ChatError> {
+        let mut budget = self.config.max_attempts.max(1);
+        if target.provider == COMBO_PROVIDER {
+            return self
+                .chat_combo(&target.model, filter, request, &mut budget)
+                .await;
+        }
+        self.chat_target(target, filter, request, &mut budget).await
+    }
+
+    /// Walk one combo chain (PRD §5.9 combo row). Nested combos are flattened; a step whose
+    /// model is `gone` is skipped and logged; a step that fails before the commit point moves
+    /// on only when [`ChatError::fails_over_step`] says so.
+    async fn chat_combo(
+        &self,
+        name: &str,
+        filter: &AccountFilter,
         mut request: ChatRequest,
+        budget: &mut usize,
+    ) -> Result<Routed, ChatError> {
+        let combos = self.combos.load_full();
+        let Some(combo) = combos.iter().find(|combo| combo.name == name) else {
+            return Err(ChatError::new(
+                Kind::Unsupported,
+                format!("combo `{name}` is not configured"),
+            )
+            .with_code("combo_not_available"));
+        };
+        let chain = ComboChain::expand(combo, &combos);
+        if chain.steps.is_empty() {
+            return Err(
+                ChatError::new(Kind::Unsupported, format!("combo `{name}` has no steps"))
+                    .with_code("combo_not_available"),
+            );
+        }
+        let order = self.rotations.order(combo, &chain);
+        let gone = self.gone.load();
+        let aliases = self.aliases.load();
+        let mut last_error: Option<ChatError> = None;
+        let mut attempts = 0usize;
+        let total = order.len();
+        for (index, step) in order.iter().enumerate() {
+            let step_target =
+                match resolve::resolve(&Entry::V1, step, &aliases, &combos, &self.provider_ids) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        // A stored step that no longer resolves is as dead as a gone model.
+                        self.emit_step_skipped(name, step, "unresolved", &error.envelope_code());
+                        continue;
+                    }
+                };
+            if gone.contains(&(step_target.provider.clone(), step_target.model.clone())) {
+                self.emit_step_skipped(name, step, "gone", "model_gone");
+                continue;
+            }
+            // The last step may let the provider pick its own fallback model; every step with
+            // a next one must report Capacity instead of silently changing the model.
+            request.allow_model_fallback = index + 1 == total;
+            let budget_before = *budget;
+            let result = self
+                .chat_target(&step_target, filter, request.clone(), budget)
+                .await;
+            attempts += budget_before - *budget;
+            match result {
+                Ok(mut routed) => {
+                    routed.attempts = attempts;
+                    return Ok(routed);
+                }
+                Err(error) => {
+                    let stop = !error.fails_over_step() || *budget == 0;
+                    last_error = Some(error.clone());
+                    if stop {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            ChatError::new(
+                Kind::Unsupported,
+                format!("combo `{name}` has no step to serve"),
+            )
+            .with_code("combo_not_available")
+        }))
+    }
+
+    fn emit_step_skipped(&self, combo: &str, step: &str, reason: &str, detail: &str) {
+        self.events.emit(Event {
+            ts_ms: now_ms(),
+            level: Level::Warn,
+            kind: "combo.step_skipped".to_string(),
+            provider: None,
+            account_id: None,
+            request_id: None,
+            message: format!("combo `{combo}` skips step `{step}` ({reason})"),
+            data: json!({
+                "combo": combo,
+                "step": step,
+                "reason": reason,
+                "detail": detail,
+            }),
+        });
+    }
+
+    async fn chat_target(
+        &self,
+        target: &Target,
+        filter: &AccountFilter,
+        mut request: ChatRequest,
+        budget: &mut usize,
     ) -> Result<Routed, ChatError> {
         let Some(provider) = self.provider(&target.provider) else {
             return Err(ChatError::new(
@@ -214,7 +417,7 @@ impl Router {
         let mut stall = StallTracker::default();
         let mut attempts = 0usize;
 
-        while attempts < self.config.max_attempts.max(1) {
+        while *budget > 0 {
             let admission = match self
                 .next_admission(
                     target,
@@ -235,6 +438,7 @@ impl Router {
             let account_id = account.id.clone();
             tried.push(account_id.clone());
             attempts += 1;
+            *budget = budget.saturating_sub(1);
             self.advance_cursor(&target.provider, admission.runtime.order());
 
             let stream = match provider.chat(&account, request.clone()).await {
@@ -308,6 +512,21 @@ impl Router {
             .model(&target.provider, &target.model)
             .and_then(|model| model.caps.flags.get("free_unlimited"))
             == Some(&serde_json::Value::Bool(true));
+
+        if policy.strategy == Strategy::Sticky {
+            return self
+                .sticky_admission(
+                    target,
+                    filter,
+                    policy,
+                    tried,
+                    deadline,
+                    free_unlimited,
+                    &snapshot,
+                    now,
+                )
+                .await;
+        }
 
         let mut ready: Vec<(Arc<Runtime>, View)> = Vec::new();
         let mut blocks = Vec::new();
@@ -408,6 +627,174 @@ impl Router {
         .with_retry_after(retry_after))
     }
 
+    /// `sticky`: one active account per group, switched only when it reaches the reserve, runs
+    /// out of quota, expires or is quarantined (agyp; PRD §5.9). A RateLimit/Upstream blip is
+    /// not a switch reason: the request fails instead. Leased accounts are never candidates,
+    /// and at most two automatic switches per group per hour are allowed.
+    #[allow(clippy::too_many_arguments)]
+    async fn sticky_admission(
+        &self,
+        target: &Target,
+        filter: &AccountFilter,
+        policy: &ProviderPolicy,
+        tried: &[AccountId],
+        deadline: Instant,
+        free_unlimited: bool,
+        snapshot: &Snapshot,
+        now: Instant,
+    ) -> Result<Admission, ChatError> {
+        let mut in_scope = Vec::new();
+        for runtime in &snapshot.accounts {
+            if runtime.provider != target.provider {
+                continue;
+            }
+            if matches_filter(filter, &runtime.account()) {
+                in_scope.push(runtime);
+            }
+        }
+        if in_scope.is_empty() {
+            return Err(scope_error(filter));
+        }
+        // One group serves the request: the group of the first account in snapshot order.
+        let active_group = group_key(&in_scope[0].account());
+        let group: Vec<&Arc<Runtime>> = in_scope
+            .into_iter()
+            .filter(|runtime| group_key(&runtime.account()) == active_group)
+            .collect();
+
+        let mut blocks = Vec::new();
+        let mut views = Vec::with_capacity(group.len());
+        for runtime in &group {
+            let account = runtime.account();
+            let leased = self
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.is_leased(&account.id));
+            let view = runtime.view(&target.model, free_unlimited, policy.min_interval, now);
+            if leased {
+                blocks.push(Block::Leased);
+            } else if view.status != AccountStatus::Active {
+                blocks.push(Block::Status(view.status));
+            } else if let Some(reset) = view.quota_reset_ms {
+                blocks.push(Block::Quota(reset));
+            } else if let Some(until) = view.cooldown_until {
+                blocks.push(Block::Cooldown(until));
+            }
+            views.push((Arc::clone(runtime), view, leased));
+        }
+
+        let key = format!("{}\u{1f}{active_group}", target.provider);
+        let active_id = {
+            let sticky = lock(&self.sticky);
+            sticky.get(&key).map(|state| state.account.clone())
+        };
+
+        // The active account keeps serving while it is healthy. A cooldown is a blip and is
+        // deliberately not a switch reason: the request fails instead.
+        let active_available = active_id.as_ref().is_some_and(|id| {
+            views.iter().any(|(runtime, view, leased)| {
+                !*leased
+                    && &runtime.account().id == id
+                    && view.status == AccountStatus::Active
+                    && quota_ok(view, policy)
+            })
+        });
+
+        let candidate = match (&active_id, active_available) {
+            (Some(id), true) => id.clone(),
+            _ => {
+                // Pick a healthy sibling (not cooling, above the reserve) as the new active one.
+                let sibling = views.iter().find(|(runtime, view, leased)| {
+                    !*leased && is_servable(view, policy) && !tried.contains(&runtime.account().id)
+                });
+                let Some((runtime, _, _)) = sibling else {
+                    return Err(blocks_error(&blocks, policy));
+                };
+                let next = runtime.account().id.clone();
+                self.switch_group(&key, &active_group, &target.provider, next.clone(), now)?;
+                next
+            }
+        };
+
+        if tried.contains(&candidate) {
+            return Err(blocks_error(&blocks, policy));
+        }
+        let Some((runtime, view, _)) = views
+            .iter()
+            .find(|(runtime, _, _)| runtime.account().id == candidate)
+        else {
+            return Err(blocks_error(&blocks, policy));
+        };
+        if let Some(until) = view.cooldown_until {
+            return Err(blocks_error(&[Block::Cooldown(until)], policy));
+        }
+        match admission::try_admit(runtime, policy) {
+            Ok(admission) => Ok(admission),
+            Err(AdmitError::Busy { .. }) => admission::queue_admit(runtime, policy, deadline)
+                .await
+                .map_err(admit_error),
+            Err(error) => Err(admit_error(error)),
+        }
+    }
+
+    /// Make `next` the group's active account and spend one switch from the hourly budget.
+    /// The first assignment of a group is not a switch and costs nothing.
+    fn switch_group(
+        &self,
+        key: &str,
+        group: &str,
+        provider: &str,
+        next: AccountId,
+        now: Instant,
+    ) -> Result<(), ChatError> {
+        let mut sticky = lock(&self.sticky);
+        match sticky.get_mut(key) {
+            Some(state) => {
+                state
+                    .switches
+                    .retain(|at| now.duration_since(*at) < SWITCH_WINDOW);
+                if state.switches.len() >= SWITCH_BUDGET {
+                    let oldest = state.switches[0];
+                    let retry_after = SWITCH_WINDOW.saturating_sub(now.duration_since(oldest));
+                    return Err(ChatError::new(
+                        Kind::RateLimit,
+                        format!("sticky group `{group}` spent its switch budget"),
+                    )
+                    .with_code("switch_budget")
+                    .with_retry_after(retry_after));
+                }
+                let from = state.account.clone();
+                state.account = next.clone();
+                state.switches.push(now);
+                drop(sticky);
+                self.emit_switch(provider, &from, &next, group);
+            }
+            None => {
+                sticky.insert(
+                    key.to_string(),
+                    StickyState {
+                        account: next,
+                        switches: Vec::new(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_switch(&self, provider: &str, from: &AccountId, to: &AccountId, group: &str) {
+        self.events.emit(Event {
+            ts_ms: now_ms(),
+            level: Level::Info,
+            kind: "account.switch".to_string(),
+            provider: Some(provider.to_string()),
+            account_id: Some(to.clone()),
+            request_id: None,
+            message: format!("sticky group `{group}` switched {} -> {}", from.0, to.0),
+            data: json!({ "from": from.0, "to": to.0, "group": group }),
+        });
+    }
+
     fn sort_candidates(
         &self,
         provider: &str,
@@ -442,6 +829,8 @@ impl Router {
                     .cmp(&a.1.priority)
                     .then_with(|| distance(a.1.order).cmp(&distance(b.1.order)))
             }),
+            // Sticky never reaches this sort: `sticky_admission` picks one account.
+            Strategy::Sticky => {}
         }
     }
 
@@ -544,6 +933,36 @@ enum Block {
     Cooldown(Instant),
     Quota(i64),
     Leased,
+}
+
+/// Sticky budget: at most two automatic account switches per group in one rolling hour
+/// (PRD §5.9); an exhausted budget is a 429 until the oldest switch ages out.
+const SWITCH_WINDOW: Duration = Duration::from_secs(3600);
+const SWITCH_BUDGET: usize = 2;
+
+/// Longest an abandoned (failed, pre-commit) upstream stream may take to close before the
+/// router moves on.
+const ABANDON_WAIT: Duration = Duration::from_secs(1);
+
+/// Accounts with no `group_name` form a group of one, so sticky never borrows across them.
+fn group_key(account: &Account) -> String {
+    account
+        .group
+        .clone()
+        .unwrap_or_else(|| account.id.0.clone())
+}
+
+/// Quota is still above the reserve (or unknown, which must not cause a switch).
+fn quota_ok(view: &View, policy: &ProviderPolicy) -> bool {
+    view.quota_reset_ms.is_none()
+        && view
+            .quota_remaining
+            .is_none_or(|remaining| remaining > policy.reserve)
+}
+
+/// The active account may serve this request now: healthy, above reserve, not cooling.
+fn is_servable(view: &View, policy: &ProviderPolicy) -> bool {
+    view.status == AccountStatus::Active && quota_ok(view, policy) && view.cooldown_until.is_none()
 }
 
 fn matches_filter(filter: &AccountFilter, account: &Account) -> bool {
@@ -677,7 +1096,16 @@ async fn first_commit(mut stream: EventStream) -> Result<(Vec<ChatEvent>, EventS
                     return Ok((prefix, stream));
                 }
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // A step left behind is cancelled and awaited before the next one starts
+                // (PRD §5.9 timeout row). A provider that ends its stream on the error returns
+                // at once; a broken one cannot hold the request longer than this bound.
+                let _ = tokio::time::timeout(ABANDON_WAIT, async {
+                    while stream.next().await.is_some() {}
+                })
+                .await;
+                return Err(error);
+            }
         }
     }
     Err(

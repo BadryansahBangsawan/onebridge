@@ -2,8 +2,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-/// How accounts of one provider are ordered for a request. `sticky` is M4 (PRD §5.9) and is
-/// not a variant here yet.
+/// How accounts of one provider are ordered for a request (PRD §5.9).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Strategy {
     #[default]
@@ -12,6 +11,9 @@ pub enum Strategy {
     /// One account until it is exhausted or cooling; borrow an idle account while it is busy.
     FillFirst,
     Priority,
+    /// One active account per group, switched only for reserve, exhaustion, expiry or a
+    /// quarantine, and at most twice an hour (agyp; the PRD default for `antigravity`).
+    Sticky,
 }
 
 /// Admission gates and strategy of one provider. The defaults come from the old bridges
@@ -31,6 +33,9 @@ pub struct ProviderPolicy {
     pub min_interval: Duration,
     /// Route models missing from the catalog (PRD §5.6.2). `false` is strict mode.
     pub passthrough: bool,
+    /// `sticky`: switch away from the active account once its quota falls at or below this
+    /// remaining fraction.
+    pub reserve: f64,
 }
 
 impl Default for ProviderPolicy {
@@ -43,6 +48,7 @@ impl Default for ProviderPolicy {
             max_queue: 16,
             min_interval: Duration::ZERO,
             passthrough: true,
+            reserve: 0.05,
         }
     }
 }
@@ -65,6 +71,8 @@ impl ProviderPolicy {
                 policy.max_queue = 8;
             }
             "antigravity" => {
+                // Sticky one active account per group, as agyp (PRD §5.9).
+                policy.strategy = Strategy::Sticky;
                 policy.rpm = Some(20);
                 policy.concurrency = 1;
                 policy.max_queue = 4;
@@ -121,6 +129,8 @@ impl Default for RouterConfig {
                 ("fp", "freepi"),
                 ("ofm", "free"),
                 ("cmc", "commandcode"),
+                ("ag", "antigravity"),
+                ("agcpy", "antigravity"),
             ]
             .into_iter()
             .map(|(prefix, provider)| (prefix.to_string(), provider.to_string()))
