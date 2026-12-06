@@ -85,26 +85,43 @@ pub(crate) async fn run(State(ctx): State<Ctx>, body: Bytes) -> Response {
             Err(error) => return failure(ApiError::invalid(format!("invalid JSON body: {error}"))),
         }
     };
-    let selected = match select_models(
+    match queue(
         &ctx.surface,
         body.model.as_deref(),
         body.provider.as_deref(),
-        false,
     ) {
-        Ok(models) => models,
-        Err(error) => return failure(error),
-    };
-    let queued = selected.len();
-    if queued > 0 {
-        let surface = ctx.surface.clone();
-        tokio::spawn(async move {
-            run_models(&surface, selected).await;
-        });
+        Ok((queued, _handle)) => {
+            (StatusCode::ACCEPTED, Json(json!({"queued": queued}))).into_response()
+        }
+        Err(error) => failure(error),
     }
-    (StatusCode::ACCEPTED, Json(json!({"queued": queued}))).into_response()
 }
 
-fn run_json(row: BenchRunRow) -> Value {
+/// A queued manual bench run: how many models were selected and a handle that yields the
+/// rows as they finish. Dropping the handle does not stop the runs.
+pub(crate) type BenchQueue = (usize, Option<tokio::task::JoinHandle<Vec<BenchRunRow>>>);
+
+/// Selection and spawning shared by `POST /api/admin/bench/run` and the MCP `bench_run`
+/// tool: one run per provider at a time, and a manual run never spends the nightly budget.
+pub(crate) fn queue(
+    surface: &Surface,
+    model: Option<&str>,
+    provider: Option<&str>,
+) -> Result<BenchQueue, ApiError> {
+    let selected = select_models(surface, model, provider, false)?;
+    let queued = selected.len();
+    let handle = if queued > 0 {
+        let surface = surface.clone();
+        Some(tokio::spawn(
+            async move { run_models(&surface, selected).await },
+        ))
+    } else {
+        None
+    };
+    Ok((queued, handle))
+}
+
+pub(crate) fn run_json(row: BenchRunRow) -> Value {
     json!({
         "id": row.id,
         "model": row.model,
@@ -295,16 +312,21 @@ async fn provider_lock(provider: &str) -> tokio::sync::OwnedMutexGuard<()> {
 
 /// Runs the suite over the selected models, one provider at a time. Failures are recorded as
 /// zero scores, so one broken model never stops the rest.
-async fn run_models(surface: &Surface, models: Vec<JobModel>) {
+async fn run_models(surface: &Surface, models: Vec<JobModel>) -> Vec<BenchRunRow> {
+    let mut finished = Vec::with_capacity(models.len());
     for model in models {
         let _guard = provider_lock(&model.provider).await;
-        if let Err(message) = run_one(surface, &model).await {
-            tracing::warn!(provider = %model.provider, model = %model.model, %message, "bench run failed");
+        match run_one(surface, &model).await {
+            Ok(row) => finished.push(row),
+            Err(message) => {
+                tracing::warn!(provider = %model.provider, model = %model.model, %message, "bench run failed");
+            }
         }
     }
+    finished
 }
 
-async fn run_one(surface: &Surface, model: &JobModel) -> Result<(), String> {
+async fn run_one(surface: &Surface, model: &JobModel) -> Result<BenchRunRow, String> {
     let started_ms = now_ms();
     let target = Target {
         provider: model.provider.clone(),
@@ -357,7 +379,7 @@ async fn run_one(surface: &Surface, model: &JobModel) -> Result<(), String> {
         "provider": row.provider,
         "score_total": row.score_total,
     });
-    if let Err(error) = surface.store().insert_bench_run(row) {
+    if let Err(error) = surface.store().insert_bench_run(row.clone()) {
         return Err(error.to_string());
     }
     surface.publish_event(
@@ -365,7 +387,7 @@ async fn run_one(surface: &Surface, model: &JobModel) -> Result<(), String> {
         format!("bench finished for {}/{}", model.provider, model.model),
         summary,
     );
-    Ok(())
+    Ok(row)
 }
 
 async fn run_case(

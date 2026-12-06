@@ -226,7 +226,12 @@ async fn read_key_sees_read_tools_only() {
             "{expected}: {names:?}"
         );
     }
-    for hidden in ["account_action", "catalog_sync", "combo_upsert"] {
+    for hidden in [
+        "account_action",
+        "catalog_sync",
+        "combo_upsert",
+        "bench_run",
+    ] {
         assert!(
             !names.contains(&hidden.to_string()),
             "{hidden} leaked into a read key: {names:?}"
@@ -240,7 +245,12 @@ async fn admin_key_sees_mutating_tools() {
     let (status, value) = rpc(&harness, list(1)).await;
     assert_eq!(status, StatusCode::OK, "{value}");
     let names = tool_names(&value);
-    for expected in ["account_action", "catalog_sync", "combo_upsert"] {
+    for expected in [
+        "account_action",
+        "catalog_sync",
+        "combo_upsert",
+        "bench_run",
+    ] {
         assert!(
             names.contains(&expected.to_string()),
             "{expected}: {names:?}"
@@ -695,4 +705,92 @@ fn _uses(store: &Store) -> bool {
             ..Default::default()
         })
         .is_ok()
+}
+
+// --- bench_run (M6) ----------------------------------------------------------------------
+
+fn add_catalog_model(store: &Store, provider: &str, id: &str) {
+    store
+        .sync_models(
+            provider,
+            &[Model {
+                id: id.to_string(),
+                display: None,
+                context: Some(1_000),
+                caps: Caps {
+                    tools: ob_core::Cap::Yes,
+                    vision: ob_core::Cap::No,
+                    reasoning: ob_core::Cap::Unknown,
+                    flags: Default::default(),
+                },
+            }],
+        )
+        .expect("catalog");
+}
+
+#[tokio::test]
+async fn bench_run_queues_through_the_admin_path_and_reports_scores() {
+    let harness = harness(vec![Scope::Mcp, Scope::McpAdmin]);
+    add_catalog_model(&harness.store, "freepi", "glm-4.6");
+    let (status, value) = rpc(
+        &harness,
+        call(
+            101,
+            "bench_run",
+            json!({"model": "freepi/glm-4.6", "wait": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(!is_error(&value), "{value}");
+    assert_eq!(structured(&value)["queued"], 1);
+    assert_eq!(structured(&value)["finished"], true);
+    assert_eq!(structured(&value)["runs"][0]["model"], "glm-4.6");
+    assert_eq!(structured(&value)["runs"][0]["provider"], "freepi");
+    assert!(structured(&value)["runs"][0]["score_total"].is_i64());
+
+    flush(&harness.store);
+    let event = harness
+        .store
+        .recent_events(10)
+        .expect("events")
+        .into_iter()
+        .find(|event| event.kind == "mcp.bench_run")
+        .expect("audit event");
+    assert_eq!(event.data["key_id"], harness.key_id);
+    assert_eq!(event.data["arguments"]["model"], "freepi/glm-4.6");
+}
+
+#[tokio::test]
+async fn bench_run_without_wait_returns_the_queue_count() {
+    let harness = harness(vec![Scope::Mcp, Scope::McpAdmin]);
+    add_catalog_model(&harness.store, "freepi", "glm-4.6");
+    let (status, value) = rpc(
+        &harness,
+        call(102, "bench_run", json!({"provider": "freepi"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(!is_error(&value), "{value}");
+    assert_eq!(structured(&value)["queued"], 1);
+    assert_eq!(structured(&value)["finished"], false);
+    assert!(
+        structured(&value)["runs"]
+            .as_array()
+            .expect("runs")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn bench_run_refuses_an_unknown_model() {
+    let harness = harness(vec![Scope::Mcp, Scope::McpAdmin]);
+    let (status, value) = rpc(
+        &harness,
+        call(103, "bench_run", json!({"model": "nope/model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(is_error(&value), "{value}");
+    assert!(text(&value).contains("unknown model"), "{value}");
 }

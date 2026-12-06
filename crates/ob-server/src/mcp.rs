@@ -53,6 +53,9 @@ const MAX_LINES: usize = 100;
 /// Request-log rows scanned for read tools. More than the dashboard ever shows, small enough
 /// to stay inside the response timeout.
 const LOG_SCAN_LIMIT: u32 = 5_000;
+/// A `bench_run` with `wait` never holds the MCP call longer than this; the run itself keeps
+/// going in the background.
+const BENCH_WAIT: Duration = Duration::from_secs(120);
 const HOUR_MS: i64 = 60 * 60 * 1_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
@@ -539,6 +542,18 @@ impl McpServer {
                     json!({"provider": {"type": "string"}}),
                     write_annotations(true),
                 ),
+                tool(
+                    "bench_run",
+                    "Run the benchmark suite for one model (`provider/model` or a bare id) or \
+                     one provider. Returns how many runs were queued; `wait: true` waits up to \
+                     120 s for the scores. A manual run does not spend the nightly budget.",
+                    json!({
+                        "model": {"type": "string"},
+                        "provider": {"type": "string"},
+                        "wait": {"type": "boolean", "description": "Wait up to 120 s for finished scores"}
+                    }),
+                    mutating_open_annotations(),
+                ),
             ]);
             if self.combos.is_some() {
                 tools.push(tool(
@@ -581,6 +596,7 @@ impl McpServer {
             "test_model" => self.test_model(args).await,
             "account_action" if self.key.admin => self.account_action(args).await,
             "catalog_sync" if self.key.admin => self.catalog_sync(args).await,
+            "bench_run" if self.key.admin => self.bench_run(args).await,
             "combo_upsert" if self.key.admin => self.combo_upsert(args).await,
             "agy_status" if self.agy.is_some() => self.agy_status().await,
             "agy_use" if self.key.admin && self.agy.is_some() => self.agy_use(args).await,
@@ -1115,6 +1131,58 @@ impl McpServer {
         ))
     }
 
+    async fn bench_run(&self, args: &JsonObject) -> Result<CallToolResult, String> {
+        let model = str_arg(args, "model");
+        let provider = str_arg(args, "provider");
+        let wait = bool_arg(args, "wait");
+        // Same path as `POST /api/admin/bench/run`: same selection, same one-run-per-provider
+        // lock, and a manual run never spends the nightly budget.
+        let (queued, handle) =
+            crate::bench::queue(&self.surface, model.as_deref(), provider.as_deref())
+                .map_err(|error| error.message)?;
+        self.audit("bench_run", args);
+        let mut runs = Vec::new();
+        let mut finished = false;
+        if wait
+            && queued > 0
+            && let Some(handle) = handle
+            && let Ok(Ok(rows)) = tokio::time::timeout(BENCH_WAIT, handle).await
+        {
+            finished = true;
+            runs = rows.into_iter().map(crate::bench::run_json).collect();
+        }
+        // On timeout the runs keep going; the caller can read them from the bench list.
+        let mut lines = Vec::new();
+        if queued == 0 {
+            lines.push("nothing to benchmark: no model matches".to_string());
+        } else if wait && finished {
+            lines.push(format!("bench finished: {queued} run(s)"));
+            for run in &runs {
+                lines.push(format!(
+                    "{}/{}: {}/100{}",
+                    run["provider"].as_str().unwrap_or("?"),
+                    run["model"].as_str().unwrap_or("?"),
+                    run["score_total"].as_i64().unwrap_or(0),
+                    run["ttft_ms"]
+                        .as_i64()
+                        .map(|ttft| format!(" ttft {ttft}ms"))
+                        .unwrap_or_default()
+                ));
+            }
+        } else if wait {
+            lines.push(format!(
+                "bench queued: {queued} run(s); still running after {}s",
+                BENCH_WAIT.as_secs()
+            ));
+        } else {
+            lines.push(format!("bench queued: {queued} run(s)"));
+        }
+        Ok(result(
+            json!({"queued": queued, "finished": finished, "runs": runs}),
+            lines,
+        ))
+    }
+
     async fn combo_upsert(&self, args: &JsonObject) -> Result<CallToolResult, String> {
         let Some(storage) = &self.combos else {
             return Err("combo storage is not available on this instance".to_string());
@@ -1388,6 +1456,11 @@ fn write_annotations(idempotent: bool) -> ToolAnnotations {
         Some(idempotent),
         Some(false),
     )
+}
+
+/// A mutating tool that reaches the outside world: `bench_run` spends upstream quota.
+fn mutating_open_annotations() -> ToolAnnotations {
+    ToolAnnotations::from_raw(None, Some(false), Some(false), Some(false), Some(true))
 }
 
 fn result(structured: Value, lines: Vec<String>) -> CallToolResult {
