@@ -616,19 +616,49 @@ impl McpServer {
                 .entry(status_name(row.status))
                 .or_default() += 1;
         }
-        let provider_rows: Vec<Value> = providers
-            .iter()
-            .map(|(provider, counts)| {
-                let enabled = self
-                    .store
-                    .setting(&format!("provider.{provider}.enabled"))
-                    .ok()
-                    .flatten()
-                    .and_then(|value| value.as_bool())
-                    .unwrap_or(true);
-                json!({"provider": provider, "enabled": enabled, "accounts": counts})
+        // Every configured provider is listed, also one with no account rows yet (a shared
+        // account such as the free lane has none), with the same health the dashboard shows.
+        let configured = self
+            .surface
+            .providers_json()
+            .map_err(|error| error.message.clone())?;
+        let mut provider_rows: Vec<Value> = configured
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let id = row["id"].as_str()?;
+                if provider_filter.as_deref().is_some_and(|want| id != want) {
+                    return None;
+                }
+                let counts = providers.get(id).cloned().unwrap_or_default();
+                Some(json!({
+                    "provider": id,
+                    "enabled": row["enabled"].as_bool().unwrap_or(true),
+                    "health": row["health"],
+                    "accounts_ready": row["accounts_ready"],
+                    "accounts_total": row["accounts_total"],
+                    "accounts": counts,
+                }))
             })
             .collect();
+        // Account rows of a provider this build does not serve (left over after an
+        // instance was removed) are still reported, without a health.
+        for (provider, counts) in &providers {
+            if !provider_rows
+                .iter()
+                .any(|row| row["provider"] == provider.as_str())
+            {
+                provider_rows.push(json!({
+                    "provider": provider,
+                    "enabled": false,
+                    "health": Value::Null,
+                    "accounts_ready": 0,
+                    "accounts_total": counts.values().sum::<usize>(),
+                    "accounts": counts,
+                }));
+            }
+        }
 
         let cutoff = crate::surface::now_ms() - DAY_MS;
         let mut errors: BTreeMap<String, usize> = BTreeMap::new();
@@ -672,8 +702,16 @@ impl McpServer {
                         .join(", ")
                 })
                 .unwrap_or_default();
+            let health = provider["health"].as_str().unwrap_or("?");
+            let ready = provider["accounts_ready"].as_u64().unwrap_or(0);
+            let total = provider["accounts_total"].as_u64().unwrap_or(0);
+            let counts = if counts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({counts})")
+            };
             lines.push(format!(
-                "{name}{}: {counts}",
+                "{name}{}: {health}, {ready}/{total} ready{counts}",
                 if enabled { "" } else { " (disabled)" }
             ));
         }

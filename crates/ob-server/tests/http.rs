@@ -1063,6 +1063,43 @@ async fn a_shared_account_counts_for_health_and_readiness() {
     assert_eq!(free["health"], "healthy", "{free}");
 }
 
+#[tokio::test]
+async fn mcp_status_lists_a_provider_that_has_only_a_shared_account() {
+    let provider = Arc::new(TestProvider::with_model("free", "model").with_shared_account());
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            scopes: vec![Scope::Mcp],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "status", "arguments": {}}
+    });
+    let mut req = authorized(json_request(Method::POST, "/mcp", &body), &harness.token);
+    req.headers_mut().insert(
+        "accept",
+        "application/json, text/event-stream".parse().unwrap(),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let providers = value["result"]["structuredContent"]["providers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let free = providers
+        .iter()
+        .find(|row| row["provider"] == "free")
+        .unwrap_or_else(|| panic!("free is missing from status: {value}"));
+    assert_eq!(free["health"], "healthy", "{free}");
+    assert_eq!(free["accounts_ready"], 1, "{free}");
+}
+
 fn media_store(dir: &TempDir) -> Arc<MediaStore> {
     Arc::new(MediaStore::new(
         dir.path().join("media"),
