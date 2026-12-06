@@ -272,11 +272,18 @@ fn host_is_loopback(headers: &HeaderMap) -> bool {
     };
     let host = host.trim();
     let name = if let Some(rest) = host.strip_prefix('[') {
-        // `[::1]:20140`
-        match rest.split_once(']') {
-            Some((inner, _)) => inner,
-            None => return false,
+        // `[::1]` or `[::1]:20140`; nothing else may follow the closing bracket.
+        let Some((inner, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = tail.strip_prefix(':');
+        if !tail.is_empty()
+            && !port
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
         }
+        inner
     } else {
         match host.rsplit_once(':') {
             // A bare IPv6 host has several colons, so only strip a single port.

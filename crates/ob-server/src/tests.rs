@@ -398,6 +398,47 @@ async fn wrong_admin_key_on_login_still_counts_toward_the_budget() {
 }
 
 #[tokio::test]
+async fn loopback_host_rejects_text_after_the_ipv6_bracket() {
+    let (router, _dir, _) = router();
+
+    for host in ["[::1]", "[::1]:20140"] {
+        let req = with_header(
+            request(Method::GET, "/api/admin/capabilities", LOOPBACK),
+            "host",
+            host,
+        );
+        let (status, _, body) = call(&router, req).await;
+        assert_eq!(status, StatusCode::OK, "{host}");
+        assert_eq!(json_body(&body)["auth"], "loopback", "{host}");
+    }
+
+    for host in ["[::1]junk", "[::1]:", "[::1]:port", "[::1]:20140junk"] {
+        let req = with_header(
+            request(Method::GET, "/api/admin/capabilities", LOOPBACK),
+            "host",
+            host,
+        );
+        let (status, _, _) = call(&router, req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{host}");
+    }
+}
+
+#[tokio::test]
+async fn api_key_creation_rejects_empty_scope_refs() {
+    let (router, _dir, _) = router();
+
+    for body in [
+        "{\"name\":\"ci\",\"scopes\":[{\"kind\":\"group\",\"ref\":\"\"}]}",
+        "{\"name\":\"ci\",\"scopes\":[{\"kind\":\"account\",\"ref\":\"\"}]}",
+    ] {
+        let req = with_json(request(Method::POST, "/api/admin/keys", LOOPBACK), body);
+        let (status, _, response) = call(&router, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(error_code(&response), "invalid_request", "{body}");
+    }
+}
+
+#[tokio::test]
 async fn rate_limit_blocks_after_five_failures() {
     let (router, _dir, _) = router();
     for _ in 0..5 {

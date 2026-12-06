@@ -239,6 +239,16 @@ pub(crate) async fn list_keys(State(ctx): State<Ctx>) -> Result<Json<Vec<ApiKey>
     ctx.store.list_api_keys().map(Json).map_err(store_error)
 }
 
+/// `group:` and `account:` without a target would authorise nothing (or everything, depending
+/// on the matcher), so reject them like `serve::parse_scope` does.
+fn scope_ref_present(scope: &Scope) -> bool {
+    match scope {
+        Scope::Group(group) => !group.trim().is_empty(),
+        Scope::Account(account) => !account.0.trim().is_empty(),
+        _ => true,
+    }
+}
+
 pub(crate) async fn create_key(
     State(ctx): State<Ctx>,
     AdminJson(body): AdminJson<KeyBody>,
@@ -247,6 +257,14 @@ pub(crate) async fn create_key(
         return Err(envelope(
             StatusCode::BAD_REQUEST,
             "name and scopes are required",
+            "invalid_request_error",
+            "invalid_request",
+        ));
+    }
+    if !body.scopes.iter().all(scope_ref_present) {
+        return Err(envelope(
+            StatusCode::BAD_REQUEST,
+            "group and account scopes need a non-empty ref",
             "invalid_request_error",
             "invalid_request",
         ));
