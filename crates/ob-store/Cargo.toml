@@ -1,0 +1,28 @@
+[package]
+name = "ob-store"
+description = "SQLite storage: embedded migrations, repositories, batched log writer, credential sealing, backups"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ob-core.workspace = true
+aes-gcm.workspace = true
+keyring.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

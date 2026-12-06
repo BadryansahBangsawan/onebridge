@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ob-core"]
+members = ["crates/onebridge", "crates/ob-core", "crates/ob-store", "crates/ob-server"]
 
 [workspace.package]
 edition = "2024"
