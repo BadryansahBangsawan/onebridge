@@ -324,6 +324,50 @@ async fn wrong_key_gets_invalid_admin_key_on_login() {
 }
 
 #[tokio::test]
+async fn login_without_a_presented_credential_does_not_burn_the_budget() {
+    let (router, _dir, _) = router();
+
+    // An omitted or empty admin key presented no guess, so ten of them must not lock the IP.
+    for body in ["{}", "{\"admin_key\":\"\"}"] {
+        for _ in 0..10 {
+            let req = with_json(request(Method::POST, "/api/admin/session", REMOTE), body);
+            let (status, _, response) = call(&router, req).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            assert_eq!(error_code(&response), "invalid_admin_key", "{body}");
+        }
+    }
+
+    let req = with_json(
+        request(Method::POST, "/api/admin/session", REMOTE),
+        &format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}"),
+    );
+    let (status, _, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn wrong_admin_key_on_login_still_counts_toward_the_budget() {
+    let (router, _dir, _) = router();
+    for _ in 0..5 {
+        let req = with_json(
+            request(Method::POST, "/api/admin/session", REMOTE),
+            "{\"admin_key\":\"nope\"}",
+        );
+        let (status, _, _) = call(&router, req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    let req = with_json(
+        request(Method::POST, "/api/admin/session", REMOTE),
+        &format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}"),
+    );
+    let (status, headers, body) = call(&router, req).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(error_code(&body), "rate_limited");
+    assert!(headers.contains_key(header::RETRY_AFTER));
+}
+
+#[tokio::test]
 async fn rate_limit_blocks_after_five_failures() {
     let (router, _dir, _) = router();
     for _ in 0..5 {
@@ -761,6 +805,63 @@ async fn invalid_access_jwt_still_counts_toward_the_budget() {
         call(&router, tunnel_request(Some(&access_token("aud-123", 600)))).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(error_code(&body), "rate_limited");
+    assert!(headers.contains_key(header::RETRY_AFTER));
+}
+
+fn tunnel_login(assertion: Option<&str>, body: &str) -> Request<Body> {
+    let req = with_header(
+        request(Method::POST, "/api/admin/session", REMOTE),
+        "cf-connecting-ip",
+        "198.51.100.7",
+    );
+    let req = match assertion {
+        Some(token) => with_header(req, "cf-access-jwt-assertion", token),
+        None => req,
+    };
+    with_json(req, body)
+}
+
+#[tokio::test]
+async fn login_with_a_missing_access_assertion_does_not_burn_the_budget() {
+    let router = build(jwt_ctx());
+    let body = format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}");
+
+    // The assertion was never presented, so this is not a guess at a credential.
+    for _ in 0..10 {
+        let (status, _, response) = call(&router, tunnel_login(None, &body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(error_code(&response), "invalid_admin_key");
+    }
+
+    let (status, _, _) = call(
+        &router,
+        tunnel_login(Some(&access_token("aud-123", 600)), &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn login_with_a_bad_access_assertion_counts_toward_the_budget() {
+    let router = build(jwt_ctx());
+    let body = format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}");
+
+    for _ in 0..5 {
+        let (status, _, _) = call(
+            &router,
+            tunnel_login(Some(&access_token("other-aud", 600)), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    let (status, headers, response) = call(
+        &router,
+        tunnel_login(Some(&access_token("aud-123", 600)), &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(error_code(&response), "rate_limited");
     assert!(headers.contains_key(header::RETRY_AFTER));
 }
 

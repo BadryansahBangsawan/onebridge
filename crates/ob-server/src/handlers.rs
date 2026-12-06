@@ -91,15 +91,16 @@ pub(crate) async fn login(
         return crate::http_error::too_many(wait);
     }
 
-    let token = body
-        .admin_key
-        .as_deref()
-        .or_else(|| auth::bearer(&headers))
-        .unwrap_or_default();
+    let token = body.admin_key.as_deref().or_else(|| auth::bearer(&headers));
+    let key_ok = token.is_some_and(|token| auth::admin_key_matches(&ctx.config, token));
 
     // Tunnel traffic must present a valid Access assertion before the key is even looked at.
-    if !auth::tunnel_ok(&ctx, &headers).await || !auth::admin_key_matches(&ctx.config, token) {
-        if !loopback {
+    // Only a presented and wrong credential counts against the budget (PRD §8): a missing
+    // assertion, an empty key or no key at all is not a guess at the secret.
+    let tunnel = auth::tunnel_check(&ctx, &headers).await;
+    if !matches!(tunnel, auth::TunnelCheck::Ok) || !key_ok {
+        let wrong_key = token.is_some_and(|token| !token.is_empty()) && !key_ok;
+        if !loopback && (wrong_key || matches!(tunnel, auth::TunnelCheck::Invalid)) {
             ctx.limiter.record_failure(ip);
         }
         return crate::http_error::invalid_admin_key();

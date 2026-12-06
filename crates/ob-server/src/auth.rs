@@ -333,7 +333,7 @@ pub(crate) fn clear_cookie(secure: bool) -> header::HeaderValue {
 }
 
 /// Result of validating Cloudflare Access for a request.
-enum TunnelCheck {
+pub(crate) enum TunnelCheck {
     /// No assertion was needed, or the one presented was valid.
     Ok,
     /// Tunnel traffic arrived without an assertion: no credential was presented.
@@ -342,7 +342,7 @@ enum TunnelCheck {
     Invalid,
 }
 
-async fn tunnel_check(ctx: &Ctx, headers: &HeaderMap) -> TunnelCheck {
+pub(crate) async fn tunnel_check(ctx: &Ctx, headers: &HeaderMap) -> TunnelCheck {
     if ctx.config.cf_access.is_none() {
         return TunnelCheck::Ok;
     }
@@ -361,11 +361,6 @@ async fn tunnel_check(ctx: &Ctx, headers: &HeaderMap) -> TunnelCheck {
     } else {
         TunnelCheck::Invalid
     }
-}
-
-/// When `cf_access` is configured, tunneled requests must carry a valid Access JWT.
-pub(crate) async fn tunnel_ok(ctx: &Ctx, headers: &HeaderMap) -> bool {
-    matches!(tunnel_check(ctx, headers).await, TunnelCheck::Ok)
 }
 
 // --- middleware -------------------------------------------------------------------------
