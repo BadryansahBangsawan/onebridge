@@ -3,6 +3,10 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A change to this workflow builds both archives in its PR (no release is published),
+  # so the binaries can be tried on their hosts before a tag.
+  pull_request:
+    paths: [".github/workflows/release.yml"]
 
 permissions:
   contents: write
@@ -29,64 +33,87 @@ jobs:
           path: crates/ob-server/webui/dist
           if-no-files-found: error
 
-  build:
+  # bbserver runs Debian 12 (glibc 2.36). A binary linked on ubuntu-latest needs glibc 2.39
+  # and does not start there, so the Linux archive is built in the same Debian release,
+  # still natively on x86_64 (PRD §5.13: no cross-compiled release).
+  build-linux:
     needs: web
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Native runners only (PRD §5.13); no cross-compiled release. The two targets are
-          # the hosts OneBridge runs on (bbserver x86_64, the Mac aarch64); hosted Arm Linux
-          # runners are not available to this private repository without paid runners.
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    env:
+      TARGET: x86_64-unknown-linux-gnu
     steps:
+      # BoringSSL (through wreq) builds with cmake and clang.
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
+            cmake clang libclang-dev perl pkg-config
       - uses: actions/checkout@v4
-
       - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          target: ${{ matrix.target }}
-          cache: true
-
-      # BoringSSL (through wreq) builds with cmake.
-      - name: Install cmake (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake
-      - name: Install cmake (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake || true
-
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          # rust-toolchain.toml pins the channel; install it explicitly.
+          "$HOME/.cargo/bin/rustup" toolchain install
       - uses: actions/download-artifact@v4
         with:
           name: webui-dist
           path: crates/ob-server/webui/dist
-
       - name: Build
-        run: cargo build --release --locked -p onebridge --features webui --target ${{ matrix.target }}
-
+        run: cargo build --release --locked -p onebridge --features webui --target "$TARGET"
       - name: Package
         shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           mkdir -p dist
           cp "target/$TARGET/release/onebridge" dist/onebridge
           tar -C dist -czf "dist/onebridge-$TARGET.tar.gz" onebridge
           rm dist/onebridge
-
       - uses: actions/upload-artifact@v4
         with:
-          name: onebridge-${{ matrix.target }}
+          name: onebridge-x86_64-unknown-linux-gnu
+          path: dist/
+          if-no-files-found: error
+
+  build-mac:
+    needs: web
+    runs-on: macos-latest
+    env:
+      TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          target: aarch64-apple-darwin
+          cache: true
+      # BoringSSL (through wreq) builds with cmake.
+      - name: Install cmake
+        run: brew install cmake || true
+      - uses: actions/download-artifact@v4
+        with:
+          name: webui-dist
+          path: crates/ob-server/webui/dist
+      - name: Build
+        run: cargo build --release --locked -p onebridge --features webui --target "$TARGET"
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/$TARGET/release/onebridge" dist/onebridge
+          tar -C dist -czf "dist/onebridge-$TARGET.tar.gz" onebridge
+          rm dist/onebridge
+      - uses: actions/upload-artifact@v4
+        with:
+          name: onebridge-aarch64-apple-darwin
           path: dist/
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [build-linux, build-mac]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
