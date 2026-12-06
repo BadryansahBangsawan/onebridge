@@ -402,6 +402,17 @@ fn long_messages_are_truncated() {
 }
 
 #[test]
+fn truncation_never_leaves_an_unclosed_tag() {
+    let text = truncate(format!(
+        "{}{}",
+        "x".repeat(MAX_MESSAGE_CHARS - 2),
+        "<b>tail"
+    ));
+    assert!(!text.contains('<'), "{text}");
+    assert_eq!(text.chars().count(), MAX_MESSAGE_CHARS - 1);
+}
+
+#[test]
 fn telegram_errors_never_show_the_url_or_token() {
     for error in [
         TelegramError::Transport,

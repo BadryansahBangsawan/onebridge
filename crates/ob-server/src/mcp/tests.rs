@@ -188,6 +188,33 @@ fn flush(store: &Store) {
 }
 
 #[tokio::test]
+async fn initialize_handshake_then_tool_list() {
+    let harness = harness(vec![Scope::Mcp]);
+    let (status, value) = rpc(
+        &harness,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test-client", "version": "1"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let result = result(&value);
+    assert_eq!(result["serverInfo"]["name"], "onebridge");
+    assert!(result["capabilities"]["tools"].is_object(), "{value}");
+
+    let (status, value) = rpc(&harness, list(2)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(!tool_names(&value).is_empty());
+}
+
+#[tokio::test]
 async fn read_key_sees_read_tools_only() {
     let harness = harness(vec![Scope::Mcp]);
     let (status, value) = rpc(&harness, list(1)).await;

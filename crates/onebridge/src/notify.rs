@@ -503,6 +503,12 @@ fn truncate(mut text: String) -> String {
         return text;
     }
     text = text.chars().take(MAX_MESSAGE_CHARS - 1).collect();
+    // Telegram's HTML parser rejects an unclosed tag; cut before the dangling one.
+    if let Some(last) = text.rfind('<')
+        && !text[last..].contains('>')
+    {
+        text.truncate(last);
+    }
     text.push('…');
     text
 }

@@ -343,11 +343,16 @@ struct McpServer {
 
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "OneBridge: read status, quota, models, logs and usage; admin keys may also run \
-             test_model, account actions, catalog sync and combo edits. Credentials and key \
-             management never leave the dashboard.",
-        )
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(rmcp::model::Implementation::new(
+                "onebridge",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(
+                "OneBridge: read status, quota, models, logs and usage; admin keys may also run \
+                 test_model, account actions, catalog sync and combo edits. Credentials and key \
+                 management never leave the dashboard.",
+            )
     }
 
     async fn list_tools(
@@ -757,7 +762,12 @@ impl McpServer {
             }
             if let Some(capability) = &capability {
                 let caps = &row["caps"][capability];
-                if caps.is_null() || caps == "no" || caps == "unknown" {
+                if caps.is_null()
+                    || caps.as_bool() == Some(false)
+                    || caps.as_str().is_some_and(|value| {
+                        matches!(value.to_ascii_lowercase().as_str(), "no" | "unknown")
+                    })
+                {
                     continue;
                 }
             }
@@ -878,6 +888,9 @@ impl McpServer {
             total.requests, total.tokens_in, total.tokens_out
         )];
         for ((provider, model, key), use_row) in groups {
+            if groups_out.len() >= MAX_LINES {
+                break;
+            }
             lines.push(format!(
                 "{provider}/{model} key={key}: {} req, {} in / {} out",
                 use_row.requests, use_row.tokens_in, use_row.tokens_out
@@ -919,11 +932,15 @@ impl McpServer {
         }
         let value = self.surface.test_model(&model).await;
         if value.get("ok").and_then(Value::as_bool) == Some(false) {
-            return Err(value
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("test_model failed")
-                .to_string());
+            return Err(match value.get("error") {
+                Some(Value::String(message)) => message.clone(),
+                Some(error) => error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| error.to_string()),
+                None => "test_model failed".to_string(),
+            });
         }
         let mut lines = vec![model.clone()];
         if let Some(ttft) = value.get("ttft_ms").and_then(Value::as_u64) {
