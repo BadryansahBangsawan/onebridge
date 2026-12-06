@@ -296,6 +296,36 @@ async fn session_login_sets_a_strict_cookie_and_logout_kills_it() {
 }
 
 #[tokio::test]
+async fn session_routes_work_without_connect_info() {
+    let (router, _dir, _) = router();
+
+    // `app` is public and may be served without `into_make_service_with_connect_info`.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/admin/session")
+        .header(header::HOST, "127.0.0.1:20140")
+        .body(Body::empty())
+        .expect("request");
+    let req = with_json(req, &format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}"));
+    let (status, headers, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let cookie = cookie_from(&headers);
+
+    let req = with_header(
+        Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/admin/session")
+            .header(header::HOST, "127.0.0.1:20140")
+            .body(Body::empty())
+            .expect("request"),
+        "cookie",
+        &cookie,
+    );
+    let (status, _, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn loopback_login_cookie_has_no_secure_flag() {
     let (router, _dir, _) = router();
     let req = with_json(

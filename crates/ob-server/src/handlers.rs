@@ -1,11 +1,11 @@
 //! Route handlers for the M0 surface (PRD §6): health, admin session, capabilities,
 //! settings, keys and the event stream.
 
-use std::{convert::Infallible, net::SocketAddr, time::Duration};
+use std::{convert::Infallible, time::Duration};
 
 use axum::{
     Json,
-    extract::{ConnectInfo, Extension, Path, State},
+    extract::{Extension, Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{
         IntoResponse, Response,
@@ -77,11 +77,10 @@ pub(crate) struct LoginBody {
 
 pub(crate) async fn login(
     State(ctx): State<Ctx>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    auth::Peer(peer): auth::Peer,
     headers: HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> Response {
-    let peer = Some(ConnectInfo(peer));
     // Direct loopback is already trusted, so the limiter never applies to it; otherwise
     // remote tunnel failures could lock the owner out of the login route (see
     // `auth::require_admin`).
@@ -117,10 +116,9 @@ pub(crate) async fn login(
 
 pub(crate) async fn logout(
     State(ctx): State<Ctx>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    auth::Peer(peer): auth::Peer,
     headers: HeaderMap,
 ) -> Response {
-    let peer = Some(ConnectInfo(peer));
     if let Some(id) = auth::session_id(&headers) {
         ctx.sessions.revoke(id);
     }

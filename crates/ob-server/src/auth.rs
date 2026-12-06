@@ -10,8 +10,8 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::{ConnectInfo, State},
-    http::{HeaderMap, Request, StatusCode, header},
+    extract::{ConnectInfo, FromRequestParts, State},
+    http::{HeaderMap, Request, StatusCode, header, request::Parts},
     middleware::Next,
     response::Response,
 };
@@ -210,6 +210,23 @@ fn purge_rate_map(map: &mut HashMap<IpAddr, Window>, window: Duration) {
 /// `serve` always does; then no request is trusted as loopback.
 pub(crate) fn peer_ip(peer: Option<ConnectInfo<SocketAddr>>) -> Option<IpAddr> {
     peer.map(|ConnectInfo(addr)| addr.ip())
+}
+
+/// Optional socket peer as an extractor. `app` is public, so a caller may serve it without
+/// `into_make_service_with_connect_info`; login and logout must not turn that into a 500.
+pub(crate) struct Peer(pub(crate) Option<ConnectInfo<SocketAddr>>);
+
+impl<S> FromRequestParts<S> for Peer
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts.extensions.get::<ConnectInfo<SocketAddr>>().copied(),
+        ))
+    }
 }
 
 /// The real client IP for the rate limit: `Cf-Connecting-IP` only once Cloudflare Access is
