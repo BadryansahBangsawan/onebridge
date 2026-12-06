@@ -294,11 +294,14 @@ mod tests {
             dir.path().to_path_buf(),
             [7u8; 32],
             1024,
-            Duration::from_millis(1),
+            // Long enough that "fresh" really is fresh on a loaded machine (a 1 ms TTL made
+            // the reload below race the clock), short enough to wait out.
+            Duration::from_millis(300),
         );
         let bytes = Bytes::from_static(b"png-bytes");
         let id = store.save("image", "image/png", &bytes).unwrap();
-        std::thread::sleep(Duration::from_millis(10));
+        assert!(store.load(&id).unwrap().is_some());
+        std::thread::sleep(Duration::from_millis(400));
         assert!(store.load(&id).unwrap().is_none());
         // The sweep also removed the sidecar, so saving the same bytes again starts clean.
         assert_eq!(store.save("image", "image/png", &bytes).unwrap(), id);
