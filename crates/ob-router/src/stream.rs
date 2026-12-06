@@ -1,0 +1,89 @@
+//! The stream handed to `ob-server`: starts at the commit event, holds the account slot,
+//! and forwards a post-commit failure as the final item (PRD §5.8 step 8).
+
+use std::{collections::VecDeque, pin::Pin, task::Poll};
+
+use futures::Stream;
+use ob_core::{AccountId, ChatError, ChatEvent, EventStream};
+use tokio::sync::OwnedSemaphorePermit;
+
+/// One routed answer. `stream` begins with `Start` and the first delta; everything the router
+/// needed before that point (admission, failover) already happened.
+pub struct Routed {
+    pub provider: String,
+    pub account: AccountId,
+    pub model: String,
+    /// Accounts tried for this request, the successful one included.
+    pub attempts: usize,
+    pub stream: EventStream,
+}
+
+impl std::fmt::Debug for Routed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Routed")
+            .field("provider", &self.provider)
+            .field("account", &self.account)
+            .field("model", &self.model)
+            .field("attempts", &self.attempts)
+            .field("stream", &"<event stream>")
+            .finish()
+    }
+}
+
+pub(crate) fn committed(
+    prefix: Vec<ChatEvent>,
+    inner: EventStream,
+    permit: OwnedSemaphorePermit,
+) -> EventStream {
+    Box::pin(CommittedStream {
+        prefix: prefix.into(),
+        inner,
+        _permit: permit,
+        done: false,
+    })
+}
+
+struct CommittedStream {
+    prefix: VecDeque<ChatEvent>,
+    inner: EventStream,
+    /// Released when the client drops the stream, which also drops `inner` and cancels the
+    /// upstream request.
+    _permit: OwnedSemaphorePermit,
+    done: bool,
+}
+
+impl Stream for CommittedStream {
+    type Item = Result<ChatEvent, ChatError>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some(event) = this.prefix.pop_front() {
+            return Poll::Ready(Some(Ok(event)));
+        }
+        if this.done {
+            return Poll::Ready(None);
+        }
+        match this.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(event))) => {
+                if matches!(event, ChatEvent::Done(_)) {
+                    this.done = true;
+                }
+                Poll::Ready(Some(Ok(event)))
+            }
+            // After the commit point an upstream failure is forwarded once; the router never
+            // switches accounts here.
+            Poll::Ready(Some(Err(error))) => {
+                this.done = true;
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                this.done = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
