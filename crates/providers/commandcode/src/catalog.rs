@@ -58,6 +58,8 @@ pub fn catalog_error(message: &str) -> ChatError {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     #[test]

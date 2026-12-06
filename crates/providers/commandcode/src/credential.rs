@@ -303,6 +303,8 @@ fn routing_error(message: &str) -> ChatError {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     fn parse(raw: &str) -> Result<Credential, ChatError> {
@@ -407,12 +409,12 @@ mod tests {
 
     #[test]
     fn model_set_validation_and_alias_resolution() {
-        let credential = parse(&format!(
-            r#"{{"api_key":"user_a","models":[
-                {{"name":"deepseek/deepseek-v4-pro","alias":"cc-pro"}},
-                {{"name":"thinkingmachines/inkling-2-small:free"}}
-            ]}}"#
-        ))
+        let credential = parse(
+            r#"{"api_key":"user_a","models":[
+                {"name":"deepseek/deepseek-v4-pro","alias":"cc-pro"},
+                {"name":"thinkingmachines/inkling-2-small:free"}
+            ]}"#,
+        )
         .expect("models");
         assert_eq!(
             credential.resolve_model("cc-pro").as_deref(),

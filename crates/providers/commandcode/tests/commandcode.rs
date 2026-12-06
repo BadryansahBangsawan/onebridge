@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 //! Command Code provider against the recorded upstream behaviour: NDJSON fixtures (the M1
 //! done-criterion), request/header shape, allowlist, status mapping and the provider contract.
 

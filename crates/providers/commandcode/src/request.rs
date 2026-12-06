@@ -97,15 +97,18 @@ pub fn build(
     if let Some(top_p) = req.top_p {
         params.insert("top_p".into(), Value::from(top_p));
     }
-    if let Some(effort) = req.reasoning_effort.as_deref().map(str::trim) {
-        if !effort.is_empty() {
-            params.insert("reasoning_effort".into(), Value::String(effort.to_string()));
-        }
+    if let Some(effort) = req
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+    {
+        params.insert("reasoning_effort".into(), Value::String(effort.to_string()));
     }
-    if let Some(tools) = &req.tools {
-        if !tools.is_empty() {
-            params.insert("tools".into(), Value::Array(tools_of(tools)?));
-        }
+    if let Some(tools) = &req.tools
+        && !tools.is_empty()
+    {
+        params.insert("tools".into(), Value::Array(tools_of(tools)?));
     }
 
     let body = json!({
@@ -327,6 +330,8 @@ fn tool_arguments_error() -> ChatError {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
     use ob_core::{Message, Role};
 

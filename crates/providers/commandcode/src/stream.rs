@@ -93,10 +93,10 @@ impl Decoder {
         if self.failed.is_none() && self.buffer.len() > MAX_EVENT_BYTES {
             self.fail(protocol("CommandCode event exceeds size limit"));
         }
-        if let Some(error) = &self.failed {
-            if !events.iter().any(Result::is_err) {
-                events.push(Err(error.clone()));
-            }
+        if let Some(error) = &self.failed
+            && !events.iter().any(Result::is_err)
+        {
+            events.push(Err(error.clone()));
         }
         events
     }
@@ -304,10 +304,10 @@ impl Decoder {
         if self.terminal_sent {
             return;
         }
-        if self.include_usage {
-            if let Some(usage) = self.usage {
-                events.push(Ok(ChatEvent::Usage(usage)));
-            }
+        if self.include_usage
+            && let Some(usage) = self.usage
+        {
+            events.push(Ok(ChatEvent::Usage(usage)));
         }
         events.push(Ok(ChatEvent::Done(self.finish_reason())));
         self.terminal_sent = true;
@@ -431,6 +431,8 @@ fn protocol(message: &str) -> ChatError {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     const TEXT: &str = include_str!("../tests/fixtures/commandcode-text.ndjson");
