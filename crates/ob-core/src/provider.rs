@@ -1,0 +1,103 @@
+//! The `Provider` trait: everything upstream-specific hides behind it (PRD §5.5).
+
+use std::{pin::Pin, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use futures::Stream;
+
+use crate::{
+    account::{Account, Quota},
+    chat::{ChatEvent, ChatRequest},
+    error::ChatError,
+    login::{LoginAttempt, LoginStart, LoginState, NewCredential},
+    model::Model,
+};
+
+pub type EventStream = Pin<Box<dyn Stream<Item = Result<ChatEvent, ChatError>> + Send>>;
+
+#[async_trait]
+pub trait Provider: Send + Sync {
+    /// `gemini`, `freecode`, `freepi`, `free`, `commandcode`, `antigravity`, or an
+    /// `openai-compat` instance id.
+    fn id(&self) -> &str;
+    async fn models(&self, acc: &Account) -> Result<Vec<Model>, ChatError>;
+    /// Always a stream; non-stream requests are collected by `ob-server`. Dropping the stream
+    /// must cancel the upstream request.
+    async fn chat(&self, acc: &Account, req: ChatRequest) -> Result<EventStream, ChatError>;
+    async fn quota(&self, acc: &Account) -> Result<Quota, ChatError>;
+
+    fn responder(&self) -> Option<&dyn Responder> {
+        None
+    }
+    fn media(&self) -> Option<&dyn MediaMaker> {
+        None
+    }
+    fn login(&self) -> Option<&dyn Loginer> {
+        None
+    }
+    fn jobs(&self) -> Vec<JobSpec> {
+        vec![]
+    }
+    /// Providers without accounts (the free lane) return the one account they serve with.
+    fn shared_account(&self) -> Option<Account> {
+        None
+    }
+}
+
+/// Native Responses API (gemini). Still routed: admission, failover and logging apply.
+#[async_trait]
+pub trait Responder: Send + Sync {
+    async fn respond(
+        &self,
+        acc: &Account,
+        req: ChatRequest,
+        responses_fields: serde_json::Value,
+    ) -> Result<EventStream, ChatError>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
+}
+
+#[derive(Clone, Debug)]
+pub struct MediaOutput {
+    pub mime: String,
+    pub bytes: bytes::Bytes,
+}
+
+#[async_trait]
+pub trait MediaMaker: Send + Sync {
+    async fn generate(
+        &self,
+        acc: &Account,
+        kind: MediaKind,
+        prompt: &str,
+        options: serde_json::Value,
+    ) -> Result<Vec<MediaOutput>, ChatError>;
+}
+
+#[async_trait]
+pub trait Loginer: Send + Sync {
+    async fn start(&self, req: LoginStart) -> Result<LoginAttempt, ChatError>;
+    async fn poll(&self, attempt_id: &str) -> LoginState;
+    async fn cancel(&self, attempt_id: &str);
+    /// Verify a credential from this machine's egress before it is saved (bbserver import).
+    async fn verify(&self, cred: &NewCredential, proxy_url: Option<&str>) -> Result<(), ChatError>;
+}
+
+/// A background job a provider asks the scheduler to run (cookie rotation, ad reports, …).
+#[async_trait]
+pub trait Job: Send + Sync {
+    async fn run(&self) -> Result<(), ChatError>;
+}
+
+#[derive(Clone)]
+pub struct JobSpec {
+    pub name: &'static str,
+    pub every: Duration,
+    /// Hard limit for one run; the scheduler cancels a run that exceeds it.
+    pub timeout: Duration,
+    pub job: Arc<dyn Job>,
+}

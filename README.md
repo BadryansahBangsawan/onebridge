@@ -2,9 +2,60 @@
 
 One Rust binary and one embedded dashboard that replace the separate AI bridges (freecode, FreePi, Gemini web, Command Code, the free lane and `agyp`) behind a single OpenAI-compatible API, plus a direct Antigravity provider and an MCP server.
 
-Status: spec approved, implementation not started (next phase: M0).
+Status: M0 (skeleton) built: config, SQLite store with sealed secrets, admin auth, event bus, server, provider testkit, baseline benchmark and the dashboard shell. No provider and no `/v1` route yet (M1). The three M0 live spikes (PRD §10) are still open.
 
 - Product requirements: [`docs/specs/onebridge-prd.md`](docs/specs/onebridge-prd.md)
+- Architecture decisions: [`docs/adr/`](docs/adr/)
 - Dashboard design (Pairdraw/Figma file): [`design/onebridge-dashboard.fig`](design/onebridge-dashboard.fig)
+
+## Layout
+
+| Path | What |
+|---|---|
+| `crates/ob-core` | Provider trait, phase-aware HTTP client, SSE reader, error model, `testkit` (fake upstream + contract suite) |
+| `crates/ob-store` | SQLite store: migrations, single writer, AES-256-GCM sealing, API keys |
+| `crates/ob-server` | axum server: admin API, auth and rate limit, event bus, embedded dashboard at `/ui` |
+| `crates/onebridge` | The binary: config, `serve`, `doctor`, key commands, scheduled jobs |
+| `web/` | Dashboard (Vite, React, TanStack Router/Query, Tailwind v4, Biome, Vitest; bun) |
+| `deploy/` | systemd unit (bbserver) and launchd plist (Mac) |
+
+## Quick start
+
+Needs the Rust toolchain from `rust-toolchain.toml` and bun.
+
+```sh
+make build                       # web build + release binary with the dashboard embedded
+./target/release/onebridge doctor
+./target/release/onebridge serve # http://127.0.0.1:20140/ui
+```
+
+Configuration comes from flags, then the environment, then `$ONEBRIDGE_HOME/config.env` (default `~/.onebridge`), then the `settings` table. Main keys: `ONEBRIDGE_HOST`, `ONEBRIDGE_PORT` (20140), `ONEBRIDGE_HOME`, `ONEBRIDGE_ADMIN_KEY`, `ONEBRIDGE_MASTER_KEY_FILE` (on macOS the master key otherwise lives in the Keychain), `ONEBRIDGE_CF_ACCESS_TEAM` and `ONEBRIDGE_CF_ACCESS_AUD` for tunnel traffic. `onebridge --help` lists the commands (`serve`, `doctor`, `key export`, `keys list|create|revoke`, `accounts list`).
+
+Requests from the same machine (loopback, no proxy headers) need no admin key. Everyone else signs in with the admin key, or comes through Cloudflare Access.
+
+## Commands
+
+| Command | What |
+|---|---|
+| `make check` | Everything CI runs: web build, `cargo fmt --check`, clippy `-D warnings`, `cargo test --workspace --features ob-core/testkit`, web typecheck, lint and tests |
+| `make build` | Release binary with the dashboard embedded |
+| `make web` | Dashboard build only (into `crates/ob-server/webui/dist`) |
+| `cd web && ONEBRIDGE_URL=http://127.0.0.1:20140 bunx vite` | Dashboard dev server against a running instance |
+| `cargo bench -p ob-server --features ob-core/testkit` | Baseline latency benchmarks (`stack`, `upstream`, `sse`) |
+
+CI (`.github/workflows/ci.yml`) runs `make check` on every pull request and on pushes to `main`.
+
+## Baseline benchmark (M0)
+
+Apple M4, load average about 3, 2,000 iterations per case. Target from PRD §10: overhead under 5 ms p95.
+
+| Case | Overhead p50 | Overhead p95 |
+|---|---|---|
+| Server stack, `GET /health` (full middleware vs bare axum) | 0.005 ms | 0.019 ms |
+| Server stack, `GET /api/admin/capabilities` | 0.008 ms | 0.006 ms |
+| Upstream path, time to first event (client + timeouts + SSE vs raw reqwest) | 0.001 ms | 0.002 ms |
+| Upstream path, full 200-event stream | 0.070 ms | 0.076 ms |
+
+The SSE parser reads about 1.8 million events/s (226 MiB/s) on a 1 MiB stream in random chunks.
 
 Private repository. All rights reserved.
