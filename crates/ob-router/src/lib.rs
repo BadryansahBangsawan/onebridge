@@ -6,14 +6,18 @@
 //! list on the request path.
 
 mod admission;
+mod alias;
 mod catalog;
+mod combo;
 mod config;
 mod resolve;
 mod router;
 mod runtime;
 mod stream;
 
+pub use alias::{Alias, AliasKind};
 pub use catalog::CatalogEntry;
+pub use combo::{Combo, ComboMode};
 pub use config::{ProviderPolicy, RouterConfig, Strategy};
 pub use resolve::{Entry, Target};
 pub use router::{AccountFilter, Router};

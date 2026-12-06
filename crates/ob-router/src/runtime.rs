@@ -65,6 +65,9 @@ pub(crate) struct View {
     pub last_used: Option<Instant>,
     pub cooldown_until: Option<Instant>,
     pub quota_reset_ms: Option<i64>,
+    /// Lowest remaining fraction of the buckets that cover this model; `None` when nothing is
+    /// known. Sticky routing switches at `ProviderPolicy::reserve`.
+    pub quota_remaining: Option<f64>,
     pub last_fail: Option<Instant>,
     /// A permit is free and `min_interval` has elapsed: the account can start a request now.
     pub startable: bool,
@@ -161,6 +164,7 @@ impl Runtime {
             last_used: state.last_used,
             cooldown_until,
             quota_reset_ms: quota_block(&state.quota, model, free_unlimited, now_ms()),
+            quota_remaining: quota_remaining(&state.quota, model, free_unlimited, now_ms()),
             last_fail: state.last_fail,
             startable,
         }
@@ -263,6 +267,25 @@ fn transition(current: &mut AccountStatus, to: AccountStatus) -> Option<StatusCh
     let from = *current;
     *current = to;
     Some(StatusChange { from, to })
+}
+
+/// Lowest remaining fraction across the buckets that cover this model (same coverage rules as
+/// [`quota_block`]).
+fn quota_remaining(quota: &Quota, model: &str, free_unlimited: bool, now_ms: i64) -> Option<f64> {
+    let model_bucket = format!("sub:{model}");
+    let mut lowest: Option<f64> = None;
+    for bucket in &quota.buckets {
+        if bucket.reset_at_ms.is_some_and(|reset| reset <= now_ms) {
+            continue;
+        }
+        let covers_model = bucket.bucket == model_bucket;
+        let covers_account = !bucket.bucket.starts_with("sub:") && !free_unlimited;
+        if !covers_model && !covers_account {
+            continue;
+        }
+        lowest = Some(lowest.map_or(bucket.remaining, |value| value.min(bucket.remaining)));
+    }
+    lowest
 }
 
 /// Why the account cannot serve this model right now, as the upstream reset time when known.
