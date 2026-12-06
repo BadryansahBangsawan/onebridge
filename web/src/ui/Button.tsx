@@ -30,11 +30,15 @@ export function Button({
   busy?: boolean;
   children: ReactNode;
 }) {
+  const baseLayout = className.includes("hidden")
+    ? "shrink-0 items-center justify-center whitespace-nowrap transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50"
+    : "inline-flex shrink-0 items-center justify-center whitespace-nowrap transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50";
+
   return (
     <button
       type={type}
       aria-busy={busy || undefined}
-      className={`inline-flex shrink-0 items-center justify-center whitespace-nowrap transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${VARIANT[variant]} ${SIZE[size]} ${className}`}
+      className={`${baseLayout} ${VARIANT[variant]} ${SIZE[size]} ${className}`}
       {...rest}
     >
       {children}

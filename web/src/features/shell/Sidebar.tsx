@@ -255,19 +255,19 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
           {healthy} of {list.length} healthy
         </span>
       </div>
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex flex-nowrap items-center gap-1 overflow-x-auto py-0.5">
         {list.slice(0, 6).map((p) => (
           <Link
             key={p.id}
             to="/providers"
             onClick={onNavigate}
             title={`${providerTitle(p)} · ${HEALTH_LABEL[p.health]}`}
-            className="relative rounded-[9px] transition-transform hover:scale-105"
+            className="relative shrink-0 rounded-[8px] transition-transform hover:scale-105"
           >
-            <ProviderLogo kind={p.kind} name={providerTitle(p)} size={28} />
+            <ProviderLogo kind={p.kind} name={providerTitle(p)} size={26} />
             <span
               aria-hidden
-              className={`absolute -right-0.5 -bottom-0.5 size-[9px] rounded-full border-2 border-bg ${HEALTH_DOT[p.health]}`}
+              className={`absolute -right-0.5 -bottom-0.5 size-2 rounded-full border-[1.5px] border-bg ${HEALTH_DOT[p.health]}`}
             />
           </Link>
         ))}

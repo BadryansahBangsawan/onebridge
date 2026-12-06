@@ -56,6 +56,7 @@ function AppShell() {
   const [drawer, setDrawer] = useState(false);
   const [command, setCommand] = useState(false);
   const drawerRef = useRef<HTMLDialogElement>(null);
+  const drawerInnerRef = useRef<HTMLDivElement>(null);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
 
   useEffect(() => connectStream(qc, setStream), [qc]);
@@ -74,7 +75,10 @@ function AppShell() {
   useEffect(() => {
     const el = drawerRef.current;
     if (!el) return;
-    if (drawer && !el.open) el.showModal();
+    if (drawer && !el.open) {
+      el.showModal();
+      drawerInnerRef.current?.focus({ preventScroll: true });
+    }
     if (!drawer && el.open) el.close();
   }, [drawer]);
 
@@ -118,7 +122,11 @@ function AppShell() {
           }}
           className="m-0 h-dvh max-h-none w-[min(308px,86vw)] max-w-none bg-transparent p-2.5 text-fg backdrop:bg-black/65 open:animate-[drawer-in_220ms_var(--ease-out-expo)] lg:hidden"
         >
-          <div className="h-full overflow-y-auto rounded-[22px] border border-line bg-[#0e0e10]">
+          <div
+            ref={drawerInnerRef}
+            tabIndex={-1}
+            className="h-full overflow-y-auto rounded-[22px] border border-line bg-[#0e0e10] outline-none"
+          >
             <Sidebar collapsed={false} onClose={() => setDrawer(false)} onNavigate={() => setDrawer(false)} />
           </div>
         </dialog>

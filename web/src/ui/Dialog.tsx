@@ -23,12 +23,16 @@ export function Dialog({
   width?: number;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
   const titleId = useId();
 
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    if (open && !el.open) el.showModal();
+    if (open && !el.open) {
+      el.showModal();
+      titleRef.current?.focus({ preventScroll: true });
+    }
     if (!open && el.open) el.close();
   }, [open]);
 
@@ -49,7 +53,12 @@ export function Dialog({
     >
       <div className="flex items-start justify-between gap-4 border-b border-line px-6 py-4.5">
         <div className="min-w-0">
-          <h2 id={titleId} className="text-[17px] font-semibold tracking-[-0.01em]">
+          <h2
+            ref={titleRef}
+            id={titleId}
+            tabIndex={-1}
+            className="text-[17px] font-semibold tracking-[-0.01em] outline-none"
+          >
             {title}
           </h2>
           {subtitle && <p className="mt-0.5 text-[12.5px] text-fg-3">{subtitle}</p>}
