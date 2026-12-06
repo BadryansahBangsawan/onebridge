@@ -2,7 +2,7 @@
 
 One Rust binary and one embedded dashboard that replace the separate AI bridges (freecode, FreePi, Gemini web, Command Code, the free lane and `agyp`) behind a single OpenAI-compatible API, plus a direct Antigravity provider and an MCP server.
 
-Status: M1–M6 built: providers freecode, FreePi, Command Code, Gemini (web), the free lane, Antigravity and OpenAI-compatible instances; the router (failover, cooldowns, sticky, combos, aliases, `auto/*`); `/v1` chat, Responses and media; the MCP server; Telegram alerts; the bench job; peers; the full dashboard; import from the old bridges; release and deploy scripts. Not yet deployed (M5 cut-over pending). Per-area behaviour, with the test that pins each rule: [`docs/behavior/`](docs/behavior/).
+Status: M1–M6 built: providers freecode, FreePi, Command Code, Gemini (web), the free lane, Antigravity and OpenAI-compatible instances; the router (failover, cooldowns, sticky, combos, aliases, `auto/*`); `/v1` chat, Responses and media; the MCP server; Telegram alerts; the bench job; peers; the full dashboard; import from the old bridges; release and deploy scripts. Deployed v0.1.2 on bbserver (systemd, loopback `:20140`, no public hostname yet) and on the Mac (LaunchAgent), alongside the old bridges; the M5 cut-over (moving credentials, repointing 9router nodes, the 7-day watch) has not started. Per-area behaviour, with the test that pins each rule: [`docs/behavior/`](docs/behavior/).
 
 - Product requirements: [`docs/specs/onebridge-prd.md`](docs/specs/onebridge-prd.md)
 - Architecture decisions: [`docs/adr/`](docs/adr/)
