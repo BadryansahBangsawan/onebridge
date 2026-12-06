@@ -159,7 +159,19 @@ impl Backend for CliBackend {
 }
 
 fn exit_code(status: std::process::ExitStatus) -> i32 {
-    status.code().unwrap_or(0)
+    if let Some(code) = status.code() {
+        return code;
+    }
+    // A signal-terminated child has no exit code. Report it the way a shell does
+    // (128 + signal) so a kill is never mistaken for success.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    1
 }
 
 fn run_with_timeout(
@@ -249,6 +261,17 @@ mod tests {
             command.stderr(std::process::Stdio::piped());
             let error = run_with_timeout(command, Duration::from_millis(100)).expect_err("timeout");
             assert!(error.contains("did not finish"), "{error}");
+        }
+    }
+
+    #[test]
+    fn reports_a_signal_terminated_child_as_a_failure() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            assert_eq!(exit_code(std::process::ExitStatus::from_raw(0)), 0);
+            assert_eq!(exit_code(std::process::ExitStatus::from_raw(9)), 137);
+            assert_eq!(exit_code(std::process::ExitStatus::from_raw(15)), 143);
         }
     }
 
