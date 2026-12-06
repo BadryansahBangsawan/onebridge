@@ -434,8 +434,10 @@ async fn project_uses_the_refreshed_access_token() {
             r#"{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}"#,
             0,
         ),
-        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
-            .chunk(r#"{"allowedTiers":[{"id":"free-tier","isDefault":true}]}"#, 0),
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200).chunk(
+            r#"{"allowedTiers":[{"id":"free-tier","isDefault":true}]}"#,
+            0,
+        ),
         Fixture::new("POST", "/v1internal:onboardUser", 200).chunk(
             r#"{"done":true,"response":{"cloudaicompanionProject":{"id":"proj-new"}}}"#,
             0,
@@ -535,7 +537,9 @@ async fn in_stream_error_fails_before_trailing_frames() {
 
 #[tokio::test]
 async fn invalid_account_proxy_is_an_upstream_failure() {
-    let upstream = ob_core::testkit::FakeUpstream::start(Vec::new()).await.unwrap();
+    let upstream = ob_core::testkit::FakeUpstream::start(Vec::new())
+        .await
+        .unwrap();
     let provider = make_provider(&upstream).await;
     let mut account = make_account(&credential("token-1", 3_600_000));
     account.proxy_url = Some("http://[::1".to_string());

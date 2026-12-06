@@ -1436,8 +1436,7 @@ mod tests {
 
     #[tokio::test]
     async fn pre_identity_tool_text_goes_through_the_gate() {
-        let envelope =
-            r#"{"tool_calls":[{"name":"read_file","arguments":{"path":"/tmp/a"}}]}"#;
+        let envelope = r#"{"tool_calls":[{"name":"read_file","arguments":{"path":"/tmp/a"}}]}"#;
         // Upstream can split text and model identity into different frames. The text that
         // arrives before identity is still the opening of the buffered tool envelope.
         let first = format!("{}\n", line(&inner("", "", envelope, "", false)));
