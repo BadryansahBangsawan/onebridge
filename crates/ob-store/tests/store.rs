@@ -1,0 +1,586 @@
+//! Public-interface tests for `ob-store`. No test touches the real home dir or Keychain.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ob_core::{AccountStatus, Event, Level, Secret};
+use ob_store::{
+    AccountPatch, MasterKey, MasterKeySource, NewAccount, RequestFilter, RequestLog, Scope, Store,
+};
+
+fn master_key(dir: &Path) -> MasterKey {
+    MasterKey::load_or_create(MasterKeySource::File(&dir.join("master.key"))).expect("master key")
+}
+
+fn open_store(dir: &Path) -> (Store, PathBuf) {
+    let db = dir.join("onebridge.db");
+    let store = Store::open(&db, master_key(dir)).expect("open store");
+    (store, db)
+}
+
+fn secret(text: &str) -> Secret {
+    Secret::new(text.as_bytes().to_vec())
+}
+
+fn account(
+    provider: &str,
+    name: &str,
+    identity: Option<&str>,
+    secret_text: &str,
+    meta: serde_json::Value,
+) -> NewAccount {
+    NewAccount {
+        provider: provider.into(),
+        name: name.into(),
+        identity: identity.map(Into::into),
+        label: None,
+        group: None,
+        plan: None,
+        proxy_url: None,
+        secret: secret(secret_text),
+        meta,
+    }
+}
+
+/// The writer processes messages in order, so a completed write means every log row sent before
+/// it is already committed.
+fn flush(store: &Store) {
+    store
+        .set_setting("test_flush", &serde_json::json!(1))
+        .expect("flush");
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+}
+
+fn assert_mode(path: &Path, expected: u32) {
+    assert_eq!(mode(path), expected, "{} mode", path.display());
+}
+
+fn db_bytes(db: &Path) -> Vec<u8> {
+    let mut bytes = fs::read(db).unwrap_or_default();
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        bytes.extend(fs::read(PathBuf::from(sidecar)).unwrap_or_default());
+    }
+    bytes
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+#[test]
+fn migrations_apply_once_and_file_modes_are_0600() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    assert_mode(&db, 0o600);
+    flush(&store);
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    let shm = PathBuf::from(format!("{}-shm", db.display()));
+    assert!(wal.exists(), "-wal exists while the store is open");
+    assert!(shm.exists(), "-shm exists while the store is open");
+    assert_mode(&wal, 0o600);
+    assert_mode(&shm, 0o600);
+    store.close().expect("close");
+
+    let count = |path: &Path| -> i64 {
+        let conn = rusqlite::Connection::open(path).expect("open db");
+        conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })
+        .expect("count")
+    };
+    assert_eq!(count(&db), 1);
+
+    let (store, _) = open_store(dir.path());
+    store.close().expect("close");
+    assert_eq!(count(&db), 1, "reopen must not re-apply migrations");
+}
+
+#[test]
+fn master_key_file_rules() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key_path = dir.path().join("master.key");
+    let key = MasterKey::load_or_create(MasterKeySource::File(&key_path)).expect("create key");
+    assert_mode(&key_path, 0o600);
+    assert_eq!(fs::metadata(&key_path).expect("metadata").len(), 32);
+
+    let exported = dir.path().join("exported.key");
+    key.export(&exported).expect("export");
+    assert_mode(&exported, 0o600);
+    assert_eq!(fs::metadata(&exported).expect("metadata").len(), 32);
+    assert!(
+        key.export(&exported).is_err(),
+        "export must refuse to overwrite"
+    );
+
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).expect("chmod");
+    assert!(
+        MasterKey::load_or_create(MasterKeySource::File(&key_path)).is_err(),
+        "wide permissions must be refused"
+    );
+
+    let short = dir.path().join("short.key");
+    fs::write(&short, [0u8; 16]).expect("write");
+    fs::set_permissions(&short, fs::Permissions::from_mode(0o600)).expect("chmod");
+    assert!(
+        MasterKey::load_or_create(MasterKeySource::File(&short)).is_err(),
+        "wrong length must be refused"
+    );
+}
+
+#[test]
+fn secrets_round_trip_and_never_reach_disk_in_plaintext() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    let plaintext = "cookie-SECRET-9f2a-sealed";
+    let id = store
+        .upsert_account(account(
+            "gemini",
+            "default",
+            Some("me@example.com"),
+            plaintext,
+            serde_json::json!({"email": "me@example.com"}),
+        ))
+        .expect("upsert");
+    let loaded = store.load_accounts().expect("load");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, id);
+    assert_eq!(loaded[0].secret.expose_str(), Some(plaintext));
+    assert_eq!(store.list_accounts().expect("list")[0].secret_last4, "aled");
+    flush(&store);
+    assert!(
+        !contains(&db_bytes(&db), plaintext.as_bytes()),
+        "plaintext found on disk while open"
+    );
+    store.close().expect("close");
+    assert!(
+        !contains(&db_bytes(&db), plaintext.as_bytes()),
+        "plaintext found on disk after close"
+    );
+
+    let (store, _) = open_store(dir.path());
+    let loaded = store.load_accounts().expect("reload");
+    assert_eq!(loaded[0].secret.expose_str(), Some(plaintext));
+}
+
+#[test]
+fn dedupes_by_identity_then_by_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let first = store
+        .upsert_account(account(
+            "gemini",
+            "default",
+            Some("me@example.com"),
+            "old",
+            serde_json::json!({"email": "me@example.com"}),
+        ))
+        .expect("first");
+    let second = store
+        .upsert_account(account(
+            "gemini",
+            "renamed",
+            Some("me@example.com"),
+            "new",
+            serde_json::json!({"email": "me@example.com", "project": "p1"}),
+        ))
+        .expect("second");
+    assert_eq!(first, second, "same identity must reuse the row");
+
+    let rows = store.list_accounts().expect("list");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "default", "re-login must not rename the row");
+    assert_eq!(rows[0].meta["project"], "p1");
+    assert_eq!(
+        store.load_accounts().expect("load")[0].secret.expose_str(),
+        Some("new")
+    );
+
+    let by_name = store
+        .upsert_account(account(
+            "gemini",
+            "manual",
+            None,
+            "one",
+            serde_json::json!({}),
+        ))
+        .expect("by name");
+    let by_name_again = store
+        .upsert_account(account(
+            "gemini",
+            "manual",
+            None,
+            "two",
+            serde_json::json!({}),
+        ))
+        .expect("by name again");
+    assert_eq!(by_name, by_name_again);
+    assert_eq!(store.list_accounts().expect("list").len(), 2);
+
+    let other_provider = store
+        .upsert_account(account(
+            "commandcode",
+            "default",
+            Some("me@example.com"),
+            "cc",
+            serde_json::json!({}),
+        ))
+        .expect("other provider");
+    assert_ne!(first, other_provider);
+    let ids: Vec<_> = store
+        .list_accounts()
+        .expect("list")
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+}
+
+#[test]
+fn api_keys_verify_constant_time_style_and_revoke() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    let (key, token) = store
+        .create_api_key(
+            "dashboard",
+            vec![
+                Scope::Pool,
+                Scope::Group("g1".into()),
+                Scope::Account(ob_core::AccountId("acc_x".into())),
+                Scope::Mcp,
+            ],
+        )
+        .expect("create key");
+    let token_text = token.expose_str().expect("utf8 token").to_owned();
+    assert!(token_text.starts_with("ob_"));
+    assert_eq!(token_text.len(), 3 + 43, "32 random bytes in base64url");
+    assert_eq!(store.list_api_keys().expect("list").len(), 1);
+
+    let verified = store
+        .verify_api_key(&token_text)
+        .expect("verify")
+        .expect("match");
+    assert_eq!(verified.id, key.id);
+    assert_eq!(verified.scopes, key.scopes);
+    assert!(
+        store
+            .verify_api_key("ob_not-a-real-token")
+            .expect("verify")
+            .is_none()
+    );
+    assert!(
+        store
+            .verify_api_key("not-a-token")
+            .expect("verify")
+            .is_none()
+    );
+
+    flush(&store);
+    assert!(
+        store.list_api_keys().expect("list")[0]
+            .last_used_at_ms
+            .is_some(),
+        "verification records last_used_at through the writer"
+    );
+    assert!(
+        !contains(&db_bytes(&db), token_text.as_bytes()),
+        "plaintext token found on disk"
+    );
+
+    store.revoke_api_key(&key.id).expect("revoke");
+    assert!(store.verify_api_key(&token_text).expect("verify").is_none());
+    assert!(
+        store.list_api_keys().expect("list")[0]
+            .revoked_at_ms
+            .is_some()
+    );
+}
+
+#[test]
+fn writer_batches_and_counts_drops_while_the_queue_is_full() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    let blocker = rusqlite::Connection::open(&db).expect("open blocker");
+    blocker
+        .busy_timeout(Duration::from_secs(1))
+        .expect("busy timeout");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("block the writer");
+
+    let mut accepted = 0u64;
+    for index in 0..30_000i64 {
+        let row = RequestLog {
+            id: format!("req-{index}"),
+            ts_ms: 1_700_000_000_000 + index,
+            model: "m".into(),
+            status: 200,
+            duration_ms: 1,
+            ..RequestLog::default()
+        };
+        if store.log_request(row) {
+            accepted += 1;
+        }
+    }
+    let dropped = store.dropped_writes();
+    assert!(dropped > 0, "a full queue must count drops");
+    assert_eq!(accepted + dropped, 30_000);
+
+    blocker.execute_batch("ROLLBACK").expect("unblock");
+    flush(&store);
+    store.close().expect("close");
+
+    let conn = rusqlite::Connection::open(&db).expect("open db");
+    let stored: i64 = conn
+        .query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))
+        .expect("count");
+    assert_eq!(stored as u64, accepted, "accepted rows are all committed");
+}
+
+#[test]
+fn backup_is_valid_and_keeps_only_the_newest_snapshots() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    store
+        .upsert_account(account(
+            "gemini",
+            "default",
+            None,
+            "s",
+            serde_json::json!({}),
+        ))
+        .expect("upsert");
+
+    let backups = dir.path().join("backups");
+    fs::create_dir_all(&backups).expect("backups dir");
+    for name in [
+        "onebridge-20200101.db",
+        "onebridge-20200102.db",
+        "onebridge-20200103.db",
+    ] {
+        fs::write(backups.join(name), b"old snapshot placeholder").expect("seed snapshot");
+    }
+
+    let snapshot = store.backup(&backups, 2).expect("backup");
+    assert!(snapshot.exists());
+    assert_mode(&snapshot, 0o600);
+    let mut names: Vec<String> = fs::read_dir(&backups)
+        .expect("read backups")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.ends_with(".db"))
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 2, "keep must prune older snapshots");
+    assert!(!names.contains(&"onebridge-20200101.db".to_owned()));
+    assert!(!names.contains(&"onebridge-20200102.db".to_owned()));
+
+    let conn = rusqlite::Connection::open(&snapshot).expect("open snapshot");
+    let check: String = conn
+        .query_row("PRAGMA quick_check", [], |row| row.get(0))
+        .expect("quick_check");
+    assert_eq!(check, "ok");
+    let accounts: i64 = conn
+        .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+        .expect("count");
+    assert_eq!(accounts, 1, "snapshot is a consistent copy");
+}
+
+#[test]
+fn rollup_fills_usage_daily_and_prunes_old_requests() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    let now = now_ms();
+    let fresh = RequestLog {
+        id: "r-fresh".into(),
+        ts_ms: now,
+        provider: Some("gemini".into()),
+        model: "pro".into(),
+        status: 200,
+        duration_ms: 12,
+        tokens_in: 10,
+        tokens_out: 20,
+        ..RequestLog::default()
+    };
+    let old = RequestLog {
+        id: "r-old".into(),
+        ts_ms: now - 30 * 86_400_000,
+        provider: Some("gemini".into()),
+        model: "pro".into(),
+        status: 200,
+        duration_ms: 12,
+        tokens_in: 99,
+        ..RequestLog::default()
+    };
+    assert!(store.log_request(fresh));
+    assert!(store.log_request(old));
+
+    store.rollup_and_prune(14).expect("rollup");
+    let remaining = store
+        .query_requests(&RequestFilter {
+            limit: 100,
+            ..RequestFilter::default()
+        })
+        .expect("query");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "r-fresh");
+
+    let conn = rusqlite::Connection::open(&db).expect("open db");
+    let (day, requests, tokens_in): (String, i64, i64) = conn
+        .query_row(
+            "SELECT day, requests, tokens_in FROM usage_daily",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("usage row");
+    assert_eq!(requests, 1);
+    assert_eq!(tokens_in, 10);
+    assert_eq!(day.len(), 10);
+    assert_eq!(&day[4..5], "-");
+    assert_eq!(&day[7..8], "-");
+}
+
+#[test]
+fn settings_patches_and_disabled_accounts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    store
+        .set_setting("strategy", &serde_json::json!({"mode": "priority"}))
+        .expect("set setting");
+    assert_eq!(
+        store.setting("strategy").expect("get").expect("present")["mode"],
+        "priority"
+    );
+    assert!(store.setting("missing").expect("get").is_none());
+
+    store
+        .set_secret_setting("telegram_bot_token", &secret("123:secret"))
+        .expect("set secret setting");
+    assert_eq!(
+        store
+            .secret_setting("telegram_bot_token")
+            .expect("get")
+            .expect("present")
+            .expose_str(),
+        Some("123:secret")
+    );
+
+    let id = store
+        .upsert_account(NewAccount {
+            provider: "gemini".into(),
+            name: "default".into(),
+            identity: None,
+            label: None,
+            group: None,
+            plan: None,
+            proxy_url: None,
+            secret: secret("s"),
+            meta: serde_json::json!({"a": 1, "b": 2, "nested": {"x": 0, "y": 2}}),
+        })
+        .expect("upsert");
+    store
+        .update_account(
+            &id,
+            AccountPatch {
+                label: Some(Some("Main".into())),
+                priority: Some(7),
+                group: Some(Some("g1".into())),
+                proxy_url: Some(Some("socks5://127.0.0.1:1080".into())),
+                meta_patch: Some(serde_json::json!({"b": null, "c": 3, "nested": {"x": 1}})),
+                ..AccountPatch::default()
+            },
+        )
+        .expect("patch");
+    let row = store.list_accounts().expect("list").remove(0);
+    assert_eq!(row.label.as_deref(), Some("Main"));
+    assert_eq!(row.group.as_deref(), Some("g1"));
+    assert_eq!(row.priority, 7);
+    assert_eq!(row.proxy_url.as_deref(), Some("socks5://127.0.0.1:1080"));
+    assert_eq!(
+        row.meta,
+        serde_json::json!({"a": 1, "c": 3, "nested": {"x": 1, "y": 2}})
+    );
+
+    store
+        .update_account(
+            &id,
+            AccountPatch {
+                label: Some(None),
+                disabled: Some(true),
+                status: Some((AccountStatus::Paused, Some("manual".into()))),
+                ..AccountPatch::default()
+            },
+        )
+        .expect("patch");
+    let row = store.list_accounts().expect("list").remove(0);
+    assert_eq!(row.label, None);
+    assert!(row.disabled);
+    assert_eq!(row.status, AccountStatus::Paused);
+    assert_eq!(row.status_reason.as_deref(), Some("manual"));
+    assert!(store.load_accounts().expect("load").is_empty());
+}
+
+#[test]
+fn close_flushes_pending_logs_and_events() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    for index in 0..100i64 {
+        assert!(store.log_request(RequestLog {
+            id: format!("close-{index}"),
+            ts_ms: 1_700_000_000_000 + index,
+            model: "m".into(),
+            status: 200,
+            ..RequestLog::default()
+        }));
+    }
+    for index in 0..3i64 {
+        assert!(store.append_event(Event {
+            ts_ms: 1_700_000_000_000 + index,
+            level: Level::Warn,
+            kind: "account.status".into(),
+            provider: Some("gemini".into()),
+            account_id: None,
+            request_id: None,
+            message: format!("event {index}"),
+            data: serde_json::json!({"n": index}),
+        }));
+    }
+    store.close().expect("close");
+
+    let conn = rusqlite::Connection::open(&db).expect("open db");
+    let requests: i64 = conn
+        .query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))
+        .expect("count requests");
+    assert_eq!(requests, 100, "close flushes the queue");
+    let events: i64 = conn
+        .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+        .expect("count events");
+    assert_eq!(events, 3);
+
+    let (store, _) = open_store(dir.path());
+    let recent = store.recent_events(10).expect("recent events");
+    assert_eq!(recent.len(), 3);
+    assert_eq!(recent[0].message, "event 2", "newest first");
+    assert_eq!(recent[0].level, Level::Warn);
+    assert_eq!(recent[0].data["n"], 2);
+}
