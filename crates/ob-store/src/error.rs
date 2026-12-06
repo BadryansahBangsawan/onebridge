@@ -12,4 +12,8 @@ pub enum StoreError {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("backup: {0}")]
+    Backup(String),
 }
