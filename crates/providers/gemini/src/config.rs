@@ -28,6 +28,9 @@ pub struct GeminiConfig {
     pub no_frame_timeout: Duration,
     pub rotate_timeout: Duration,
     pub max_bootstrap_redirects: u8,
+    /// gsb keeps a continuation for 30 minutes and at most 256 conversations.
+    pub session_ttl: Duration,
+    pub session_max_entries: usize,
 }
 
 impl Default for GeminiConfig {
@@ -53,6 +56,8 @@ impl Default for GeminiConfig {
             no_frame_timeout: Duration::from_secs(180),
             rotate_timeout: Duration::from_secs(20),
             max_bootstrap_redirects: 4,
+            session_ttl: Duration::from_secs(30 * 60),
+            session_max_entries: 256,
         }
     }
 }

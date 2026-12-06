@@ -567,6 +567,114 @@ async fn response_format_json_object_unwraps_the_markdown_fence() {
     assert_eq!(error.code.as_deref(), Some("unsupported_input"));
 }
 
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("00");
+                out.push(u8::from_str_radix(hex, 16).unwrap_or(b'?'));
+                index += 3;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn form_value(body: &str, name: &str) -> String {
+    body.split('&')
+        .find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then(|| percent_decode(value))
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn second_turn_reuses_the_gemini_conversation_and_sends_only_the_new_turn() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            100_001,
+            &answer_inner("Hello", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+        stream_fixture(
+            100_002,
+            &answer_inner("Again", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+
+    let mut first = normal_request("gemini-4-hydrogen");
+    first.messages[0].content = json!("first turn");
+    let _ = collect(provider.chat(&account, first).await.unwrap()).await;
+
+    let mut second = normal_request("gemini-4-hydrogen");
+    second.messages = vec![
+        Message {
+            role: Role::User,
+            content: json!("first turn"),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+        Message {
+            role: Role::Assistant,
+            content: json!("Hello"),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+        Message {
+            role: Role::User,
+            content: json!("second turn"),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+    ];
+    let events = collect(provider.chat(&account, second).await.unwrap()).await;
+    let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Done(_)))
+    );
+
+    let requests = upstream.requests();
+    let body = String::from_utf8(requests.last().unwrap().body.clone()).unwrap();
+    let f_req = form_value(&body, "f.req");
+    let wrapper: Value = serde_json::from_str(&f_req).unwrap();
+    let inner: Value = serde_json::from_str(wrapper[1].as_str().unwrap()).unwrap();
+    let prompt = inner[0][0].as_str().unwrap();
+    assert!(prompt.contains("second turn"));
+    assert!(
+        !prompt.contains("first turn"),
+        "the cached history is not resent: {prompt}"
+    );
+    assert_eq!(inner[71][0], "c_123");
+    assert_eq!(inner[71][7], "ctx");
+    assert!(inner[2].as_array().unwrap().len() >= 10);
+}
+
 #[tokio::test]
 async fn missing_core_cookies_are_auth_without_network() {
     let upstream = FakeUpstream::start(vec![]).await.unwrap();

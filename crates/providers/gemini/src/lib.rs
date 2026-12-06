@@ -14,6 +14,7 @@ pub mod cookies;
 pub mod error;
 pub mod request;
 pub mod rotate;
+pub mod session;
 pub mod stream;
 pub mod time;
 pub mod toolbridge;
@@ -45,6 +46,7 @@ use crate::{
     catalog::{ModelInfo, fetch_models, fetch_quota},
     client::{Clients, USER_AGENT},
     error::classify_http_status,
+    session::{SessionCache, SessionSaver},
     stream::events,
     toolbridge::Contract,
 };
@@ -68,6 +70,7 @@ struct Inner {
     sink: Option<Arc<dyn CredentialSink>>,
     events: Option<Arc<dyn EventSink>>,
     rotator: rotate::Rotator,
+    sessions: Arc<SessionCache>,
     accounts: Mutex<HashMap<AccountId, Arc<AccountState>>>,
 }
 
@@ -124,6 +127,8 @@ impl AccountState {
 
 impl GeminiProvider {
     pub fn new(config: GeminiConfig, deps: GeminiDeps) -> Result<Self, ChatError> {
+        let session_ttl = config.session_ttl;
+        let session_max_entries = config.session_max_entries;
         let clients = Clients::new();
         // Build the fingerprint once so an invalid TLS profile fails at assembly, not on the
         // first request.
@@ -135,6 +140,7 @@ impl GeminiProvider {
                 sink: deps.sink,
                 events: deps.events,
                 rotator: rotate::Rotator::new(),
+                sessions: Arc::new(SessionCache::new(session_ttl, session_max_entries)),
                 accounts: Mutex::new(HashMap::new()),
             }),
         })
@@ -366,7 +372,28 @@ impl Provider for GeminiProvider {
                 .with_status(404)
             })?;
 
-        let prompt = request::flatten_prompt(&req.messages, Some(&contract));
+        let mut prompt_start = 0usize;
+        let mut metadata = None;
+        let mut lookup_key = None;
+        if self.inner.config.session_ttl > std::time::Duration::ZERO
+            && let Some((key, continuation)) = self.inner.sessions.find(
+                &account.id.0,
+                &model.name,
+                &req.messages,
+                req.tools.as_deref(),
+                req.tool_choice.as_ref(),
+            )
+        {
+            prompt_start = continuation.history_len;
+            metadata = Some(continuation.metadata());
+            lookup_key = Some(key);
+        }
+        let prompt = request::flatten_prompt_from(
+            &req.messages,
+            Some(&contract),
+            prompt_start,
+            prompt_start > 0,
+        );
         let think_level = request::thinking_level(
             req.reasoning_effort.as_deref(),
             inline_think.as_deref(),
@@ -379,7 +406,7 @@ impl Provider for GeminiProvider {
             think_level,
             &self.inner.config.locale,
             &uuid,
-            None,
+            metadata,
         );
         let body = request::form_body(&tokens.at, &inner);
         let query = request::stream_query(
@@ -515,6 +542,7 @@ impl Provider for GeminiProvider {
         }
 
         let body = client::body_stream(response, self.inner.config.idle_timeout);
+        let model_name = model.name.clone();
         Ok(events(
             Box::pin(body),
             model,
@@ -522,6 +550,15 @@ impl Provider for GeminiProvider {
             self.inner.config.no_frame_timeout,
             Some(contract),
             json_object,
+            Some(Arc::new(SessionSaver::new(
+                Arc::clone(&self.inner.sessions),
+                account.id.0.clone(),
+                model_name,
+                req.messages.clone(),
+                req.tools.clone(),
+                req.tool_choice.clone(),
+                lookup_key,
+            ))),
         ))
     }
 

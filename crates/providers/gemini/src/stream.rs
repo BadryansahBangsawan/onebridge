@@ -10,6 +10,7 @@ use std::{
     collections::VecDeque,
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -23,6 +24,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use crate::{
     catalog::ModelInfo,
     error::classify_rpc_code,
+    session::{Continuation, SessionSaver},
     toolbridge::{self, Contract},
 };
 
@@ -425,6 +427,7 @@ pub fn events(
     no_frame_timeout: Duration,
     tools: Option<Contract>,
     json_object: bool,
+    saver: Option<Arc<SessionSaver>>,
 ) -> EventStream {
     let buffered = tools.as_ref().is_some_and(Contract::enabled) || json_object;
     Box::pin(Events {
@@ -450,6 +453,9 @@ pub fn events(
         gate_emitted: 0,
         gate_released: false,
         done_emitted: false,
+        continuation: Continuation::default(),
+        saver,
+        session_failed: false,
     })
 }
 
@@ -479,6 +485,9 @@ struct Events {
     gate_emitted: usize,
     gate_released: bool,
     done_emitted: bool,
+    continuation: Continuation,
+    saver: Option<Arc<SessionSaver>>,
+    session_failed: bool,
 }
 
 impl Events {
@@ -492,6 +501,23 @@ impl Events {
                 return;
             }
         };
+        if !line.cid.is_empty() {
+            self.continuation.cid = line.cid.clone();
+        }
+        if !line.rid.is_empty() {
+            self.continuation.rid = line.rid.clone();
+        }
+        if !line.context_token.is_empty() {
+            self.continuation.context_token = line.context_token.clone();
+        }
+        if let Some(frame) = line
+            .frames
+            .iter()
+            .rev()
+            .find(|frame| !frame.rcid.is_empty())
+        {
+            self.continuation.rcid = frame.rcid.clone();
+        }
         let meaningful = !line.answered_model_id.is_empty()
             || !line.frames.is_empty()
             || !line.activity.is_empty();
@@ -632,11 +658,14 @@ impl Events {
                             arguments: call.arguments.to_string(),
                         }));
                     }
+                    let reply = interpreted.text.clone();
+                    self.persist_session(&reply, &interpreted.calls);
                     self.finish(FinishReason::ToolCalls);
                     return;
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    self.fail_session();
                     self.pending.push_back(Err(error));
                     self.finished = true;
                     return;
@@ -651,9 +680,25 @@ impl Events {
             let suffix = text[self.gate_emitted..].to_string();
             self.pending.push_back(Ok(ChatEvent::Delta(suffix)));
         } else if self.gate_emitted == 0 && !text.is_empty() {
-            self.pending.push_back(Ok(ChatEvent::Delta(text)));
+            self.pending.push_back(Ok(ChatEvent::Delta(text.clone())));
         }
+        self.persist_session(&text, &[]);
         self.finish(FinishReason::Stop);
+    }
+
+    fn persist_session(&mut self, text: &str, calls: &[toolbridge::ToolCall]) {
+        if let Some(saver) = &self.saver {
+            saver.save(&self.continuation, text, calls);
+        }
+    }
+
+    fn fail_session(&mut self) {
+        if !self.session_failed
+            && let Some(saver) = &self.saver
+        {
+            saver.fail();
+            self.session_failed = true;
+        }
     }
 
     fn finish(&mut self, reason: FinishReason) {
@@ -662,8 +707,13 @@ impl Events {
         }
         self.done_emitted = true;
         if self.started {
+            if !self.buffered {
+                let text = self.emitted_text.clone();
+                self.persist_session(&text, &[]);
+            }
             self.pending.push_back(Ok(ChatEvent::Done(reason)));
         } else {
+            self.fail_session();
             self.pending.push_back(Err(self.identity_unknown()));
         }
         self.finished = true;
@@ -741,6 +791,7 @@ impl Events {
                 }
                 if !self.finished {
                     if !self.saw_done {
+                        self.fail_session();
                         self.pending.push_back(Err(if self.started {
                             ChatError::new(
                                 Kind::Upstream,
@@ -760,6 +811,7 @@ impl Events {
                 }
             }
             Err(error) => {
+                self.fail_session();
                 self.pending.push_back(Err(error));
                 self.finished = true;
             }
@@ -842,11 +894,13 @@ impl Stream for Events {
                         }
                     }
                     Err(error) => {
+                        this.fail_session();
                         this.pending.push_back(Err(error));
                         this.finished = true;
                     }
                 },
                 Poll::Ready(Some(Err(error))) => {
+                    this.fail_session();
                     this.pending.push_back(Err(error));
                     this.finished = true;
                 }
@@ -1041,6 +1095,7 @@ mod tests {
             Duration::from_secs(5),
             None,
             false,
+            None,
         );
         let events = collect(events).await;
         let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
@@ -1072,6 +1127,7 @@ mod tests {
             Duration::from_secs(5),
             None,
             false,
+            None,
         );
         let events = collect(events).await;
         match events.into_iter().next().unwrap() {
@@ -1103,6 +1159,7 @@ mod tests {
             Duration::from_secs(5),
             None,
             false,
+            None,
         ))
         .await;
         assert!(events.into_iter().next().unwrap().is_ok());
@@ -1124,6 +1181,7 @@ mod tests {
             Duration::from_secs(5),
             None,
             false,
+            None,
         ))
         .await;
         assert_eq!(
@@ -1168,6 +1226,7 @@ mod tests {
             Duration::from_secs(5),
             Some(tool_contract()),
             false,
+            None,
         ))
         .await;
         let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
@@ -1225,6 +1284,7 @@ mod tests {
             Duration::from_secs(5),
             None,
             true,
+            None,
         ))
         .await;
         let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();

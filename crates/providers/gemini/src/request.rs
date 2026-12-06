@@ -163,14 +163,25 @@ fn tool_calls_envelope(tool_calls: &[Value]) -> String {
 /// is labeled and the tool instructions/reminder bracket it. Assistant tool calls and tool
 /// results stay in the conversation in the protocol's own shape.
 pub fn flatten_prompt(messages: &[Message], contract: Option<&Contract>) -> String {
+    flatten_prompt_from(messages, contract, 0, false)
+}
+
+/// Flattens only the turns after `start`. A continuation already carries the earlier history
+/// inside Gemini's own conversation, so resending it would duplicate every prior turn.
+pub fn flatten_prompt_from(
+    messages: &[Message],
+    contract: Option<&Contract>,
+    start: usize,
+    continuation: bool,
+) -> String {
     let names = call_names(messages);
     let tools = contract.filter(|contract| contract.enabled());
     let mut system: Vec<String> = Vec::new();
     let mut turns: Vec<(String, String)> = Vec::new();
-    let mut saw_turn = false;
+    let mut saw_turn = start > 0;
     let mut image_counter = 0usize;
 
-    for message in messages {
+    for message in messages.iter().skip(start) {
         let text = content_text_with_images(&message.content, &mut image_counter);
         match message.role {
             Role::System | Role::Developer => {
@@ -233,7 +244,9 @@ pub fn flatten_prompt(messages: &[Message], contract: Option<&Contract>) -> Stri
         }
     }
 
-    if let Some(contract) = tools {
+    if let Some(contract) = tools
+        && !continuation
+    {
         let instructions = contract.instructions();
         if !instructions.is_empty() {
             system.push(instructions);
@@ -243,7 +256,12 @@ pub fn flatten_prompt(messages: &[Message], contract: Option<&Contract>) -> Stri
     if turns.is_empty() {
         return system.join("\n\n");
     }
-    if tools.is_none() && system.is_empty() && turns.len() == 1 && turns[0].0 == "User" {
+    if tools.is_none()
+        && !continuation
+        && system.is_empty()
+        && turns.len() == 1
+        && turns[0].0 == "User"
+    {
         return turns[0].1.clone();
     }
 
@@ -259,7 +277,7 @@ pub fn flatten_prompt(messages: &[Message], contract: Option<&Contract>) -> Stri
         out.push_str("\n\n");
     }
     if let Some(contract) = tools {
-        let reminder = contract.reminder(false);
+        let reminder = contract.reminder(continuation);
         if !reminder.is_empty() {
             out.push_str(&reminder);
             out.push_str("\n\n");
