@@ -66,7 +66,13 @@ export function settingQuery<K extends SettingsKey>(key: K) {
 
 export const systemQuery = queryOptions({ queryKey: ["system"], queryFn: api.system });
 
-export const peersQuery = queryOptions({ queryKey: ["peers"], queryFn: api.peers.list });
+export const peersQuery = queryOptions({
+  queryKey: ["peers"],
+  queryFn: api.peers.list,
+  // Peer reachability is server state that goes stale without user input.
+  staleTime: 10_000,
+  refetchInterval: 30_000,
+});
 
 /** One page of the request log; the Logs page keeps the pages in an infinite query. */
 export function requestsQuery(filters: RequestFilters) {
