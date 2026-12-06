@@ -99,6 +99,49 @@ pub struct Hooks {
     pub combos: Option<Arc<dyn ComboStore>>,
 }
 
+/// The same `combos` rows the dashboard edits; no second source of truth.
+pub struct TableComboStore {
+    store: Store,
+}
+
+impl TableComboStore {
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+}
+
+impl ComboStore for TableComboStore {
+    fn list(&self) -> Result<Vec<ob_router::Combo>, String> {
+        self.store
+            .combos()
+            .map_err(|error| error.to_string())
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|row| ob_router::Combo {
+                        name: row.name,
+                        mode: if row.mode == "round-robin" {
+                            ob_router::ComboMode::RoundRobin
+                        } else {
+                            ob_router::ComboMode::Fallback
+                        },
+                        stickiness: row.stickiness.max(1),
+                        steps: row.steps,
+                    })
+                    .collect()
+            })
+    }
+
+    fn upsert(&self, combo: ob_router::Combo) -> Result<(), String> {
+        let mode = match combo.mode {
+            ob_router::ComboMode::RoundRobin => "round-robin",
+            ob_router::ComboMode::Fallback => "fallback",
+        };
+        self.store
+            .upsert_combo(&combo.name, mode, combo.stickiness, &combo.steps)
+            .map_err(|error| error.to_string())
+    }
+}
+
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
 
 /// Installs the optional tool providers. Later calls are ignored: a server's tool list must
@@ -198,7 +241,11 @@ fn build_service(ctx: &Ctx, key: &McpKey) -> McpHttp {
         media: optional.and_then(|hooks| hooks.media.clone()),
         agy: optional.and_then(|hooks| hooks.agy.clone()),
         peers: optional.and_then(|hooks| hooks.peers.clone()),
-        combos: optional.and_then(|hooks| hooks.combos.clone()),
+        combos: Some(
+            optional
+                .and_then(|hooks| hooks.combos.clone())
+                .unwrap_or_else(|| Arc::new(TableComboStore::new(ctx.store.clone()))),
+        ),
     };
     // SEP-2567: no legacy sessions, so every call is self-contained. The tool list still
     // depends on the key, which is why one service is kept per key.

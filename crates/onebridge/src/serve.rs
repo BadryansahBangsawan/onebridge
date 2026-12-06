@@ -196,7 +196,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     .map_err(anyhow::Error::msg)
     .context("start: providers")?;
     // One install before the first request: the media, agy, peer and combo tools.
-    crate::mcp_hooks::install(store.clone(), surface.clone(), Arc::clone(&media), gemini);
+    crate::mcp_hooks::install(surface.clone(), Arc::clone(&media), gemini);
 
     let state = AppState {
         store: store.clone(),

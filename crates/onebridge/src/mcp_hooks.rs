@@ -1,7 +1,7 @@
 //! The optional MCP tools, installed once by `onebridge serve` (PRD §6.2).
 //!
 //! `ob-server` serves `/mcp` but never imports a provider crate, so the media tools, the Mac
-//! `agy` tools, the peer list and the table-backed combo store are built here and handed over
+//! `agy` tools and the peer list are built here and handed over
 //! through `ob_server::mcp::install_hooks`. A hook that is `None` removes its tools from the
 //! list instead of failing at call time.
 
@@ -13,11 +13,10 @@ use ob_core::{
     provider::{MediaKind, MediaMaker},
 };
 use ob_server::{
-    mcp::{AgyAdmin, ComboStore, Hooks, MediaProvider, MediaResult, PeerStatus, install_hooks},
+    mcp::{AgyAdmin, Hooks, MediaProvider, MediaResult, PeerStatus, install_hooks},
     media::MediaStore,
     surface::Surface,
 };
-use ob_store::Store;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
 use serde_json::{Value, json};
 
@@ -25,7 +24,6 @@ use serde_json::{Value, json};
 const AGY_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub fn install(
-    store: Store,
     surface: Surface,
     media: Arc<MediaStore>,
     gemini: Option<Arc<ob_gemini::GeminiProvider>>,
@@ -42,7 +40,8 @@ pub fn install(
         peers: Some(Arc::new(PeerList {
             surface: surface.clone(),
         })),
-        combos: Some(Arc::new(TableCombos { store })),
+        // `None`: ob-server falls back to the `combos` table of its own store.
+        combos: None,
     });
 }
 
@@ -286,43 +285,6 @@ impl PeerStatus for PeerList {
             .ok()
             .and_then(|value| value.as_array().cloned())
             .unwrap_or_default()
-    }
-}
-
-/// The same `combos` rows the dashboard edits; no second source of truth.
-struct TableCombos {
-    store: Store,
-}
-
-impl ComboStore for TableCombos {
-    fn list(&self) -> Result<Vec<ob_router::Combo>, String> {
-        self.store
-            .combos()
-            .map_err(|error| error.to_string())
-            .map(|rows| {
-                rows.into_iter()
-                    .map(|row| ob_router::Combo {
-                        name: row.name,
-                        mode: if row.mode == "round-robin" {
-                            ob_router::ComboMode::RoundRobin
-                        } else {
-                            ob_router::ComboMode::Fallback
-                        },
-                        stickiness: row.stickiness.max(1),
-                        steps: row.steps,
-                    })
-                    .collect()
-            })
-    }
-
-    fn upsert(&self, combo: ob_router::Combo) -> Result<(), String> {
-        let mode = match combo.mode {
-            ob_router::ComboMode::RoundRobin => "round-robin",
-            ob_router::ComboMode::Fallback => "fallback",
-        };
-        self.store
-            .upsert_combo(&combo.name, mode, combo.stickiness, &combo.steps)
-            .map_err(|error| error.to_string())
     }
 }
 
