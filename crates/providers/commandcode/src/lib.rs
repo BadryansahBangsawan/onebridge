@@ -254,6 +254,8 @@ fn bearer(api_key: &[u8]) -> String {
 /// router knows whether another account may help.
 fn status_error(status: u16) -> ChatError {
     let error = match status {
+        400 | 422 => ChatError::new(Kind::BadRequest, "CommandCode rejected the request")
+            .with_code("invalid_request"),
         401 => ChatError::new(Kind::Auth, "CommandCode rejected the credential")
             .with_code("invalid_credentials"),
         403 => ChatError::new(Kind::Upstream, "CommandCode rejected the request")

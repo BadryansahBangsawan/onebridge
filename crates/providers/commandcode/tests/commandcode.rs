@@ -316,7 +316,9 @@ async fn unselected_or_missing_models_never_reach_upstream() {
 async fn upstream_status_maps_to_router_kinds() {
     for (status, kind, code) in [
         (401, Kind::Auth, "invalid_credentials"),
+        (400, Kind::BadRequest, "invalid_request"),
         (403, Kind::Upstream, "upstream_forbidden"),
+        (422, Kind::BadRequest, "invalid_request"),
         (429, Kind::RateLimit, "upstream_rate_limited"),
         (500, Kind::Upstream, "upstream_error"),
     ] {
