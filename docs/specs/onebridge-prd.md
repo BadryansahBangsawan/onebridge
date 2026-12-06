@@ -381,7 +381,7 @@ Tidak dipakai: microservices, message broker, CQRS, event sourcing, OpenTelemetr
 | `POST` | `/v1/chat/completions` | JSON dan SSE, semua provider |
 | `POST` | `/v1/responses` | Native untuk gemini; provider lain lewat adapter Responses → Chat |
 | `POST` | `/v1/images/generations`, `/v1/videos/generations`; `GET /v1/media/<id>` | Hanya gemini |
-| `POST` | `/mcp` | `web_search`, plus `onebridge_status` dan `onebridge_quota` |
+| `POST` | `/mcp` | Server MCP OneBridge (Streamable HTTP): tool baca, tool ubah, dan tool generatif untuk agent; lihat §6.2 |
 | `*` | `/p/<provider>/v1/*` | **Jalur kompatibel**: id model tanpa prefiks, perilaku sama dengan bridge lama. Hanya rute `/v1`; rute gsb di luar itu (`/responses`, `/mcp`, `/v1/media`, `/ui`) tidak dipetakan, padanannya ada di `/v1` OneBridge. 9router memotong prefiks node sebelum memanggil upstream, jadi cukup ganti base URL node ke sini. |
 | `*` | `/api/admin/*` | Dipakai dashboard; loopback atau admin key. `GET /api/admin/stream` = SSE untuk event, status akun, dan live tail log. `GET/POST/DELETE /api/admin/peers/*` dan SSE `/api/admin/peers/{id}/stream` mem-proxy ke instance peer. |
 
@@ -420,6 +420,31 @@ Tabel ini potret id yang dipakai omp dan 9router-go per 2026-12-06, beserta id O
 `freecode/gemini-neon` dan `freecode/deepseek-v4.1-flash-free` adalah alias lama pada node 9router yang sudah dihapus, bukan alias OneBridge; yang dipertahankan hanya alias builtin `deepseek-4.1-flash-10-17` → `free`.
 
 Model EAC: 24 `sealIds` OFM (termasuk `moonshotai/kimi-k3.1-pro`) tidak dibawa. Setelah `ofm` dimatikan di M5, model itu hilang; klien yang memakainya harus pindah provider. Ini konsekuensi sadar dari §3.
+
+### 6.2 Server MCP
+
+Agent (Claude Code, omp, agy) memakai OneBridge lewat MCP untuk mencari web, membaca status, dan menjalankan tugas admin ringan tanpa membuka dashboard. Transport Streamable HTTP lewat `rmcp`, satu endpoint `/mcp`, loopback-only seperti `/v1` (§13.8). Instance Mac bisa meneruskan tool ke instance bbserver lewat peer (§7); setiap tool baca menerima argumen opsional `peer`.
+
+Prinsip: sedikit tool yang dalam (satu tool dengan filter, bukan satu tool per filter); setiap tool diberi anotasi MCP (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) supaya klien bisa meminta konfirmasi untuk tool yang mengubah; output dibatasi (maks 100 baris, teks ringkas plus `structuredContent` JSON) dan tidak pernah memuat token, cookie, key, atau isi prompt.
+
+| Tool | Jenis | Isi |
+|---|---|---|
+| `web_search` | baca, open world | Grounding Gemini: jawaban + sumber (paritas gsb) |
+| `status` | baca | Ringkasan provider, akun per status, error 24 jam, peer; filter `provider` |
+| `quota` | baca | Bucket kuota per akun, reset berikutnya, akun yang di bawah reserve; filter `provider`, `label`, `account` |
+| `models` | baca | Cari katalog dinamis (§5.6.2): `query`, `provider`, `capability`, `state` (`new`/`active`/`gone`); TTFT p50 dan success rate 24 jam |
+| `logs` | baca | Metadata request (bukan prompt): filter `model`, `provider`, `status`, `key`, `since`; kejadian failover per request |
+| `usage` | baca | Token dan request per provider/model/key untuk `24h`/`7d`/`30d` |
+| `test_model` | baca, open world | Kirim prompt pendek ke satu model (atau `combo:`), balikan TTFT, tok/s, akun yang melayani, potongan jawaban. Memakai kuota, jadi dibatasi 10/menit per key |
+| `generate_image`, `generate_video` | open world | Media Gemini; balikan URL `/v1/media/<id>` |
+| `account_action` | ubah | `pause`, `resume`, `probe`, `refresh_quota`, `set_priority` untuk satu akun atau satu label. Tidak bisa menghapus akun |
+| `catalog_sync` | ubah, idempoten | Jalankan sync katalog untuk satu provider atau semua; balikan model `new` dan `gone` |
+| `combo_upsert` | ubah, idempoten | Buat atau ubah combo; menolak model yang tidak ada di katalog kecuali `force` |
+| `agy` | baca + ubah | `list`, `best` (saran tanpa pindah), `use <target\|best>`; hanya di instance yang menjalankan `ob-agy` (Mac) |
+
+Yang sengaja tidak ada di MCP: hapus akun, baca atau ekspor kredensial, buat atau cabut API key, login akun (tool membalas tautan halaman login dashboard), ubah settings keamanan. Itu hanya lewat dashboard.
+
+Auth dan audit: API key dengan scope `mcp` hanya melihat tool baca dan open world; scope `mcp:admin` juga melihat tool ubah (daftar tool difilter per key, bukan ditolak setelah dipanggil). Setiap tool ubah menulis event `mcp.<tool>` dengan id key dan argumen tanpa rahasia. Rate limit per key: 60 panggilan/menit, `test_model` dan media lebih ketat.
 
 ## 7. Dashboard
 
@@ -472,6 +497,7 @@ web/src/
 - Satu folder `~/.onebridge/` (override `ONEBRIDGE_HOME`): `onebridge.db`, `config.env`, `media/`, `backups/`, `.lock`. Folder 0700, file 0600. Satu daemon per folder.
 - Kredensial (cookie Google, token freecode/FreePi, API key Command Code, token agy, `peers.admin_key`, `cf_client_*`, bot token Telegram) disegel AES-256-GCM per baris dengan AAD masing-masing (`account.id`, `peer.id`, `setting:telegram_bot_token`). Kunci master 32 byte di macOS Keychain (service `onebridge`) atau file 0600 yang ditunjuk `ONEBRIDGE_MASTER_KEY_FILE` (systemd `LoadCredential` di bbserver). Kunci tidak pernah ada di DB.
 - Profil agy tetap di keyring OS seperti agyp (bukan di DB), supaya `agy` membaca entri yang sama.
+- Scope key: `pool`, `group:<g>`, `account:<id>`, `admin`, plus `mcp` (tool MCP baca) dan `mcp:admin` (tool MCP ubah). Key `mcp:admin` tidak bisa memanggil `/api/admin`.
 - API key klien disimpan sebagai hash SHA-256, dibandingkan constant-time (`subtle`), ditampilkan penuh sekali saat dibuat.
 - Bind default `127.0.0.1`. Bind non-loopback tanpa API key ditolak saat start.
 - **Akses publik**: tidak ada hostname API publik. `/v1`, `/p/*`, `/mcp` hanya loopback di bbserver; 9router di host yang sama memanggil `127.0.0.1:20140`. Satu-satunya hostname publik adalah dashboard `onebridge.badry.engineer` lewat Cloudflare Tunnel yang sudah ada, Cloudflare Access (policy `Allow` email owner saja) + admin key OneBridge → cookie `HttpOnly; SameSite=Strict`. Peer Mac → bbserver `/api/admin` memakai Cloudflare Access service token + admin key; keduanya disegel seperti kredensial lain. Bila `ONEBRIDGE_CF_ACCESS_AUD` disetel, `ob-server` memvalidasi `Cf-Access-Jwt-Assertion` terhadap JWK tim Access.
@@ -501,9 +527,9 @@ web/src/
 |---|---|---|---|---|
 | M0 | Skeleton: workspace, config, store + migrasi, segel kredensial, auth, bus event, server, trait Provider + testkit, benchmark dasar, dashboard shell | `onebridge`, `ob-core`, `ob-store`, `ob-server`, `web/` | `/health` jalan, `make check` hijau, dashboard terbuka di desktop dan HP, benchmark overhead < 5 ms p95 | 3–4 hari |
 | M1 | Router + katalog dinamis + provider `freecode`, `freepi`, `commandcode`, `openai-compat` + jalur `/p/*`; catatan perilaku ketiganya | `ob-router`, `providers/freecode`, `providers/freepi`, `providers/commandcode`, `providers/openai-compat` | Tes kesetaraan dengan bridge lama lulus; kasus FreePi (ads, reset session, capacity, antre 429) dan fixture NDJSON Command Code lulus; kontrak lulus; model yang belum ada di katalog bisa dipanggil (passthrough); instance `openai-compat` yang didaftarkan lewat API admin langsung melayani tanpa restart | 6–8 hari |
-| M2 | Provider `gemini` + Responses + media + MCP | `providers/gemini`, `ob-server` (`/mcp`) | Tes kesetaraan dengan gsb lulus; chat, responses, gambar, MCP `web_search` jalan dengan akun asli | 7–10 hari |
-| M3 | `freelane` + combo chain + jobs + halaman Logs & Usage + notifikasi Telegram | `providers/freelane`, `onebridge` (jobs), `web/features/logs,usage` | Model free lane muncul dan menjawab; combo pindah model saat upstream 429; notifikasi terkirim dengan dedupe 1/jam | 4–5 hari |
-| M4 | Modul agy | `ob-agy` | Ke-100 test case agyp lulus dalam Rust; `onebridge agy use best` memilih akun yang sama dengan `agyp use best` pada data yang sama | 4–6 hari |
+| M2 | Provider `gemini` + Responses + media + MCP inti | `providers/gemini`, `ob-server` (`/mcp`) | Tes kesetaraan dengan gsb lulus; chat, responses, gambar jalan dengan akun asli; tool MCP `web_search`, `status`, `quota`, `models`, `test_model`, `generate_image`/`generate_video` lulus tes kontrak MCP dan terpakai dari Claude Code | 7–10 hari |
+| M3 | `freelane` + combo chain + jobs + halaman Logs & Usage + notifikasi Telegram + tool MCP `logs`, `usage`, `account_action`, `catalog_sync`, `combo_upsert` + scope `mcp`/`mcp:admin` | `providers/freelane`, `onebridge` (jobs), `web/features/logs,usage` | Model free lane muncul dan menjawab; combo pindah model saat upstream 429; notifikasi terkirim dengan dedupe 1/jam | 4–5 hari |
+| M4 | Modul agy + tool MCP `agy` | `ob-agy` | Ke-100 test case agyp lulus dalam Rust; `onebridge agy use best` memilih akun yang sama dengan `agyp use best` pada data yang sama | 4–6 hari |
 | M5 | Import + migrasi bbserver + Mac + skrip deploy/rollback otomatis + backup R2 | `onebridge` (`import`), `deploy/` | Semua node 9router lewat OneBridge 7 hari tanpa regresi; deploy/rollback diuji di bbserver dan Mac; service lama dihapus | 3–4 hari + 7 hari observasi |
 
 Perkiraan dihitung untuk owner + agent paruh waktu: total sekitar 5–7 minggu sampai service lama dimatikan. M2 (gemini) paling berisiko molor karena perilaku gsb paling banyak. Fase berikutnya mulai hanya bila kriteria "Selesai bila" fase sebelumnya terbukti.
@@ -543,3 +569,4 @@ Perkiraan dihitung untuk owner + agent paruh waktu: total sekitar 5–7 minggu s
 9. **`/readyz`**: proses siap melayani (DB terbuka, router terbangun, HTTP up); tidak bergantung pada kesehatan provider/akun, supaya akun yang cooldown tidak memicu rollback deploy.
 10. **Telegram**: notifikasi masuk milestone M3.
 11. **Model dan provider terus bertambah**: tidak ada daftar model di kode; katalog dinamis, alias sebagai data, dan provider `openai-compat` yang didaftarkan dari dashboard (§5.6.2).
+12. **MCP**: server MCP penuh di `/mcp` (§6.2) dengan tool baca/ubah terpisah lewat scope key; aksi berisiko tetap hanya di dashboard.
