@@ -10,7 +10,8 @@ mod credential;
 mod request;
 mod stream;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -52,18 +53,48 @@ impl Default for CommandcodeConfig {
 
 pub struct CommandcodeProvider {
     config: CommandcodeConfig,
-    client: reqwest::Client,
+    default_client: reqwest::Client,
+    /// One pooled client per `proxy_url`. A configured egress never falls back to
+    /// direct (PRD §13 decision 1).
+    clients: Mutex<HashMap<String, reqwest::Client>>,
 }
 
 impl CommandcodeProvider {
     pub fn new(config: CommandcodeConfig) -> Result<Self, ChatError> {
-        let client = http::client(&config.http).map_err(|error| {
+        let default_client = http::client(&config.http).map_err(|error| {
             ChatError::new(
                 Kind::Upstream,
                 format!("invalid CommandCode client config: {error}"),
             )
         })?;
-        Ok(Self { config, client })
+        Ok(Self {
+            config,
+            default_client,
+            clients: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn client(&self, proxy: Option<&str>) -> Result<reqwest::Client, ChatError> {
+        let Some(proxy) = proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) else {
+            return Ok(self.default_client.clone());
+        };
+        let mut clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(client) = clients.get(proxy) {
+            return Ok(client.clone());
+        }
+        let options = HttpOpts {
+            proxy: Some(proxy.to_string()),
+            ..self.config.http.clone()
+        };
+        let client = http::client(&options).map_err(|_| {
+            // The proxy URL can carry credentials; never put it in an error or a log line.
+            ChatError::new(Kind::Upstream, "CommandCode proxy URL is invalid").with_code("bad_proxy")
+        })?;
+        clients.insert(proxy.to_string(), client.clone());
+        Ok(client)
     }
 
     /// The account's parsed credential. `chat` and `models` both start here.
@@ -71,16 +102,20 @@ impl CommandcodeProvider {
         Credential::from_account(account)
     }
 
-    async fn fetch_catalog(&self, api_key: &[u8]) -> Result<Vec<Model>, ChatError> {
-        let request = self
-            .client
+    async fn fetch_catalog(
+        &self,
+        api_key: &[u8],
+        proxy: Option<&str>,
+    ) -> Result<Vec<Model>, ChatError> {
+        let client = self.client(proxy)?;
+        let request = client
             .get(&self.config.catalog_url)
             .header(ACCEPT, "application/json")
             .header(AUTHORIZATION, bearer(api_key))
             .build()
             .map_err(http::from_reqwest_error)?;
         let response =
-            http::send_with_header_timeout(&self.client, request, self.config.http.header_timeout)
+            http::send_with_header_timeout(&client, request, self.config.http.header_timeout)
                 .await?;
         let status = response.status();
         if !status.is_success() {
@@ -107,7 +142,10 @@ impl Provider for CommandcodeProvider {
         }
         // Live catalog only enriches context length; every live failure keeps the selected
         // models visible, as the old bridge does (`models.go:handleModelForAuth`).
-        let live = self.fetch_catalog(credential.api_key()).await.ok();
+        let live = self
+            .fetch_catalog(credential.api_key(), account.proxy_url.as_deref())
+            .await
+            .ok();
         Ok(credential
             .models
             .iter()
@@ -158,8 +196,8 @@ impl Provider for CommandcodeProvider {
 
         let body = serde_json::to_vec(&built.body)
             .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?;
-        let upstream_request = self
-            .client
+        let client = self.client(account.proxy_url.as_deref())?;
+        let upstream_request = client
             .post(&self.config.generate_url)
             .header(AUTHORIZATION, bearer(credential.api_key()))
             .header(CONTENT_TYPE, "application/json")
@@ -170,7 +208,7 @@ impl Provider for CommandcodeProvider {
             .build()
             .map_err(http::from_reqwest_error)?;
         let response = http::send_with_header_timeout(
-            &self.client,
+            &client,
             upstream_request,
             self.config.http.header_timeout,
         )
