@@ -975,8 +975,14 @@ impl Router {
                     return Err(blocks_error(&blocks, policy));
                 };
                 let next = runtime.account().id.clone();
-                self.switch_group(&key, &active_group, &target.provider, next.clone(), now)?;
-                next
+                self.switch_group(
+                    &key,
+                    &active_group,
+                    &target.provider,
+                    active_id.as_ref(),
+                    next,
+                    now,
+                )?
             }
         };
 
@@ -1002,18 +1008,28 @@ impl Router {
     }
 
     /// Make `next` the group's active account and spend one switch from the hourly budget.
-    /// The first assignment of a group is not a switch and costs nothing.
+    /// The first assignment of a group is not a switch and costs nothing. `observed` is the
+    /// active account the caller saw before deciding: if another request already moved the
+    /// group, its choice wins and this request spends nothing (PRD §5.9: two requests must not
+    /// burn both hourly slots on one transition).
     fn switch_group(
         &self,
         key: &str,
         group: &str,
         provider: &str,
+        observed: Option<&AccountId>,
         next: AccountId,
         now: Instant,
-    ) -> Result<(), ChatError> {
+    ) -> Result<AccountId, ChatError> {
         let mut sticky = lock(&self.sticky);
         match sticky.get_mut(key) {
             Some(state) => {
+                if observed != Some(&state.account) {
+                    return Ok(state.account.clone());
+                }
+                if state.account == next {
+                    return Ok(next);
+                }
                 state
                     .switches
                     .retain(|at| now.duration_since(*at) < SWITCH_WINDOW);
@@ -1032,18 +1048,19 @@ impl Router {
                 state.switches.push(now);
                 drop(sticky);
                 self.emit_switch(provider, &from, &next, group);
+                Ok(next)
             }
             None => {
                 sticky.insert(
                     key.to_string(),
                     StickyState {
-                        account: next,
+                        account: next.clone(),
                         switches: Vec::new(),
                     },
                 );
+                Ok(next)
             }
         }
-        Ok(())
     }
 
     fn emit_switch(&self, provider: &str, from: &AccountId, to: &AccountId, group: &str) {
@@ -1193,6 +1210,55 @@ impl Router {
                 "reason": error.envelope_code(),
             }),
         });
+    }
+}
+
+#[cfg(test)]
+mod sticky_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[derive(Default)]
+    struct NullSink;
+
+    impl EventSink for NullSink {
+        fn emit(&self, _event: Event) {}
+    }
+
+    fn bare_router() -> Router {
+        Router::new(
+            RouterConfig::default(),
+            Vec::new(),
+            Arc::new(NullSink),
+            None,
+        )
+    }
+
+    /// Two requests that observed the same active account both decide on the same sibling.
+    /// The second call must see that the switch already happened instead of spending the
+    /// group's second hourly slot on the same transition (PRD §5.9).
+    #[test]
+    fn a_repeated_switch_to_the_same_account_does_not_spend_a_second_slot() {
+        let router = bare_router();
+        let a = AccountId("a".to_string());
+        let b = AccountId("b".to_string());
+        let c = AccountId("c".to_string());
+        let now = Instant::now();
+
+        router
+            .switch_group("k", "g", "p", None, a.clone(), now)
+            .unwrap(); // first assignment: free
+        router
+            .switch_group("k", "g", "p", Some(&a), b.clone(), now)
+            .unwrap(); // a -> b: one slot
+        router
+            .switch_group("k", "g", "p", Some(&a), b.clone(), now)
+            .unwrap(); // stale observation: must be free
+        assert!(
+            router.switch_group("k", "g", "p", Some(&b), c, now).is_ok(),
+            "the duplicate switch spent the second budget slot"
+        );
     }
 }
 
