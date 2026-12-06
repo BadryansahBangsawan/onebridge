@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  OneBridge dev LaunchAgent for the owner's Mac. Install by hand until `make deploy-mac`
+  lands (M5):
+    cp deploy/dev.onebridge.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.onebridge.plist
+  Logs land in ~/.onebridge/logs; ExitTimeOut is longer than the 30 s drain (PRD §5.12).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.onebridge</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/bbbadry/apps/onebridge/onebridge</string>
+    <string>serve</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>20140</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>ONEBRIDGE_HOME</key>
+    <string>/Users/bbbadry/.onebridge</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>/Users/bbbadry/apps/onebridge</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ExitTimeOut</key>
+  <integer>35</integer>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/bbbadry/.onebridge/logs/onebridge.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/bbbadry/.onebridge/logs/onebridge.err.log</string>
+</dict>
+</plist>

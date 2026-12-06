@@ -20,8 +20,10 @@ ob-core.workspace = true
 ob-store.workspace = true
 ob-server = { workspace = true, default-features = false }
 anyhow.workspace = true
+async-trait.workspace = true
 clap.workspace = true
 fd-lock.workspace = true
+jiff = "1.1"
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -31,6 +33,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
