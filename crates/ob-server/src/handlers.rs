@@ -1,12 +1,13 @@
 //! Route handlers for the M0 surface (PRD §6): health, admin session, capabilities,
 //! settings, keys and the event stream.
 
-use std::{convert::Infallible, net::SocketAddr, time::Duration};
+use std::{convert::Infallible, time::Duration};
 
 use axum::{
     Json,
-    extract::{ConnectInfo, Extension, Path, State},
-    http::{HeaderMap, StatusCode, header},
+    body::Body,
+    extract::{Extension, FromRequest, Path, State},
+    http::{HeaderMap, Request, StatusCode, header},
     response::{
         IntoResponse, Response,
         sse::{Event as SseEvent, KeepAlive, Sse},
@@ -14,7 +15,7 @@ use axum::{
 };
 use futures::StreamExt;
 use ob_store::{ApiKey, Scope, StoreError};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio_stream::wrappers::BroadcastStream;
 
@@ -23,6 +24,48 @@ use crate::{
     auth::{self, AuthMethod},
     http_error::envelope,
 };
+
+/// `Json` whose rejections use the OpenAI envelope. Axum's default is plain text, and the
+/// dashboard reads `error.code` (PRD §6).
+pub(crate) struct AdminJson<T>(pub(crate) T);
+
+impl<T, S> FromRequest<S> for AdminJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request<Body>, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(rejection) => Err(json_rejection(rejection.status())),
+        }
+    }
+}
+
+fn json_rejection(status: StatusCode) -> Response {
+    match status {
+        StatusCode::PAYLOAD_TOO_LARGE => envelope(
+            status,
+            "request body too large",
+            "invalid_request_error",
+            "payload_too_large",
+        ),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => envelope(
+            status,
+            "request body must be application/json",
+            "invalid_request_error",
+            "unsupported_content_type",
+        ),
+        _ => envelope(
+            StatusCode::BAD_REQUEST,
+            "invalid JSON request body",
+            "invalid_request_error",
+            "invalid_request",
+        ),
+    }
+}
 
 pub(crate) async fn health() -> impl IntoResponse {
     Json(json!({"status": "ok"}))
@@ -77,11 +120,10 @@ pub(crate) struct LoginBody {
 
 pub(crate) async fn login(
     State(ctx): State<Ctx>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    auth::Peer(peer): auth::Peer,
     headers: HeaderMap,
-    Json(body): Json<LoginBody>,
+    AdminJson(body): AdminJson<LoginBody>,
 ) -> Response {
-    let peer = Some(ConnectInfo(peer));
     // Direct loopback is already trusted, so the limiter never applies to it; otherwise
     // remote tunnel failures could lock the owner out of the login route (see
     // `auth::require_admin`).
@@ -91,15 +133,16 @@ pub(crate) async fn login(
         return crate::http_error::too_many(wait);
     }
 
-    let token = body
-        .admin_key
-        .as_deref()
-        .or_else(|| auth::bearer(&headers))
-        .unwrap_or_default();
+    let token = body.admin_key.as_deref().or_else(|| auth::bearer(&headers));
+    let key_ok = token.is_some_and(|token| auth::admin_key_matches(&ctx.config, token));
 
     // Tunnel traffic must present a valid Access assertion before the key is even looked at.
-    if !auth::tunnel_ok(&ctx, &headers).await || !auth::admin_key_matches(&ctx.config, token) {
-        if !loopback {
+    // Only a presented and wrong credential counts against the budget (PRD §8): a missing
+    // assertion, an empty key or no key at all is not a guess at the secret.
+    let tunnel = auth::tunnel_check(&ctx, &headers).await;
+    if !matches!(tunnel, auth::TunnelCheck::Ok) || !key_ok {
+        let wrong_key = token.is_some_and(|token| !token.is_empty()) && !key_ok;
+        if !loopback && (wrong_key || matches!(tunnel, auth::TunnelCheck::Invalid)) {
             ctx.limiter.record_failure(ip);
         }
         return crate::http_error::invalid_admin_key();
@@ -116,10 +159,9 @@ pub(crate) async fn login(
 
 pub(crate) async fn logout(
     State(ctx): State<Ctx>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    auth::Peer(peer): auth::Peer,
     headers: HeaderMap,
 ) -> Response {
-    let peer = Some(ConnectInfo(peer));
     if let Some(id) = auth::session_id(&headers) {
         ctx.sessions.revoke(id);
     }
@@ -133,10 +175,40 @@ pub(crate) async fn logout(
 
 // --- settings -----------------------------------------------------------------------------
 
+/// Environment settings that control security or where the process listens/reads. The generic
+/// key/value route has no typed schema yet, so it must never write these in plaintext or let
+/// a client flip a fail-closed flag (PRD §5.11, §5.12, §8).
+const LOCKED_SETTING_PREFIXES: [&str; 7] = [
+    "ONEBRIDGE_ADMIN_KEY",
+    "ONEBRIDGE_MASTER_KEY_FILE",
+    "ONEBRIDGE_BROWSER_LOGIN",
+    "ONEBRIDGE_CF_ACCESS_",
+    "ONEBRIDGE_HOST",
+    "ONEBRIDGE_PORT",
+    "ONEBRIDGE_HOME",
+];
+
+fn check_setting_key(key: &str) -> Result<(), Response> {
+    let upper = key.to_ascii_uppercase();
+    if LOCKED_SETTING_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix))
+    {
+        return Err(envelope(
+            StatusCode::BAD_REQUEST,
+            "this setting cannot be read or changed through the API",
+            "invalid_request_error",
+            "setting_not_allowed",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn get_setting(
     State(ctx): State<Ctx>,
     Path(key): Path<String>,
 ) -> Result<Response, Response> {
+    check_setting_key(&key)?;
     match ctx.store.setting(&key) {
         Ok(Some(value)) => Ok(Json(value).into_response()),
         Ok(None) => Err(not_found_response()),
@@ -147,8 +219,9 @@ pub(crate) async fn get_setting(
 pub(crate) async fn put_setting(
     State(ctx): State<Ctx>,
     Path(key): Path<String>,
-    Json(value): Json<Value>,
+    AdminJson(value): AdminJson<Value>,
 ) -> Result<Response, Response> {
+    check_setting_key(&key)?;
     ctx.store.set_setting(&key, &value).map_err(store_error)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -166,14 +239,32 @@ pub(crate) async fn list_keys(State(ctx): State<Ctx>) -> Result<Json<Vec<ApiKey>
     ctx.store.list_api_keys().map(Json).map_err(store_error)
 }
 
+/// `group:` and `account:` without a target would authorise nothing (or everything, depending
+/// on the matcher), so reject them like `serve::parse_scope` does.
+fn scope_ref_present(scope: &Scope) -> bool {
+    match scope {
+        Scope::Group(group) => !group.trim().is_empty(),
+        Scope::Account(account) => !account.0.trim().is_empty(),
+        _ => true,
+    }
+}
+
 pub(crate) async fn create_key(
     State(ctx): State<Ctx>,
-    Json(body): Json<KeyBody>,
+    AdminJson(body): AdminJson<KeyBody>,
 ) -> Result<Response, Response> {
     if body.name.trim().is_empty() || body.scopes.is_empty() {
         return Err(envelope(
             StatusCode::BAD_REQUEST,
             "name and scopes are required",
+            "invalid_request_error",
+            "invalid_request",
+        ));
+    }
+    if !body.scopes.iter().all(scope_ref_present) {
+        return Err(envelope(
+            StatusCode::BAD_REQUEST,
+            "group and account scopes need a non-empty ref",
             "invalid_request_error",
             "invalid_request",
         ));

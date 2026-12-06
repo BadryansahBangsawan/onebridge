@@ -16,6 +16,7 @@ use std::{
 use axum::{
     Router,
     body::Body,
+    extract::DefaultBodyLimit,
     http::{HeaderName, Request, StatusCode},
     middleware,
     response::Response,
@@ -196,7 +197,12 @@ fn finish(routes: Router, ctx: &Ctx) -> Router {
         n => n,
     };
     routes
+        // `Json` reads `DefaultBodyLimit`, not the tower body limit; both must use the
+        // configured size or a valid 2–8 MiB body is refused by the extractor.
+        .layer(DefaultBodyLimit::max(limit))
         .layer(RequestBodyLimitLayer::new(limit))
+        // The tower layer answers 413 as plain text; admin clients parse the envelope.
+        .layer(middleware::from_fn(body_limit_envelope))
         .layer(CatchPanicLayer::custom(panic_response))
         .layer(
             TraceLayer::new_for_http()
@@ -210,6 +216,22 @@ fn finish(routes: Router, ctx: &Ctx) -> Router {
 
 fn request_id_header() -> HeaderName {
     HeaderName::from_static(REQUEST_ID_HEADER)
+}
+
+/// The body-limit layer rejects with an empty plain-text 413; `/api/admin/*` answers with the
+/// OpenAI envelope like every other route (PRD §6).
+async fn body_limit_envelope(req: Request<Body>, next: middleware::Next) -> Response {
+    let admin = req.uri().path().starts_with("/api/admin/");
+    let response = next.run(req).await;
+    if admin && response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return envelope(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body too large",
+            "invalid_request_error",
+            "payload_too_large",
+        );
+    }
+    response
 }
 
 fn make_span(req: &Request<Body>) -> tracing::Span {

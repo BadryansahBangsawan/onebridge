@@ -10,8 +10,8 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::{ConnectInfo, State},
-    http::{HeaderMap, Request, StatusCode, header},
+    extract::{ConnectInfo, FromRequestParts, State},
+    http::{HeaderMap, Request, StatusCode, header, request::Parts},
     middleware::Next,
     response::Response,
 };
@@ -212,6 +212,23 @@ pub(crate) fn peer_ip(peer: Option<ConnectInfo<SocketAddr>>) -> Option<IpAddr> {
     peer.map(|ConnectInfo(addr)| addr.ip())
 }
 
+/// Optional socket peer as an extractor. `app` is public, so a caller may serve it without
+/// `into_make_service_with_connect_info`; login and logout must not turn that into a 500.
+pub(crate) struct Peer(pub(crate) Option<ConnectInfo<SocketAddr>>);
+
+impl<S> FromRequestParts<S> for Peer
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts.extensions.get::<ConnectInfo<SocketAddr>>().copied(),
+        ))
+    }
+}
+
 /// The real client IP for the rate limit: `Cf-Connecting-IP` only once Cloudflare Access is
 /// configured (a direct deployment would let a client spoof the header and dodge the limit),
 /// else the socket peer.
@@ -255,11 +272,18 @@ fn host_is_loopback(headers: &HeaderMap) -> bool {
     };
     let host = host.trim();
     let name = if let Some(rest) = host.strip_prefix('[') {
-        // `[::1]:20140`
-        match rest.split_once(']') {
-            Some((inner, _)) => inner,
-            None => return false,
+        // `[::1]` or `[::1]:20140`; nothing else may follow the closing bracket.
+        let Some((inner, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = tail.strip_prefix(':');
+        if !tail.is_empty()
+            && !port
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
         }
+        inner
     } else {
         match host.rsplit_once(':') {
             // A bare IPv6 host has several colons, so only strip a single port.
@@ -333,7 +357,7 @@ pub(crate) fn clear_cookie(secure: bool) -> header::HeaderValue {
 }
 
 /// Result of validating Cloudflare Access for a request.
-enum TunnelCheck {
+pub(crate) enum TunnelCheck {
     /// No assertion was needed, or the one presented was valid.
     Ok,
     /// Tunnel traffic arrived without an assertion: no credential was presented.
@@ -342,7 +366,7 @@ enum TunnelCheck {
     Invalid,
 }
 
-async fn tunnel_check(ctx: &Ctx, headers: &HeaderMap) -> TunnelCheck {
+pub(crate) async fn tunnel_check(ctx: &Ctx, headers: &HeaderMap) -> TunnelCheck {
     if ctx.config.cf_access.is_none() {
         return TunnelCheck::Ok;
     }
@@ -361,11 +385,6 @@ async fn tunnel_check(ctx: &Ctx, headers: &HeaderMap) -> TunnelCheck {
     } else {
         TunnelCheck::Invalid
     }
-}
-
-/// When `cf_access` is configured, tunneled requests must carry a valid Access JWT.
-pub(crate) async fn tunnel_ok(ctx: &Ctx, headers: &HeaderMap) -> bool {
-    matches!(tunnel_check(ctx, headers).await, TunnelCheck::Ok)
 }
 
 // --- middleware -------------------------------------------------------------------------

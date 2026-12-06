@@ -296,6 +296,36 @@ async fn session_login_sets_a_strict_cookie_and_logout_kills_it() {
 }
 
 #[tokio::test]
+async fn session_routes_work_without_connect_info() {
+    let (router, _dir, _) = router();
+
+    // `app` is public and may be served without `into_make_service_with_connect_info`.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/admin/session")
+        .header(header::HOST, "127.0.0.1:20140")
+        .body(Body::empty())
+        .expect("request");
+    let req = with_json(req, &format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}"));
+    let (status, headers, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let cookie = cookie_from(&headers);
+
+    let req = with_header(
+        Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/admin/session")
+            .header(header::HOST, "127.0.0.1:20140")
+            .body(Body::empty())
+            .expect("request"),
+        "cookie",
+        &cookie,
+    );
+    let (status, _, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn loopback_login_cookie_has_no_secure_flag() {
     let (router, _dir, _) = router();
     let req = with_json(
@@ -321,6 +351,91 @@ async fn wrong_key_gets_invalid_admin_key_on_login() {
     let (status, _, body) = call(&router, req).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(error_code(&body), "invalid_admin_key");
+}
+
+#[tokio::test]
+async fn login_without_a_presented_credential_does_not_burn_the_budget() {
+    let (router, _dir, _) = router();
+
+    // An omitted or empty admin key presented no guess, so ten of them must not lock the IP.
+    for body in ["{}", "{\"admin_key\":\"\"}"] {
+        for _ in 0..10 {
+            let req = with_json(request(Method::POST, "/api/admin/session", REMOTE), body);
+            let (status, _, response) = call(&router, req).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            assert_eq!(error_code(&response), "invalid_admin_key", "{body}");
+        }
+    }
+
+    let req = with_json(
+        request(Method::POST, "/api/admin/session", REMOTE),
+        &format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}"),
+    );
+    let (status, _, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn wrong_admin_key_on_login_still_counts_toward_the_budget() {
+    let (router, _dir, _) = router();
+    for _ in 0..5 {
+        let req = with_json(
+            request(Method::POST, "/api/admin/session", REMOTE),
+            "{\"admin_key\":\"nope\"}",
+        );
+        let (status, _, _) = call(&router, req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    let req = with_json(
+        request(Method::POST, "/api/admin/session", REMOTE),
+        &format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}"),
+    );
+    let (status, headers, body) = call(&router, req).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(error_code(&body), "rate_limited");
+    assert!(headers.contains_key(header::RETRY_AFTER));
+}
+
+#[tokio::test]
+async fn loopback_host_rejects_text_after_the_ipv6_bracket() {
+    let (router, _dir, _) = router();
+
+    for host in ["[::1]", "[::1]:20140"] {
+        let req = with_header(
+            request(Method::GET, "/api/admin/capabilities", LOOPBACK),
+            "host",
+            host,
+        );
+        let (status, _, body) = call(&router, req).await;
+        assert_eq!(status, StatusCode::OK, "{host}");
+        assert_eq!(json_body(&body)["auth"], "loopback", "{host}");
+    }
+
+    for host in ["[::1]junk", "[::1]:", "[::1]:port", "[::1]:20140junk"] {
+        let req = with_header(
+            request(Method::GET, "/api/admin/capabilities", LOOPBACK),
+            "host",
+            host,
+        );
+        let (status, _, _) = call(&router, req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{host}");
+    }
+}
+
+#[tokio::test]
+async fn api_key_creation_rejects_empty_scope_refs() {
+    let (router, _dir, _) = router();
+
+    for body in [
+        "{\"name\":\"ci\",\"scopes\":[{\"kind\":\"group\",\"ref\":\"\"}]}",
+        "{\"name\":\"ci\",\"scopes\":[{\"kind\":\"account\",\"ref\":\"\"}]}",
+    ] {
+        let req = with_json(request(Method::POST, "/api/admin/keys", LOOPBACK), body);
+        let (status, _, response) = call(&router, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(error_code(&response), "invalid_request", "{body}");
+    }
 }
 
 #[tokio::test]
@@ -508,6 +623,48 @@ async fn body_limit_is_enforced() {
 }
 
 #[tokio::test]
+async fn configured_body_limit_applies_to_json_extraction() {
+    let mut config = config();
+    config.body_limit = 3 * 1024 * 1024;
+    let (_dir, ctx) = ctx(config);
+    let router = build(ctx);
+
+    // Larger than Axum's 2 MiB `Json` default but inside the configured limit: the extractor
+    // must read it and reach the handler, which rejects the (wrong) key with 401.
+    let body = format!("{{\"admin_key\":\"{}\"}}", "x".repeat(2_400_000));
+    let req = with_json(request(Method::POST, "/api/admin/session", REMOTE), &body);
+    let (status, _, response) = call(&router, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(error_code(&response), "invalid_admin_key");
+}
+
+#[tokio::test]
+async fn malformed_json_gets_the_error_envelope() {
+    let (router, _dir, _) = router();
+    let req = with_json(
+        request(Method::POST, "/api/admin/keys", LOOPBACK),
+        "{\"name\":",
+    );
+    let (status, _, body) = call(&router, req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&body), "invalid_request");
+}
+
+#[tokio::test]
+async fn oversize_json_gets_the_error_envelope() {
+    let mut config = config();
+    config.body_limit = 1024;
+    let (_dir, ctx) = ctx(config);
+    let router = build(ctx);
+
+    let body = format!("{{\"name\":\"{}\",\"scopes\":[]}}", "x".repeat(2048));
+    let req = with_json(request(Method::POST, "/api/admin/keys", LOOPBACK), &body);
+    let (status, _, response) = call(&router, req).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error_code(&response), "payload_too_large");
+}
+
+#[tokio::test]
 async fn panics_become_a_500_envelope() {
     let (_dir, ctx) = default_ctx();
     let router = crate::finish(
@@ -538,10 +695,24 @@ async fn unknown_api_paths_answer_404_in_the_envelope() {
 }
 
 #[tokio::test]
-async fn ui_reports_an_unbuilt_dashboard() {
+async fn ui_serves_the_built_dashboard_or_the_unbuilt_note() {
+    // The embedder reads `webui/dist` at compile time; `make web` may not have run.
+    let built = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("webui/dist/index.html");
     let (router, _dir, _) = router();
-    let (status, _, _) = call(&router, request(Method::GET, "/ui", LOOPBACK)).await;
+    let (status, _, body) = call(&router, request(Method::GET, "/ui", LOOPBACK)).await;
     assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8_lossy(&body);
+    if built.exists() {
+        assert!(
+            body.contains("id=\"root\""),
+            "expected the built index.html, got: {body}"
+        );
+    } else {
+        assert!(
+            body.contains("was not built"),
+            "expected the unbuilt note, got: {body}"
+        );
+    }
 }
 
 #[cfg(feature = "webui")]
@@ -764,6 +935,63 @@ async fn invalid_access_jwt_still_counts_toward_the_budget() {
     assert!(headers.contains_key(header::RETRY_AFTER));
 }
 
+fn tunnel_login(assertion: Option<&str>, body: &str) -> Request<Body> {
+    let req = with_header(
+        request(Method::POST, "/api/admin/session", REMOTE),
+        "cf-connecting-ip",
+        "198.51.100.7",
+    );
+    let req = match assertion {
+        Some(token) => with_header(req, "cf-access-jwt-assertion", token),
+        None => req,
+    };
+    with_json(req, body)
+}
+
+#[tokio::test]
+async fn login_with_a_missing_access_assertion_does_not_burn_the_budget() {
+    let router = build(jwt_ctx());
+    let body = format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}");
+
+    // The assertion was never presented, so this is not a guess at a credential.
+    for _ in 0..10 {
+        let (status, _, response) = call(&router, tunnel_login(None, &body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(error_code(&response), "invalid_admin_key");
+    }
+
+    let (status, _, _) = call(
+        &router,
+        tunnel_login(Some(&access_token("aud-123", 600)), &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn login_with_a_bad_access_assertion_counts_toward_the_budget() {
+    let router = build(jwt_ctx());
+    let body = format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}");
+
+    for _ in 0..5 {
+        let (status, _, _) = call(
+            &router,
+            tunnel_login(Some(&access_token("other-aud", 600)), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    let (status, headers, response) = call(
+        &router,
+        tunnel_login(Some(&access_token("aud-123", 600)), &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(error_code(&response), "rate_limited");
+    assert!(headers.contains_key(header::RETRY_AFTER));
+}
+
 #[tokio::test]
 async fn direct_loopback_stays_free_with_cf_access_configured() {
     let router = build(jwt_ctx());
@@ -804,6 +1032,38 @@ async fn settings_roundtrip_through_the_store() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(error_code(&body), "not_found");
+}
+
+#[tokio::test]
+async fn settings_reject_security_and_locked_keys() {
+    let (router, _dir, _) = router();
+
+    for key in [
+        "ONEBRIDGE_ADMIN_KEY",
+        "ONEBRIDGE_MASTER_KEY_FILE",
+        "ONEBRIDGE_BROWSER_LOGIN",
+        "ONEBRIDGE_CF_ACCESS_AUD",
+        "ONEBRIDGE_CF_ACCESS_TEAM",
+        "ONEBRIDGE_HOST",
+        "ONEBRIDGE_PORT",
+        "ONEBRIDGE_HOME",
+    ] {
+        let req = with_json(
+            request(Method::PUT, &format!("/api/admin/settings/{key}"), LOOPBACK),
+            "{\"value\":true}",
+        );
+        let (status, _, body) = call(&router, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "PUT {key}");
+        assert_eq!(error_code(&body), "setting_not_allowed", "PUT {key}");
+
+        let (status, _, body) = call(
+            &router,
+            request(Method::GET, &format!("/api/admin/settings/{key}"), LOOPBACK),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "GET {key}");
+        assert_eq!(error_code(&body), "setting_not_allowed", "GET {key}");
+    }
 }
 
 #[tokio::test]
