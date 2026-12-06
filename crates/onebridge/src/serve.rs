@@ -298,6 +298,9 @@ fn build_providers(
         ob_gemini::GeminiDeps {
             sink: Some(Arc::clone(&sink)),
             events: Some(Arc::clone(&events)),
+            // The server-owned media store lands with the /v1/media piece.
+            media_store: None,
+            browser: None,
         },
     )
     .map_err(|error| anyhow::anyhow!("gemini provider: {error}"))?;
