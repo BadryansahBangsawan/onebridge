@@ -1,5 +1,5 @@
 import { queryOptions } from "@tanstack/react-query";
-import { api } from "./api";
+import { api, type RequestFilters } from "./api";
 
 export const capabilitiesQuery = queryOptions({
   queryKey: ["capabilities"],
@@ -27,5 +27,29 @@ export function loginPollQuery(id: string, intervalMs: number) {
     // A login attempt is server state that changes without user input; always read it fresh.
     staleTime: 0,
     retry: false,
+  });
+}
+
+export const overviewQuery = queryOptions({
+  queryKey: ["overview"],
+  queryFn: api.overview,
+  staleTime: 5_000,
+  refetchInterval: 15_000,
+});
+
+export function usageQuery(days: 7 | 30 | 112, provider?: string) {
+  return queryOptions({
+    queryKey: ["usage", days, provider ?? ""],
+    queryFn: () => api.usage(days, provider),
+    staleTime: 30_000,
+  });
+}
+
+/** One page of the request log; the Logs page keeps the pages in an infinite query. */
+export function requestsQuery(filters: RequestFilters) {
+  return queryOptions({
+    queryKey: ["requests", filters],
+    queryFn: () => api.requests.list(filters),
+    staleTime: 5_000,
   });
 }
