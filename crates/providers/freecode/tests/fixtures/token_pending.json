@@ -1,0 +1,11 @@
+{
+  "method": "POST",
+  "path": "/api/auth/oauth2/token",
+  "status": 400,
+  "chunks": [
+    {
+      "data": "{\"error\":\"authorization_pending\",\"error_description\":\"Authorization pending\"}",
+      "delay_ms": 0
+    }
+  ]
+}
