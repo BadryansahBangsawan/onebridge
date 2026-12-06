@@ -428,6 +428,76 @@ async fn expired_token_refreshes_and_is_saved() {
 }
 
 #[tokio::test]
+async fn project_uses_the_refreshed_access_token() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}"#,
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .chunk(r#"{"allowedTiers":[{"id":"free-tier","isDefault":true}]}"#, 0),
+        Fixture::new("POST", "/v1internal:onboardUser", 200).chunk(
+            r#"{"done":true,"response":{"cloudaicompanionProject":{"id":"proj-new"}}}"#,
+            0,
+        ),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut secret: Value = serde_json::from_str(&credential("old", -60_000)).unwrap();
+    secret.as_object_mut().unwrap().remove("project_id");
+    let mut account = make_account(&secret.to_string());
+    account.meta = json!({});
+    collect(provider.chat(&account, chat_request("m")).await.unwrap()).await;
+    let onboarding = upstream
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/v1internal:loadCodeAssist")
+        .expect("onboarding ran");
+    assert_eq!(
+        onboarding.headers.get("authorization").unwrap(),
+        "Bearer fresh",
+        "project lookup used the expired access token"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_requests_share_one_refresh() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh-1","refresh_token":"rotated-1","expires_in":3600}"#,
+            0,
+        ),
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh-2","refresh_token":"rotated-2","expires_in":3600}"#,
+            0,
+        ),
+        stream_fixture(),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("old", -60_000));
+    let (first, second) = tokio::join!(
+        provider.chat(&account, chat_request("m")),
+        provider.chat(&account, chat_request("m")),
+    );
+    collect(first.unwrap()).await;
+    collect(second.unwrap()).await;
+    let refreshes = upstream
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/token")
+        .count();
+    assert_eq!(
+        refreshes, 1,
+        "two requests holding the same stale snapshot each refreshed the account"
+    );
+}
+
+#[tokio::test]
 async fn onboarding_provisions_project_and_caches_an_empty_answer() {
     let upstream = ob_core::testkit::FakeUpstream::start(vec![
         Fixture::new("POST", "/v1internal:loadCodeAssist", 200)

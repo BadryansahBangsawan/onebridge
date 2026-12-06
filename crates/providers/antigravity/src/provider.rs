@@ -32,6 +32,9 @@ pub struct AntigravityProvider {
     sink: Option<Arc<dyn CredentialSink>>,
     lease: Option<Arc<dyn AccountLease>>,
     refresh_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Last credential obtained by a refresh, so a second request holding the same stale
+    /// account snapshot reuses it instead of POSTing the same refresh token again.
+    refreshed: Mutex<HashMap<AccountId, Credential>>,
     project_cache: Mutex<HashMap<AccountId, (String, Instant, bool)>>,
     model_misses: Mutex<HashMap<(AccountId, String), i64>>,
     pub(crate) login: login::LoginStore,
@@ -50,6 +53,7 @@ impl AntigravityProvider {
             sink: None,
             lease: None,
             refresh_locks: Mutex::new(HashMap::new()),
+            refreshed: Mutex::new(HashMap::new()),
             project_cache: Mutex::new(HashMap::new()),
             model_misses: Mutex::new(HashMap::new()),
             login: Default::default(),
@@ -153,13 +157,33 @@ impl AntigravityProvider {
         account: &Account,
         current: &Credential,
         client: &reqwest::Client,
+        force: bool,
     ) -> Result<Credential, ChatError> {
         let lock = self.account_lock(&account.id);
         let _guard = lock.lock().await;
+        // A request that waited on the lock holds the same stale snapshot; the refresh it
+        // was about to repeat already happened. A forced refresh (reactive 401) must not
+        // hand back the token upstream just rejected.
+        if !force
+            && let Some(cached) = self
+                .refreshed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&account.id)
+                .cloned()
+            && cached.access_token != current.access_token
+            && !cached.needs_refresh(credential::now_ms())
+        {
+            return Ok(cached);
+        }
         let fresh = match oauth::refresh(client, &self.config, current).await {
             Ok(fresh) => fresh,
             Err(error) => return Err(error),
         };
+        self.refreshed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(account.id.clone(), fresh.clone());
         if let Some(sink) = &self.sink {
             let meta = Value::Object(
                 [
@@ -190,7 +214,7 @@ impl AntigravityProvider {
         if force || credential.needs_refresh(credential::now_ms()) {
             if credential.can_refresh() {
                 return Ok(self
-                    .refresh(account, credential, client)
+                    .refresh(account, credential, client, force)
                     .await?
                     .access_token);
             }
@@ -203,6 +227,21 @@ impl AntigravityProvider {
             }
         }
         Ok(credential.access_token.clone())
+    }
+
+    /// The credential a request should use now: an expired snapshot is refreshed before the
+    /// project lookup, so the onboarding RPC and the chat request carry the same new token.
+    async fn fresh_credential(
+        &self,
+        account: &Account,
+        client: &reqwest::Client,
+    ) -> Result<Credential, ChatError> {
+        let credential = Credential::from_account(account)?;
+        if credential.needs_refresh(credential::now_ms()) && credential.can_refresh() {
+            self.refresh(account, &credential, client, false).await
+        } else {
+            Ok(credential)
+        }
     }
 
     /// Project id from meta, or `loadCodeAssist`/`onboardUser`. An empty answer is cached for
@@ -422,11 +461,9 @@ impl Provider for AntigravityProvider {
         if self.is_leased(account) {
             return Err(leased_error());
         }
-        let credential = Credential::from_account(account)?;
         let client = self.client_for(account.proxy_url.as_deref())?;
-        let token = self
-            .access_token(account, &credential, &client, false)
-            .await?;
+        let credential = self.fresh_credential(account, &client).await?;
+        let token = credential.access_token.clone();
         let project = self.project(account, &credential, &client).await?;
         let available =
             crate::catalog::fetch_available(&client, &self.config, &token, &project).await?;
@@ -441,8 +478,8 @@ impl Provider for AntigravityProvider {
         if self.is_leased(account) {
             return Err(leased_error());
         }
-        let credential = Credential::from_account(account)?;
         let client = self.client_for(account.proxy_url.as_deref())?;
+        let credential = self.fresh_credential(account, &client).await?;
         let project = self.project(account, &credential, &client).await?;
         let upstream_model = translate::upstream_model(&req.model, req.reasoning_effort.as_deref());
         if self.blocked(account, &upstream_model) {
@@ -524,11 +561,9 @@ impl Provider for AntigravityProvider {
         if self.is_leased(account) {
             return Err(leased_error());
         }
-        let credential = Credential::from_account(account)?;
         let client = self.client_for(account.proxy_url.as_deref())?;
-        let token = self
-            .access_token(account, &credential, &client, false)
-            .await?;
+        let credential = self.fresh_credential(account, &client).await?;
+        let token = credential.access_token.clone();
         let project = self.project(account, &credential, &client).await?;
         let available =
             crate::catalog::fetch_available(&client, &self.config, &token, &project).await?;
