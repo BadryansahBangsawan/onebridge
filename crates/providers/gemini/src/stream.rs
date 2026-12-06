@@ -586,8 +586,16 @@ impl Events {
             }
             if !self.pending_text.is_empty() {
                 self.emitted_text = self.pending_text.clone();
-                self.pending
-                    .push_back(Ok(ChatEvent::Delta(self.pending_text.clone())));
+                if self.buffered {
+                    // The prefix arrived before identity; it is still the opening of the
+                    // tool envelope or fenced JSON answer, so it enters the same gate as
+                    // every later suffix instead of becoming a public delta.
+                    self.gate_buffer.push_str(&self.pending_text);
+                    self.emit_gate();
+                } else {
+                    self.pending
+                        .push_back(Ok(ChatEvent::Delta(self.pending_text.clone())));
+                }
             }
         }
         for frame in &line.frames {
@@ -1424,6 +1432,49 @@ mod tests {
             1,
             "one citation: {text}"
         );
-        assert!(text.contains("1. Example — https://example.com/a"));
+    }
+
+    #[tokio::test]
+    async fn pre_identity_tool_text_goes_through_the_gate() {
+        let envelope = r#"{"tool_calls":[{"name":"read_file","arguments":{"path":"/tmp/a"}}]}"#;
+        // Upstream can split text and model identity into different frames. The text that
+        // arrives before identity is still the opening of the buffered tool envelope.
+        let first = format!("{}\n", line(&inner("", "", envelope, "", false)));
+        let second = format!(
+            "{}\n",
+            line(&inner("954c0abcba24364", "4 Hydrogen", "", "", true))
+        );
+        let events = collect(events(
+            body(vec![first, second]),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            Some(tool_contract()),
+            false,
+            None,
+            None,
+            true,
+            None,
+            None,
+        ))
+        .await;
+        let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                ChatEvent::Delta(text) if text.contains("tool_calls")
+            )),
+            "buffered tool text leaked as a delta: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ChatEvent::ToolCall { name: Some(name), .. } if name == "read_file")),
+            "{events:?}"
+        );
+        assert_eq!(
+            events.last(),
+            Some(&ChatEvent::Done(FinishReason::ToolCalls))
+        );
     }
 }

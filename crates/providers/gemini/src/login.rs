@@ -468,6 +468,16 @@ async fn http_get_json(port: u16, path: &str) -> Option<Value> {
     serde_json::from_str(body).ok()
 }
 
+/// Reads exactly `buf.len()` bytes with the same 2 s bound as the frame header, so a stalled
+/// CDP socket cannot hang the login poll task after announcing a frame.
+async fn read_frame_bytes(stream: &mut TcpStream, buf: &mut [u8]) -> Option<()> {
+    timeout(Duration::from_secs(2), stream.read_exact(buf))
+        .await
+        .ok()?
+        .ok()
+        .map(|_| ())
+}
+
 async fn cdp_ws_call(endpoint: &str, payload: &str) -> Option<Vec<u8>> {
     let (authority, path) = endpoint.strip_prefix("ws://")?.split_once('/')?;
     let mut stream = TcpStream::connect(authority).await.ok()?;
@@ -512,18 +522,18 @@ async fn cdp_ws_call(endpoint: &str, payload: &str) -> Option<Vec<u8>> {
         let mut length = u64::from(header[1] & 0x7f);
         if length == 126 {
             let mut ext = [0u8; 2];
-            stream.read_exact(&mut ext).await.ok()?;
+            read_frame_bytes(&mut stream, &mut ext).await?;
             length = u64::from(u16::from_be_bytes(ext));
         } else if length == 127 {
             let mut ext = [0u8; 8];
-            stream.read_exact(&mut ext).await.ok()?;
+            read_frame_bytes(&mut stream, &mut ext).await?;
             length = u64::from_be_bytes(ext);
         }
         if length > 16 * 1024 * 1024 {
             return None;
         }
         let mut data = vec![0u8; length as usize];
-        stream.read_exact(&mut data).await.ok()?;
+        read_frame_bytes(&mut stream, &mut data).await?;
         match opcode {
             0x08 => return None,
             0x09 => {
@@ -757,5 +767,44 @@ mod tests {
         assert_eq!(busy_error().code.as_deref(), Some("login_busy"));
         assert_eq!(timeout_error().upstream_status, Some(408));
         assert_eq!(cancelled_error().code.as_deref(), Some("login_cancelled"));
+    }
+
+    #[tokio::test]
+    async fn cdp_frame_body_reads_time_out_too() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            // Wait for the client's own frame, so the handshake and this header cannot
+            // arrive in one read and lose the frame header bytes.
+            let mut sent = [0u8; 64];
+            let _ = socket.read(&mut sent).await;
+            // A 126-byte frame announces its extended length next, then the socket stalls.
+            socket.write_all(&[0x81, 126]).await.unwrap();
+            sleep(Duration::from_secs(10)).await;
+        });
+        let started = Instant::now();
+        let reply = timeout(
+            Duration::from_secs(5),
+            cdp_ws_call(&format!("ws://127.0.0.1:{port}/devtools/page/x"), "{}"),
+        )
+        .await
+        .expect("cdp_ws_call read past the frame header without a timeout");
+        assert!(reply.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 }

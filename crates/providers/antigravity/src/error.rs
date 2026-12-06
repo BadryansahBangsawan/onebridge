@@ -20,18 +20,20 @@ pub fn from_upstream(status: u16, body: &[u8]) -> ChatError {
         .unwrap_or("");
 
     if status == 403 && is_tos_violation(body) {
-        let mut mapped = ChatError::new(
-            Kind::Banned,
-            "Antigravity account disabled for a ToS violation",
-        )
-        .with_code("TOS_VIOLATION")
-        .with_status(status);
-        if let Some(appeal) = extract_appeal_url(body) {
-            // Kept as the code-adjacent metadata the router may show; the URL host is
-            // allowlisted, its token is not logged.
-            mapped = mapped.with_code(format!("TOS_VIOLATION::{}", appeal));
+        // The appeal link carries a single-use continuation token, and the router copies
+        // `envelope_code()` into client error envelopes, the event log and the persisted
+        // account status. Only a redacted marker may travel there: the owner still sees in
+        // the status reason / Telegram that Google offered an appeal, without the token
+        // (PRD §5.6.1 antigravity safeguard 7).
+        let mut message = "Antigravity account disabled for a ToS violation".to_string();
+        let mut code = "TOS_VIOLATION".to_string();
+        if extract_appeal_url(body).is_some() {
+            message.push_str("; Google offered an appeal link ([verification-url])");
+            code.push_str("::[verification-url]");
         }
-        return mapped;
+        return ChatError::new(Kind::Banned, message)
+            .with_code(code)
+            .with_status(status);
     }
 
     if status == 401 {
@@ -363,6 +365,28 @@ mod tests {
         let hostile =
             br#"{"error":{"details":[{"metadata":{"appeal_url":"https://evil.example/x"}}]}}"#;
         assert_eq!(extract_appeal_url(hostile), None);
+    }
+
+    #[test]
+    fn tos_ban_keeps_the_appeal_url_out_of_the_error_envelope() {
+        let body = br#"{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com","metadata":{"appeal_url":"https://forms.gle/single-use-token"}}]}}"#;
+        let error = from_upstream(403, body);
+        assert_eq!(error.kind, Kind::Banned);
+        // The router copies `envelope_code()` into the client envelope, the event log and
+        // the stored account status, so the single-use continuation token cannot live there.
+        assert_eq!(
+            error.code.as_deref(),
+            Some("TOS_VIOLATION::[verification-url]")
+        );
+        assert_eq!(error.envelope_code(), "TOS_VIOLATION::[verification-url]");
+        // The owner still learns that Google offered an appeal link, in redacted form.
+        assert!(
+            error.message.contains("[verification-url]"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("forms.gle"));
+        assert!(!error.message.contains("single-use-token"));
     }
 
     #[test]
