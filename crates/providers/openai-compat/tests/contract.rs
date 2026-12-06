@@ -407,3 +407,38 @@ async fn static_catalog_mode_is_carried_on_the_provider() {
     .unwrap();
     assert_eq!(provider.mode(), ob_openai_compat::Mode::Passthrough);
 }
+
+#[test]
+fn an_instance_that_carries_its_own_credential_is_routable_without_account_rows() {
+    // Found in the 2026-12-07 live test: an instance registered from the dashboard with its
+    // own key had no account, so the catalog never synced and the router had no candidate.
+    let keyed = OpenaiCompatProvider::new(
+        InstanceConfig::new("ofm", "http://127.0.0.1:9/v1")
+            .with_bearer(ob_core::Secret::new(b"instance-key".to_vec())),
+    )
+    .unwrap();
+    let shared = keyed
+        .shared_account()
+        .expect("a keyed instance has a shared account");
+    assert_eq!(shared.provider, "ofm");
+    assert_eq!(shared.id.0, "ofm");
+    assert_eq!(shared.status, ob_core::AccountStatus::Active);
+    assert!(shared.secret.expose_str().is_none_or(str::is_empty));
+
+    let open =
+        OpenaiCompatProvider::new(InstanceConfig::new("open", "http://127.0.0.1:9/v1")).unwrap();
+    assert!(
+        open.shared_account().is_some(),
+        "auth none needs no account either"
+    );
+
+    let per_account = OpenaiCompatProvider::new(InstanceConfig {
+        auth: AuthKind::Bearer,
+        ..InstanceConfig::new("nexa", "http://127.0.0.1:9/v1")
+    })
+    .unwrap();
+    assert!(
+        per_account.shared_account().is_none(),
+        "bearer without an instance key uses per-account keys"
+    );
+}

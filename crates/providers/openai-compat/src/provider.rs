@@ -9,7 +9,8 @@ use std::{
 use async_trait::async_trait;
 use futures::{StreamExt, stream};
 use ob_core::{
-    Account, ChatError, ChatRequest, EventStream, Kind, Model, Quota,
+    Account, AccountId, AccountStatus, ChatError, ChatRequest, EventStream, Kind, Model, Quota,
+    Secret,
     http::{self, HttpOpts},
     provider::Provider,
     sse::{self, SseEvent},
@@ -283,6 +284,35 @@ impl Provider for OpenaiCompatProvider {
         // An OpenAI-compatible upstream publishes no portable quota endpoint; unknown is
         // reported as no buckets, never guessed (PRD §5.6.2).
         Ok(Quota::default())
+    }
+
+    /// An instance that carries its own key (or needs none) is one shared upstream: it must
+    /// be routable and syncable without account rows. Bearer/header auth without an instance
+    /// key keeps using per-account keys, so it has no shared account.
+    fn shared_account(&self) -> Option<Account> {
+        let has_own_key = self
+            .config
+            .secret
+            .as_ref()
+            .and_then(Secret::expose_str)
+            .is_some_and(|key| !key.is_empty());
+        if self.config.auth != AuthKind::None && !has_own_key {
+            return None;
+        }
+        Some(Account {
+            id: AccountId(self.config.id.clone()),
+            provider: self.config.id.clone(),
+            name: self.config.id.clone(),
+            label: None,
+            group: None,
+            plan: None,
+            priority: 0,
+            status: AccountStatus::Active,
+            proxy_url: None,
+            // The instance key is applied by `chat`/`models`; the shared account holds none.
+            secret: Secret::new(Vec::new()),
+            meta: Value::Null,
+        })
     }
 }
 
