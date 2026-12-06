@@ -131,11 +131,11 @@ fn migrations_apply_once_and_file_modes_are_0600() {
         })
         .expect("count")
     };
-    assert_eq!(count(&db), 2);
+    assert_eq!(count(&db), 3);
 
     let (store, _) = open_store(dir.path());
     store.close().expect("close");
-    assert_eq!(count(&db), 2, "reopen must not re-apply migrations");
+    assert_eq!(count(&db), 3, "reopen must not re-apply migrations");
 }
 
 #[test]

@@ -17,6 +17,10 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
         "0002_usage_daily_sealed",
         include_str!("../migrations/0002_usage_daily_sealed.sql"),
     ),
+    (
+        "0003_m1_server",
+        include_str!("../migrations/0003_m1_server.sql"),
+    ),
 ];
 
 pub(crate) fn now_ms() -> i64 {

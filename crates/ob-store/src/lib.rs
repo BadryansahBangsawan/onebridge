@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ob_core::{Account, AccountId, AccountStatus, Event, Secret};
+use ob_core::{Account, AccountId, AccountStatus, Caps, Event, Model, Quota, QuotaBucket, Secret};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,7 @@ pub struct AccountRow {
     pub proxy_url: Option<String>,
     pub meta: serde_json::Value,
     pub last_used_at_ms: Option<i64>,
+    pub created_at_ms: i64,
     /// Last four characters of the secret, for display.
     pub secret_last4: String,
 }
@@ -83,6 +84,7 @@ pub struct AccountPatch {
     pub disabled: Option<bool>,
     pub status: Option<(AccountStatus, Option<String>)>,
     pub proxy_url: Option<Option<String>>,
+    pub plan: Option<Option<String>>,
     /// Merged into `meta` (JSON merge patch).
     pub meta_patch: Option<serde_json::Value>,
 }
@@ -141,6 +143,82 @@ pub struct RequestFilter {
     /// Keyset pagination: rows older than this id's timestamp.
     pub before_ts_ms: Option<i64>,
     pub limit: u32,
+}
+
+/// One catalog row, with the sync state the dashboard shows (PRD §5.6.2).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelRow {
+    pub provider: String,
+    pub id: String,
+    pub display: Option<String>,
+    pub context: Option<u32>,
+    pub caps: Caps,
+    /// `new`, `active` or `gone`.
+    pub state: String,
+    pub first_seen_at_ms: i64,
+    pub last_seen_at_ms: i64,
+    pub missed_syncs: u32,
+}
+
+/// Result of one catalog sync: models inserted and models that just became `gone`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncOutcome {
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// One alias row (PRD §6.1): a model alias or an old client prefix.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AliasRow {
+    /// `model` or `prefix`.
+    pub kind: String,
+    pub provider: Option<String>,
+    pub from: String,
+    pub to: String,
+}
+
+/// One registered OpenAI-compatible upstream, as the admin API and the assembly see it.
+#[derive(Clone, Debug)]
+pub struct ProviderInstanceRow {
+    pub id: String,
+    pub kind: String,
+    pub base_url: String,
+    /// `bearer`, `header` or `none`.
+    pub auth_kind: String,
+    pub auth_header: Option<String>,
+    pub secret: Option<Secret>,
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// `fetch` or `static`.
+    pub model_source: String,
+    /// Upstream ids for `model_source = static`.
+    pub models: Vec<String>,
+    /// `passthrough` or `strict`.
+    pub mode: String,
+    pub egress: Option<String>,
+    pub rpm: Option<u32>,
+    pub concurrency: Option<usize>,
+    pub disabled: bool,
+    pub display: Option<String>,
+}
+
+/// Input to [`Store::upsert_provider_instance`]. `secret` is sealed on write.
+#[derive(Clone, Debug)]
+pub struct NewProviderInstance {
+    pub id: String,
+    pub kind: String,
+    pub base_url: String,
+    pub auth_kind: String,
+    pub auth_header: Option<String>,
+    pub secret: Option<Secret>,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub model_source: String,
+    pub models: Vec<String>,
+    pub mode: String,
+    pub egress: Option<String>,
+    pub rpm: Option<u32>,
+    pub concurrency: Option<usize>,
+    pub disabled: bool,
+    pub display: Option<String>,
 }
 
 /// Cloneable handle. Cheap to clone; all clones share one writer and one reader pool.
@@ -322,6 +400,10 @@ impl Store {
             if let Some(proxy_url) = patch.proxy_url {
                 sets.push("proxy_url = ?");
                 values.push(optional_text(proxy_url));
+            }
+            if let Some(plan) = patch.plan {
+                sets.push("plan = ?");
+                values.push(optional_text(plan));
             }
             if let Some(meta_patch) = patch.meta_patch {
                 let current: Option<String> = conn
@@ -563,6 +645,379 @@ impl Store {
     }
 
     // --- logs and events (written by the writer thread) ----------------------------------
+
+    // --- M1 admin: accounts, quota, catalog, aliases, instances ------------------------
+
+    /// One account with its unsealed secret, including a disabled (paused) one. Admin actions
+    /// need the secret even when the router would not route to it.
+    pub fn load_account(&self, id: &AccountId) -> Result<Account> {
+        let id = id.0.clone();
+        self.inner.readers.with(|conn| {
+            let raw = conn
+                .query_row(
+                    "SELECT id, provider, name, label, group_name, plan, priority, disabled,
+                            status, status_reason, proxy_url, meta, last_used_at, secret, created_at
+                     FROM accounts WHERE id = ?1",
+                    [&id],
+                    RawAccount::from_row,
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(id.clone()))?;
+            raw.into_account(&self.inner.sealer)
+        })
+    }
+
+    /// Replace an account's quota buckets (PRD §5.11). One transaction, so the dashboard
+    /// never sees a half-replaced set.
+    pub fn save_quota(&self, id: &AccountId, quota: &Quota) -> Result<()> {
+        let id = id.0.clone();
+        let buckets = quota.buckets.clone();
+        let now = db::now_ms();
+        self.write(move |conn| {
+            conn.execute("DELETE FROM quota_buckets WHERE account_id = ?1", [&id])?;
+            for bucket in &buckets {
+                conn.execute(
+                    "INSERT INTO quota_buckets
+                        (account_id, bucket, \"group\", remaining, total, reset_at, synthetic,
+                         fetched_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        id,
+                        bucket.bucket,
+                        bucket.group.as_deref().unwrap_or(""),
+                        bucket.remaining,
+                        bucket.total,
+                        bucket.reset_at_ms,
+                        i64::from(bucket.synthetic),
+                        now,
+                    ],
+                )?;
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Every stored quota bucket, for the router snapshot after a restart or rebuild.
+    pub fn quotas(&self) -> Result<Vec<(AccountId, Quota)>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT account_id, bucket, \"group\", remaining, total, reset_at, synthetic
+                 FROM quota_buckets",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    AccountId(row.get::<_, String>(0)?),
+                    QuotaBucket {
+                        bucket: row.get(1)?,
+                        group: {
+                            let group: String = row.get(2)?;
+                            (!group.is_empty()).then_some(group)
+                        },
+                        remaining: row.get(3)?,
+                        total: row.get(4)?,
+                        reset_at_ms: row.get(5)?,
+                        synthetic: row.get::<_, i64>(6)? != 0,
+                    },
+                ))
+            })?;
+            let mut out: Vec<(AccountId, Quota)> = Vec::new();
+            for row in rows {
+                let (account, bucket) = row?;
+                match out.iter_mut().find(|(id, _)| id == &account) {
+                    Some((_, quota)) => quota.buckets.push(bucket),
+                    None => out.push((
+                        account,
+                        Quota {
+                            buckets: vec![bucket],
+                        },
+                    )),
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Upsert one provider's catalog and advance sync state (PRD §5.6.2): a model seen for
+    /// the first time is `new`, one present on a later sync becomes `active`, and a model
+    /// missing from two syncs in a row becomes `gone` without being deleted.
+    pub fn sync_models(&self, provider: &str, models: &[Model]) -> Result<SyncOutcome> {
+        let provider = provider.to_string();
+        let models = models.to_vec();
+        let now = db::now_ms();
+        self.write(move |conn| {
+            let mut existing: std::collections::HashMap<String, (String, u32)> =
+                std::collections::HashMap::new();
+            {
+                let mut stmt =
+                    conn.prepare("SELECT id, state, missed_syncs FROM models WHERE provider = ?1")?;
+                let rows = stmt.query_map([&provider], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? as u32,
+                    ))
+                })?;
+                for row in rows {
+                    let (id, state, missed) = row?;
+                    existing.insert(id, (state, missed));
+                }
+            }
+            let mut outcome = SyncOutcome::default();
+            for model in &models {
+                let caps = serde_json::to_string(&model.caps)?;
+                match existing.get(&model.id) {
+                    None => {
+                        conn.execute(
+                            "INSERT INTO models
+                                (provider, id, display, context, caps, state, first_seen_at,
+                                 last_seen_at, missed_syncs)
+                             VALUES (?1, ?2, ?3, ?4, ?5, 'new', ?6, ?6, 0)",
+                            params![provider, model.id, model.display, model.context, caps, now],
+                        )?;
+                        outcome.added += 1;
+                    }
+                    Some((state, _)) => {
+                        // `gone` that came back is active again; `new` graduates on the next
+                        // sync so the dashboard keeps the badge for one interval.
+                        let next = if state == "new" || state == "gone" {
+                            "active"
+                        } else {
+                            state.as_str()
+                        };
+                        conn.execute(
+                            "UPDATE models SET display = ?3, context = ?4, caps = ?5, state = ?6,
+                                 last_seen_at = ?7, missed_syncs = 0
+                             WHERE provider = ?1 AND id = ?2",
+                            params![
+                                provider,
+                                model.id,
+                                model.display,
+                                model.context,
+                                caps,
+                                next,
+                                now
+                            ],
+                        )?;
+                    }
+                }
+            }
+            for (id, (state, missed)) in existing {
+                if models.iter().any(|model| model.id == id) {
+                    continue;
+                }
+                let missed = missed.saturating_add(1);
+                let mut next = state.as_str();
+                if missed >= 2 && state != "gone" {
+                    next = "gone";
+                    outcome.removed += 1;
+                }
+                conn.execute(
+                    "UPDATE models SET missed_syncs = ?3, state = ?4
+                     WHERE provider = ?1 AND id = ?2",
+                    params![provider, id, missed as i64, next],
+                )?;
+            }
+
+            Ok(outcome)
+        })
+    }
+
+    pub fn list_models(&self, provider: Option<&str>) -> Result<Vec<ModelRow>> {
+        let provider = provider.map(str::to_string);
+        self.inner.readers.with(|conn| {
+            let sql = if provider.is_some() {
+                "SELECT provider, id, display, context, caps, state, first_seen_at, last_seen_at,
+                        missed_syncs
+                 FROM models WHERE provider = ?1 ORDER BY provider, id"
+            } else {
+                "SELECT provider, id, display, context, caps, state, first_seen_at, last_seen_at,
+                        missed_syncs
+                 FROM models ORDER BY provider, id"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let map = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ModelRow> {
+                let caps: String = row.get(4)?;
+                Ok(ModelRow {
+                    provider: row.get(0)?,
+                    id: row.get(1)?,
+                    display: row.get(2)?,
+                    context: row.get::<_, Option<i64>>(3)?.map(|value| value as u32),
+                    caps: serde_json::from_str(&caps).unwrap_or_default(),
+                    state: row.get(5)?,
+                    first_seen_at_ms: row.get(6)?,
+                    last_seen_at_ms: row.get(7)?,
+                    missed_syncs: row.get::<_, i64>(8)? as u32,
+                })
+            };
+            let mut out = Vec::new();
+            if let Some(provider) = provider {
+                let rows = stmt.query_map([provider], map)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            } else {
+                let rows = stmt.query_map([], map)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Catalog as the router publishes it: models that are not `gone`.
+    pub fn router_models(&self, provider: &str) -> Result<Vec<Model>> {
+        Ok(self
+            .list_models(Some(provider))?
+            .into_iter()
+            .filter(|row| row.state != "gone")
+            .map(|row| Model {
+                id: row.id,
+                display: row.display,
+                context: row.context,
+                caps: row.caps,
+            })
+            .collect())
+    }
+
+    pub fn aliases(&self) -> Result<Vec<AliasRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT kind, provider, \"from\", \"to\" FROM aliases
+                 ORDER BY kind, COALESCE(provider, ''), \"from\"",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(AliasRow {
+                    kind: row.get(0)?,
+                    provider: row.get(1)?,
+                    from: row.get(2)?,
+                    to: row.get(3)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn provider_instances(&self) -> Result<Vec<ProviderInstanceRow>> {
+        let sealer = &self.inner.sealer;
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, kind, base_url, auth_kind, auth_header, secret, headers, model_source,
+                        models, mode, egress, rpm, concurrency, disabled, display
+                 FROM provider_instances ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let secret: Option<Vec<u8>> = row.get(5)?;
+                let headers: String = row.get(6)?;
+                let models: String = row.get(8)?;
+                Ok(ProviderInstanceRow {
+                    id: id.clone(),
+                    kind: row.get(1)?,
+                    base_url: row.get(2)?,
+                    auth_kind: row.get(3)?,
+                    auth_header: row.get(4)?,
+                    // Unsealing is done below, outside the rusqlite closure.
+                    secret: secret.map(|_| Secret::new(Vec::new())),
+                    headers: serde_json::from_str(&headers).unwrap_or_default(),
+                    model_source: row.get(7)?,
+                    models: serde_json::from_str(&models).unwrap_or_default(),
+                    mode: row.get(9)?,
+                    egress: row.get(10)?,
+                    rpm: row.get::<_, Option<i64>>(11)?.map(|value| value as u32),
+                    concurrency: row.get::<_, Option<i64>>(12)?.map(|value| value as usize),
+                    disabled: row.get::<_, i64>(13)? != 0,
+                    display: row.get(14)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let mut instance = row?;
+                if instance.secret.is_some() {
+                    let sealed: Vec<u8> = conn.query_row(
+                        "SELECT secret FROM provider_instances WHERE id = ?1",
+                        [&instance.id],
+                        |row| row.get(0),
+                    )?;
+                    instance.secret =
+                        Some(sealer.open(&format!("instance:{}", instance.id), &sealed)?);
+                }
+                out.push(instance);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_provider_instance(&self, instance: NewProviderInstance) -> Result<()> {
+        let sealer = Arc::clone(&self.inner.sealer);
+        self.write(move |conn| {
+            let sealed = match &instance.secret {
+                Some(secret) => Some(
+                    sealer
+                        .seal(&format!("instance:{}", instance.id), secret.expose())?
+                        .to_vec(),
+                ),
+                None => None,
+            };
+            let headers = serde_json::to_string(&instance.headers)?;
+            let models = serde_json::to_string(&instance.models)?;
+            conn.execute(
+                "INSERT INTO provider_instances
+                    (id, kind, base_url, auth_kind, auth_header, secret, headers, model_source,
+                     models, mode, egress, rpm, concurrency, disabled, display)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(id) DO UPDATE SET
+                    kind = excluded.kind,
+                    base_url = excluded.base_url,
+                    auth_kind = excluded.auth_kind,
+                    auth_header = excluded.auth_header,
+                    secret = COALESCE(excluded.secret, provider_instances.secret),
+                    headers = excluded.headers,
+                    model_source = excluded.model_source,
+                    models = excluded.models,
+                    mode = excluded.mode,
+                    egress = excluded.egress,
+                    rpm = excluded.rpm,
+                    concurrency = excluded.concurrency,
+                    disabled = excluded.disabled,
+                    display = excluded.display",
+                params![
+                    instance.id,
+                    instance.kind,
+                    instance.base_url,
+                    instance.auth_kind,
+                    instance.auth_header,
+                    sealed,
+                    headers,
+                    instance.model_source,
+                    models,
+                    instance.mode,
+                    instance.egress,
+                    instance.rpm.map(i64::from),
+                    instance.concurrency.map(|value| value as i64),
+                    i64::from(instance.disabled),
+                    instance.display,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_provider_instance(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        self.write(move |conn| {
+            let changed = conn.execute("DELETE FROM provider_instances WHERE id = ?1", [&id])?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(id));
+            }
+            Ok(())
+        })
+    }
 
     /// Never blocks. Returns `false` and counts a drop when the channel is full.
     pub fn log_request(&self, row: RequestLog) -> bool {
@@ -849,7 +1304,7 @@ impl Store {
     fn query_accounts(&self, where_clause: &str) -> Result<Vec<RawAccount>> {
         let sql = format!(
             "SELECT id, provider, name, label, group_name, plan, priority, disabled, status,
-                    status_reason, proxy_url, meta, last_used_at, secret
+                    status_reason, proxy_url, meta, last_used_at, secret, created_at
              FROM accounts {where_clause} ORDER BY priority DESC, provider, name"
         );
         self.inner.readers.with(|conn| {
@@ -959,6 +1414,7 @@ struct RawAccount {
     meta: String,
     last_used_at: Option<i64>,
     secret: Vec<u8>,
+    created_at: i64,
 }
 
 impl RawAccount {
@@ -978,6 +1434,7 @@ impl RawAccount {
             meta: row.get(11)?,
             last_used_at: row.get(12)?,
             secret: row.get(13)?,
+            created_at: row.get(14)?,
         })
     }
 
@@ -1006,6 +1463,7 @@ impl RawAccount {
             proxy_url: self.proxy_url,
             meta,
             last_used_at_ms: self.last_used_at,
+            created_at_ms: self.created_at,
             secret_last4: secret.last4(),
         })
     }
