@@ -1,0 +1,70 @@
+import { QueryClient } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { connectStream, queriesFor, type StreamStatus } from "./stream";
+
+class FakeEventSource {
+  static last: FakeEventSource | undefined;
+  readyState = 0;
+  onopen: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  listeners = new Map<string, (e: MessageEvent) => void>();
+  closed = false;
+  constructor(readonly url: string) {
+    FakeEventSource.last = this;
+  }
+  addEventListener(type: string, fn: (e: MessageEvent) => void) {
+    this.listeners.set(type, fn);
+  }
+  close() {
+    this.closed = true;
+    this.readyState = 2;
+  }
+  emit(data: unknown) {
+    this.listeners.get("event")?.(new MessageEvent("event", { data: JSON.stringify(data) }));
+  }
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("queriesFor", () => {
+  it("maps event kinds to the queries they make stale", () => {
+    expect(queriesFor("key.created")).toEqual([["keys"]]);
+    expect(queriesFor("account.status")).toEqual([["accounts"], ["providers"]]);
+    expect(queriesFor("something.else")).toEqual([]);
+  });
+});
+
+describe("connectStream", () => {
+  it("reports status, invalidates queries on events, and closes on stop", () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, "invalidateQueries");
+    const seen: StreamStatus[] = [];
+    const stop = connectStream(qc, (s) => seen.push(s));
+    const es = FakeEventSource.last as FakeEventSource;
+    expect(es.url).toBe("/api/admin/stream");
+
+    es.readyState = 1;
+    es.onopen?.();
+    es.emit({ kind: "key.revoked", ts_ms: 1, level: "info", message: "x" });
+    expect(spy).toHaveBeenCalledWith({ queryKey: ["keys"] });
+
+    es.emit("not an event"); // malformed data is ignored, not thrown
+    es.readyState = 0;
+    es.onerror?.();
+    stop();
+    expect(es.closed).toBe(true);
+    expect(seen).toEqual(["connecting", "live", "reconnecting"]);
+  });
+
+  it("checks the session when the browser gives up on the stream", () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, "invalidateQueries");
+    connectStream(qc, () => {});
+    const es = FakeEventSource.last as FakeEventSource;
+    es.readyState = 2;
+    es.onerror?.();
+    expect(spy).toHaveBeenCalledWith({ queryKey: ["capabilities"] });
+  });
+});
