@@ -40,6 +40,7 @@ mod auth;
 mod handlers;
 mod http_error;
 mod jwt;
+pub mod mcp;
 mod openai;
 pub mod surface;
 mod ui;
@@ -310,7 +311,7 @@ fn build(ctx: Ctx) -> Router {
         .merge(v1)
         .route("/v1/{*rest}", any(handlers::not_found))
         .route("/p/{provider}/{*rest}", any(handlers::not_found))
-        .route("/mcp", any(handlers::not_found))
+        .route("/mcp", any(mcp::handle))
         .fallback(handlers::not_found)
         .merge(admin)
         .with_state(ctx.clone());

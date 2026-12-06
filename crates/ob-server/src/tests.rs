@@ -692,6 +692,7 @@ async fn openai_routes_require_a_key_and_unknown_ones_are_404() {
         (Method::GET, "/v1/models"),
         (Method::POST, "/v1/chat/completions"),
         (Method::GET, "/p/gemini/v1/models"),
+        (Method::POST, "/mcp"),
     ] {
         let (status, _, body) = call(&router, request(method.clone(), path, LOOPBACK)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
@@ -700,7 +701,6 @@ async fn openai_routes_require_a_key_and_unknown_ones_are_404() {
     for (method, path) in [
         (Method::GET, "/v1/nope"),
         (Method::GET, "/p/gemini/v1/nope"),
-        (Method::POST, "/mcp"),
     ] {
         let (status, _, body) = call(&router, request(method.clone(), path, LOOPBACK)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
