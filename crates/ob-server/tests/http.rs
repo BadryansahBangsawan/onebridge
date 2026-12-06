@@ -24,14 +24,15 @@ use axum::{
 };
 use futures::future::BoxFuture;
 use ob_core::{
-    Account, AccountStatus, ChatError, ChatEvent, ChatRequest, EventStream, FinishReason, Kind,
-    Model, Provider, Quota, Secret, Usage,
+    Account, AccountId, AccountLease, AccountStatus, ChatError, ChatEvent, ChatRequest,
+    EventStream, FinishReason, Kind, Model, Provider, Quota, QuotaBucket, Secret, Usage,
     login::{LoginAttempt, LoginFlow, LoginStart, LoginState, NewCredential},
-    provider::Loginer,
+    provider::{Loginer, MediaKind, MediaMaker, MediaOutput},
 };
 use ob_router::RouterConfig;
 use ob_server::{
     AppState, EventBus, ServerConfig,
+    media::MediaStore,
     surface::{
         AccountImporter, Assembly, BuiltinProvider, ImportedAccount, InstanceFactory, InstanceSpec,
         SessionReset, Surface,
@@ -67,6 +68,11 @@ struct TestProvider {
     verify_ok: AtomicBool,
     cancelled: AtomicBool,
     attempts: AtomicUsize,
+    /// A provider without accounts (the free lane) serves with this one account.
+    shared: Option<Account>,
+    last_media: Mutex<Option<(MediaKind, String, Value)>>,
+    login_flow: Mutex<LoginFlow>,
+    quota: Mutex<Quota>,
 }
 
 impl TestProvider {
@@ -80,7 +86,39 @@ impl TestProvider {
             verify_ok: AtomicBool::new(true),
             cancelled: AtomicBool::new(false),
             attempts: AtomicUsize::new(0),
+            shared: None,
+            last_media: Mutex::new(None),
+            login_flow: Mutex::new(LoginFlow::DeviceCode {
+                verification_uri: "https://example.test/device".to_string(),
+                user_code: "ABCD-EFGH".to_string(),
+            }),
+            quota: Mutex::new(Quota::default()),
         }
+    }
+
+    fn set_quota(&self, quota: Quota) {
+        *self.quota.lock().unwrap() = quota;
+    }
+
+    fn set_login_flow(&self, flow: LoginFlow) {
+        *self.login_flow.lock().unwrap() = flow;
+    }
+
+    fn with_shared_account(mut self) -> Self {
+        self.shared = Some(Account {
+            id: ob_core::AccountId(format!("{}-shared", self.id)),
+            provider: self.id.clone(),
+            name: "shared".to_string(),
+            label: None,
+            group: None,
+            plan: None,
+            priority: 0,
+            status: AccountStatus::Active,
+            proxy_url: None,
+            secret: Secret::new(b"shared".to_vec()),
+            meta: json!({}),
+        });
+        self
     }
 
     fn with_model(id: &str, model: &str) -> Self {
@@ -109,6 +147,10 @@ impl TestProvider {
 
     fn last_request(&self) -> Option<ChatRequest> {
         self.last_request.lock().unwrap().clone()
+    }
+
+    fn last_media(&self) -> Option<(MediaKind, String, Value)> {
+        self.last_media.lock().unwrap().clone()
     }
 }
 
@@ -167,11 +209,40 @@ impl Provider for TestProvider {
     }
 
     async fn quota(&self, _account: &Account) -> Result<Quota, ChatError> {
-        Ok(Quota::default())
+        Ok(self.quota.lock().unwrap().clone())
     }
 
     fn login(&self) -> Option<&dyn Loginer> {
         Some(self)
+    }
+
+    fn shared_account(&self) -> Option<Account> {
+        self.shared.clone()
+    }
+
+    fn media(&self) -> Option<&dyn MediaMaker> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl MediaMaker for TestProvider {
+    async fn generate(
+        &self,
+        _account: &Account,
+        kind: MediaKind,
+        prompt: &str,
+        options: Value,
+    ) -> Result<Vec<MediaOutput>, ChatError> {
+        *self.last_media.lock().unwrap() = Some((kind.clone(), prompt.to_string(), options));
+        let (mime, bytes): (&str, &[u8]) = match kind {
+            MediaKind::Image => ("image/png", b"PNGDATA"),
+            MediaKind::Video => ("video/mp4", b"MP4DATA"),
+        };
+        Ok(vec![MediaOutput {
+            mime: mime.to_string(),
+            bytes: axum::body::Bytes::from_static(bytes),
+        }])
     }
 }
 
@@ -181,10 +252,7 @@ impl Loginer for TestProvider {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         Ok(LoginAttempt {
             id: format!("login-{attempt}"),
-            flow: LoginFlow::DeviceCode {
-                verification_uri: "https://example.test/device".to_string(),
-                user_code: "ABCD-EFGH".to_string(),
-            },
+            flow: self.login_flow.lock().unwrap().clone(),
             expires_at_ms: now_ms() + 60_000,
         })
     }
@@ -267,12 +335,25 @@ struct Harness {
     token: String,
 }
 
+#[derive(Default)]
+struct FakeLease {
+    leased: Mutex<Option<AccountId>>,
+}
+
+impl AccountLease for FakeLease {
+    fn is_leased(&self, account: &AccountId) -> bool {
+        self.leased.lock().unwrap().as_ref() == Some(account)
+    }
+}
+
 struct HarnessOptions {
     accounts: Vec<NewAccount>,
     scopes: Vec<Scope>,
     settings: Vec<(&'static str, Value)>,
     extra_providers: Vec<(String, Vec<Model>)>,
     importers: Vec<(String, Arc<dyn AccountImporter>)>,
+    media: Option<Arc<MediaStore>>,
+    lease: Option<Arc<dyn AccountLease>>,
 }
 
 impl Default for HarnessOptions {
@@ -283,6 +364,8 @@ impl Default for HarnessOptions {
             settings: Vec::new(),
             extra_providers: Vec::new(),
             importers: Vec::new(),
+            media: None,
+            lease: None,
         }
     }
 }
@@ -322,6 +405,8 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         importers: options.importers.into_iter().collect(),
         session_reset: Some(Arc::new(OkReset)),
         notifier: None,
+        media: options.media,
+        lease: options.lease,
     })
     .await
     .expect("surface");
@@ -798,6 +883,472 @@ async fn admin_provider_crud_serves_an_instance_without_restart() {
     let (_, _, body) = call(&harness.router, req).await;
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["data"][0]["id"], "fake/model");
+}
+
+fn quota_bucket(remaining: f64) -> QuotaBucket {
+    QuotaBucket {
+        bucket: "5h".to_string(),
+        group: None,
+        remaining,
+        total: Some(100.0),
+        reset_at_ms: Some(now_ms() + 3_600_000),
+        synthetic: false,
+    }
+}
+
+#[tokio::test]
+async fn account_json_reports_the_quota_forecast_and_the_agy_lease() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.set_quota(Quota {
+        buckets: vec![quota_bucket(0.5)],
+    });
+    let lease = Arc::new(FakeLease::default());
+    let mut flagged = account("fake", "flagged", 0, None);
+    flagged.meta = json!({"linked_to_agy": true});
+    let harness = build_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![
+                account("fake", "plain", 0, None),
+                flagged,
+                account("fake", "leased", 0, None),
+            ],
+            lease: Some(lease.clone() as Arc<dyn AccountLease>),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let rows = harness.store.list_accounts().unwrap();
+    let id = |name: &str| {
+        rows.iter()
+            .find(|row| row.name == name)
+            .unwrap()
+            .id
+            .0
+            .clone()
+    };
+    *lease.leased.lock().unwrap() = Some(AccountId(id("leased")));
+    let plain = id("plain");
+
+    let req = json_request(
+        Method::POST,
+        &format!("/api/admin/accounts/{plain}/probe"),
+        &json!({}),
+    );
+    let (status, _, _) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    provider.set_quota(Quota {
+        buckets: vec![quota_bucket(0.25)],
+    });
+    let req = json_request(
+        Method::POST,
+        &format!("/api/admin/accounts/{plain}/probe"),
+        &json!({}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        value["quota"][0]["eta_exhausted_ms"].is_i64(),
+        "a drop between two probes is a forecast: {value}"
+    );
+
+    let req = request(Method::GET, "/api/admin/accounts");
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let by_name = |name: &str| {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by_name("flagged")["linked_to_agy"], true);
+    assert_eq!(by_name("leased")["linked_to_agy"], true);
+    assert!(
+        by_name("plain").get("linked_to_agy").is_none(),
+        "only linked accounts carry the flag"
+    );
+}
+
+#[tokio::test]
+async fn instance_ids_that_clash_with_builtins_or_prefix_aliases_are_reserved() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    for (id, clash) in [
+        ("fake", "fake"),
+        ("gemini", "gemini"),
+        ("ofm", "free"),
+        ("ag", "antigravity"),
+        ("gsb", "gemini"),
+    ] {
+        let create = json!({
+            "id": id,
+            "display": id,
+            "base_url": "https://nexa.example/v1",
+            "auth": "none",
+            "model_source": "static",
+            "models": ["inst-model"],
+        });
+        let req = json_request(Method::POST, "/api/admin/providers", &create);
+        let (status, _, body) = call(&harness.router, req).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["code"], "id_reserved", "{value}");
+        assert!(
+            value["error"]["message"].as_str().unwrap().contains(clash),
+            "the message must name the clash: {value}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_shared_account_counts_for_health_and_readiness() {
+    let provider = Arc::new(TestProvider::with_model("free", "model").with_shared_account());
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    let req = request(Method::GET, "/api/admin/providers");
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let free = value
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["id"] == "free")
+        .unwrap();
+    assert_eq!(free["accounts_total"], 1, "{free}");
+    assert_eq!(free["accounts_ready"], 1, "{free}");
+    assert_eq!(free["health"], "healthy", "{free}");
+}
+
+fn media_store(dir: &TempDir) -> Arc<MediaStore> {
+    Arc::new(MediaStore::new(
+        dir.path().join("media"),
+        [9u8; 32],
+        1 << 20,
+        Duration::from_secs(60 * 60),
+    ))
+}
+
+async fn gemini_media_harness() -> (Harness, Arc<MediaStore>, TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let media = media_store(&dir);
+    let provider = Arc::new(TestProvider::with_model("gemini", "gemini-4-carbon"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("gemini", "g", 0, None)],
+            media: Some(Arc::clone(&media)),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    (harness, media, dir)
+}
+
+#[tokio::test]
+async fn images_are_generated_stored_and_fetched_with_a_key_or_signature() {
+    let (harness, media, _dir) = gemini_media_harness().await;
+    let body = json!({"model": "gemini/gemini-4-carbon", "prompt": "a cat"});
+    let req = authorized(
+        json_request(Method::POST, "/v1/images/generations", &body),
+        &harness.token,
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let url = value["data"][0]["url"].as_str().unwrap().to_string();
+    assert!(url.starts_with("/v1/media/"), "{value}");
+    assert_eq!(value["data"][0]["revised_prompt"], "a cat");
+    assert_eq!(value["data"][0]["mime_type"], "image/png");
+    let media_call = harness.provider.last_media().unwrap();
+    assert_eq!(media_call.0, MediaKind::Image);
+    assert_eq!(media_call.1, "a cat");
+    assert_eq!(media_call.2["model"], "gemini-4-carbon");
+
+    let req = authorized(request(Method::GET, &url), &harness.token);
+    let (status, headers, bytes) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(bytes, b"PNGDATA");
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+
+    let (status, _, _) = call(&harness.router, request(Method::GET, &url)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let keyed = format!("{url}?key={}", harness.token);
+    let (status, _, body) = call(&harness.router, request(Method::GET, &keyed)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(String::from_utf8_lossy(&body).contains("api_key_in_query"));
+
+    let id = url.trim_start_matches("/v1/media/");
+    let now = now_ms() / 1000;
+    let exp = now + 60;
+    let signed = format!("{url}?exp={exp}&sig={}", media.sign(id, exp));
+    let (status, _, _) = call(&harness.router, request(Method::GET, &signed)).await;
+    assert_eq!(status, StatusCode::OK, "a fresh signature is enough");
+
+    let too_long = now + 60 * 60 + 5;
+    let signed = format!("{url}?exp={too_long}&sig={}", media.sign(id, too_long));
+    let (status, _, _) = call(&harness.router, request(Method::GET, &signed)).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a URL lives at most an hour"
+    );
+
+    let mut tunnel = request(Method::GET, &url);
+    tunnel
+        .headers_mut()
+        .insert("cf-ray", header::HeaderValue::from_static("test"));
+    let (status, _, _) = call(&harness.router, tunnel).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the tunnel is never a route");
+}
+
+#[tokio::test]
+async fn media_generation_is_gemini_only_and_rejects_n_other_than_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let media = media_store(&dir);
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            media: Some(media),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let req = authorized(
+        json_request(
+            Method::POST,
+            "/v1/images/generations",
+            &json!({"model": "fake/model", "prompt": "a cat"}),
+        ),
+        &harness.token,
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&body).contains("unsupported_input"));
+
+    let (harness, _, _dir) = gemini_media_harness().await;
+    let req = authorized(
+        json_request(
+            Method::POST,
+            "/v1/images/generations",
+            &json!({"model": "gemini/gemini-4-carbon", "prompt": "a cat", "n": 2}),
+        ),
+        &harness.token,
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&body).contains("unsupported_input"));
+}
+
+#[tokio::test]
+async fn videos_use_the_video_lane() {
+    let (harness, _, _dir) = gemini_media_harness().await;
+    let req = authorized(
+        json_request(
+            Method::POST,
+            "/v1/videos/generations",
+            &json!({"model": "gemini/gemini-4-carbon", "prompt": "a wave"}),
+        ),
+        &harness.token,
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["data"][0]["mime_type"], "video/mp4");
+    assert_eq!(harness.provider.last_media().unwrap().0, MediaKind::Video);
+}
+
+#[tokio::test]
+async fn responses_adapter_maps_input_instructions_and_tools() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let body = json!({
+        "model": "fake/model",
+        "instructions": "be terse",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{\"q\":\"x\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "42"}
+        ],
+        "tools": [{"type": "function", "name": "lookup", "description": "d", "parameters": {"type": "object"}}],
+        "tool_choice": "auto",
+        "max_output_tokens": 64
+    });
+    let req = authorized(
+        json_request(Method::POST, "/v1/responses", &body),
+        &harness.token,
+    );
+    let (status, _, bytes) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["object"], "response");
+    assert_eq!(value["status"], "completed");
+    assert_eq!(value["model"], "fake/model");
+    assert_eq!(value["output"][0]["type"], "message");
+    assert_eq!(value["output"][0]["content"][0]["text"], "hello");
+    assert_eq!(value["usage"]["input_tokens"], 3);
+    assert_eq!(value["usage"]["output_tokens"], 2);
+
+    let sent = harness.provider.last_request().unwrap();
+    assert_eq!(sent.model, "model");
+    assert_eq!(sent.max_tokens, Some(64));
+    assert_eq!(sent.messages[0].role, ob_core::Role::System);
+    assert_eq!(sent.messages[0].content, json!("be terse"));
+    assert_eq!(sent.messages[1].role, ob_core::Role::User);
+    assert_eq!(
+        sent.messages[1].content,
+        json!([{"type": "text", "text": "hello"}])
+    );
+    assert_eq!(sent.messages[2].role, ob_core::Role::Assistant);
+    assert_eq!(
+        sent.messages[2].tool_calls.as_ref().unwrap()[0]["function"]["name"],
+        "lookup"
+    );
+    assert_eq!(sent.messages[3].role, ob_core::Role::Tool);
+    assert_eq!(sent.messages[3].tool_call_id.as_deref(), Some("call_1"));
+    assert_eq!(sent.messages[3].content, json!("42"));
+    let tools = sent.tools.unwrap();
+    assert_eq!(tools[0]["function"]["name"], "lookup");
+    assert_eq!(sent.tool_choice, Some(json!("auto")));
+
+    let row = wait_for_request(&harness).await;
+    assert_eq!(row["model"], "fake/model");
+    assert_eq!(row["status"], "ok");
+}
+
+#[tokio::test]
+async fn responses_stream_emits_created_deltas_and_completed() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "model".to_string(),
+            },
+            ChatEvent::Delta("hi".to_string()),
+            ChatEvent::Delta(" there".to_string()),
+            ChatEvent::Usage(Usage {
+                input: 3,
+                output: 2,
+                cached: 1,
+                reasoning: 0,
+            }),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let body = json!({"model": "fake/model", "input": "hello", "stream": true});
+    let req = authorized(
+        json_request(Method::POST, "/v1/responses", &body),
+        &harness.token,
+    );
+    let (status, _, bytes) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("event: response.created"), "{text}");
+    assert!(text.contains("event: response.output_text.delta"), "{text}");
+    assert!(text.contains("\"delta\":\"hi\""), "{text}");
+    assert!(text.contains("\"delta\":\" there\""), "{text}");
+    assert!(text.contains("event: response.completed"), "{text}");
+    assert!(text.contains("\"output_tokens\":2"), "{text}");
+}
+
+#[tokio::test]
+async fn responses_refuse_previous_response_id_instead_of_ignoring_it() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let body = json!({"model": "fake/model", "input": "hello", "previous_response_id": "resp_1"});
+    let req = authorized(
+        json_request(Method::POST, "/v1/responses", &body),
+        &harness.token,
+    );
+    let (status, _, bytes) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&bytes).contains("unsupported_input"));
+}
+
+#[tokio::test]
+async fn popup_login_reports_its_flow_and_capabilities_follow_the_tunnel() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.set_login_flow(LoginFlow::Popup);
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    let req = json_request(
+        Method::POST,
+        "/api/admin/login/start",
+        &json!({"provider": "fake"}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["flow"], "popup", "{value}");
+    assert!(
+        value["message"].as_str().unwrap().contains("Chrome"),
+        "{value}"
+    );
+    assert_eq!(value["provider"], "fake");
+    assert_eq!(value["interval_ms"], 2000);
+    assert!(value["expires_at_ms"].as_i64().unwrap() > now_ms());
+    assert!(value["user_code"].is_null(), "{value}");
+    let id = value["id"].as_str().unwrap().to_string();
+
+    let req = request(Method::GET, "/api/admin/capabilities");
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["browser_login"], true, "loopback sees the Mac");
+
+    let mut req = authorized(request(Method::GET, "/api/admin/capabilities"), ADMIN_KEY);
+    req.headers_mut()
+        .insert("cf-ray", header::HeaderValue::from_static("test"));
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["browser_login"], false, "the tunnel is remote");
+
+    let req = request(Method::DELETE, &format!("/api/admin/login/{id}"));
+    let (status, _, _) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]

@@ -39,6 +39,9 @@ pub const BODY_LIMIT: usize = 8 * 1024 * 1024;
 const EVENT_CAPACITY: usize = 1024;
 /// Backup and rollup are short local SQLite work; a hung one must still end.
 const MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Generated media: 512 MiB on disk, kept for a day (the gsb cache was 128 MiB / 24 h).
+const MEDIA_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const MEDIA_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub enum KeySource {
     Keychain,
@@ -135,11 +138,22 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         store: store.clone(),
     });
     let event_sink: Arc<dyn EventSink> = Arc::new(events.clone());
+    // Generated media lives under the data dir. The signature key is derived from the master
+    // key, so a media URL is not a credential and expires within an hour (PRD §6).
+    let media = Arc::new(ob_server::media::MediaStore::new(
+        home.media(),
+        store.derive_key(b"onebridge:media-url"),
+        MEDIA_MAX_BYTES,
+        MEDIA_TTL,
+    ));
     let (builtins, extra_jobs) = build_providers(
         &config,
         &store,
         Arc::clone(&credential_sink),
         Arc::clone(&event_sink),
+        Arc::new(GeminiMediaStore {
+            store: Arc::clone(&media),
+        }),
     )?;
     let provider_jobs: Vec<Arc<dyn Provider>> = builtins
         .iter()
@@ -152,6 +166,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         base_url: "https://api.freepi.ai".to_string(),
         provider_proxy: config.egress.get("freepi").map(|value| value.value.clone()),
     });
+    let lease: Arc<dyn AccountLease> = Arc::new(build_agy_lease(&store));
     let surface = Surface::assemble(Assembly {
         store: store.clone(),
         events: Arc::new(events.clone()),
@@ -162,6 +177,8 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         importers,
         session_reset: Some(session_reset),
         notifier: None,
+        media: Some(Arc::clone(&media)),
+        lease: Some(lease),
     })
     .await
     .map_err(anyhow::Error::msg)
@@ -241,6 +258,7 @@ fn build_providers(
     store: &Store,
     sink: Arc<dyn CredentialSink>,
     events: Arc<dyn EventSink>,
+    media: Arc<dyn ob_gemini::media::MediaStore>,
 ) -> Result<(Vec<BuiltinProvider>, Vec<JobSpec>)> {
     let http_for = |provider: &str| ob_core::http::HttpOpts {
         proxy: config.egress.get(provider).map(|value| value.value.clone()),
@@ -298,8 +316,7 @@ fn build_providers(
         ob_gemini::GeminiDeps {
             sink: Some(Arc::clone(&sink)),
             events: Some(Arc::clone(&events)),
-            // The server-owned media store lands with the /v1/media piece.
-            media_store: None,
+            media_store: Some(media),
             browser: None,
         },
     )
@@ -507,6 +524,30 @@ impl AccountImporter for AntigravityImport {
             identity,
             meta,
             name: credential.email,
+        })
+    }
+}
+
+/// The provider's media bytes go through the server's content-addressed store, so an MCP tool
+/// and the HTTP route name the same file without either keeping its own copy.
+struct GeminiMediaStore {
+    store: Arc<ob_server::media::MediaStore>,
+}
+
+#[async_trait::async_trait]
+impl ob_gemini::media::MediaStore for GeminiMediaStore {
+    async fn save(
+        &self,
+        kind: ob_core::provider::MediaKind,
+        mime: &str,
+        bytes: bytes::Bytes,
+    ) -> std::result::Result<String, ChatError> {
+        let label = match kind {
+            ob_core::provider::MediaKind::Image => "image",
+            ob_core::provider::MediaKind::Video => "video",
+        };
+        self.store.save(label, mime, &bytes).map_err(|error| {
+            ChatError::new(Kind::Upstream, error.to_string()).with_code("media_not_saved")
         })
     }
 }

@@ -87,9 +87,12 @@ pub(crate) async fn readyz(State(ctx): State<Ctx>) -> Response {
 pub(crate) async fn capabilities(
     State(ctx): State<Ctx>,
     Extension(method): Extension<AuthMethod>,
+    headers: HeaderMap,
 ) -> Response {
+    // A window can only be opened on the host itself; a request through the Cloudflare
+    // tunnel is remote even when it reaches the Mac (PRD §5.6.3).
     Json(json!({
-        "browser_login": ctx.config.browser_login,
+        "browser_login": ctx.config.browser_login && !auth::has_tunnel_header(&headers),
         "version": env!("CARGO_PKG_VERSION"),
         "auth": method.as_str(),
         "api_base": format!("http://{}/v1", ctx.config.bind),

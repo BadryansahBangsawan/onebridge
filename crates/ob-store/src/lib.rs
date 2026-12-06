@@ -318,6 +318,8 @@ pub struct Store {
 
 struct Inner {
     sealer: Arc<Sealer>,
+    /// Kept only so the binary can derive a signing key (media URLs) from the master key.
+    master: Secret,
     writer: Mutex<Option<WriterHandle>>,
     readers: db::ReaderPool,
     dropped: AtomicU64,
@@ -345,6 +347,7 @@ impl Store {
         db::migrate(&mut conn)?;
         db::restrict_db(path)?;
 
+        let master = key.0.clone();
         let sealer = Arc::new(Sealer::new(&key.0)?);
         let (sender, receiver) = std::sync::mpsc::sync_channel(writer::QUEUE_CAPACITY);
         let join = std::thread::Builder::new()
@@ -355,12 +358,23 @@ impl Store {
         Ok(Self {
             inner: Arc::new(Inner {
                 sealer,
+                master,
                 writer: Mutex::new(Some(writer)),
                 readers,
                 dropped: AtomicU64::new(0),
                 path: path.to_path_buf(),
             }),
         })
+    }
+
+    /// A 32-byte key derived from the master key for one named purpose (media URL signatures).
+    /// The input never leaves the process and nothing derived is written to disk.
+    pub fn derive_key(&self, context: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(self.inner.master.expose());
+        hasher.update([0u8]);
+        hasher.update(context);
+        hasher.finalize().into()
     }
 
     // --- accounts ---------------------------------------------------------------------

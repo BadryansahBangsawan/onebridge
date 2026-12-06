@@ -198,9 +198,7 @@ fn build_service(ctx: &Ctx, key: &McpKey) -> McpHttp {
         media: optional.and_then(|hooks| hooks.media.clone()),
         agy: optional.and_then(|hooks| hooks.agy.clone()),
         peers: optional.and_then(|hooks| hooks.peers.clone()),
-        combos: optional
-            .and_then(|hooks| hooks.combos.clone())
-            .unwrap_or_else(|| Arc::new(SettingsComboStore::new(ctx.store.clone()))),
+        combos: optional.and_then(|hooks| hooks.combos.clone()),
     };
     // SEP-2567: no legacy sessions, so every call is self-contained. The tool list still
     // depends on the key, which is why one service is kept per key.
@@ -343,7 +341,7 @@ struct McpServer {
     media: Option<Arc<dyn MediaProvider>>,
     agy: Option<Arc<dyn AgyAdmin>>,
     peers: Option<Arc<dyn PeerStatus>>,
-    combos: Arc<dyn ComboStore>,
+    combos: Option<Arc<dyn ComboStore>>,
 }
 
 impl ServerHandler for McpServer {
@@ -494,7 +492,9 @@ impl McpServer {
                     json!({"provider": {"type": "string"}}),
                     write_annotations(true),
                 ),
-                tool(
+            ]);
+            if self.combos.is_some() {
+                tools.push(tool(
                     "combo_upsert",
                     "Create or change a combo chain. Unknown steps are refused unless `force` is \
                      true.",
@@ -506,8 +506,8 @@ impl McpServer {
                         "force": {"type": "boolean"}
                     }),
                     write_annotations(true),
-                ),
-            ]);
+                ));
+            }
             if self.agy.is_some() {
                 tools.push(tool(
                     "agy_use",
@@ -1069,6 +1069,9 @@ impl McpServer {
     }
 
     async fn combo_upsert(&self, args: &JsonObject) -> Result<CallToolResult, String> {
+        let Some(combos) = &self.combos else {
+            return Err("combo storage is not available on this instance".to_string());
+        };
         let name = str_arg(args, "name").ok_or_else(|| "name is required".to_string())?;
         if name.is_empty()
             || !name

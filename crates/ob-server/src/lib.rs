@@ -41,6 +41,7 @@ mod handlers;
 mod http_error;
 mod jwt;
 pub mod mcp;
+pub mod media;
 mod openai;
 pub mod surface;
 mod ui;
@@ -73,12 +74,26 @@ pub struct ServerConfig {
 pub struct EventBus {
     store: Store,
     tx: broadcast::Sender<Event>,
+    /// Providers that serve without an account row (the free lane), so `provider.health`
+    /// counts their shared account instead of calling them idle.
+    shared: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
 }
 
 impl EventBus {
     pub fn new(store: Store, capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity.max(1));
-        Self { store, tx }
+        Self {
+            store,
+            tx,
+            shared: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
+        }
+    }
+
+    pub fn mark_shared(&self, provider: &str) {
+        self.shared
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(provider.to_string());
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
@@ -108,7 +123,11 @@ impl EventSink for EventBus {
                 tracing::warn!(error = %error, "persisting account status failed");
             }
             if let Some(provider) = &event.provider {
-                let health = provider_health(&self.store, provider);
+                let shared = self
+                    .shared
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner());
+                let health = provider_health(&self.store, &shared, provider);
                 let health_event = Event {
                     ts_ms: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -134,7 +153,11 @@ impl EventSink for EventBus {
     }
 }
 
-fn provider_health(store: &Store, provider: &str) -> &'static str {
+fn provider_health(
+    store: &Store,
+    shared: &std::collections::HashSet<String>,
+    provider: &str,
+) -> &'static str {
     let enabled = match store.setting(&format!("provider.{provider}.enabled")) {
         Ok(Some(serde_json::Value::Bool(value))) => value,
         _ => true,
@@ -150,13 +173,15 @@ fn provider_health(store: &Store, provider: &str) -> &'static str {
                 .collect()
         })
         .unwrap_or_default();
-    if rows.is_empty() {
+    let has_shared = shared.contains(provider);
+    if rows.is_empty() && !has_shared {
         return "idle";
     }
     let ready = rows
         .iter()
         .filter(|row| !row.disabled && row.status == ob_core::AccountStatus::Active)
-        .count();
+        .count()
+        + usize::from(has_shared);
     if ready == 0 {
         return "down";
     }
@@ -334,6 +359,10 @@ fn build(ctx: Ctx) -> Router {
     let v1 = Router::new()
         .route("/v1/models", get(openai::list_models))
         .route("/v1/chat/completions", post(openai::chat))
+        .route("/v1/responses", post(openai::responses))
+        .route("/v1/images/generations", post(openai::images))
+        .route("/v1/videos/generations", post(openai::videos))
+        .route("/v1/media/{id}", get(openai::media))
         .route("/p/{provider}/v1/models", get(openai::provider_models))
         .route(
             "/p/{provider}/v1/chat/completions",
