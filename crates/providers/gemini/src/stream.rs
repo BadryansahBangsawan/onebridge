@@ -20,7 +20,11 @@ use ob_core::{ChatError, ChatEvent, EventStream, FinishReason, Kind};
 use serde_json::Value;
 use tokio::time::{Instant, Sleep, sleep_until};
 
-use crate::{catalog::ModelInfo, error::classify_rpc_code};
+use crate::{
+    catalog::ModelInfo,
+    error::classify_rpc_code,
+    toolbridge::{self, Contract},
+};
 
 const MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 
@@ -419,7 +423,10 @@ pub fn events(
     model: ModelInfo,
     requested: String,
     no_frame_timeout: Duration,
+    tools: Option<Contract>,
+    json_object: bool,
 ) -> EventStream {
+    let buffered = tools.as_ref().is_some_and(Contract::enabled) || json_object;
     Box::pin(Events {
         body,
         scanner: Scanner::default(),
@@ -436,6 +443,13 @@ pub fn events(
         saw_done: false,
         watchdog: Box::pin(sleep_until(Instant::now() + no_frame_timeout)),
         no_frame_timeout,
+        tools,
+        json_object,
+        buffered,
+        gate_buffer: String::new(),
+        gate_emitted: 0,
+        gate_released: false,
+        done_emitted: false,
     })
 }
 
@@ -455,6 +469,16 @@ struct Events {
     saw_done: bool,
     watchdog: Pin<Box<Sleep>>,
     no_frame_timeout: Duration,
+    tools: Option<Contract>,
+    json_object: bool,
+    /// Text cannot be forwarded until it is known not to be a tool envelope (tools) or a
+    /// fenced JSON answer (`response_format`). gsb holds the first 2000 bytes for the same
+    /// reason: an emitted byte commits the attempt.
+    buffered: bool,
+    gate_buffer: String,
+    gate_emitted: usize,
+    gate_released: bool,
+    done_emitted: bool,
 }
 
 impl Events {
@@ -520,13 +544,11 @@ impl Events {
             }
         }
         if line.stream_end || self.saw_done {
-            if self.started {
-                self.pending
-                    .push_back(Ok(ChatEvent::Done(FinishReason::Stop)));
+            if self.buffered {
+                self.finish_buffered();
             } else {
-                self.pending.push_back(Err(self.identity_unknown()));
+                self.finish(FinishReason::Stop);
             }
-            self.finished = true;
         }
     }
 
@@ -542,13 +564,109 @@ impl Events {
             let suffix = delta(&self.emitted_text, &frame.text)?;
             if !suffix.is_empty() {
                 self.emitted_text = frame.text.clone();
-                self.pending.push_back(Ok(ChatEvent::Delta(suffix)));
+                if self.buffered {
+                    self.gate_buffer.push_str(&suffix);
+                    self.emit_gate();
+                } else {
+                    self.pending.push_back(Ok(ChatEvent::Delta(suffix)));
+                }
             }
         }
         if frame.done {
             self.saw_done = true;
         }
         Ok(())
+    }
+
+    /// Forward the safe prefix of buffered text. Before the 2000-byte gate is released,
+    /// nothing is emitted; after it, the last 140 bytes are always held back so a tool
+    /// envelope or refusal that starts late is not split into a public answer.
+    fn emit_gate(&mut self) {
+        if self.tools.as_ref().is_some_and(Contract::enabled) {
+            if !self.gate_released {
+                if self.gate_buffer.len() > 2000
+                    && !toolbridge::has_tool_marker(&self.gate_buffer)
+                    && !toolbridge::is_tool_protocol_refusal(&self.gate_buffer)
+                {
+                    self.gate_released = true;
+                } else {
+                    return;
+                }
+            }
+            if toolbridge::has_tool_marker(&self.gate_buffer)
+                || toolbridge::is_tool_protocol_refusal(&self.gate_buffer)
+            {
+                return;
+            }
+            let safe = toolbridge::safe_streamable_prefix(&self.gate_buffer);
+            if safe.len() > self.gate_emitted {
+                let suffix = safe[self.gate_emitted..].to_string();
+                self.gate_emitted = safe.len();
+                self.pending.push_back(Ok(ChatEvent::Delta(suffix)));
+            }
+        }
+    }
+
+    /// Parse the buffered reply into tool calls or a final answer, then close the turn.
+    fn finish_buffered(&mut self) {
+        let buffer = std::mem::take(&mut self.gate_buffer);
+        if let Some(contract) = self.tools.clone().filter(Contract::enabled) {
+            match toolbridge::interpret(&buffer, &contract) {
+                Ok(Some(interpreted)) => {
+                    if interpreted.text.len() > self.gate_emitted {
+                        let suffix = interpreted.text[self.gate_emitted..].to_string();
+                        self.pending.push_back(Ok(ChatEvent::Delta(suffix)));
+                    }
+                    for (index, call) in interpreted.calls.iter().enumerate() {
+                        let id = tool_call_id(index);
+                        self.pending.push_back(Ok(ChatEvent::ToolCall {
+                            index: index as u32,
+                            id: Some(id),
+                            name: Some(call.name.clone()),
+                            arguments: String::new(),
+                        }));
+                        self.pending.push_back(Ok(ChatEvent::ToolCall {
+                            index: index as u32,
+                            id: None,
+                            name: None,
+                            arguments: call.arguments.to_string(),
+                        }));
+                    }
+                    self.finish(FinishReason::ToolCalls);
+                    return;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.pending.push_back(Err(error));
+                    self.finished = true;
+                    return;
+                }
+            }
+        }
+        let mut text = toolbridge::strip_guard(&buffer);
+        if self.json_object {
+            text = json_object_text(&text);
+        }
+        if text.len() > self.gate_emitted {
+            let suffix = text[self.gate_emitted..].to_string();
+            self.pending.push_back(Ok(ChatEvent::Delta(suffix)));
+        } else if self.gate_emitted == 0 && !text.is_empty() {
+            self.pending.push_back(Ok(ChatEvent::Delta(text)));
+        }
+        self.finish(FinishReason::Stop);
+    }
+
+    fn finish(&mut self, reason: FinishReason) {
+        if self.done_emitted {
+            return;
+        }
+        self.done_emitted = true;
+        if self.started {
+            self.pending.push_back(Ok(ChatEvent::Done(reason)));
+        } else {
+            self.pending.push_back(Err(self.identity_unknown()));
+        }
+        self.finished = true;
     }
 
     fn verify_identity(&self, line: &ParsedLine) -> Result<(), ChatError> {
@@ -622,21 +740,30 @@ impl Events {
                     }
                 }
                 if !self.finished {
-                    self.pending.push_back(Err(if self.started {
-                        ChatError::new(
-                            Kind::Upstream,
-                            "gemini ended the stream before the turn completed",
-                        )
-                        .with_code("incomplete_upstream_response")
-                        .with_status(502)
+                    if !self.saw_done {
+                        self.pending.push_back(Err(if self.started {
+                            ChatError::new(
+                                Kind::Upstream,
+                                "gemini ended the stream before the turn completed",
+                            )
+                            .with_code("incomplete_upstream_response")
+                            .with_status(502)
+                        } else {
+                            self.identity_unknown()
+                        }));
+                        self.finished = true;
+                    } else if self.buffered {
+                        self.finish_buffered();
                     } else {
-                        self.identity_unknown()
-                    }));
+                        self.finish(FinishReason::Stop);
+                    }
                 }
             }
-            Err(error) => self.pending.push_back(Err(error)),
+            Err(error) => {
+                self.pending.push_back(Err(error));
+                self.finished = true;
+            }
         }
-        self.finished = true;
     }
 }
 
@@ -649,6 +776,29 @@ fn strip_effort_suffix(slug: &str) -> String {
         }
     }
     slug.to_string()
+}
+
+fn tool_call_id(index: usize) -> String {
+    format!(
+        "call_{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0)
+            + index as u128
+    )
+}
+
+/// gsb `jsonObjectText`: a client that asked for JSON cannot parse Gemini's markdown fence.
+pub fn json_object_text(text: &str) -> String {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("```json") else {
+        return trimmed.to_string();
+    };
+    let Some(end) = rest.rfind("```") else {
+        return trimmed.to_string();
+    };
+    rest[..end].trim().to_string()
 }
 
 fn delta(previous: &str, current: &str) -> Result<String, ChatError> {
@@ -889,6 +1039,8 @@ mod tests {
             model(),
             "gemini-4-hydrogen".into(),
             Duration::from_secs(5),
+            None,
+            false,
         );
         let events = collect(events).await;
         let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
@@ -918,6 +1070,8 @@ mod tests {
             model(),
             "gemini-4-hydrogen".into(),
             Duration::from_secs(5),
+            None,
+            false,
         );
         let events = collect(events).await;
         match events.into_iter().next().unwrap() {
@@ -947,6 +1101,8 @@ mod tests {
             model(),
             "gemini-4-hydrogen".into(),
             Duration::from_secs(5),
+            None,
+            false,
         ))
         .await;
         assert!(events.into_iter().next().unwrap().is_ok());
@@ -966,6 +1122,8 @@ mod tests {
             auto,
             "gemini-auto".into(),
             Duration::from_secs(5),
+            None,
+            false,
         ))
         .await;
         assert_eq!(
@@ -973,6 +1131,112 @@ mod tests {
             ChatEvent::Start {
                 served_model: "gemini-3.5-flash-lite".into()
             }
+        );
+    }
+
+    fn tool_contract() -> Contract {
+        Contract::parse(
+            Some(&[json!({
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"]
+                    }
+                }
+            })]),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn tool_envelope_becomes_tool_call_events_not_deltas() {
+        let reply = r#"Preamble ignored because tools are active.
+{"tool_calls":[{"name":"read_file","arguments":{"path":"/tmp/a"}}]}"#;
+        // The gate holds text until the end when tools are active.
+        let frame = format!(
+            "{}\n",
+            line(&inner("954c0abcba24364", "4 Hydrogen", reply, "", true))
+        );
+        let events = collect(events(
+            body(vec![frame]),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            Some(tool_contract()),
+            false,
+        ))
+        .await;
+        let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+        assert_eq!(
+            events[0],
+            ChatEvent::Start {
+                served_model: "gemini-4-hydrogen".into()
+            }
+        );
+        let calls: Vec<&ChatEvent> = events
+            .iter()
+            .filter(|event| matches!(event, ChatEvent::ToolCall { .. }))
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert!(matches!(
+            calls[0],
+            ChatEvent::ToolCall {
+                index: 0,
+                id: Some(_),
+                name: Some(name),
+                ..
+            } if name == "read_file"
+        ));
+        assert!(matches!(
+            calls[1],
+            ChatEvent::ToolCall { index: 0, id: None, name: None, arguments } if arguments == r#"{"path":"/tmp/a"}"#
+        ));
+        assert_eq!(
+            events.last().unwrap(),
+            &ChatEvent::Done(FinishReason::ToolCalls)
+        );
+        assert!(
+            !events.iter().any(
+                |event| matches!(event, ChatEvent::Delta(text) if text.contains("tool_calls"))
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn json_object_unwraps_the_code_fence_once_complete() {
+        let frame = format!(
+            "{}\n",
+            line(&inner(
+                "954c0abcba24364",
+                "4 Hydrogen",
+                "```json\n{\"ok\":true}\n```",
+                "",
+                true
+            ))
+        );
+        let events = collect(events(
+            body(vec![frame]),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            None,
+            true,
+        ))
+        .await;
+        let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+        assert_eq!(
+            events,
+            vec![
+                ChatEvent::Start {
+                    served_model: "gemini-4-hydrogen".into()
+                },
+                ChatEvent::Delta("{\"ok\":true}".into()),
+                ChatEvent::Done(FinishReason::Stop),
+            ]
         );
     }
 }

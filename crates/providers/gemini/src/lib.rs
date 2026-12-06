@@ -16,6 +16,7 @@ pub mod request;
 pub mod rotate;
 pub mod stream;
 pub mod time;
+pub mod toolbridge;
 
 use std::{
     collections::HashMap,
@@ -45,6 +46,7 @@ use crate::{
     client::{Clients, USER_AGENT},
     error::classify_http_status,
     stream::events,
+    toolbridge::Contract,
 };
 
 /// Outward dependencies. `onebridge` wires the store and event bus here.
@@ -343,22 +345,8 @@ impl Provider for GeminiProvider {
 
     async fn chat(&self, account: &Account, req: ChatRequest) -> Result<EventStream, ChatError> {
         let state = self.state(account)?;
-        if req.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
-            return Err(ChatError::new(
-                Kind::Unsupported,
-                "gemini tool bridging is not enabled in this slice",
-            )
-            .with_code("unsupported_input")
-            .with_status(400));
-        }
-        if req.response_format.is_some() {
-            return Err(ChatError::new(
-                Kind::Unsupported,
-                "gemini Web has no response_format mode",
-            )
-            .with_code("unsupported_input")
-            .with_status(400));
-        }
+        let contract = Contract::parse(req.tools.as_deref(), req.tool_choice.as_ref())?;
+        let json_object = json_object_requested(&req)?;
         let client = self.client(account)?;
         let (clean_model, inline_think) = parse_model_request(&req.model);
         let tokens = self.tokens(&client, &account.id, &state).await?;
@@ -378,7 +366,7 @@ impl Provider for GeminiProvider {
                 .with_status(404)
             })?;
 
-        let prompt = request::flatten_prompt(&req.messages);
+        let prompt = request::flatten_prompt(&req.messages, Some(&contract));
         let think_level = request::thinking_level(
             req.reasoning_effort.as_deref(),
             inline_think.as_deref(),
@@ -532,6 +520,8 @@ impl Provider for GeminiProvider {
             model,
             clean_model,
             self.inner.config.no_frame_timeout,
+            Some(contract),
+            json_object,
         ))
     }
 
@@ -681,6 +671,34 @@ impl Job for RotateJob {
             }
         }
         Ok(())
+    }
+}
+
+/// gsb accepts `response_format` `json_object`/`json_schema` and unwraps Gemini's markdown
+/// fence; `text.format` is the Responses spelling of the same request.
+fn json_object_requested(req: &ChatRequest) -> Result<bool, ChatError> {
+    let mut format = req.response_format.as_ref();
+    if format.is_none()
+        && let Some(text) = req.extra.get("text").and_then(serde_json::Value::as_object)
+    {
+        format = text.get("format");
+    }
+    let Some(format) = format else {
+        return Ok(false);
+    };
+    let kind = format
+        .as_str()
+        .or_else(|| format.get("type").and_then(serde_json::Value::as_str))
+        .unwrap_or_default();
+    match kind {
+        "json_object" | "json_schema" => Ok(true),
+        "" => Ok(false),
+        other => Err(ChatError::new(
+            Kind::Unsupported,
+            format!("gemini Web does not support response_format {other:?}"),
+        )
+        .with_code("unsupported_input")
+        .with_status(400)),
     }
 }
 

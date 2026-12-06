@@ -471,28 +471,100 @@ async fn unknown_model_is_rejected_without_sending_a_turn() {
 }
 
 #[tokio::test]
-async fn tool_requests_are_rejected_before_any_upstream_call() {
-    let upstream = FakeUpstream::start(vec![]).await.unwrap();
+async fn tool_requests_are_bridged_into_the_prompt_and_back() {
+    let reply = r#"Checking the file.
+{"tool_calls":[{"name":"read_file","arguments":{"path":"/tmp/a"}}]}"#;
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            100_001,
+            &answer_inner(reply, "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
     let provider = provider(upstream.base_url(), GeminiDeps::default());
     let account = account(cookie());
+    provider.models(&account).await.unwrap();
     let mut request = normal_request("gemini-4-hydrogen");
     request.tools = Some(vec![json!({
         "type": "function",
-        "function": { "name": "run", "parameters": { "type": "object" } }
+        "function": {
+            "name": "read_file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }
+        }
     })]);
-    let Err(error) = provider.chat(&account, request).await else {
+    let events = collect(provider.chat(&account, request).await.unwrap()).await;
+    let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+    let calls: Vec<&ChatEvent> = events
+        .iter()
+        .filter(|event| matches!(event, ChatEvent::ToolCall { .. }))
+        .collect();
+    assert_eq!(calls.len(), 2, "one header + one arguments event");
+    assert_eq!(
+        events.last().unwrap(),
+        &ChatEvent::Done(ob_core::FinishReason::ToolCalls)
+    );
+    let body = String::from_utf8(upstream.requests()[2].body.clone()).unwrap();
+    assert!(
+        body.contains("Tool+calling"),
+        "the prompt carries gsb's tool instructions"
+    );
+
+    let mut bad = normal_request("gemini-4-hydrogen");
+    bad.tools = Some(vec![json!({"function": {"name": "run"}})]);
+    bad.tool_choice = Some(json!({"type": "function", "function": {"name": "other"}}));
+    let Err(error) = provider.chat(&account, bad).await else {
+        panic!("expected invalid_request_error");
+    };
+    assert_eq!(error.kind, Kind::BadRequest);
+    assert_eq!(error.code.as_deref(), Some("invalid_request_error"));
+}
+
+#[tokio::test]
+async fn response_format_json_object_unwraps_the_markdown_fence() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            100_001,
+            &answer_inner(
+                "```json\n{\"ok\":true}\n```",
+                "",
+                true,
+                "954c0abcba24364",
+                "4 Hydrogen",
+            ),
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let mut request = normal_request("gemini-4-hydrogen");
+    request.response_format = Some(json!({"type": "json_object"}));
+    let events = collect(provider.chat(&account, request).await.unwrap()).await;
+    let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Delta(text) if text == "{\"ok\":true}")),
+        "the fenced JSON is unwrapped before the client sees it: {events:?}"
+    );
+
+    let mut unsupported = normal_request("gemini-4-hydrogen");
+    unsupported.response_format = Some(json!({"type": "text"}));
+    let Err(error) = provider.chat(&account, unsupported).await else {
         panic!("expected unsupported_input");
     };
     assert_eq!(error.kind, Kind::Unsupported);
     assert_eq!(error.code.as_deref(), Some("unsupported_input"));
-    assert!(upstream.requests().is_empty());
-
-    let mut request = normal_request("gemini-4-hydrogen");
-    request.response_format = Some(json!({ "type": "json_object" }));
-    let Err(error) = provider.chat(&account, request).await else {
-        panic!("expected unsupported_input for response_format");
-    };
-    assert_eq!(error.kind, Kind::Unsupported);
 }
 
 #[tokio::test]
