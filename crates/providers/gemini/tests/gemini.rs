@@ -405,7 +405,7 @@ async fn rotation_job_saves_rotated_cookies_through_the_sink() {
     .unwrap();
     let deps = GeminiDeps {
         sink: Some(sink.clone()),
-        events: None,
+        ..Default::default()
     };
     let provider = provider(upstream.base_url(), deps);
     let account = account(cookie());
@@ -712,6 +712,183 @@ async fn web_search_returns_the_grounded_answer_and_sources() {
     let wrapper: Value = serde_json::from_str(&f_req).unwrap();
     let inner: Value = serde_json::from_str(wrapper[1].as_str().unwrap()).unwrap();
     assert_eq!(inner[45], 1, "a search is a temporary conversation");
+}
+
+fn image_inner(url: &str) -> Value {
+    let item = json!([
+        [null, null, null, [null, 1024, 768, url]],
+        null,
+        null,
+        [null, null, null, null, null, ["a cat"], "Cat"]
+    ]);
+    let mut slot = vec![Value::Null; 8];
+    slot[7] = json!([[item]]);
+    let mut candidate = vec![Value::Null; 13];
+    candidate[8] = json!([2]);
+    candidate[12] = Value::Array(slot);
+    json!([
+        null,
+        ["c_123", "r_456"],
+        null,
+        null,
+        [candidate],
+        {"26": "ctx", "40": "954c0abcba24364", "43": "4 Hydrogen"}
+    ])
+}
+
+#[derive(Default)]
+struct RecordingStore {
+    saved: std::sync::Arc<std::sync::Mutex<Vec<(String, usize)>>>,
+}
+
+#[async_trait]
+impl ob_gemini::media::MediaStore for RecordingStore {
+    async fn save(
+        &self,
+        _kind: ob_core::provider::MediaKind,
+        mime: &str,
+        bytes: bytes::Bytes,
+    ) -> Result<String, ob_core::ChatError> {
+        self.saved
+            .lock()
+            .unwrap()
+            .push((mime.to_string(), bytes.len()));
+        Ok("media://saved".to_string())
+    }
+}
+
+#[tokio::test]
+async fn image_input_is_uploaded_and_referenced_in_the_inner_request() {
+    let png = [
+        0x89u8, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 1, 2, 3, 4,
+    ];
+    let encoded = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(png)
+    };
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", "/upload", 200).chunk("/uploaded/image_1.png", 0),
+        stream_fixture(
+            100_001,
+            &answer_inner("I see it", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        upload_url: format!("{}/upload", upstream.base_url()),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        header_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(5),
+        no_frame_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let mut request = normal_request("gemini-4-hydrogen");
+    request.messages[0].content = json!([
+        {"type": "text", "text": "look at this"},
+        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{encoded}")}}
+    ]);
+    let events = collect(provider.chat(&account, request).await.unwrap()).await;
+    let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Done(_)))
+    );
+
+    let requests = upstream.requests();
+    let upload = &requests[2];
+    assert_eq!(upload.method, "POST");
+    assert_eq!(upload.path, "/upload");
+    let body = String::from_utf8(requests[3].body.clone()).unwrap();
+    let f_req = form_value(&body, "f.req");
+    let wrapper: Value = serde_json::from_str(&f_req).unwrap();
+    let inner: Value = serde_json::from_str(wrapper[1].as_str().unwrap()).unwrap();
+    assert_eq!(inner[0][3][0][1], "image_1.png");
+    assert_eq!(inner[0][3][0][0][0], "/uploaded/image_1.png");
+    assert!(
+        inner[0][0]
+            .as_str()
+            .unwrap()
+            .contains("[Attached image #1]")
+    );
+}
+
+#[tokio::test]
+async fn media_generation_downloads_bytes_and_hands_them_to_the_store() {
+    let png = b"BMfake-bitmap";
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            100_001,
+            &image_inner("https://lh3.googleusercontent.com/generated=s512"),
+        ),
+        Fixture::new("GET", "/media/generated=s0-rp", 200)
+            .header("content-type", "image/png")
+            .chunk(std::str::from_utf8(png).unwrap(), 0),
+    ])
+    .await
+    .unwrap();
+    let store = std::sync::Arc::new(RecordingStore::default());
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        media_base_url: Some(format!("{}/media", upstream.base_url())),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        header_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(5),
+        no_frame_timeout: Duration::from_secs(5),
+        video_poll_attempts: 0,
+        ..Default::default()
+    };
+    let deps = GeminiDeps {
+        media_store: Some(store.clone()),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, deps).unwrap();
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    use ob_core::provider::MediaKind;
+    let maker = provider.media().expect("gemini is a MediaMaker");
+    let outputs = maker
+        .generate(
+            &account,
+            MediaKind::Image,
+            "a cat",
+            json!({"aspect_ratio": "16:9", "format": "png"}),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("media generation failed: {error}"));
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].mime, "image/png");
+    assert_eq!(&outputs[0].bytes[..], &png[..]);
+    assert_eq!(
+        *store.saved.lock().unwrap(),
+        vec![("image/png".to_string(), png.len())]
+    );
+
+    let requests = upstream.requests();
+    let download = requests.last().unwrap();
+    assert_eq!(download.path, "/media/generated=s0-rp");
+    let stream_body = String::from_utf8(requests[2].body.clone()).unwrap();
+    let f_req = form_value(&stream_body, "f.req");
+    let wrapper: Value = serde_json::from_str(&f_req).unwrap();
+    let inner: Value = serde_json::from_str(wrapper[1].as_str().unwrap()).unwrap();
+    assert!(
+        inner[0][0]
+            .as_str()
+            .unwrap()
+            .contains("Generate an image (aspect ratio 16:9)")
+    );
+    assert_eq!(inner[45], 1);
 }
 
 #[tokio::test]

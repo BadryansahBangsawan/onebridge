@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use ob_core::{Message, Role};
 use serde_json::{Value, json};
 
-use crate::{catalog::ModelInfo, toolbridge::Contract};
+use crate::{catalog::ModelInfo, media::UploadedFile, toolbridge::Contract};
 
 /// Prefixes gsb strips before matching a model (`models.go:384`). OneBridge's router passes
 /// them through on `/p/gemini`, so the provider must accept them too.
@@ -390,6 +390,9 @@ pub fn model_header(model: &ModelInfo, think_level: i32, fsid: &str) -> String {
 
 /// Builds the 81-slot inner payload and the request UUID. Slots not listed stay null, as in
 /// gsb; `inner[59]` is the per-request UUID and `inner[79]` the model number.
+// The wire envelope needs the prompt, registry model, thinking level, locale, uuid,
+// continuation metadata, temporary flag and uploaded files.
+#[allow(clippy::too_many_arguments)]
 pub fn inner_request(
     prompt: &str,
     model: &ModelInfo,
@@ -398,9 +401,20 @@ pub fn inner_request(
     uuid: &str,
     metadata: Option<Value>,
     temporary: bool,
+    files: &[UploadedFile],
 ) -> Value {
     let mut inner = vec![Value::Null; 81];
-    inner[0] = json!([prompt, 0, null, null, null, null, 0]);
+    let files_slot = if files.is_empty() {
+        Value::Null
+    } else {
+        Value::Array(
+            files
+                .iter()
+                .map(|file| json!([[file.path], file.filename]))
+                .collect(),
+        )
+    };
+    inner[0] = json!([prompt, 0, null, files_slot, null, null, 0]);
     inner[1] = json!([locale]);
     inner[2] =
         metadata.unwrap_or_else(|| json!(["", "", "", null, null, null, null, null, null, ""]));
@@ -625,7 +639,7 @@ mod tests {
     #[test]
     fn inner_request_sets_the_slots_gsb_sets() {
         let m = model();
-        let inner = inner_request("Hi", &m, 2, "en", "UUID", None, false);
+        let inner = inner_request("Hi", &m, 2, "en", "UUID", None, false, &[]);
         let arr = inner.as_array().unwrap();
         assert_eq!(arr.len(), 81);
         assert_eq!(arr[0], json!(["Hi", 0, null, null, null, null, 0]));
@@ -651,7 +665,7 @@ mod tests {
     #[test]
     fn form_and_query_encoding_match_go() {
         assert_eq!(encode_component("a b&c/d"), "a+b%26c%2Fd");
-        let inner = inner_request("x", &model(), 1, "en", "U", None, false);
+        let inner = inner_request("x", &model(), 1, "en", "U", None, false, &[]);
         let body = form_body("at tok", &inner);
         assert!(body.starts_with("at=at+tok&f.req=%5Bnull%2C"));
         let query = stream_query("en", 42, 2, "bl", "fs");

@@ -13,6 +13,15 @@ pub struct GeminiConfig {
     pub stream_path: String,
     pub batch_path: String,
     pub graphql_path: String,
+    /// Image upload origins. Tests point these at the fake upstream.
+    pub upload_url: String,
+    pub upload_resumable_url: String,
+    /// Optional CDN/mirror used instead of the Google media host. Tests point it at the fake
+    /// upstream; production keeps `None` and downloads from the generated URL.
+    pub media_base_url: Option<String>,
+    /// Async video generation polling (`hNvQHb`); 0 attempts disables it.
+    pub video_poll_attempts: usize,
+    pub video_poll_interval: Duration,
     pub rotate_post_url: String,
     pub rotate_page_url: String,
     /// Fallback build label when `/app` does not expose `cfb2h`.
@@ -44,6 +53,11 @@ impl Default for GeminiConfig {
             batch_path: "/_/BardChatUi/data/batchexecute".to_string(),
             graphql_path: "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"
                 .to_string(),
+            upload_url: "https://content-push.googleapis.com/upload".to_string(),
+            upload_resumable_url: "https://push.clients6.google.com/upload/".to_string(),
+            media_base_url: None,
+            video_poll_attempts: 45,
+            video_poll_interval: Duration::from_secs(4),
             rotate_post_url: crate::rotate::ROTATE_POST_URL.to_string(),
             rotate_page_url: crate::rotate::ROTATE_PAGE_URL.to_string(),
             // gsb `DefaultBL` (`client.go:36`).

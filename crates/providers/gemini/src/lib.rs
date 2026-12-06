@@ -13,6 +13,7 @@ pub mod config;
 pub mod cookies;
 pub mod error;
 pub mod grounding;
+pub mod media;
 pub mod request;
 pub mod rotate;
 pub mod session;
@@ -34,7 +35,7 @@ use ob_core::{
     Account, AccountId, ChatError, ChatRequest, CredentialSink, Event, EventSink, EventStream, Job,
     JobSpec, Kind, Level, Model, Provider, Quota,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::time::timeout;
 use wreq::Client;
 
@@ -43,11 +44,12 @@ pub use cookies::{Credential, Jar, Tokens};
 pub use request::parse_model_request;
 
 use crate::{
-    bootstrap::{bootstrap, expired},
+    bootstrap::{batch_call, bootstrap, expired},
     catalog::{ModelInfo, fetch_models, fetch_quota},
     client::{Clients, USER_AGENT},
     error::classify_http_status,
     grounding::{GroundedAnswer, GroundingSource},
+    media::{GeneratedMedia, MediaStore},
     session::{SessionCache, SessionSaver},
     stream::events,
     toolbridge::Contract,
@@ -58,6 +60,17 @@ use crate::{
 pub struct GeminiDeps {
     pub sink: Option<Arc<dyn CredentialSink>>,
     pub events: Option<Arc<dyn EventSink>>,
+    /// Server-owned storage for generated image/video bytes. Without it the provider still
+    /// returns the bytes through `MediaMaker`; it just cannot register a public URL.
+    pub media_store: Option<Arc<dyn MediaStore>>,
+}
+
+/// Handles one stream writes when it closes: grounding for MCP, generated media for
+/// MediaMaker, and the continuation the next turn may reuse.
+struct TurnOutputs {
+    grounding: Arc<Mutex<Vec<GroundingSource>>>,
+    media: Arc<Mutex<Vec<GeneratedMedia>>>,
+    continuation: Arc<Mutex<session::Continuation>>,
 }
 
 /// A provider over one or more Google accounts. Construction never touches the network.
@@ -71,6 +84,7 @@ struct Inner {
     clients: Clients,
     sink: Option<Arc<dyn CredentialSink>>,
     events: Option<Arc<dyn EventSink>>,
+    media_store: Option<Arc<dyn MediaStore>>,
     rotator: rotate::Rotator,
     sessions: Arc<SessionCache>,
     accounts: Mutex<HashMap<AccountId, Arc<AccountState>>>,
@@ -141,6 +155,7 @@ impl GeminiProvider {
                 clients,
                 sink: deps.sink,
                 events: deps.events,
+                media_store: deps.media_store,
                 rotator: rotate::Rotator::new(),
                 sessions: Arc::new(SessionCache::new(session_ttl, session_max_entries)),
                 accounts: Mutex::new(HashMap::new()),
@@ -331,7 +346,7 @@ impl GeminiProvider {
             allow_model_fallback: false,
             conversation_key: None,
         };
-        let (mut stream, grounding) = self.send_turn(account, request, true).await?;
+        let (mut stream, outputs) = self.send_turn(account, request, true).await?;
         use futures::StreamExt;
         let mut answer = String::new();
         while let Some(event) = stream.next().await {
@@ -352,11 +367,180 @@ impl GeminiProvider {
             .with_code("empty_upstream_response")
             .with_status(502));
         }
-        let sources = grounding
+        let sources = outputs
+            .grounding
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         Ok(GroundedAnswer { answer, sources })
+    }
+
+    async fn generate_media(
+        &self,
+        account: &Account,
+        kind: ob_core::provider::MediaKind,
+        prompt: &str,
+        options: serde_json::Value,
+    ) -> Result<Vec<ob_core::provider::MediaOutput>, ChatError> {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            return Err(ChatError::new(
+                Kind::BadRequest,
+                "prompt is required for media generation",
+            )
+            .with_code("invalid_request_error")
+            .with_status(400));
+        }
+        let is_video = kind == ob_core::provider::MediaKind::Video;
+        let aspect = media::resolve_aspect_ratio(
+            options
+                .get("aspect_ratio")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            options
+                .get("size")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )?;
+        let format = options
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let duration = options.get("duration").and_then(Value::as_u64).unwrap_or(0);
+        let mut qualifiers = Vec::new();
+        if let Some(aspect) = &aspect {
+            qualifiers.push(format!("aspect ratio {aspect}"));
+        }
+        if !is_video && format == "gif" {
+            qualifiers.push("animated GIF".to_string());
+        }
+        if is_video && duration > 0 {
+            qualifiers.push(format!("{duration} seconds"));
+        }
+        let suffix = if qualifiers.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", qualifiers.join(", "))
+        };
+        let gen_prompt = if is_video {
+            format!("Generate a video{suffix}: {prompt}")
+        } else {
+            format!("Generate an image{suffix}: {prompt}")
+        };
+        let model = options
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let request = ChatRequest {
+            model: model.to_string(),
+            messages: vec![ob_core::Message {
+                role: ob_core::Role::User,
+                content: Value::String(gen_prompt),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }],
+            tools: None,
+            tool_choice: None,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            stop: None,
+            response_format: None,
+            reasoning_effort: None,
+            extra: Default::default(),
+            allow_model_fallback: false,
+            conversation_key: None,
+        };
+        let (mut stream, outputs) = self.send_turn(account, request, true).await?;
+        {
+            use futures::StreamExt;
+            while let Some(event) = stream.next().await {
+                event?;
+            }
+        }
+        let mut generated = outputs
+            .media
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if generated.is_empty() && is_video && self.inner.config.video_poll_attempts > 0 {
+            let cid = outputs
+                .continuation
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .cid
+                .clone();
+            if !cid.is_empty() {
+                let state = self.state(account)?;
+                let client = self.client(account)?;
+                let tokens = self.tokens(&client, &account.id, &state).await?;
+                let (jar, auth_user) = {
+                    let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
+                    (credential.jar.clone(), credential.auth_user)
+                };
+                let payload = serde_json::json!([cid, 10, null, 1, [1], [4], null, 1]).to_string();
+                for _ in 0..self.inner.config.video_poll_attempts {
+                    tokio::time::sleep(self.inner.config.video_poll_interval).await;
+                    let value = batch_call(
+                        &client,
+                        &self.inner.config,
+                        &jar,
+                        &tokens,
+                        "hNvQHb",
+                        &payload,
+                        auth_user,
+                    )
+                    .await?;
+                    generated = media::from_poll_payload(&value);
+                    if !generated.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        if generated.is_empty() {
+            return Err(ChatError::new(
+                Kind::Upstream,
+                format!(
+                    "upstream did not return generated {}",
+                    if is_video { "video" } else { "image" }
+                ),
+            )
+            .with_code("no_media_returned")
+            .with_status(502));
+        }
+        let (jar, _) = {
+            let state = self.state(account)?;
+            let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
+            (credential.jar.clone(), credential.auth_user)
+        };
+        let mut outputs = Vec::new();
+        for item in generated {
+            let (raw_url, kind) = match &item {
+                GeneratedMedia::Image(image) => {
+                    let (url, _, _) = if is_video {
+                        (image.url.clone(), "", "")
+                    } else {
+                        media::format_image_url(&image.url, &format)
+                    };
+                    (url, ob_core::provider::MediaKind::Image)
+                }
+                GeneratedMedia::Video(video) => {
+                    (video.url.clone(), ob_core::provider::MediaKind::Video)
+                }
+            };
+            let (bytes, mime) =
+                media::download_media(&raw_url, &jar, self.inner.config.media_base_url.as_deref())
+                    .await?;
+            if let Some(store) = &self.inner.media_store {
+                store.save(kind, &mime, bytes.clone()).await?;
+            }
+            outputs.push(ob_core::provider::MediaOutput { mime, bytes });
+        }
+        Ok(outputs)
     }
 
     async fn send_turn(
@@ -364,7 +548,7 @@ impl GeminiProvider {
         account: &Account,
         req: ChatRequest,
         temporary: bool,
-    ) -> Result<(EventStream, Arc<Mutex<Vec<GroundingSource>>>), ChatError> {
+    ) -> Result<(EventStream, TurnOutputs), ChatError> {
         let state = self.state(account)?;
         let contract = Contract::parse(req.tools.as_deref(), req.tool_choice.as_ref())?;
         let json_object = json_object_requested(&req)?;
@@ -394,6 +578,18 @@ impl GeminiProvider {
                 .with_status(404)
             })?
         };
+
+        let images = media::extract_images(&req.messages).await?;
+        let mut files = Vec::new();
+        if !images.is_empty() {
+            let jar = {
+                let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
+                credential.jar.clone()
+            };
+            for image in &images {
+                files.push(media::upload_image(&client, &self.inner.config, &jar, image).await?);
+            }
+        }
 
         let mut prompt_start = 0usize;
         let mut metadata = None;
@@ -432,6 +628,7 @@ impl GeminiProvider {
             &uuid,
             metadata,
             temporary,
+            &files,
         );
         let body = request::form_body(&tokens.at, &inner);
         let query = request::stream_query(
@@ -580,6 +777,8 @@ impl GeminiProvider {
             ))
         });
         let grounding_out = Arc::new(Mutex::new(Vec::new()));
+        let media_out = Arc::new(Mutex::new(Vec::new()));
+        let continuation_out = Arc::new(Mutex::new(session::Continuation::default()));
         let stream = events(
             Box::pin(body),
             model,
@@ -590,8 +789,17 @@ impl GeminiProvider {
             saver,
             Some(Arc::clone(&grounding_out)),
             !temporary,
+            Some(Arc::clone(&media_out)),
+            Some(Arc::clone(&continuation_out)),
         );
-        Ok((stream, grounding_out))
+        Ok((
+            stream,
+            TurnOutputs {
+                grounding: grounding_out,
+                media: media_out,
+                continuation: continuation_out,
+            },
+        ))
     }
 }
 
@@ -656,7 +864,11 @@ impl Provider for GeminiProvider {
     async fn chat(&self, account: &Account, req: ChatRequest) -> Result<EventStream, ChatError> {
         self.send_turn(account, req, false)
             .await
-            .map(|(stream, _)| stream)
+            .map(|(stream, _outputs)| stream)
+    }
+
+    fn media(&self) -> Option<&dyn ob_core::provider::MediaMaker> {
+        Some(self)
     }
 
     fn jobs(&self) -> Vec<JobSpec> {
@@ -668,6 +880,19 @@ impl Provider for GeminiProvider {
                 inner: Arc::clone(&self.inner),
             }),
         }]
+    }
+}
+
+#[async_trait]
+impl ob_core::provider::MediaMaker for GeminiProvider {
+    async fn generate(
+        &self,
+        account: &Account,
+        kind: ob_core::provider::MediaKind,
+        prompt: &str,
+        options: serde_json::Value,
+    ) -> Result<Vec<ob_core::provider::MediaOutput>, ChatError> {
+        self.generate_media(account, kind, prompt, options).await
     }
 }
 

@@ -25,6 +25,7 @@ use crate::{
     catalog::ModelInfo,
     error::classify_rpc_code,
     grounding::{self, GroundingSource},
+    media::GeneratedMedia,
     session::{Continuation, SessionSaver},
     toolbridge::{self, Contract},
 };
@@ -38,6 +39,7 @@ pub struct ParsedFrame {
     pub thoughts: String,
     pub done: bool,
     pub grounding: Vec<GroundingSource>,
+    pub media: Vec<GeneratedMedia>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -172,6 +174,7 @@ fn parse_candidate(candidate: &[Value]) -> Option<ParsedFrame> {
         frame.done = true;
     }
     frame.grounding = grounding::from_candidate(candidate);
+    frame.media = crate::media::from_candidate(candidate);
     let (text, extra_thoughts) = sanitize_inline_thinking(&frame.text);
     frame.text = text;
     if !extra_thoughts.is_empty() {
@@ -438,6 +441,8 @@ pub fn events(
     saver: Option<Arc<SessionSaver>>,
     grounding_out: Option<Arc<std::sync::Mutex<Vec<GroundingSource>>>>,
     append_citations: bool,
+    media_out: Option<Arc<std::sync::Mutex<Vec<GeneratedMedia>>>>,
+    continuation_out: Option<Arc<std::sync::Mutex<Continuation>>>,
 ) -> EventStream {
     let buffered = tools.as_ref().is_some_and(Contract::enabled) || json_object;
     Box::pin(Events {
@@ -469,6 +474,9 @@ pub fn events(
         grounding: Vec::new(),
         grounding_out,
         append_citations,
+        media: Vec::new(),
+        media_out,
+        continuation_out,
     })
 }
 
@@ -504,6 +512,9 @@ struct Events {
     grounding: Vec<GroundingSource>,
     grounding_out: Option<Arc<std::sync::Mutex<Vec<GroundingSource>>>>,
     append_citations: bool,
+    media: Vec<GeneratedMedia>,
+    media_out: Option<Arc<std::sync::Mutex<Vec<GeneratedMedia>>>>,
+    continuation_out: Option<Arc<std::sync::Mutex<Continuation>>>,
 }
 
 impl Events {
@@ -580,6 +591,7 @@ impl Events {
             }
         }
         for frame in &line.frames {
+            self.media.extend(frame.media.iter().cloned());
             if let Err(error) = self.frame_delta(frame) {
                 self.pending.push_back(Err(error));
                 self.finished = true;
@@ -729,6 +741,12 @@ impl Events {
         if self.started {
             if let Some(out) = &self.grounding_out {
                 *out.lock().unwrap_or_else(|e| e.into_inner()) = self.grounding.clone();
+            }
+            if let Some(out) = &self.media_out {
+                *out.lock().unwrap_or_else(|e| e.into_inner()) = self.media.clone();
+            }
+            if let Some(out) = &self.continuation_out {
+                *out.lock().unwrap_or_else(|e| e.into_inner()) = self.continuation.clone();
             }
             if !self.buffered {
                 let text = self.emitted_text.clone();
@@ -1023,6 +1041,7 @@ mod tests {
                 thoughts: "thinking".into(),
                 done: true,
                 grounding: Vec::new(),
+                media: Vec::new(),
             }]
         );
     }
@@ -1129,6 +1148,8 @@ mod tests {
             None,
             None,
             true,
+            None,
+            None,
         );
         let events = collect(events).await;
         let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
@@ -1163,6 +1184,8 @@ mod tests {
             None,
             None,
             true,
+            None,
+            None,
         );
         let events = collect(events).await;
         match events.into_iter().next().unwrap() {
@@ -1197,6 +1220,8 @@ mod tests {
             None,
             None,
             true,
+            None,
+            None,
         ))
         .await;
         assert!(events.into_iter().next().unwrap().is_ok());
@@ -1221,6 +1246,8 @@ mod tests {
             None,
             None,
             true,
+            None,
+            None,
         ))
         .await;
         assert_eq!(
@@ -1268,6 +1295,8 @@ mod tests {
             None,
             None,
             true,
+            None,
+            None,
         ))
         .await;
         let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
@@ -1328,6 +1357,8 @@ mod tests {
             None,
             None,
             true,
+            None,
+            None,
         ))
         .await;
         let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
@@ -1375,6 +1406,8 @@ mod tests {
             None,
             None,
             true,
+            None,
+            None,
         ))
         .await;
         let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
