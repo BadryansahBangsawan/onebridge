@@ -38,12 +38,10 @@
 #   sudo systemctl daemon-reload && sudo systemctl enable --now onebridge
 #   curl -fsS 127.0.0.1:20140/readyz
 #   # then add onebridge to ~/apps/LAYOUT
-#   # Public dashboard (PRD §8): a self-hosted Access app for onebridge.badry.engineer
-#   # (allow the owner's email only), then append both or neither to onebridge.env:
-#   #   ONEBRIDGE_CF_ACCESS_TEAM=<team, as in <team>.cloudflareaccess.com>
-#   #   ONEBRIDGE_CF_ACCESS_AUD=<the app's AUD tag>
-#   # restart, and only then add the tunnel ingress rule -> http://127.0.0.1:20140 and a
-#   # proxied CNAME to <tunnel id>.cfargotunnel.com.
+#   # Public dashboard: a tunnel ingress rule onebridge.badry.engineer -> http://127.0.0.1:20140
+#   # and a proxied CNAME to <tunnel id>.cfargotunnel.com. The admin key guards it; Cloudflare
+#   # Access is optional (ONEBRIDGE_CF_ACCESS_TEAM + ONEBRIDGE_CF_ACCESS_AUD, both or neither)
+#   # and is not used on bbserver.
 #
 # --- Mac (LaunchAgent dev.onebridge) ---------------------------------------
 #   mkdir -p ~/apps/onebridge ~/.onebridge/logs
