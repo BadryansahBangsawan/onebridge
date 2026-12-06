@@ -326,14 +326,14 @@ impl Credential {
                     .map(str::to_string);
             }
         }
-        if let Some(account) = account {
-            if auth_user == 0 {
-                auth_user = account
-                    .meta
-                    .get("auth_user")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u32;
-            }
+        if let Some(account) = account
+            && auth_user == 0
+        {
+            auth_user = account
+                .meta
+                .get("auth_user")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32;
         }
 
         let jar = Jar::parse(&cookies);
@@ -466,18 +466,18 @@ fn is_deletion(value: &str, attrs: &str, unix_now: i64) -> bool {
         };
         match key.trim().to_ascii_lowercase().as_str() {
             "max-age" => {
-                if let Ok(seconds) = raw.trim().parse::<i64>() {
-                    if seconds <= 0 {
-                        return true;
-                    }
+                if let Ok(seconds) = raw.trim().parse::<i64>()
+                    && seconds <= 0
+                {
+                    return true;
                 }
             }
             "expires" => {
                 let raw = strip_quotes(raw.trim());
-                if let Some(expiry) = parse_http_date(raw) {
-                    if expiry < unix_now {
-                        return true;
-                    }
+                if let Some(expiry) = parse_http_date(raw)
+                    && expiry < unix_now
+                {
+                    return true;
                 }
             }
             _ => {}
@@ -587,6 +587,8 @@ pub fn clamp_rotate_interval(next: Option<Duration>, default: Option<Duration>) 
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     const FULL: &str = "SID=s1; HSID=h1; SSID=ss1; APISID=a1; SAPISID=sap1; OSID=o1; __Secure-OSID=so1; __Secure-1PSID=p1; __Secure-1PAPISID=pa1; __Secure-3PSID=p3; __Secure-3PAPISID=pa3; __Secure-1PSIDTS=t1; __Secure-3PSIDTS=t3; SIDCC=c1; __Secure-1PSIDCC=c2; __Secure-3PSIDCC=c3; NID=n1; AEC=ae1; LSID=l1; __Host-1PLSID=hp1; __Host-3PLSID=hp3; __Host-GAPS=hg1; ACCOUNT_CHOOSER=ac1";
@@ -656,7 +658,7 @@ mod tests {
 
     #[test]
     fn set_cookie_absorbs_values_and_honours_every_deletion_marker() {
-        let mut jar = Jar::parse(&format!("{FULL}"));
+        let mut jar = Jar::parse(FULL);
         let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let changed = jar.absorb_set_cookie(
             &[
@@ -681,7 +683,7 @@ mod tests {
 
     #[test]
     fn expired_and_future_expires_are_compared_to_now() {
-        let mut jar = Jar::parse(&format!("{FULL}"));
+        let mut jar = Jar::parse(FULL);
         let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000); // 2027-01-15
         jar.absorb_set_cookie(
             &[
