@@ -105,7 +105,7 @@ function AppShell() {
           className="pointer-events-none fixed top-[-260px] left-[120px] -z-10 h-[700px] w-[1000px] bg-[radial-gradient(ellipse_500px_350px_at_50%_50%,rgb(212_255_58/0.09),transparent)]"
         />
         <aside
-          className={`sticky top-0 hidden h-dvh shrink-0 overflow-y-auto border-r border-line/70 transition-[width] duration-200 ease-[var(--ease-out-expo)] lg:block ${collapsed ? "w-[72px]" : "w-[232px]"}`}
+          className={`sticky top-0 hidden h-dvh shrink-0 overflow-y-auto transition-[width] duration-200 ease-[var(--ease-out-expo)] lg:block ${collapsed ? "w-[72px]" : "w-[232px]"}`}
         >
           <Sidebar collapsed={collapsed} onToggle={toggle} />
         </aside>
@@ -120,12 +120,12 @@ function AppShell() {
           onClick={(e) => {
             if (e.target === e.currentTarget) setDrawer(false);
           }}
-          className="m-0 h-dvh max-h-none w-[min(308px,86vw)] max-w-none bg-transparent p-2.5 text-fg backdrop:bg-black/65 open:animate-[drawer-in_220ms_var(--ease-out-expo)] lg:hidden"
+          className="m-0 h-dvh max-h-none w-[min(308px,86vw)] max-w-none bg-transparent p-2.5 text-fg backdrop:bg-black/45 backdrop:backdrop-blur-none open:animate-[drawer-in_220ms_var(--ease-out-expo)] lg:hidden"
         >
           <div
             ref={drawerInnerRef}
             tabIndex={-1}
-            className="h-full overflow-y-auto rounded-[22px] border border-line bg-[#0e0e10] outline-none"
+            className="h-full overflow-y-auto rounded-[28px] border border-[#2a2a2f] bg-panel shadow-[0_24px_60px_rgba(0,0,0,0.69)] outline-none"
           >
             <Sidebar collapsed={false} onClose={() => setDrawer(false)} onNavigate={() => setDrawer(false)} />
           </div>

@@ -32,7 +32,7 @@ export function PageHeader({
         <div className="flex min-w-0 items-baseline gap-2.5">
           <h1 className="truncate text-[22px] font-semibold tracking-[-0.02em] lg:text-[28px]">{title}</h1>
           {count !== undefined && (
-            <span className="text-[15px] font-medium text-fg-3 num lg:text-[18px]">{count}</span>
+            <span className="hidden text-[15px] font-normal text-fg-3 num sm:inline">{count}</span>
           )}
         </div>
         {badge && <div className="hidden sm:block">{badge}</div>}

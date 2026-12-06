@@ -10,12 +10,12 @@ import { initials, kindColor } from "../lib/entities";
 const FRAMED_LOGO: Record<string, { src: string; insetClass: string }> = {
   gemini: { src: geminiLogo, insetClass: "size-[64%]" },
   antigravity: { src: antigravityLogo, insetClass: "size-[68%]" },
+  commandcode: { src: commandcodeLogo, insetClass: "size-[64%]" },
 };
 
 const FULL_LOGO: Record<string, string> = {
   freepi: freepiLogo,
   freecode: freecodeLogo,
-  commandcode: commandcodeLogo,
 };
 
 /** Brand tile matching Pairdraw v2 logos, with initials fallback for custom providers. */
@@ -23,18 +23,18 @@ export function ProviderLogo({ kind, name, size = 36 }: { kind: string; name: st
   const radius = Math.max(7, Math.round(size * 0.27));
 
   if (kind === "free") {
-    const mini = Math.max(14, Math.round(size * 0.62));
-    const miniRadius = Math.max(4, Math.round(mini * 0.28));
+    const mini = Math.max(14, Math.round(size * 0.72));
+    const miniRadius = Math.max(5, Math.round(mini * 0.28));
     return (
-      <span aria-hidden className="relative inline-block shrink-0" style={{ width: size, height: size }}>
+      <span aria-hidden className="relative block shrink-0" style={{ width: size, height: size }}>
         <img
-          src={kiloLogo}
+          src={opencodeLogo}
           alt=""
-          className="absolute top-0 left-0 object-cover ring-1 ring-panel"
+          className="absolute top-0 left-0 object-cover"
           style={{ width: mini, height: mini, borderRadius: miniRadius }}
         />
         <img
-          src={opencodeLogo}
+          src={kiloLogo}
           alt=""
           className="absolute right-0 bottom-0 object-cover ring-2 ring-panel"
           style={{ width: mini, height: mini, borderRadius: miniRadius }}
@@ -48,7 +48,7 @@ export function ProviderLogo({ kind, name, size = 36 }: { kind: string; name: st
     return (
       <span
         aria-hidden
-        className="grid shrink-0 place-items-center overflow-hidden border border-line-2/80 bg-raise"
+        className="grid shrink-0 place-items-center overflow-hidden bg-raise"
         style={{ width: size, height: size, borderRadius: radius }}
       >
         <img src={framed.src} alt="" className={`${framed.insetClass} object-contain`} />
@@ -61,7 +61,7 @@ export function ProviderLogo({ kind, name, size = 36 }: { kind: string; name: st
     return (
       <span
         aria-hidden
-        className="inline-block shrink-0 overflow-hidden bg-raise"
+        className="block shrink-0 overflow-hidden bg-raise"
         style={{ width: size, height: size, borderRadius: radius }}
       >
         <img src={full} alt="" className="size-full object-cover" />

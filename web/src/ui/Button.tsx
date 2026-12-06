@@ -13,7 +13,7 @@ const VARIANT: Record<Variant, string> = {
 const SIZE: Record<Size, string> = {
   md: "h-[38px] px-3.5 gap-2 text-[13px] rounded-xl",
   sm: "h-8 px-3 gap-1.5 text-xs rounded-[10px]",
-  icon: "size-[38px] rounded-xl",
+  icon: "size-[38px] p-0 rounded-xl",
 };
 
 export function Button({
@@ -30,7 +30,8 @@ export function Button({
   busy?: boolean;
   children: ReactNode;
 }) {
-  const baseLayout = className.includes("hidden")
+  const startsHidden = /(^|\s)hidden(\s|$)/.test(className);
+  const baseLayout = startsHidden
     ? "shrink-0 items-center justify-center whitespace-nowrap transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50"
     : "inline-flex shrink-0 items-center justify-center whitespace-nowrap transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50";
 

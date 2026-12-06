@@ -12,7 +12,8 @@ export function Dialog({
   subtitle,
   children,
   footer,
-  width = 520,
+  footerLeft,
+  width = 600,
 }: {
   open: boolean;
   onClose: () => void;
@@ -20,6 +21,7 @@ export function Dialog({
   subtitle?: ReactNode;
   children: ReactNode;
   footer?: ReactNode;
+  footerLeft?: ReactNode;
   width?: number;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -49,33 +51,38 @@ export function Dialog({
         if (e.target === e.currentTarget) onClose();
       }}
       style={{ maxWidth: `min(${width}px, calc(100vw - 24px))` }}
-      className="panel m-auto w-full rounded-[24px] border-line-3 p-0 text-fg shadow-2xl open:animate-[pop_180ms_var(--ease-out-expo)]"
+      className="panel m-auto w-full rounded-[26px] border-[#2a2a2f] p-0 text-fg shadow-[0_24px_64px_rgba(0,0,0,0.68)] open:animate-[pop_180ms_var(--ease-out-expo)]"
     >
-      <div className="flex items-start justify-between gap-4 border-b border-line px-6 py-4.5">
+      <div className="flex items-start justify-between gap-4 px-[26px] pt-6 pb-[18px]">
         <div className="min-w-0">
           <h2
             ref={titleRef}
             id={titleId}
             tabIndex={-1}
-            className="text-[17px] font-semibold tracking-[-0.01em] outline-none"
+            className="text-[20px] font-semibold tracking-[-0.015em] outline-none"
           >
             {title}
           </h2>
-          {subtitle && <p className="mt-0.5 text-[12.5px] text-fg-3">{subtitle}</p>}
+          {subtitle && <p className="mt-1 text-[13px] text-fg-3">{subtitle}</p>}
         </div>
         <button
           type="button"
           onClick={onClose}
           aria-label="Close"
-          className="grid size-8 shrink-0 place-items-center rounded-[10px] border border-line bg-panel-2 text-fg-3 transition-colors hover:border-line-2 hover:text-fg"
+          className="grid size-[34px] shrink-0 place-items-center rounded-[11px] bg-panel-2 text-fg-3 transition-colors hover:bg-raise hover:text-fg"
         >
-          <X size={15} />
+          <X size={16} />
         </button>
       </div>
-      <div className="max-h-[calc(100dvh-168px)] overflow-y-auto px-6 py-5">{children}</div>
+      <div className="max-h-[calc(100dvh-176px)] overflow-y-auto px-[26px] pt-0.5 pb-5">{children}</div>
       {footer && (
-        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line px-6 py-4">
-          {footer}
+        <div
+          className={`flex flex-wrap items-center gap-2.5 border-t border-line-2 px-[26px] py-[18px] ${
+            footerLeft ? "justify-between" : "justify-end"
+          }`}
+        >
+          {footerLeft && <div className="flex items-center gap-2">{footerLeft}</div>}
+          <div className="flex flex-wrap items-center justify-end gap-2.5">{footer}</div>
         </div>
       )}
     </dialog>

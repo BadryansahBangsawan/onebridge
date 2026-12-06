@@ -31,7 +31,7 @@ const STREAM_LABEL: Record<StreamStatus, string> = {
 };
 
 const STREAM_DOT: Record<StreamStatus, string> = {
-  connecting: "bg-fg-3",
+  connecting: "bg-ok",
   live: "bg-ok",
   reconnecting: "bg-warn",
   down: "bg-bad",
@@ -124,7 +124,7 @@ function Pulse({ rpm }: { rpm: number }) {
       <button
         type="button"
         onClick={() => copy(caps.api_base)}
-        className="group flex h-[30px] items-center gap-2 rounded-[10px] border border-line bg-panel-2 px-2.5 text-left transition-colors hover:border-line-2 hover:bg-raise"
+        className="group flex h-[30px] items-center gap-2 rounded-[10px] bg-panel-2 px-2.5 text-left transition-colors hover:bg-raise"
         aria-label={`Copy endpoint ${caps.api_base}`}
       >
         <span className="min-w-0 flex-1 truncate text-xs text-fg-2 num">{endpointChip(caps.api_base)}</span>
@@ -178,7 +178,7 @@ function Nav({ collapsed, rpm, onNavigate }: { collapsed: boolean; rpm: number; 
     }
     if (to === "/accounts" && issuesCount > 0) {
       return (
-        <span className="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-bad px-1 text-[10.5px] leading-none font-semibold text-white num">
+        <span className="grid h-[18px] min-w-[20px] place-items-center rounded-[9px] bg-bad/14 px-1.5 text-[11px] leading-none font-bold text-bad num">
           {issuesCount}
         </span>
       );
@@ -211,7 +211,7 @@ function Nav({ collapsed, rpm, onNavigate }: { collapsed: boolean; rpm: number; 
                     activeOptions={{ exact: item.to === "/" }}
                     title={collapsed ? item.label : undefined}
                     aria-label={collapsed ? item.label : undefined}
-                    className={`group flex h-[38px] items-center gap-2.5 rounded-[12px] text-[13px] text-fg-2 transition-colors duration-150 hover:bg-panel-2 hover:text-fg data-[status=active]:bg-gradient-to-r data-[status=active]:from-lime/[0.11] data-[status=active]:to-lime/[0.03] data-[status=active]:font-semibold data-[status=active]:text-fg data-[status=active]:ring-1 data-[status=active]:ring-lime/20 ${collapsed ? "justify-center" : "pr-2.5 pl-1"}`}
+                    className={`group flex h-[38px] items-center gap-2.5 rounded-[11px] text-[13px] text-fg-2 transition-colors duration-150 hover:bg-panel-2 hover:text-fg data-[status=active]:bg-lime/[0.06] data-[status=active]:font-semibold data-[status=active]:text-fg ${collapsed ? "justify-center" : "pr-2.5 pl-1"}`}
                   >
                     {!collapsed && (
                       <span aria-hidden className="flex h-full w-4 flex-col items-center">
@@ -255,19 +255,19 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
           {healthy} of {list.length} healthy
         </span>
       </div>
-      <div className="flex flex-nowrap items-center gap-1 overflow-x-auto py-0.5">
+      <div className="flex items-center justify-between gap-1 py-0.5">
         {list.slice(0, 6).map((p) => (
           <Link
             key={p.id}
             to="/providers"
             onClick={onNavigate}
             title={`${providerTitle(p)} · ${HEALTH_LABEL[p.health]}`}
-            className="relative shrink-0 rounded-[8px] transition-transform hover:scale-105"
+            className="relative grid size-8 shrink-0 place-items-center rounded-[8px] transition-transform hover:scale-105"
           >
-            <ProviderLogo kind={p.kind} name={providerTitle(p)} size={26} />
+            <ProviderLogo kind={p.kind} name={providerTitle(p)} size={30} />
             <span
               aria-hidden
-              className={`absolute -right-0.5 -bottom-0.5 size-2 rounded-full border-[1.5px] border-bg ${HEALTH_DOT[p.health]}`}
+              className={`absolute right-0 bottom-0 size-[9px] rounded-full border-2 border-[#0a0a0b] ${HEALTH_DOT[p.health]}`}
             />
           </Link>
         ))}
@@ -406,9 +406,9 @@ export function Sidebar({
               type="button"
               onClick={onClose}
               aria-label="Close menu"
-              className="grid size-8 place-items-center rounded-[10px] border border-line-2 bg-panel-2 text-fg-2 hover:text-fg"
+              className="grid size-[34px] place-items-center rounded-[11px] bg-raise text-fg-3 transition-colors hover:text-fg"
             >
-              <X size={15} />
+              <X size={16} />
             </button>
           )}
         </div>
