@@ -315,6 +315,35 @@ async fn leased_and_unhealthy_accounts_are_skipped() {
     assert_eq!(error.code.as_deref(), Some("no_active_account"));
 }
 
+#[tokio::test]
+async fn a_depleted_bucket_without_a_reset_is_quota_not_auth() {
+    let provider = Arc::new(Counting::new("fake"));
+    script_ok(provider.fake());
+    let (router, _) = support::router(vec![provider], vec![support::account("a", "fake")]);
+    let a = AccountId("a".to_string());
+    router.set_quota(
+        &a,
+        Quota {
+            buckets: vec![QuotaBucket {
+                bucket: "credits".to_string(),
+                group: None,
+                remaining: 0.0,
+                total: Some(1.0),
+                reset_at_ms: None,
+                synthetic: false,
+            }],
+        },
+    );
+
+    let error = router
+        .chat(&target("m"), &AccountFilter::Any, request("m"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Quota);
+    assert_eq!(error.code.as_deref(), Some("quota_exhausted"));
+    assert_eq!(error.http_status(), 429);
+}
+
 fn quota(bucket: &str, remaining: f64, reset_in_secs: i64) -> Quota {
     Quota {
         buckets: vec![QuotaBucket {

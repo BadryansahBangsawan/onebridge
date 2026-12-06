@@ -48,6 +48,7 @@ fn stat(provider: &str, model: &str, success: f64, ttft_ms: f64, bench: f64) -> 
         model: model.to_string(),
         success_rate: Some(success),
         ttft_p50_ms: Some(ttft_ms),
+        ttft_p95_ms: None,
         bench_score: Some(bench),
     }
 }

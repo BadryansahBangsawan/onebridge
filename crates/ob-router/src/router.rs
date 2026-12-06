@@ -541,12 +541,16 @@ impl Router {
         let policy = self.config.policy_for(&entry.provider);
         let free_unlimited =
             entry.model.caps.flags.get("free_unlimited") == Some(&serde_json::Value::Bool(true));
+        let needs_credits = entry.provider == FREEPI && requires_credits(Some(&entry.model));
         snapshot
             .accounts
             .iter()
             .filter(|runtime| runtime.provider == entry.provider)
             .any(|runtime| {
                 let account = runtime.account();
+                if needs_credits && !has_credits(&account) {
+                    return false;
+                }
                 if self
                     .lease
                     .as_ref()
@@ -717,7 +721,17 @@ impl Router {
                 }
             };
 
-            match first_commit(stream).await {
+            let first_byte = self.first_byte_timeout(&target.provider, &target.model);
+            let commit = match tokio::time::timeout(first_byte, first_commit(stream)).await {
+                Ok(result) => result,
+                // The upstream stalled after its headers: cancel it and fail over (PRD §5.9).
+                Err(_) => Err(ChatError::new(
+                    Kind::Upstream,
+                    "upstream produced no answer within the first-byte budget",
+                )
+                .with_code("upstream_first_byte_timeout")),
+            };
+            match commit {
                 Ok((prefix, rest)) => {
                     let now = Instant::now();
                     admission
@@ -752,6 +766,24 @@ impl Router {
         }))
     }
 
+    /// PRD §5.9: the first byte may take twice the model's p95 TTFT from the request log,
+    /// clamped to 10–60 s. Without a measurement the M0 header budget (30 s) applies.
+    fn first_byte_timeout(&self, provider: &str, model: &str) -> Duration {
+        let stats = self.model_stats.load();
+        stats
+            .iter()
+            .find_map(|((p, m), stat)| {
+                (p == provider && m == model)
+                    .then_some(stat.ttft_p95_ms)
+                    .flatten()
+            })
+            .filter(|ms| *ms > 0.0)
+            .map(|ms| {
+                Duration::from_secs_f64(2.0 * ms / 1000.0).clamp(MIN_FIRST_BYTE, MAX_FIRST_BYTE)
+            })
+            .unwrap_or(DEFAULT_FIRST_BYTE)
+    }
+
     fn provider(&self, id: &str) -> Option<Arc<dyn Provider>> {
         let index = *self.provider_ids.get(id)?;
         Some(Arc::clone(&self.providers[index].provider))
@@ -772,10 +804,10 @@ impl Router {
         let now = Instant::now();
         let snapshot = self.accounts.load_full();
         let catalog = self.catalog.load();
-        let free_unlimited = catalog
-            .model(&target.provider, &target.model)
-            .and_then(|model| model.caps.flags.get("free_unlimited"))
+        let model = catalog.model(&target.provider, &target.model);
+        let free_unlimited = model.and_then(|model| model.caps.flags.get("free_unlimited"))
             == Some(&serde_json::Value::Bool(true));
+        let credit_only = target.provider == FREEPI && requires_credits(model);
 
         if policy.strategy == Strategy::Sticky {
             return self
@@ -830,6 +862,17 @@ impl Router {
         if !in_scope {
             return Err(scope_error(filter));
         }
+        if credit_only {
+            let credit_account = snapshot.accounts.iter().any(|runtime| {
+                runtime.provider == target.provider
+                    && matches_filter(filter, &runtime.account())
+                    && has_credits(&runtime.account())
+            });
+            if !credit_account {
+                return Err(no_credits_error(&target.model));
+            }
+            ready.retain(|(runtime, _)| has_credits(&runtime.account()));
+        }
 
         self.sort_candidates(
             &target.provider,
@@ -848,6 +891,11 @@ impl Router {
             ready.insert(0, preferred);
         }
         ready.retain(|(runtime, _)| !tried.contains(&runtime.account().id));
+        // PRD §5.9: regular FreePi traffic uses accounts without paid credits first; the
+        // stable sort keeps the strategy's own order inside each credit class.
+        if target.provider == FREEPI && !credit_only {
+            ready.sort_by_key(|(runtime, _)| has_credits(&runtime.account()));
+        }
 
         if ready.is_empty() {
             return Err(blocks_error(&blocks, policy));
@@ -925,6 +973,14 @@ impl Router {
             .into_iter()
             .filter(|runtime| group_key(&runtime.account()) == active_group)
             .collect();
+        let credit_only = {
+            let catalog = self.catalog.load();
+            target.provider == FREEPI
+                && requires_credits(catalog.model(&target.provider, &target.model))
+        };
+        if credit_only && !group.iter().any(|runtime| has_credits(&runtime.account())) {
+            return Err(no_credits_error(&target.model));
+        }
 
         let mut blocks = Vec::new();
         let mut views = Vec::with_capacity(group.len());
@@ -961,6 +1017,7 @@ impl Router {
                     && &runtime.account().id == id
                     && view.status == AccountStatus::Active
                     && quota_ok(view, policy)
+                    && (!credit_only || has_credits(&runtime.account()))
             })
         });
 
@@ -969,14 +1026,23 @@ impl Router {
             _ => {
                 // Pick a healthy sibling (not cooling, above the reserve) as the new active one.
                 let sibling = views.iter().find(|(runtime, view, leased)| {
-                    !*leased && is_servable(view, policy) && !tried.contains(&runtime.account().id)
+                    !*leased
+                        && is_servable(view, policy)
+                        && (!credit_only || has_credits(&runtime.account()))
+                        && !tried.contains(&runtime.account().id)
                 });
                 let Some((runtime, _, _)) = sibling else {
                     return Err(blocks_error(&blocks, policy));
                 };
                 let next = runtime.account().id.clone();
-                self.switch_group(&key, &active_group, &target.provider, next.clone(), now)?;
-                next
+                self.switch_group(
+                    &key,
+                    &active_group,
+                    &target.provider,
+                    active_id.as_ref(),
+                    next,
+                    now,
+                )?
             }
         };
 
@@ -1002,18 +1068,28 @@ impl Router {
     }
 
     /// Make `next` the group's active account and spend one switch from the hourly budget.
-    /// The first assignment of a group is not a switch and costs nothing.
+    /// The first assignment of a group is not a switch and costs nothing. `observed` is the
+    /// active account the caller saw before deciding: if another request already moved the
+    /// group, its choice wins and this request spends nothing (PRD §5.9: two requests must not
+    /// burn both hourly slots on one transition).
     fn switch_group(
         &self,
         key: &str,
         group: &str,
         provider: &str,
+        observed: Option<&AccountId>,
         next: AccountId,
         now: Instant,
-    ) -> Result<(), ChatError> {
+    ) -> Result<AccountId, ChatError> {
         let mut sticky = lock(&self.sticky);
         match sticky.get_mut(key) {
             Some(state) => {
+                if observed != Some(&state.account) {
+                    return Ok(state.account.clone());
+                }
+                if state.account == next {
+                    return Ok(next);
+                }
                 state
                     .switches
                     .retain(|at| now.duration_since(*at) < SWITCH_WINDOW);
@@ -1032,18 +1108,19 @@ impl Router {
                 state.switches.push(now);
                 drop(sticky);
                 self.emit_switch(provider, &from, &next, group);
+                Ok(next)
             }
             None => {
                 sticky.insert(
                     key.to_string(),
                     StickyState {
-                        account: next,
+                        account: next.clone(),
                         switches: Vec::new(),
                     },
                 );
+                Ok(next)
             }
         }
-        Ok(())
     }
 
     fn emit_switch(&self, provider: &str, from: &AccountId, to: &AccountId, group: &str) {
@@ -1101,6 +1178,9 @@ impl Router {
             // Sticky never reaches this sort: `sticky_admission` picks one account.
             Strategy::Sticky => {}
         }
+        // PRD §5.16 smooth drain: an account forecast to hit its limit within 15 minutes moves
+        // behind the accounts that are not draining, so new requests leave before the hard 429.
+        ready.sort_by_key(|(_, view)| view.drain_eta.is_some());
     }
 
     fn cursor(&self, provider: &str) -> usize {
@@ -1196,6 +1276,55 @@ impl Router {
     }
 }
 
+#[cfg(test)]
+mod sticky_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[derive(Default)]
+    struct NullSink;
+
+    impl EventSink for NullSink {
+        fn emit(&self, _event: Event) {}
+    }
+
+    fn bare_router() -> Router {
+        Router::new(
+            RouterConfig::default(),
+            Vec::new(),
+            Arc::new(NullSink),
+            None,
+        )
+    }
+
+    /// Two requests that observed the same active account both decide on the same sibling.
+    /// The second call must see that the switch already happened instead of spending the
+    /// group's second hourly slot on the same transition (PRD §5.9).
+    #[test]
+    fn a_repeated_switch_to_the_same_account_does_not_spend_a_second_slot() {
+        let router = bare_router();
+        let a = AccountId("a".to_string());
+        let b = AccountId("b".to_string());
+        let c = AccountId("c".to_string());
+        let now = Instant::now();
+
+        router
+            .switch_group("k", "g", "p", None, a.clone(), now)
+            .unwrap(); // first assignment: free
+        router
+            .switch_group("k", "g", "p", Some(&a), b.clone(), now)
+            .unwrap(); // a -> b: one slot
+        router
+            .switch_group("k", "g", "p", Some(&a), b.clone(), now)
+            .unwrap(); // stale observation: must be free
+        assert!(
+            router.switch_group("k", "g", "p", Some(&b), c, now).is_ok(),
+            "the duplicate switch spent the second budget slot"
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Block {
     Status(AccountStatus),
@@ -1212,6 +1341,11 @@ const SWITCH_BUDGET: usize = 2;
 /// Longest an abandoned (failed, pre-commit) upstream stream may take to close before the
 /// router moves on.
 const ABANDON_WAIT: Duration = Duration::from_secs(1);
+
+/// Adaptive first-byte budget (PRD §5.9): `2 ×` the model's p95 TTFT, clamped.
+const DEFAULT_FIRST_BYTE: Duration = Duration::from_secs(30);
+const MIN_FIRST_BYTE: Duration = Duration::from_secs(10);
+const MAX_FIRST_BYTE: Duration = Duration::from_secs(60);
 
 /// Accounts with no `group_name` form a group of one, so sticky never borrows across them.
 fn group_key(account: &Account) -> String {
@@ -1253,6 +1387,38 @@ fn matches_filter(filter: &AccountFilter, account: &Account) -> bool {
     }
 }
 
+const FREEPI: &str = "freepi";
+
+/// FreePi models that can only run on an account holding paid credits (PRD §5.9).
+fn requires_credits(model: Option<&Model>) -> bool {
+    model.and_then(|model| model.caps.flags.get("requires_credits"))
+        == Some(&serde_json::Value::Bool(true))
+}
+
+/// Same rule as the FreePi provider's `meta::has_credits`: any known positive credit count.
+/// Unknown counts as no credits, so a credit-only model fails closed.
+fn has_credits(account: &Account) -> bool {
+    ["credit_credits", "remaining_credits_today", "credits"]
+        .iter()
+        .any(|field| match account.meta.get(*field) {
+            Some(serde_json::Value::Number(number)) => {
+                number.as_f64().is_some_and(|value| value > 0.0)
+            }
+            Some(serde_json::Value::String(text)) => {
+                text.trim().parse::<f64>().is_ok_and(|value| value > 0.0)
+            }
+            _ => false,
+        })
+}
+
+fn no_credits_error(model: &str) -> ChatError {
+    ChatError::new(
+        Kind::Quota,
+        format!("model `{model}` needs an account with paid credits"),
+    )
+    .with_code("quota_exhausted")
+}
+
 fn scope_error(filter: &AccountFilter) -> ChatError {
     match filter {
         AccountFilter::Account(id) => ChatError::new(
@@ -1288,6 +1454,12 @@ fn blocks_error(blocks: &[Block], policy: &ProviderPolicy) -> ChatError {
         return ChatError::new(Kind::Quota, "every account is out of quota for this model")
             .with_code("quota_exhausted")
             .with_retry_after(Duration::from_millis((reset - now_ms_value) as u64));
+    }
+    // A depleted bucket with no `reset_at` (encoded as 0) never recovers on its own, but it is
+    // still a quota failure, not a missing account: 429 rather than 502 (PRD §5.5).
+    if blocks.iter().any(|block| matches!(block, Block::Quota(_))) {
+        return ChatError::new(Kind::Quota, "every account is out of quota for this model")
+            .with_code("quota_exhausted");
     }
     let now = Instant::now();
     let cooldown = blocks
@@ -1363,17 +1535,30 @@ impl StallTracker {
     }
 }
 
-/// Poll until the first event that is not `Start`. That event is the commit point: from then
-/// on the answer belongs to the client and the router never switches accounts.
+fn upstream_empty_stream() -> ChatError {
+    ChatError::new(Kind::Upstream, "upstream stream ended before answering")
+        .with_code("upstream_empty_stream")
+}
+
+/// Poll until the first event that actually answers: `Reasoning`, `Delta` or a tool call.
+/// `Start`, `Usage` and `Done` alone are not an answer: an upstream that ends (or reports
+/// usage) without content is an empty stream, and the router must fail over (PRD §5.8).
 async fn first_commit(mut stream: EventStream) -> Result<(Vec<ChatEvent>, EventStream), ChatError> {
     let mut prefix = Vec::new();
     while let Some(item) = stream.next().await {
         match item {
             Ok(event) => {
-                let committed = !matches!(event, ChatEvent::Start { .. });
+                let answered = matches!(
+                    event,
+                    ChatEvent::Reasoning(_) | ChatEvent::Delta(_) | ChatEvent::ToolCall { .. }
+                );
+                let done = matches!(event, ChatEvent::Done(_));
                 prefix.push(event);
-                if committed {
+                if answered {
                     return Ok((prefix, stream));
+                }
+                if done {
+                    return Err(upstream_empty_stream());
                 }
             }
             Err(error) => {
@@ -1388,8 +1573,63 @@ async fn first_commit(mut stream: EventStream) -> Result<(Vec<ChatEvent>, EventS
             }
         }
     }
-    Err(
-        ChatError::new(Kind::Upstream, "upstream stream ended before answering")
-            .with_code("upstream_empty_stream"),
-    )
+    Err(upstream_empty_stream())
+}
+
+#[cfg(test)]
+mod first_byte_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[derive(Default)]
+    struct NullSink;
+
+    impl EventSink for NullSink {
+        fn emit(&self, _event: Event) {}
+    }
+
+    fn bare_router() -> Router {
+        Router::new(
+            RouterConfig::default(),
+            Vec::new(),
+            Arc::new(NullSink),
+            None,
+        )
+    }
+
+    #[test]
+    fn the_first_byte_budget_is_twice_p95_clamped() {
+        let router = bare_router();
+        let stat = |model: &str, p95_ms: Option<f64>| ModelStats {
+            provider: "fake".to_string(),
+            model: model.to_string(),
+            success_rate: None,
+            ttft_p50_ms: None,
+            ttft_p95_ms: p95_ms,
+            bench_score: None,
+        };
+        router.set_model_stats(vec![
+            stat("min", Some(1_000.0)),
+            stat("mid", Some(6_000.0)),
+            stat("max", Some(100_000.0)),
+        ]);
+
+        assert_eq!(
+            router.first_byte_timeout("fake", "min"),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            router.first_byte_timeout("fake", "mid"),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            router.first_byte_timeout("fake", "max"),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            router.first_byte_timeout("fake", "unmeasured"),
+            Duration::from_secs(30)
+        );
+    }
 }

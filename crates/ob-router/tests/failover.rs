@@ -6,7 +6,9 @@ use std::{sync::Arc, time::Duration};
 
 use ob_core::testkit::contract_request;
 use ob_core::{ChatError, ChatEvent, ChatRequest, FinishReason, Kind, Provider, Usage};
-use ob_router::{AccountFilter, ProviderPolicy, Router, RouterConfig, Strategy, Target};
+use ob_router::{
+    AccountFilter, ModelStats, ProviderPolicy, Router, RouterConfig, Strategy, Target,
+};
 use support::{Counting, RecordingSink, Scripted};
 
 fn target() -> Target {
@@ -408,6 +410,57 @@ async fn an_empty_stream_is_an_upstream_failure_and_fails_over() {
     provider.script("a", Vec::new());
     provider.ok("b");
     let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 2);
+}
+
+#[tokio::test]
+async fn an_answer_with_only_usage_and_done_is_empty_and_fails_over() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script(
+        "a",
+        vec![
+            start(),
+            Ok(ChatEvent::Usage(Usage {
+                input: 3,
+                output: 0,
+                cached: 0,
+                reasoning: 0,
+            })),
+            done(),
+        ],
+    );
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_first_byte_times_out_and_fails_over() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start()]);
+    provider.hold("a");
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+    // 2 × 6 s = 12 s, inside the 10–60 s clamp (PRD §5.9).
+    router.set_model_stats(vec![ModelStats {
+        provider: "fake".to_string(),
+        model: "m".to_string(),
+        success_rate: None,
+        ttft_p50_ms: None,
+        ttft_p95_ms: Some(6_000.0),
+        bench_score: None,
+    }]);
+
     let routed = router
         .chat(&target(), &AccountFilter::Any, request())
         .await
