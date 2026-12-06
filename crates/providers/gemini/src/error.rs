@@ -16,34 +16,34 @@ pub fn classify_rpc_code(code: i64, snippet: &str) -> ChatError {
     match code {
         // Temporary access restriction: another attempt later usually works.
         1014 => ChatError::new(Kind::Upstream, message)
-            .with_code("upstream_degraded")
+            .with_code(code.to_string())
             .with_status(503),
         // Session unauthenticated or cookies expired: the account needs a fresh login.
         1016 => ChatError::new(Kind::Auth, message)
-            .with_code("upstream_auth_error")
+            .with_code(code.to_string())
             .with_status(401),
         1037 | 1060 => ChatError::new(Kind::RateLimit, message)
-            .with_code("rate_limit_error")
+            .with_code(code.to_string())
             .with_status(429),
         // Gemini Web failed the turn upstream; plenty of quota can remain.
         1185 => ChatError::new(Kind::Upstream, message)
-            .with_code("upstream_degraded")
+            .with_code(code.to_string())
             .with_status(502),
         // Random model failure, gone on the next attempt.
         1013 => ChatError::new(Kind::Upstream, message)
-            .with_code("upstream_transient")
+            .with_code(code.to_string())
             .with_status(503),
         1050 | 1052 => ChatError::new(Kind::BadRequest, message)
-            .with_code("model_invalid")
+            .with_code(code.to_string())
             .with_status(400),
         400 => ChatError::new(Kind::BadRequest, message)
-            .with_code("upstream_rpc_400")
+            .with_code(code.to_string())
             .with_status(400),
         401 | 403 => ChatError::new(Kind::Auth, message)
-            .with_code("upstream_auth_error")
+            .with_code(code.to_string())
             .with_status(code as u16),
         _ => ChatError::new(Kind::Upstream, message)
-            .with_code("upstream_error")
+            .with_code(code.to_string())
             .with_status(502),
     }
 }
@@ -116,7 +116,7 @@ pub fn classify_account_status(code: i64) -> Option<ChatError> {
                 Kind::Upstream,
                 "gemini temporarily restricted this account (code 1014); retrying later usually succeeds",
             )
-            .with_code("upstream_degraded")
+            .with_code(code.to_string())
             .with_status(503),
         ),
         1016 => Some(
@@ -124,7 +124,7 @@ pub fn classify_account_status(code: i64) -> Option<ChatError> {
                 Kind::Auth,
                 "gemini session is unauthenticated or the saved cookies expired (code 1016)",
             )
-            .with_code("upstream_auth_error")
+            .with_code(code.to_string())
             .with_status(401),
         ),
         _ => Some(
@@ -132,7 +132,7 @@ pub fn classify_account_status(code: i64) -> Option<ChatError> {
                 Kind::Banned,
                 format!("gemini rejected this account (code {code})"),
             )
-            .with_code("upstream_account_banned")
+            .with_code(code.to_string())
             .with_status(403),
         ),
     }
@@ -156,21 +156,25 @@ mod tests {
     #[test]
     fn rpc_codes_map_to_router_kinds_and_keep_the_code_in_the_message() {
         let cases = [
-            (1014, Kind::Upstream, "upstream_degraded", 503),
-            (1016, Kind::Auth, "upstream_auth_error", 401),
-            (1037, Kind::RateLimit, "rate_limit_error", 429),
-            (1060, Kind::RateLimit, "rate_limit_error", 429),
-            (1185, Kind::Upstream, "upstream_degraded", 502),
-            (1013, Kind::Upstream, "upstream_transient", 503),
-            (1050, Kind::BadRequest, "model_invalid", 400),
-            (400, Kind::BadRequest, "upstream_rpc_400", 400),
-            (401, Kind::Auth, "upstream_auth_error", 401),
-            (777, Kind::Upstream, "upstream_error", 502),
+            (1014, Kind::Upstream, 503),
+            (1016, Kind::Auth, 401),
+            (1037, Kind::RateLimit, 429),
+            (1060, Kind::RateLimit, 429),
+            (1185, Kind::Upstream, 502),
+            (1013, Kind::Upstream, 503),
+            (1050, Kind::BadRequest, 400),
+            (400, Kind::BadRequest, 400),
+            (401, Kind::Auth, 401),
+            (777, Kind::Upstream, 502),
         ];
-        for (code, kind, envelope, status) in cases {
+        for (code, kind, status) in cases {
             let error = classify_rpc_code(code, "");
             assert_eq!(error.kind, kind, "code {code}");
-            assert_eq!(error.code.as_deref(), Some(envelope), "code {code}");
+            assert_eq!(
+                error.code.as_deref(),
+                Some(code.to_string().as_str()),
+                "upstream code is kept verbatim"
+            );
             assert_eq!(error.upstream_status, Some(status), "code {code}");
             assert!(error.message.contains(&code.to_string()));
         }

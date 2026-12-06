@@ -291,7 +291,11 @@ async fn stream_1016_is_an_expired_account() {
     match events.into_iter().next().unwrap() {
         Err(error) => {
             assert_eq!(error.kind, Kind::Auth);
-            assert_eq!(error.code.as_deref(), Some("upstream_auth_error"));
+            assert_eq!(
+                error.code.as_deref(),
+                Some("1016"),
+                "the Google code is kept verbatim"
+            );
         }
         other => panic!("expected auth error, got {other:?}"),
     }
@@ -464,6 +468,31 @@ async fn unknown_model_is_rejected_without_sending_a_turn() {
         2,
         "no StreamGenerate request was sent"
     );
+}
+
+#[tokio::test]
+async fn tool_requests_are_rejected_before_any_upstream_call() {
+    let upstream = FakeUpstream::start(vec![]).await.unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    let mut request = normal_request("gemini-4-hydrogen");
+    request.tools = Some(vec![json!({
+        "type": "function",
+        "function": { "name": "run", "parameters": { "type": "object" } }
+    })]);
+    let Err(error) = provider.chat(&account, request).await else {
+        panic!("expected unsupported_input");
+    };
+    assert_eq!(error.kind, Kind::Unsupported);
+    assert_eq!(error.code.as_deref(), Some("unsupported_input"));
+    assert!(upstream.requests().is_empty());
+
+    let mut request = normal_request("gemini-4-hydrogen");
+    request.response_format = Some(json!({ "type": "json_object" }));
+    let Err(error) = provider.chat(&account, request).await else {
+        panic!("expected unsupported_input for response_format");
+    };
+    assert_eq!(error.kind, Kind::Unsupported);
 }
 
 #[tokio::test]

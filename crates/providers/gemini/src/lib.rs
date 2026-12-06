@@ -343,6 +343,22 @@ impl Provider for GeminiProvider {
 
     async fn chat(&self, account: &Account, req: ChatRequest) -> Result<EventStream, ChatError> {
         let state = self.state(account)?;
+        if req.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
+            return Err(ChatError::new(
+                Kind::Unsupported,
+                "gemini tool bridging is not enabled in this slice",
+            )
+            .with_code("unsupported_input")
+            .with_status(400));
+        }
+        if req.response_format.is_some() {
+            return Err(ChatError::new(
+                Kind::Unsupported,
+                "gemini Web has no response_format mode",
+            )
+            .with_code("unsupported_input")
+            .with_status(400));
+        }
         let client = self.client(account)?;
         let (clean_model, inline_think) = parse_model_request(&req.model);
         let tokens = self.tokens(&client, &account.id, &state).await?;
@@ -582,6 +598,7 @@ impl Job for RotateJob {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
+            let before = credential.jar.header();
             let rotation = self
                 .inner
                 .rotator
@@ -600,7 +617,8 @@ impl Job for RotateJob {
                         .next_rotate_due
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = Some(now + rotation.next_interval);
-                    if rotation.rotated {
+                    let changed = rotation.rotated || credential.jar.header() != before;
+                    if changed {
                         *state.credential.write().unwrap_or_else(|e| e.into_inner()) =
                             credential.clone();
                         let sink = self.inner.sink.clone();

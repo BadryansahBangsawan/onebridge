@@ -317,17 +317,17 @@ fn protocol(message: &str) -> ChatError {
 }
 
 /// Incremental envelope scanner: strips `)]}'`, length lines and whitespace, then decodes every
-/// complete JSON value. A value that is not complete yet stays buffered.
+/// complete JSON value. A value that is not complete yet stays buffered. Bytes are buffered,
+/// not strings: a wreq chunk can split a multi-byte character, and a `String` buffer would
+/// reject the whole reply for one emoji on a chunk boundary.
 #[derive(Default)]
 pub struct Scanner {
-    buffer: String,
+    buffer: Vec<u8>,
 }
 
 impl Scanner {
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Value>, ChatError> {
-        let text =
-            std::str::from_utf8(chunk).map_err(|_| protocol("gemini stream chunk is not UTF-8"))?;
-        self.buffer.push_str(text);
+        self.buffer.extend_from_slice(chunk);
         if self.buffer.len() > MAX_BUFFER_BYTES {
             self.buffer.clear();
             return Err(protocol("gemini stream frame exceeds 16 MiB"));
@@ -337,64 +337,77 @@ impl Scanner {
 
     pub fn finish(&mut self) -> Result<Vec<Value>, ChatError> {
         let values = self.drain(true)?;
-        if !self.buffer.trim().is_empty() {
+        if !self.buffer.trim_ascii().is_empty() {
             return Err(protocol("gemini stream ended inside a frame"));
         }
         Ok(values)
     }
 
     fn drain(&mut self, flush: bool) -> Result<Vec<Value>, ChatError> {
+        let valid_len = match std::str::from_utf8(&self.buffer) {
+            Ok(text) => text.len(),
+            Err(error) if error.error_len().is_none() && !flush => error.valid_up_to(),
+            Err(_) => {
+                self.buffer.clear();
+                return Err(protocol("gemini stream chunk is not UTF-8"));
+            }
+        };
+        let text = std::str::from_utf8(&self.buffer[..valid_len])
+            .map_err(|_| protocol("gemini stream chunk is not UTF-8"))?;
+        let mut cursor = 0usize;
         let mut values = Vec::new();
         loop {
-            let trimmed = self.buffer.trim_start();
-            let offset = self.buffer.len() - trimmed.len();
-            if offset > 0 {
-                self.buffer.drain(..offset);
+            let rest = &text[cursor..];
+            let trimmed = rest.trim_start();
+            cursor += rest.len() - trimmed.len();
+            if cursor >= valid_len {
+                break;
             }
-            if self.buffer.starts_with(")]}'") {
-                self.buffer.drain(..4);
+            let rest = &text[cursor..];
+            if rest.starts_with(")]}'") {
+                cursor += 4;
+                continue;
+            }
+            if rest.starts_with(")]}") {
+                if rest.len() == 3 && !flush {
+                    break;
+                }
+                cursor += 3;
                 continue;
             }
             // A chunk boundary can split the XSSI prefix; wait for the rest.
-            if !flush && ")]}'".starts_with(self.buffer.as_str()) && !self.buffer.is_empty() {
+            if !flush && ")]}'".starts_with(rest) {
                 break;
             }
-            if self.buffer.starts_with(")]}") {
-                self.buffer.drain(..3);
-                continue;
-            }
-            if self.buffer.starts_with(|c: char| c.is_ascii_digit()) {
-                let Some(newline) = self.buffer.find('\n') else {
-                    if flush {
-                        // A trailing length line is legal at the end of a stream.
-                        if self.buffer.chars().all(|c| c.is_ascii_digit()) {
-                            self.buffer.clear();
-                        }
+            if rest.starts_with(|c: char| c.is_ascii_digit()) {
+                let Some(newline) = rest.find('\n') else {
+                    if flush && rest.chars().all(|c| c.is_ascii_digit()) {
+                        cursor = valid_len;
                     }
                     break;
                 };
-                let head = self.buffer[..newline].trim();
+                let head = rest[..newline].trim();
                 if !head.is_empty() && head.chars().all(|c| c.is_ascii_digit()) {
-                    self.buffer.drain(..=newline);
+                    cursor += newline + 1;
                     continue;
                 }
             }
-            let mut deserializer =
-                serde_json::Deserializer::from_str(&self.buffer).into_iter::<Value>();
+            let mut deserializer = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
             match deserializer.next() {
                 Some(Ok(value)) => {
-                    let consumed = deserializer.byte_offset();
-                    self.buffer.drain(..consumed);
+                    cursor += deserializer.byte_offset();
                     values.push(value);
                 }
                 Some(Err(error)) if error.is_eof() => break,
                 Some(Err(error)) => {
+                    self.buffer.drain(..cursor);
                     self.buffer.clear();
                     return Err(protocol(&format!("malformed gemini stream frame: {error}")));
                 }
                 None => break,
             }
         }
+        self.buffer.drain(..cursor);
         Ok(values)
     }
 }
@@ -547,19 +560,19 @@ impl Events {
         if id_matches {
             return Ok(());
         }
-        if !line.answered_model_label.is_empty()
-            && ModelInfo::served_label_id(&line.answered_model_label)
-                .eq_ignore_ascii_case(&self.model.name)
-        {
-            return Ok(());
-        }
-        // The aliases (short tier name) are labels too.
-        if !line.answered_model_label.is_empty()
-            && self.model.aliases.iter().any(|alias| {
-                alias.eq_ignore_ascii_case(&line.answered_model_label.replace(' ', "-"))
-            })
-        {
-            return Ok(());
+        if !line.answered_model_label.is_empty() {
+            let served =
+                strip_effort_suffix(&ModelInfo::served_label_id(&line.answered_model_label));
+            let mut names = vec![strip_effort_suffix(&self.model.name)];
+            names.extend(
+                self.model
+                    .aliases
+                    .iter()
+                    .map(|alias| strip_effort_suffix(alias)),
+            );
+            if names.iter().any(|name| name.eq_ignore_ascii_case(&served)) {
+                return Ok(());
+            }
         }
         let served = if !line.answered_model_label.is_empty() {
             line.answered_model_label.clone()
@@ -625,6 +638,17 @@ impl Events {
         }
         self.finished = true;
     }
+}
+
+/// gsb's `stripThinkingSuffix`: upstream labels a tier "4 Hydrogen Thinking" while the
+/// registry entry is "4 Hydrogen".
+fn strip_effort_suffix(slug: &str) -> String {
+    for suffix in ["-low", "-medium", "-high", "-thinking"] {
+        if let Some(stripped) = slug.strip_suffix(suffix) {
+            return stripped.to_string();
+        }
+    }
+    slug.to_string()
 }
 
 fn delta(previous: &str, current: &str) -> Result<String, ChatError> {
@@ -803,6 +827,22 @@ mod tests {
     }
 
     #[test]
+    fn scanner_keeps_a_multibyte_character_split_across_chunks() {
+        let inner = inner("954c0abcba24364", "4 Hydrogen", "halo 👋 dunia", "", true);
+        let body = format!("{}\n", line(&inner));
+        let bytes = body.as_bytes();
+        let split = body.find('👋').unwrap() + 2; // inside the 4-byte emoji
+        let mut scanner = Scanner::default();
+        let mut values = Vec::new();
+        values.extend(scanner.push(&bytes[..split]).unwrap());
+        values.extend(scanner.push(&bytes[split..]).unwrap());
+        values.extend(scanner.finish().unwrap());
+        assert_eq!(values.len(), 1);
+        let parsed = parse_value(&values[0]).unwrap().unwrap();
+        assert_eq!(parsed.frames[0].text, "halo 👋 dunia");
+    }
+
+    #[test]
     fn scanner_accepts_one_outer_array() {
         let mut scanner = Scanner::default();
         let values = scanner
@@ -888,6 +928,28 @@ mod tests {
             }
             other => panic!("expected a downgrade error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_thinking_label_suffix_still_identifies_the_tier() {
+        let frame = format!(
+            "{}\n",
+            line(&inner(
+                "954c0abcba24364",
+                "4 Hydrogen Thinking",
+                "Hi",
+                "",
+                true
+            ))
+        );
+        let events = collect(events(
+            body(vec![frame]),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+        ))
+        .await;
+        assert!(events.into_iter().next().unwrap().is_ok());
     }
 
     #[tokio::test]

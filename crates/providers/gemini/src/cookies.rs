@@ -371,6 +371,8 @@ impl Credential {
                     );
                 }
             }
+            // Serialising a `Value` cannot fail; an empty secret would be an auth error, not
+            // a panic in the request path.
             return Secret::new(serde_json::to_vec(&object).unwrap_or_default());
         }
         Secret::new(self.jar.header().into_bytes())
@@ -415,11 +417,12 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn strip_cookie_prefix(s: &str) -> &str {
-    s.trim()
-        .strip_prefix("Cookie:")
-        .or_else(|| s.trim().strip_prefix("cookie:"))
-        .unwrap_or(s.trim())
-        .trim()
+    let s = s.trim();
+    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("cookie:") {
+        s[7..].trim()
+    } else {
+        s
+    }
 }
 
 /// `ParseHeader` accepts a full F12 header block: join its `cookie:` lines.
