@@ -54,3 +54,5 @@ Copied from `freepi-bridge` (Rust, `src/bridge.rs`) and the 9router-go FreePi fi
 - `x-session-id` is not rotated by `/session/reset`, matching the old bridge and 9router: reset releases the other sessions, and a new id would spend one of the four slots.
 
 Not tested against the live upstream; every test is fixture-driven on a loopback `FakeUpstream`.
+
+The router also enforces the credit rules (`docs/behavior/router.md`, FreePi credits row): the provider's catalog filter is not the only enforcement point.
