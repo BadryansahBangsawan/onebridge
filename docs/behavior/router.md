@@ -18,7 +18,6 @@ The router resolves a model id to a provider, picks an account, admits the reque
 |---|---|---|
 | `/v1` accepts `<provider>/<model>`, splits at the first `/` (model may contain `/` and `:`), and maps legacy prefixes `gsb/→gemini`, `fpi/`+`fp/→freepi`, `ofm/→free`, `cmc/→commandcode`; prefix table is configurable | PRD §5.9, §6.1; 9router-go `resolveModelEntry`/`wireModelForNode` behaviour described in PRD | `resolve.rs::canonical_ids_and_legacy_prefixes_resolve`, `prefixes_can_be_configured` |
 | `/p/<provider>` keeps the bare upstream id (9router strips the node prefix); gsb aliases at `/p/gemini` remain raw for M2 | PRD §5.9 last paragraph | `resolve.rs::compatibility_route_keeps_the_bare_upstream_id` |
-| `combo:` returns Unsupported (`combo_not_available`) until M3 | PRD §5.9, M3 scope | `resolve.rs::combo_is_not_available_in_m1` |
 | Malformed ids: `model_required`, `model_prefix_required`, `unknown_provider` | PRD §6 error envelope; new routing input | `resolve.rs::malformed_and_unknown_ids_fail_loudly` |
 | `rotate` default, round-robin cursor per provider; admission advances the cursor | gsb `internal/server/accounts.go:1402` (`rotate`), `:1408` (`rotateIndex`) | `selection.rs::rotate_is_the_default_and_alternates` |
 | `lru` orders by last served time | gsb `config.go:278` (`BRIDGE_ACCOUNT_STRATEGY` accepts `lru`) | `selection.rs::lru_picks_the_account_used_longest_ago` |
@@ -43,10 +42,30 @@ The router resolves a model id to a provider, picks an account, admits the reque
 | Runtime gates survive an account snapshot refresh (status/fields come from the store) | PRD §5.9 snapshot row | `failover.rs::account_cooldowns_survive_an_account_snapshot_refresh` |
 | Local rejections are not upstream failures: no cooldown, no status event, token spent only when admitted | PRD §5.8 steps 6–8 | structurally separated in `Router::chat`/`admission`; concurrency test proves no over-admission |
 
+## Combos, aliases and sticky (M3/M4)
+
+Combo targets resolve to `Target { provider: "combo", model: "<name>" }` and `chat` expands them; `Routed` names the step that served. New API: `set_combos`, `set_aliases`, `set_gone_models`; `Strategy::Sticky` with `ProviderPolicy::reserve` (default 0.05).
+
+| Quirk implemented | Origin | Test |
+|---|---|---|
+| `combo:<name>` resolves to a chain; unknown/empty combo is `Unsupported` + `combo_not_available`; combos are published in `catalog()` as `combo:<name>` exactly once | PRD §5.9 naming row, §5.6.2 | `combos.rs::a_combo_resolves_and_reports_the_step_that_served`, `an_unknown_combo_is_unsupported`, `combos_are_listed_in_the_catalog_once` |
+| `fallback` always starts at the head; `round-robin` starts at the stored cursor and holds it for `stickiness` turns (cursor is in memory) | OFM `src/combos.js:180-260` (`comboChain`, rotation map) | `combos.rs::fallback_always_starts_at_the_head`, `round_robin_keeps_a_step_for_its_stickiness_then_rotates` |
+| Nested combos flatten in order with a depth cap of 8 and cycle protection | OFM `src/combos.js:120-175` (`buildComboCatalog` recursion) | `combos.rs::a_nested_combo_is_flattened_in_order` |
+| A step failing before the commit point moves on only for Quota/RateLimit/Capacity/Upstream/Auth/Banned (via `ChatError::fails_over_step`); BadRequest/Unsupported stop the chain | PRD §5.5 Kind table, `ob-core/src/error.rs:70` | `combos.rs::a_failed_step_moves_to_the_next_before_the_commit_point`, `capacity_moves_to_the_next_step_and_bad_request_stops_the_chain` |
+| An abandoned (pre-commit failed) step is cancelled and drained before the next step starts, bounded at 1 s | PRD §5.9 timeout row | `combos.rs::an_abandoned_step_is_cancelled_before_the_next_one_starts` |
+| A step whose `(provider, model)` the catalog marks `gone` is skipped and emitted as `combo.step_skipped` (`reason: gone`); an unresolvable stored step is skipped with `reason: unresolved` | PRD §5.6.2 combo row | `combos.rs::a_gone_step_is_skipped_and_logged` |
+| Attempt budget (`max_attempts`, default 3) is shared by the whole chain; `attempts` counts every account try | PRD §5.9 failover row | `a_failed_step_moves_to_the_next_before_the_commit_point` (`attempts == 2`) |
+| Model aliases are accepted as a whole id (`gemini-auto`) and after a provider prefix (`gemini/gemini-auto` → `gemini/gemini-adapts-to-your-needs`); a model alias is not added to the catalog | PRD §5.6.2 aliases row | `aliases.rs::a_model_alias_is_accepted_on_requests`, `aliases_are_not_published_as_extra_catalog_entries` |
+| Prefix aliases come from `set_aliases`; `ag`/`agcpy` → `antigravity` are in the default table | PRD §5.6.2, §6.1 | `aliases.rs::a_prefix_alias_resolves_to_its_provider`, `the_ag_prefix_works_without_a_pushed_alias` |
+| Sticky: one active account per `group_name` (provider+group key; accounts without a group form a group of one), continues until quota is at or below `reserve` (default 5%), exhausted, `expired`, `quarantined`, or the account is leased | PRD §5.9 strategy row; agyp `stickyLimit` equivalent | `sticky.rs::one_account_serves_until_it_reaches_the_reserve`, `an_expired_active_account_switches`, `a_leased_active_account_is_skipped`, `groups_stick_independently` |
+| A RateLimit/Upstream blip never switches accounts: the request fails (429 `account_cooling`) and the next request still targets the same account | PRD §5.9 strategy row, §5.5 Kind table | `sticky.rs::a_rate_limit_blip_fails_the_request_without_switching` |
+| At most two automatic switches per group per rolling hour; the third returns `RateLimit` + `switch_budget` and `Retry-After` up to the oldest switch + 1 h. The first assignment of a group is not a switch | PRD §5.9 strategy row | `sticky.rs::at_most_two_automatic_switches_per_hour` |
+| Sticky is the antigravity default; switching emits an `account.switch` event | PRD §5.9 | `sticky.rs::antigravity_defaults_to_sticky` |
+
+The switch budget is a rolling hour from the oldest switch. When several groups are in scope, sticky uses the group of the first account in snapshot order.
+
 ## Not in the router yet
 
 - TTFT-EWMA tie-break (PRD §5.9.1): deferred to M6; it conflicts with round-robin inside a priority tier.
-- `sticky` strategy (M4) and combo chains (M3; `combo:` answers `combo_not_available`).
 - Internal cooldowns live in memory only; the dashboard does not show them until the store exposes them.
-- Default legacy prefixes are `gsb`, `fpi`, `fp`, `ofm`, `cmc`; `ag`/`agcpy` are added when the antigravity provider lands.
 - Session affinity map: at most 4096 entries, TTL-cleaned, not persisted.
