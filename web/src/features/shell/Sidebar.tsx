@@ -1,10 +1,15 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Check, Copy, LogOut, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../../lib/api";
-import type { StreamStatus } from "../../lib/stream";
+import { formatMs } from "../../lib/entities";
+import { compact } from "../../lib/observe";
+import { overviewQuery } from "../../lib/queries";
+import { type StreamStatus, subscribeRequests } from "../../lib/stream";
+import { Sparkline } from "../../ui/Chart";
 import { Mark } from "../../ui/Mark";
+import { requestsPerMinute, sparkValues } from "../overview/derive";
 import { useCopy } from "./clipboard";
 import { NAV } from "./nav";
 import { useShell } from "./ShellContext";
@@ -41,11 +46,40 @@ export function streamLabel(s: StreamStatus) {
 function Pulse() {
   const { caps, stream } = useShell();
   const { state, copy } = useCopy();
+  const overview = useQuery(overviewQuery);
+  const [live, setLive] = useState(0);
+
+  // Count requests since the overview snapshot; the next poll resets the counter.
+  useEffect(() => subscribeRequests(() => setLive((n) => n + 1)), []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: resetting on a new snapshot is the point
+  useEffect(() => setLive(0), [overview.dataUpdatedAt]);
+
+  const rpm = requestsPerMinute(overview.data) + live;
+  const ttft = overview.data?.today.ttft_p50_ms;
+  const spark = sparkValues(overview.data);
+
   return (
     <div className="flex flex-col gap-2.5 rounded-[18px] border border-line bg-panel p-3.5">
       <div className="flex items-center gap-[7px]">
         <StreamDot status={stream} />
         <span className="text-[13px] font-semibold">{STREAM_LABEL[stream]}</span>
+      </div>
+      <div className="grid grid-cols-2 gap-2">
+        <div>
+          <p className="text-[10px] tracking-[0.04em] text-fg-3 uppercase">Req/min</p>
+          <p className="mt-0.5 text-[17px] leading-none font-semibold num">
+            {overview.isPending ? "—" : compact(rpm)}
+          </p>
+        </div>
+        <div>
+          <p className="text-[10px] tracking-[0.04em] text-fg-3 uppercase">TTFT</p>
+          <p className="mt-0.5 text-[17px] leading-none font-semibold num">
+            {ttft == null ? "—" : formatMs(ttft)}
+          </p>
+        </div>
+      </div>
+      <div className="h-[26px]" aria-hidden>
+        {spark.length > 1 && <Sparkline values={spark} width={200} height={26} className="w-full" />}
       </div>
       <button
         type="button"

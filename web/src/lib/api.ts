@@ -195,6 +195,155 @@ export interface LoginPoll {
   error?: { code: string; message: string };
 }
 
+// ---- Overview, logs and usage (M3 admin contract) ----
+
+export interface TokenCounts {
+  in: number;
+  out: number;
+  cached: number;
+  reasoning: number;
+}
+
+export interface RequestRow {
+  id: string;
+  ts_ms: number;
+  key_id?: string | null;
+  key_name?: string | null;
+  model: string;
+  served_model?: string | null;
+  provider?: string | null;
+  account_id?: string | null;
+  account_name?: string | null;
+  status: string;
+  error_code?: string | null;
+  ttft_ms?: number | null;
+  duration_ms: number;
+  tokens: TokenCounts;
+  failovers: number;
+}
+
+export type TimelineKind = "attempt" | "failover" | "commit" | "error" | "done";
+
+export interface TimelineEntry {
+  ts_ms: number;
+  kind: TimelineKind;
+  provider?: string | null;
+  account_id?: string | null;
+  account_name?: string | null;
+  message: string;
+  code?: string | null;
+}
+
+export interface RequestDetail extends RequestRow {
+  timeline: TimelineEntry[];
+}
+
+export interface RequestFilters {
+  since_ms?: number;
+  until_ms?: number;
+  provider?: string;
+  model?: string;
+  account_id?: string;
+  key_id?: string;
+  status?: string;
+  q?: string;
+  cursor?: string;
+  limit?: number;
+}
+
+export interface RequestPage {
+  items: RequestRow[];
+  next_cursor: string | null;
+}
+
+export interface UsageTotals {
+  requests: number;
+  tokens_in: number;
+  tokens_out: number;
+  tokens_cached: number;
+  tokens_reasoning: number;
+  error_rate: number;
+  ttft_p50_ms?: number | null;
+}
+
+export interface UsageDay {
+  day: string;
+  requests: number;
+  tokens_in: number;
+  tokens_out: number;
+  tokens_cached: number;
+  tokens_reasoning: number;
+}
+
+export interface UsageProvider {
+  provider: string;
+  requests: number;
+  tokens: number;
+}
+
+export interface UsageModel {
+  model: string;
+  provider: string;
+  requests: number;
+  tokens: number;
+  success_rate: number;
+  ttft_p50_ms?: number | null;
+  tokens_per_s?: number | null;
+}
+
+export interface UsageReport {
+  totals: UsageTotals;
+  daily: UsageDay[];
+  by_provider: UsageProvider[];
+  by_model: UsageModel[];
+}
+
+export interface MinuteBucket {
+  minute_ms: number;
+  requests: number;
+  errors: number;
+}
+
+export interface OverviewProvider {
+  id: string;
+  display: string;
+  health: Health;
+  accounts_ready: number;
+  accounts_total: number;
+}
+
+export type AttentionKind =
+  | "account_expired"
+  | "quota_low"
+  | "provider_down"
+  | "backup_failed"
+  | "cookie_rotate_failed";
+
+export interface Attention {
+  kind: AttentionKind;
+  provider?: string | null;
+  account_id?: string | null;
+  account_name?: string | null;
+  message: string;
+  ts_ms: number;
+}
+
+export interface ActivityEntry {
+  ts_ms: number;
+  level: "debug" | "info" | "warn" | "error";
+  kind: string;
+  provider?: string | null;
+  message: string;
+}
+
+export interface Overview {
+  today: { requests: number; tokens: number; error_rate: number; ttft_p50_ms?: number | null };
+  per_minute: MinuteBucket[];
+  providers: OverviewProvider[];
+  attention: Attention[];
+  activity: ActivityEntry[];
+}
+
 function query(params: Record<string, string | undefined>): string {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) if (v) q.set(k, v);
@@ -300,4 +449,26 @@ export const api = {
       ),
     test: (model: string) => request<TestResult>("POST", "/api/admin/models/test", { model }),
   },
+  overview: () => request<Overview>("GET", "/api/admin/overview"),
+  requests: {
+    list: (filters: RequestFilters = {}) =>
+      request<RequestPage>(
+        "GET",
+        `/api/admin/requests${query({
+          since_ms: filters.since_ms?.toString(),
+          until_ms: filters.until_ms?.toString(),
+          provider: filters.provider,
+          model: filters.model,
+          account_id: filters.account_id,
+          key_id: filters.key_id,
+          status: filters.status,
+          q: filters.q,
+          cursor: filters.cursor,
+          limit: filters.limit?.toString(),
+        })}`,
+      ),
+    get: (id: string) => request<RequestDetail>("GET", `/api/admin/requests/${enc(id)}`),
+  },
+  usage: (days: 7 | 30 | 112, provider?: string) =>
+    request<UsageReport>("GET", `/api/admin/usage${query({ days: String(days), provider })}`),
 };

@@ -112,6 +112,28 @@ describe("api", () => {
     expect(err).toMatchObject({ status: 400, code: "invalid_request" });
   });
 
+  it("builds the request log query with cursor, filters and limit", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
+      reply(200, { items: [], next_cursor: null }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    await api.requests.list({ provider: "gemini", status: "error", q: "slow", limit: 100, cursor: "c2" });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "/api/admin/requests?provider=gemini&status=error&q=slow&cursor=c2&limit=100",
+    );
+    await api.requests.get("req/1");
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/requests/req%2F1");
+  });
+
+  it("asks usage for the selected window and provider", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => reply(200, {}));
+    vi.stubGlobal("fetch", fetchMock);
+    await api.usage(112);
+    await api.usage(30, "freepi");
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/admin/usage?days=112");
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/usage?days=30&provider=freepi");
+  });
+
   it("sends JSON with the right method and path, and handles 204", async () => {
     const fetchMock = vi.fn(async () => reply(204));
     vi.stubGlobal("fetch", fetchMock);
