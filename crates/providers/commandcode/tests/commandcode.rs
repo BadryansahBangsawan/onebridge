@@ -316,7 +316,9 @@ async fn unselected_or_missing_models_never_reach_upstream() {
 async fn upstream_status_maps_to_router_kinds() {
     for (status, kind, code) in [
         (401, Kind::Auth, "invalid_credentials"),
+        (400, Kind::BadRequest, "invalid_request"),
         (403, Kind::Upstream, "upstream_forbidden"),
+        (422, Kind::BadRequest, "invalid_request"),
         (429, Kind::RateLimit, "upstream_rate_limited"),
         (500, Kind::Upstream, "upstream_error"),
     ] {
@@ -504,4 +506,27 @@ async fn provider_contract_passes() {
         .with_cancel_probe(Arc::new(ArcProbe(Arc::clone(&upstream))))
         .with_cancel_timeout(Duration::from_secs(1));
     contract_with(&provider, &account, &suite).await;
+}
+
+/// PRD §13 decision 1: a per-account egress is mandatory and an invalid one must never
+/// silently fall back to a direct connection from the host IP.
+#[tokio::test]
+async fn an_invalid_account_proxy_never_falls_back_to_direct() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE_PATH, 200).chunk(TEXT, 0),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(&upstream);
+    let mut acc = account(&[("m", None)]);
+    acc.proxy_url = Some("://not a proxy".into());
+
+    let error = provider
+        .chat(&acc, request("m"))
+        .await
+        .err()
+        .expect("the invalid proxy is an error, not a direct request");
+    assert_eq!(error.kind, Kind::Upstream);
+    assert_eq!(error.code.as_deref(), Some("bad_proxy"));
+    assert!(upstream.requests().is_empty(), "no request left the host");
 }

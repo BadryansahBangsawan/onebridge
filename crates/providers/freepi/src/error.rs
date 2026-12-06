@@ -87,13 +87,18 @@ pub(crate) fn error_code(body: &[u8]) -> Option<String> {
 }
 
 fn field_str(value: &Value, name: &str) -> Option<String> {
-    value
-        .get(name)
-        .or_else(|| value.get("error").and_then(|error| error.get(name)))
+    field_value(value, name)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
+}
+
+/// Upstream puts the same fields either at the top level or inside `error`.
+fn field_value<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    value
+        .get(name)
+        .or_else(|| value.get("error").and_then(|error| error.get(name)))
 }
 
 fn kind_for(status: u16, code: Option<&str>) -> Kind {
@@ -157,13 +162,12 @@ fn duration_until(target_ms: i64, now_ms: i64) -> Duration {
 fn reset_after(headers: &HeaderMap, value: &Value, now: i64) -> Option<Duration> {
     let body_time = ["clears_at", "refill_at"]
         .iter()
-        .find_map(|field| value.get(*field).and_then(parse_timestamp_ms))
+        .find_map(|field| field_value(value, field).and_then(parse_timestamp_ms))
         .map(|target| duration_until(target, now));
     if body_time.is_some() {
         return body_time;
     }
-    if let Some(seconds) = value
-        .get("retry_after_seconds")
+    if let Some(seconds) = field_value(value, "retry_after_seconds")
         .and_then(number)
         .filter(|seconds| *seconds >= 0.0)
     {
@@ -347,5 +351,17 @@ mod tests {
         .unwrap();
         let error = map_upstream(429, &headers, &body, 1_767_225_600_000);
         assert_eq!(error.retry_after, Some(Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn reset_time_inside_the_error_object_is_read() {
+        let now = 1_767_225_600_000i64;
+        let body = serde_json::to_vec(&json!({
+            "error": {"code": "hourly_ceiling", "clears_at": now + 90_000}
+        }))
+        .unwrap();
+        let error = map_upstream(429, &HeaderMap::new(), &body, now);
+        assert_eq!(error.code.as_deref(), Some("hourly_ceiling"));
+        assert_eq!(error.retry_after, Some(Duration::from_secs(90)));
     }
 }

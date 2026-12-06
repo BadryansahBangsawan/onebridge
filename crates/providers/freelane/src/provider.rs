@@ -228,8 +228,9 @@ impl Inner {
             ..self.cfg.http.clone()
         };
         let client = ob_core::http::client(&options).map_err(|_| {
-            ChatError::new(Kind::BadRequest, "free lane proxy URL is invalid")
-                .with_code("bad_proxy")
+            // The account's egress is broken, not the client's request: Upstream lets
+            // the router fail over instead of answering 400 (PRD §5.5).
+            ChatError::new(Kind::Upstream, "free lane proxy URL is invalid").with_code("bad_proxy")
         })?;
         self.clients
             .lock()

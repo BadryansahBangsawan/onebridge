@@ -1,7 +1,10 @@
 //! Translation of an internal [`ChatRequest`] to the Command Code `alpha/generate` envelope
 //! (old bridge `openai_request.go`).
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use ob_core::{ChatError, ChatRequest, Kind, Role};
 use serde_json::{Map, Value, json};
@@ -31,6 +34,9 @@ pub fn build(
 
     let mut system = Vec::new();
     let mut messages = Vec::with_capacity(req.messages.len());
+    // tool call id -> function name, so a plain OpenAI tool message (which omits
+    // `name`) still names its result (`openai_request.go:63-170`).
+    let mut tool_names: HashMap<String, String> = HashMap::new();
     for message in &req.messages {
         match message.role {
             Role::System | Role::Developer => {
@@ -48,6 +54,14 @@ pub fn build(
             Role::Assistant => {
                 let mut blocks = text_blocks_optional(&message.content)?;
                 for call in message.tool_calls.iter().flatten() {
+                    if let (Some(id), Some(name)) = (
+                        call.get("id").and_then(Value::as_str),
+                        call.get("function")
+                            .and_then(|function| function.get("name"))
+                            .and_then(Value::as_str),
+                    ) {
+                        tool_names.insert(id.to_string(), name.to_string());
+                    }
                     blocks.push(tool_call_block(call)?);
                 }
                 if blocks.is_empty() {
@@ -63,12 +77,19 @@ pub fn build(
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| invalid("tool_call_id is required"))?;
                 let text = text_content(&message.content)?;
+                let name = message
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| tool_names.get(tool_call_id).map(String::as_str))
+                    .unwrap_or("");
                 messages.push(json!({
                     "role": "tool",
                     "content": [{
                         "type": "tool-result",
                         "toolCallId": tool_call_id,
-                        "toolName": message.name.as_deref().unwrap_or("").trim(),
+                        "toolName": name,
                         "output": {"type": "text", "value": text},
                     }],
                 }));
@@ -457,6 +478,39 @@ mod tests {
         assert_eq!(messages[1]["content"][0]["input"]["q"], "x");
         assert_eq!(messages[2]["content"][0]["type"], "tool-result");
         assert_eq!(messages[2]["content"][0]["output"]["value"], "result");
+    }
+
+    #[test]
+    fn tool_result_names_resolve_through_the_tool_call_id() {
+        let mut req = request();
+        req.messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: Value::Null,
+                name: None,
+                tool_calls: Some(vec![json!({
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": "{}"},
+                })]),
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            // Standard OpenAI callers omit `name` on the tool message.
+            Message {
+                role: Role::Tool,
+                content: Value::String("result".into()),
+                name: None,
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                reasoning_content: None,
+            },
+        ];
+        let built = build(&req, "m", UNIX_EPOCH, "t", "linux-amd64").expect("build");
+        assert_eq!(
+            built.body["params"]["messages"][1]["content"][0]["toolName"],
+            "lookup"
+        );
     }
 
     #[test]

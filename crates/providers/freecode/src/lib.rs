@@ -72,11 +72,19 @@ impl FreecodeConfig {
     }
 }
 
+/// How many rotated-out refresh tokens a gate remembers. A stale router snapshot is
+/// always only one or two rotations behind, so a short history is enough.
+const RETIRED_REFRESH_TOKENS: usize = 8;
+
 /// One account's token state. The credential lives here between requests so a
 /// rotated refresh token is never spent twice by two concurrent requests.
 struct Gate {
     credential: std::sync::RwLock<Credential>,
     refresh: tokio::sync::Mutex<()>,
+    /// Refresh tokens this gate already rotated away from. A router snapshot carrying
+    /// one of them is stale after a refresh, not a new login, and must not replace the
+    /// gate. Taken before the credential lock, as `store` does.
+    retired: Mutex<VecDeque<String>>,
 }
 
 impl Gate {
@@ -84,6 +92,7 @@ impl Gate {
         Self {
             credential: std::sync::RwLock::new(credential),
             refresh: tokio::sync::Mutex::new(()),
+            retired: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -91,8 +100,22 @@ impl Gate {
         read(&self.credential).clone()
     }
 
+    /// Whether `refresh_token` is this gate's current or an already rotated one.
+    fn knows(&self, refresh_token: &str) -> bool {
+        let retired = lock(&self.retired);
+        self.current().refresh_token == refresh_token
+            || retired.iter().any(|token| token == refresh_token)
+    }
+
     fn store(&self, credential: Credential) {
+        let mut retired = lock(&self.retired);
         if let Ok(mut current) = self.credential.write() {
+            if current.refresh_token != credential.refresh_token {
+                retired.push_back(current.refresh_token.clone());
+                while retired.len() > RETIRED_REFRESH_TOKENS {
+                    retired.pop_front();
+                }
+            }
             *current = credential;
         }
     }
@@ -139,12 +162,14 @@ impl FreecodeProvider {
     }
 
     /// The account's gate, reseeded when the stored credential was replaced
-    /// (a re-login or an import) so a stale token is never reused.
+    /// (a re-login or an import) so a stale token is never reused. A snapshot still
+    /// carrying a rotated-out refresh token is stale, not a replacement: the gate is
+    /// newer than the router snapshot that has not been swapped yet.
     fn gate(&self, acc: &Account) -> Result<Arc<Gate>, ChatError> {
         let credential = Credential::parse(&acc.secret)?;
         let mut gates = lock(&self.gates);
         if let Some(gate) = gates.get(&acc.id)
-            && gate.current().refresh_token == credential.refresh_token
+            && gate.knows(&credential.refresh_token)
         {
             return Ok(Arc::clone(gate));
         }

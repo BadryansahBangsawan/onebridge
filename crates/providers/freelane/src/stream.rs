@@ -73,6 +73,14 @@ impl State {
     fn feed(&mut self, chunk: Bytes) {
         match &mut self.mode {
             Mode::Unknown(buffer) => {
+                if buffer.len() + chunk.len() > MAX_JSON_BODY {
+                    self.builder.fail(ChatError::new(
+                        Kind::Upstream,
+                        "free lane response body exceeded the size limit",
+                    ));
+                    self.finished = true;
+                    return;
+                }
                 buffer.extend_from_slice(&chunk);
                 let Some(first) = buffer.iter().find(|byte| !byte.is_ascii_whitespace()) else {
                     return;
@@ -365,6 +373,23 @@ mod tests {
             events.push(event);
         }
         events
+    }
+
+    #[test]
+    fn unbounded_leading_whitespace_is_a_protocol_error() {
+        let mut state = State {
+            bytes: Box::pin(stream::empty::<Result<Bytes, ChatError>>()),
+            builder: EventBuilder::new("m"),
+            mode: Mode::Unknown(Vec::new()),
+            finished: false,
+        };
+        state.feed(Bytes::from(vec![b' '; MAX_JSON_BODY + 1]));
+        assert!(state.finished);
+        let events = drain(&mut state.builder);
+        assert!(
+            matches!(events.last(), Some(Err(error)) if error.kind == Kind::Upstream),
+            "{events:?}"
+        );
     }
 
     #[test]

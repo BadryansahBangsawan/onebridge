@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 /// The literal anonymous credential the official CLI sends when it has no key.
 pub(crate) const ANONYMOUS_KEY: &str = "public";
 
+/// Conversations kept in memory. Far more than one instance talks to at a time.
+const MAX_SESSIONS: usize = 512;
+
 /// Mints `ses_` + 12 hex. The upstream checks the shape, never a login.
 pub(crate) fn mint_session_id() -> String {
     let random = uuid::Uuid::new_v4().as_u128();
@@ -21,10 +24,20 @@ pub(crate) fn session_for(
     conversation_key: Option<&str>,
 ) -> String {
     match conversation_key.filter(|key| !key.is_empty()) {
-        Some(key) => sessions
-            .entry(key.to_string())
-            .or_insert_with(mint_session_id)
-            .clone(),
+        Some(key) => {
+            // Conversations are unbounded upstream; the map must not be. Evicting one
+            // only costs that conversation a fresh session on its next request.
+            if !sessions.contains_key(key)
+                && sessions.len() >= MAX_SESSIONS
+                && let Some(evicted) = sessions.keys().next().cloned()
+            {
+                sessions.remove(&evicted);
+            }
+            sessions
+                .entry(key.to_string())
+                .or_insert_with(mint_session_id)
+                .clone()
+        }
         None => mint_session_id(),
     }
 }
@@ -119,6 +132,20 @@ mod tests {
         let other = session_for(&mut sessions, Some("other"));
         assert_eq!(first, second);
         assert_ne!(first, other);
+    }
+
+    #[test]
+    fn the_session_map_stays_bounded() {
+        let mut sessions = HashMap::new();
+        for index in 0..(MAX_SESSIONS * 2) {
+            session_for(&mut sessions, Some(&format!("conv-{index}")));
+        }
+        assert_eq!(sessions.len(), MAX_SESSIONS);
+        // A conversation already known keeps its session across calls.
+        let mut small = HashMap::new();
+        let first = session_for(&mut small, Some("conv"));
+        let again = session_for(&mut small, Some("conv"));
+        assert_eq!(first, again);
     }
 
     #[test]
