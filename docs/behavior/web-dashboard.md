@@ -22,6 +22,20 @@ Pages `/ui/` (Overview), `/ui/logs`, `/ui/usage` read the contract in `.briefs/m
 - Request/usage/overview query strings: `requests.list` includes only set filters, cursor and limit; `usage` always sends `days` (`lib/api.test.ts`).
 - Token totals exclude `cached` (already inside input) to avoid double counting (`lib/observe.test.ts`).
 
+## Combos, aliases, system prompts, Settings, peers (M3)
+
+Models has Combos, Aliases and System prompts tabs (plus the System prompt tab on the model panel); Settings has Retention, Egress, Telegram, R2, agy reserve, System (version, uptime, data folder, database size, last backup, doctor checks) and Peers. Contract: `.briefs/m3-manage-contract.md`.
+
+- Combo steps missing from the local catalog are flagged before saving and saving needs the "Save anyway" checkbox (`force`); a server `unknown_model` 400 points at the same checkbox. Steps the server marked `gone` render red and struck through. (`features/models/combo.ts`, `combo.test.ts`, `CombosPanel.tsx`.)
+- A combo's name is fixed after creation (rename = delete + recreate); new names must match `[a-z0-9][a-z0-9._-]{0,47}` (`comboNameError`).
+- Seed aliases cannot be deleted; only user aliases get a delete action, and a duplicate `from` shows the server's `alias_exists` message (`features/models/alias.ts`, `AliasesPanel.tsx`).
+- System prompt text is capped at 32 KiB, target traversal is per kind (catalog models/combos/provider kinds, seeded `auto/*`), and the server's version is displayed and bumped by PUT. The model panel edits the prompt for exactly that model (`features/models/prompt.ts`, `PromptForm.tsx`, `PromptTests`).
+- Settings secrets are write-only: a blank secret field is omitted from the PUT so the stored value survives; only the hint is rendered (`secretWrite`, `SecretField`).
+- Egress writes only providers the user touched; "Remove" sends `proxy_url: null`. Accepted proxy schemes: http, https, socks5, socks5h (`egressWrite`, `proxyUrlError`).
+- Peer URLs must be https, or http only for loopback; link-local `169.254.*` and `fe80:*` are refused client-side too (`peerUrlError`). Peers poll every 30 s; Test reports latency or the server's timeout text.
+- Retention (1–365 days, 1–60 backups) and agy reserve (0–50) are range-validated before the PUT (`retentionErrors`, `agyErrors`).
+- The System card absorbed the old Server rows and adds uptime, data folder, database size, last backup and the doctor check list.
+
 ## Not built yet
 
 - Logs has controls for search, provider and ok/error only; date range, account, key and exact error-code filters exist in the client without controls.
