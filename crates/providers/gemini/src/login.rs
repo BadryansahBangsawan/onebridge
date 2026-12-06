@@ -112,6 +112,7 @@ impl BrowserLauncher for ChromeLauncher {
         Ok(Box::new(RealSession {
             child: Some(child),
             stable_since: std::sync::Mutex::new(None),
+            first_ready: std::sync::Mutex::new(None),
             last_header: std::sync::Mutex::new(String::new()),
         }))
     }
@@ -120,6 +121,7 @@ impl BrowserLauncher for ChromeLauncher {
 struct RealSession {
     child: Option<Child>,
     stable_since: std::sync::Mutex<Option<Instant>>,
+    first_ready: std::sync::Mutex<Option<Instant>>,
     last_header: std::sync::Mutex<String>,
 }
 
@@ -133,6 +135,10 @@ impl BrowserSession for RealSession {
         if cookie_header.is_empty() {
             return Ok(None);
         }
+        let mut first = self.first_ready.lock().unwrap_or_else(|e| e.into_inner());
+        if first.is_none() {
+            *first = Some(Instant::now());
+        }
         let mut last = self.last_header.lock().unwrap_or_else(|e| e.into_inner());
         let mut stable = self.stable_since.lock().unwrap_or_else(|e| e.into_inner());
         if *last != cookie_header {
@@ -142,11 +148,7 @@ impl BrowserSession for RealSession {
         }
         let stable_enough =
             stable.is_some_and(|since| since.elapsed() >= Duration::from_millis(1800));
-        let grace_over = self
-            .stable_since
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|since| since.elapsed() >= Duration::from_secs(12));
+        let grace_over = first.is_some_and(|since| since.elapsed() >= Duration::from_secs(12));
         if stable_enough || grace_over {
             return Ok(Some(BrowserCookies {
                 cookie_header,

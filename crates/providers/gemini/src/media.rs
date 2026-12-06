@@ -1065,6 +1065,39 @@ mod tests {
     }
 
     #[test]
+    fn conversation_poll_payload_yields_generated_videos() {
+        let mut slot = vec![Value::Null; 60];
+        slot[59] = json!([
+            null,
+            null,
+            "poll.mp4",
+            null,
+            null,
+            null,
+            null,
+            [
+                "https://lh3.googleusercontent.com/t=s512",
+                "https://contribution.usercontent.google.com/download/poll.mp4"
+            ],
+            null,
+            null,
+            null,
+            "video/mp4"
+        ]);
+        let mut candidate = vec![Value::Null; 13];
+        candidate[8] = json!([2]);
+        candidate[12] = Value::Array(slot);
+        let payload = json!([[[["c_1", "r_1"], null, null, [[candidate]]]]]);
+        let media = from_poll_payload(&payload);
+        assert_eq!(media.len(), 1);
+        let GeneratedMedia::Video(video) = &media[0] else {
+            panic!("expected a polled video");
+        };
+        assert_eq!(video.title, "poll.mp4");
+        assert!(video.url.contains("/download/poll.mp4"));
+    }
+
+    #[test]
     fn media_hosts_are_allowlisted_and_ports_restricted() {
         assert!(is_media_host("https://lh3.googleusercontent.com/a=s0"));
         assert!(is_media_host(

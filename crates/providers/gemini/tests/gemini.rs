@@ -558,6 +558,13 @@ async fn response_format_json_object_unwraps_the_markdown_fence() {
         "the fenced JSON is unwrapped before the client sees it: {events:?}"
     );
 
+    let mut stopped = normal_request("gemini-4-hydrogen");
+    stopped.stop = Some(json!(["END"]));
+    let Err(error) = provider.chat(&account, stopped).await else {
+        panic!("expected unsupported_input for stop");
+    };
+    assert_eq!(error.code.as_deref(), Some("unsupported_input"));
+
     let mut unsupported = normal_request("gemini-4-hydrogen");
     unsupported.response_format = Some(json!({"type": "text"}));
     let Err(error) = provider.chat(&account, unsupported).await else {

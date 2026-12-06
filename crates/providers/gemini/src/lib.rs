@@ -568,6 +568,13 @@ impl GeminiProvider {
     ) -> Result<(EventStream, TurnOutputs), ChatError> {
         let state = self.state(account)?;
         let contract = Contract::parse(req.tools.as_deref(), req.tool_choice.as_ref())?;
+        if req.stop.is_some() {
+            return Err(
+                ChatError::new(Kind::Unsupported, "gemini Web has no stop-sequence mode")
+                    .with_code("unsupported_input")
+                    .with_status(400),
+            );
+        }
         let json_object = json_object_requested(&req)?;
         let client = self.client(account)?;
         let (clean_model, inline_think) = parse_model_request(&req.model);
