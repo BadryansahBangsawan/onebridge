@@ -9,6 +9,7 @@ export function Dialog({
   open,
   onClose,
   title,
+  subtitle,
   children,
   footer,
   width = 520,
@@ -16,6 +17,7 @@ export function Dialog({
   open: boolean;
   onClose: () => void;
   title: string;
+  subtitle?: ReactNode;
   children: ReactNode;
   footer?: ReactNode;
   width?: number;
@@ -43,23 +45,30 @@ export function Dialog({
         if (e.target === e.currentTarget) onClose();
       }}
       style={{ maxWidth: `min(${width}px, calc(100vw - 24px))` }}
-      className="panel m-auto w-full p-0 text-fg open:animate-[pop_180ms_var(--ease-out-expo)]"
+      className="panel m-auto w-full rounded-[24px] border-line-3 p-0 text-fg shadow-2xl open:animate-[pop_180ms_var(--ease-out-expo)]"
     >
-      <div className="flex items-center justify-between gap-4 border-b border-line px-6 py-5">
-        <h2 id={titleId} className="text-base font-semibold">
-          {title}
-        </h2>
+      <div className="flex items-start justify-between gap-4 border-b border-line px-6 py-4.5">
+        <div className="min-w-0">
+          <h2 id={titleId} className="text-[17px] font-semibold tracking-[-0.01em]">
+            {title}
+          </h2>
+          {subtitle && <p className="mt-0.5 text-[12.5px] text-fg-3">{subtitle}</p>}
+        </div>
         <button
           type="button"
           onClick={onClose}
           aria-label="Close"
-          className="grid size-[30px] place-items-center rounded-[9px] text-fg-3 hover:bg-panel-2 hover:text-fg"
+          className="grid size-8 shrink-0 place-items-center rounded-[10px] border border-line bg-panel-2 text-fg-3 transition-colors hover:border-line-2 hover:text-fg"
         >
-          <X size={16} />
+          <X size={15} />
         </button>
       </div>
-      <div className="px-6 py-5">{children}</div>
-      {footer && <div className="flex justify-end gap-2 border-t border-line px-6 py-4">{footer}</div>}
+      <div className="max-h-[calc(100dvh-168px)] overflow-y-auto px-6 py-5">{children}</div>
+      {footer && (
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line px-6 py-4">
+          {footer}
+        </div>
+      )}
     </dialog>
   );
 }

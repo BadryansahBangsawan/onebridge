@@ -11,12 +11,17 @@
   --color-raise: #1c1c20;
   --color-line: #222226;
   --color-line-2: #26262b;
+  --color-line-3: #2e2e34;
+  --color-elevated: #1f1f23;
+  --color-well: #0c0c0e;
   --color-ring-off: #3a3a40;
   --color-fg: #f4f4f5;
   --color-fg-2: #a1a1aa;
   --color-fg-3: #7c7c85;
+  --color-fg-4: #52525b;
   --color-lime: #d4ff3a;
   --color-lime-hover: #e0ff6b;
+  --color-olive-tint: #1c1e14;
   --color-ink: #0a0a0b;
   --color-ok: #4ade80;
   --color-warn: #f5b544;
@@ -36,6 +41,8 @@
   }
   body {
     min-height: 100dvh;
+    background-image: radial-gradient(62% 40% at 45% -6%, rgb(212 255 58 / 0.045) 0%, transparent 72%);
+    background-attachment: fixed;
   }
   ::selection {
     background: var(--color-lime);

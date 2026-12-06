@@ -13,11 +13,11 @@ const KIND_LABEL: Record<string, string> = {
 
 const KIND_COLOR: Record<string, string> = {
   gemini: "#7aa2ff",
-  freecode: "#f59e0b",
+  freecode: "#f472b6",
   freepi: "#2dd4bf",
-  free: "#a3e635",
+  free: "#a78bfa",
   commandcode: "#fb923c",
-  antigravity: "#c084fc",
+  antigravity: "#e4e4e7",
   "openai-compat": "#94a3b8",
 };
 
