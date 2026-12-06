@@ -487,6 +487,14 @@ async fn catalog_sync_is_audited() {
 #[tokio::test]
 async fn combo_upsert_refuses_unknown_steps_unless_forced() {
     let harness = harness(vec![Scope::Mcp, Scope::McpAdmin]);
+    // The binary installs this before serving; a test has to do it itself because the tool
+    // list is read from the global hooks.
+    install_hooks(Hooks {
+        combos: Some(Arc::new(TestComboStore {
+            store: harness.store.clone(),
+        })),
+        ..Hooks::default()
+    });
     let (status, value) = rpc(
         &harness,
         call(
@@ -512,13 +520,9 @@ async fn combo_upsert_refuses_unknown_steps_unless_forced() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(!is_error(&value), "{value}");
     assert_eq!(structured(&value)["name"], "fast");
-    let saved = harness
-        .store
-        .setting("router.combos")
-        .expect("setting")
-        .expect("combos");
-    assert_eq!(saved[0]["name"], "fast");
-    assert_eq!(saved[0]["mode"], "round-robin");
+    let saved = harness.store.combos().expect("combos");
+    assert_eq!(saved[0].name, "fast");
+    assert_eq!(saved[0].mode, "round-robin");
     assert!(
         harness
             .surface
@@ -596,7 +600,46 @@ fn direct_server(
         media,
         agy,
         peers: None,
-        combos: Arc::new(SettingsComboStore::new(store.clone())),
+        combos: Some(Arc::new(TestComboStore {
+            store: store.clone(),
+        })),
+    }
+}
+
+/// The table-backed store the binary installs, kept small for the MCP tests.
+struct TestComboStore {
+    store: Store,
+}
+
+impl ComboStore for TestComboStore {
+    fn list(&self) -> Result<Vec<ob_router::Combo>, String> {
+        self.store
+            .combos()
+            .map_err(|error| error.to_string())
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|row| ob_router::Combo {
+                        name: row.name,
+                        mode: if row.mode == "round-robin" {
+                            ob_router::ComboMode::RoundRobin
+                        } else {
+                            ob_router::ComboMode::Fallback
+                        },
+                        stickiness: row.stickiness.max(1),
+                        steps: row.steps,
+                    })
+                    .collect()
+            })
+    }
+
+    fn upsert(&self, combo: ob_router::Combo) -> Result<(), String> {
+        let mode = match combo.mode {
+            ob_router::ComboMode::RoundRobin => "round-robin",
+            ob_router::ComboMode::Fallback => "fallback",
+        };
+        self.store
+            .upsert_combo(&combo.name, mode, combo.stickiness, &combo.steps)
+            .map_err(|error| error.to_string())
     }
 }
 

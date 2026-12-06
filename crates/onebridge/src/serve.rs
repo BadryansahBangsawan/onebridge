@@ -39,6 +39,9 @@ pub const BODY_LIMIT: usize = 8 * 1024 * 1024;
 const EVENT_CAPACITY: usize = 1024;
 /// Backup and rollup are short local SQLite work; a hung one must still end.
 const MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Generated media: 512 MiB on disk, kept for a day (the gsb cache was 128 MiB / 24 h).
+const MEDIA_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const MEDIA_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub enum KeySource {
     Keychain,
@@ -135,11 +138,26 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         store: store.clone(),
     });
     let event_sink: Arc<dyn EventSink> = Arc::new(events.clone());
-    let (builtins, extra_jobs) = build_providers(
+    // Generated media lives under the data dir. The signature key is derived from the master
+    // key, so a media URL is not a credential and expires within an hour (PRD §6).
+    let media = Arc::new(ob_server::media::MediaStore::new(
+        home.media(),
+        store.derive_key(b"onebridge:media-url"),
+        MEDIA_MAX_BYTES,
+        MEDIA_TTL,
+    ));
+    let BuiltProviders {
+        builtins,
+        extra_jobs,
+        gemini,
+    } = build_providers(
         &config,
         &store,
         Arc::clone(&credential_sink),
         Arc::clone(&event_sink),
+        Arc::new(GeminiMediaStore {
+            store: Arc::clone(&media),
+        }),
     )?;
     let provider_jobs: Vec<Arc<dyn Provider>> = builtins
         .iter()
@@ -152,6 +170,15 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         base_url: "https://api.freepi.ai".to_string(),
         provider_proxy: config.egress.get("freepi").map(|value| value.value.clone()),
     });
+    let lease: Arc<dyn AccountLease> = Arc::new(build_agy_lease(&store));
+    // One notifier for the worker and the dashboard's test endpoint, so a test message
+    // proves the same token, chat id and retry path as a real alert.
+    let notifier = Arc::new(crate::notify::Notifier::new(
+        store.clone(),
+        events.clone(),
+        Arc::new(crate::notify::HttpTelegram::new()),
+        Arc::new(crate::notify::StoreNotificationState::new(store.clone())),
+    ));
     let surface = Surface::assemble(Assembly {
         store: store.clone(),
         events: Arc::new(events.clone()),
@@ -161,11 +188,15 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         instance_factory: Some(Arc::new(OpenaiInstances)),
         importers,
         session_reset: Some(session_reset),
-        notifier: None,
+        notifier: Some(Arc::clone(&notifier) as Arc<dyn ob_server::surface::Notifier>),
+        media: Some(Arc::clone(&media)),
+        lease: Some(lease),
     })
     .await
     .map_err(anyhow::Error::msg)
     .context("start: providers")?;
+    // One install before the first request: the media, agy, peer and combo tools.
+    crate::mcp_hooks::install(store.clone(), surface.clone(), Arc::clone(&media), gemini);
 
     let state = AppState {
         store: store.clone(),
@@ -207,15 +238,8 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     let scheduler = tokio::spawn(scheduler.run(async move {
         let _ = scheduler_stop.changed().await;
     }));
-    let notifier = tokio::spawn(
-        crate::notify::Notifier::new(
-            store.clone(),
-            events.clone(),
-            Arc::new(crate::notify::HttpTelegram::new()),
-            Arc::new(crate::notify::SettingsNotificationState::new(store.clone())),
-        )
-        .run(stop_rx),
-    );
+    let worker = (*notifier).clone();
+    let notifier_task = tokio::spawn(worker.run(stop_rx));
 
     let listener = TcpListener::bind(bind)
         .await
@@ -227,7 +251,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     let served = ob_server::serve(listener, app, shutdown_signal()).await;
     let _ = stop_tx.send(true);
     let _ = scheduler.await;
-    let _ = notifier.await;
+    let _ = notifier_task.await;
     let closed = store.close();
     served.context("serve: http")?;
     closed.context("stop: store close")?;
@@ -241,7 +265,8 @@ fn build_providers(
     store: &Store,
     sink: Arc<dyn CredentialSink>,
     events: Arc<dyn EventSink>,
-) -> Result<(Vec<BuiltinProvider>, Vec<JobSpec>)> {
+    media: Arc<dyn ob_gemini::media::MediaStore>,
+) -> Result<BuiltProviders> {
     let http_for = |provider: &str| ob_core::http::HttpOpts {
         proxy: config.egress.get(provider).map(|value| value.value.clone()),
         ..ob_core::http::HttpOpts::default()
@@ -293,19 +318,20 @@ fn build_providers(
         display: "Command Code".to_string(),
     });
 
-    let gemini = ob_gemini::GeminiProvider::new(
-        ob_gemini::GeminiConfig::default(),
-        ob_gemini::GeminiDeps {
-            sink: Some(Arc::clone(&sink)),
-            events: Some(Arc::clone(&events)),
-            // The server-owned media store lands with the /v1/media piece.
-            media_store: None,
-            browser: None,
-        },
-    )
-    .map_err(|error| anyhow::anyhow!("gemini provider: {error}"))?;
+    let gemini = Arc::new(
+        ob_gemini::GeminiProvider::new(
+            ob_gemini::GeminiConfig::default(),
+            ob_gemini::GeminiDeps {
+                sink: Some(Arc::clone(&sink)),
+                events: Some(Arc::clone(&events)),
+                media_store: Some(media),
+                browser: None,
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("gemini provider: {error}"))?,
+    );
     builtins.push(BuiltinProvider {
-        provider: Arc::new(gemini),
+        provider: gemini.clone(),
         kind: "gemini".to_string(),
         display: "Gemini".to_string(),
     });
@@ -378,7 +404,19 @@ fn build_providers(
             );
         }
     }
-    Ok((builtins, extra_jobs))
+    Ok(BuiltProviders {
+        builtins,
+        extra_jobs,
+        gemini: Some(gemini),
+    })
+}
+
+/// Everything `build_providers` hands back: the registered providers, the jobs only they know
+/// about, and the concrete Gemini handle the MCP media tools call.
+struct BuiltProviders {
+    builtins: Vec<BuiltinProvider>,
+    extra_jobs: Vec<JobSpec>,
+    gemini: Option<Arc<ob_gemini::GeminiProvider>>,
 }
 
 /// `openai-compat` instances registered from the dashboard, built without a restart.
@@ -507,6 +545,30 @@ impl AccountImporter for AntigravityImport {
             identity,
             meta,
             name: credential.email,
+        })
+    }
+}
+
+/// The provider's media bytes go through the server's content-addressed store, so an MCP tool
+/// and the HTTP route name the same file without either keeping its own copy.
+struct GeminiMediaStore {
+    store: Arc<ob_server::media::MediaStore>,
+}
+
+#[async_trait::async_trait]
+impl ob_gemini::media::MediaStore for GeminiMediaStore {
+    async fn save(
+        &self,
+        kind: ob_core::provider::MediaKind,
+        mime: &str,
+        bytes: bytes::Bytes,
+    ) -> std::result::Result<String, ChatError> {
+        let label = match kind {
+            ob_core::provider::MediaKind::Image => "image",
+            ob_core::provider::MediaKind::Video => "video",
+        };
+        self.store.save(label, mime, &bytes).map_err(|error| {
+            ChatError::new(Kind::Upstream, error.to_string()).with_code("media_not_saved")
         })
     }
 }
