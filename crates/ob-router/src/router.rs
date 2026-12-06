@@ -541,12 +541,16 @@ impl Router {
         let policy = self.config.policy_for(&entry.provider);
         let free_unlimited =
             entry.model.caps.flags.get("free_unlimited") == Some(&serde_json::Value::Bool(true));
+        let needs_credits = entry.provider == FREEPI && requires_credits(Some(&entry.model));
         snapshot
             .accounts
             .iter()
             .filter(|runtime| runtime.provider == entry.provider)
             .any(|runtime| {
                 let account = runtime.account();
+                if needs_credits && !has_credits(&account) {
+                    return false;
+                }
                 if self
                     .lease
                     .as_ref()
@@ -800,10 +804,10 @@ impl Router {
         let now = Instant::now();
         let snapshot = self.accounts.load_full();
         let catalog = self.catalog.load();
-        let free_unlimited = catalog
-            .model(&target.provider, &target.model)
-            .and_then(|model| model.caps.flags.get("free_unlimited"))
+        let model = catalog.model(&target.provider, &target.model);
+        let free_unlimited = model.and_then(|model| model.caps.flags.get("free_unlimited"))
             == Some(&serde_json::Value::Bool(true));
+        let credit_only = target.provider == FREEPI && requires_credits(model);
 
         if policy.strategy == Strategy::Sticky {
             return self
@@ -858,6 +862,17 @@ impl Router {
         if !in_scope {
             return Err(scope_error(filter));
         }
+        if credit_only {
+            let credit_account = snapshot.accounts.iter().any(|runtime| {
+                runtime.provider == target.provider
+                    && matches_filter(filter, &runtime.account())
+                    && has_credits(&runtime.account())
+            });
+            if !credit_account {
+                return Err(no_credits_error(&target.model));
+            }
+            ready.retain(|(runtime, _)| has_credits(&runtime.account()));
+        }
 
         self.sort_candidates(
             &target.provider,
@@ -876,6 +891,11 @@ impl Router {
             ready.insert(0, preferred);
         }
         ready.retain(|(runtime, _)| !tried.contains(&runtime.account().id));
+        // PRD §5.9: regular FreePi traffic uses accounts without paid credits first; the
+        // stable sort keeps the strategy's own order inside each credit class.
+        if target.provider == FREEPI && !credit_only {
+            ready.sort_by_key(|(runtime, _)| has_credits(&runtime.account()));
+        }
 
         if ready.is_empty() {
             return Err(blocks_error(&blocks, policy));
@@ -953,6 +973,14 @@ impl Router {
             .into_iter()
             .filter(|runtime| group_key(&runtime.account()) == active_group)
             .collect();
+        let credit_only = {
+            let catalog = self.catalog.load();
+            target.provider == FREEPI
+                && requires_credits(catalog.model(&target.provider, &target.model))
+        };
+        if credit_only && !group.iter().any(|runtime| has_credits(&runtime.account())) {
+            return Err(no_credits_error(&target.model));
+        }
 
         let mut blocks = Vec::new();
         let mut views = Vec::with_capacity(group.len());
@@ -989,6 +1017,7 @@ impl Router {
                     && &runtime.account().id == id
                     && view.status == AccountStatus::Active
                     && quota_ok(view, policy)
+                    && (!credit_only || has_credits(&runtime.account()))
             })
         });
 
@@ -997,7 +1026,10 @@ impl Router {
             _ => {
                 // Pick a healthy sibling (not cooling, above the reserve) as the new active one.
                 let sibling = views.iter().find(|(runtime, view, leased)| {
-                    !*leased && is_servable(view, policy) && !tried.contains(&runtime.account().id)
+                    !*leased
+                        && is_servable(view, policy)
+                        && (!credit_only || has_credits(&runtime.account()))
+                        && !tried.contains(&runtime.account().id)
                 });
                 let Some((runtime, _, _)) = sibling else {
                     return Err(blocks_error(&blocks, policy));
@@ -1350,6 +1382,38 @@ fn matches_filter(filter: &AccountFilter, account: &Account) -> bool {
         AccountFilter::Group(group) => account.group.as_deref() == Some(group.as_str()),
         AccountFilter::Account(id) => &account.id == id,
     }
+}
+
+const FREEPI: &str = "freepi";
+
+/// FreePi models that can only run on an account holding paid credits (PRD §5.9).
+fn requires_credits(model: Option<&Model>) -> bool {
+    model.and_then(|model| model.caps.flags.get("requires_credits"))
+        == Some(&serde_json::Value::Bool(true))
+}
+
+/// Same rule as the FreePi provider's `meta::has_credits`: any known positive credit count.
+/// Unknown counts as no credits, so a credit-only model fails closed.
+fn has_credits(account: &Account) -> bool {
+    ["credit_credits", "remaining_credits_today", "credits"]
+        .iter()
+        .any(|field| match account.meta.get(*field) {
+            Some(serde_json::Value::Number(number)) => {
+                number.as_f64().is_some_and(|value| value > 0.0)
+            }
+            Some(serde_json::Value::String(text)) => {
+                text.trim().parse::<f64>().is_ok_and(|value| value > 0.0)
+            }
+            _ => false,
+        })
+}
+
+fn no_credits_error(model: &str) -> ChatError {
+    ChatError::new(
+        Kind::Quota,
+        format!("model `{model}` needs an account with paid credits"),
+    )
+    .with_code("quota_exhausted")
 }
 
 fn scope_error(filter: &AccountFilter) -> ChatError {
