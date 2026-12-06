@@ -1,0 +1,19 @@
+//! A recorded OpenAI Chat Completions stream body: reasoning, content, a tool call, usage,
+//! then `[DONE]`. Derived from the OpenAI protocol shape used by the old bridges
+//! (freepi-bridge streaming tests) and the 9router-go compatible-node tests; no live traffic,
+//! no tokens.
+
+data: {"id":"c1","model":"nexa-large","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"think"},"finish_reason":null}]}
+
+data: {"id":"c1","model":"nexa-large","choices":[{"index":0,"delta":{"content":"Hel"},"finish_reason":null}]}
+
+data: {"id":"c1","model":"nexa-large","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":null}]}
+
+data: {"id":"c1","model":"nexa-large","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":"}}]},"finish_reason":null}]}
+
+data: {"id":"c1","model":"nexa-large","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Oslo\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: {"id":"c1","model":"nexa-large","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":34,"total_tokens":46,"prompt_tokens_details":{"cached_tokens":5},"completion_tokens_details":{"reasoning_tokens":3}}}
+
+data: [DONE]
+
