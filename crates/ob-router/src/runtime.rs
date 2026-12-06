@@ -48,6 +48,17 @@ pub(crate) struct State {
     pub waiting: usize,
     /// Position in the account snapshot, used by fill-first and rotate.
     pub order: usize,
+    /// Time-decayed EWMA of this account's time to first token (PRD §5.9.1).
+    pub ttft: Option<TtftEwma>,
+}
+
+/// Time constant of the TTFT EWMA: a sample an hour old weighs `e^-1` of a fresh one.
+const TTFT_TAU_SECS: f64 = 3600.0;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TtftEwma {
+    mean_secs: f64,
+    at: Instant,
 }
 
 pub(crate) struct Runtime {
@@ -71,6 +82,8 @@ pub(crate) struct View {
     pub last_fail: Option<Instant>,
     /// A permit is free and `min_interval` has elapsed: the account can start a request now.
     pub startable: bool,
+    /// Lowest 1 h time-to-first-token EWMA; `None` until the account commits an answer.
+    pub ttft_ewma: Option<Duration>,
 }
 
 impl Runtime {
@@ -92,6 +105,7 @@ impl Runtime {
                 last_fail: None,
                 waiting: 0,
                 order,
+                ttft: None,
             }),
         }
     }
@@ -167,7 +181,31 @@ impl Runtime {
             quota_remaining: quota_remaining(&state.quota, model, free_unlimited, now_ms()),
             last_fail: state.last_fail,
             startable,
+            ttft_ewma: state
+                .ttft
+                .map(|ttft| Duration::from_secs_f64(ttft.mean_secs)),
         }
+    }
+
+    /// Fold one commit-point time-to-first-token into the account's EWMA (PRD §5.9.1).
+    /// Decay is per elapsed time, so a burst of samples does not outweigh an hour of silence.
+    pub(crate) fn record_ttft(&self, sample: Duration, now: Instant) {
+        let value = sample.as_secs_f64();
+        let mut state = lock(&self.state);
+        state.ttft = Some(match state.ttft {
+            None => TtftEwma {
+                mean_secs: value,
+                at: now,
+            },
+            Some(previous) => {
+                let dt = now.duration_since(previous.at).as_secs_f64();
+                let decay = (-dt / TTFT_TAU_SECS).exp();
+                TtftEwma {
+                    mean_secs: previous.mean_secs * decay + value * (1.0 - decay),
+                    at: now,
+                }
+            }
+        });
     }
 
     /// Record one failed attempt. Returns the cooldown snapshot for stall rollback and the
