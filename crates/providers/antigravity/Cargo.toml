@@ -1,0 +1,17 @@
+[package]
+name = "ob-antigravity"
+description = "Antigravity provider: direct Cloud Code path with agyp safety rules and Google OAuth (PRD §5.6)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ob-core.workspace = true
+
+[dev-dependencies]
+ob-core = { workspace = true, features = ["testkit"] }
+
+[lints]
+workspace = true

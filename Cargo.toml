@@ -28,6 +28,7 @@ ob-freepi = { path = "crates/providers/freepi" }
 ob-commandcode = { path = "crates/providers/commandcode" }
 ob-openai-compat = { path = "crates/providers/openai-compat" }
 ob-freelane = { path = "crates/providers/freelane" }
+ob-antigravity = { path = "crates/providers/antigravity" }
 
 anyhow = "1"
 arc-swap = "1.7"

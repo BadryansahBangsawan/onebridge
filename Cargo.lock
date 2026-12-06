@@ -1789,6 +1789,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ob-antigravity"
+version = "0.1.0"
+dependencies = [
+ "ob-core",
+]
+
+[[package]]
 name = "ob-commandcode"
 version = "0.1.0"
 dependencies = [
