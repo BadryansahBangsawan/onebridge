@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     body::Body,
-    http::{Request, StatusCode, header},
+    http::{HeaderMap, Request, StatusCode, header},
 };
 use ob_core::{AccountStatus, Caps, EventSink, Model, Quota, QuotaBucket, Secret};
 use ob_router::RouterConfig;
@@ -534,6 +534,335 @@ async fn combo_upsert_refuses_unknown_steps_unless_forced() {
             .any(|entry| entry.public_id == "combo:fast"),
         "the live router must see the new combo"
     );
+}
+
+// --- peer forwarding (M6) ----------------------------------------------------------------
+
+type Seen = Arc<std::sync::Mutex<Vec<String>>>;
+
+fn note(seen: &Seen, headers: &HeaderMap) {
+    let key = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    seen.lock().expect("seen").push(key);
+}
+
+async fn peer_overview(
+    axum::extract::State(seen): axum::extract::State<Seen>,
+    headers: HeaderMap,
+) -> axum::Json<Value> {
+    note(&seen, &headers);
+    axum::Json(json!({
+        "today": {"requests": 4, "tokens": 1000, "error_rate": 0.0, "ttft_p50_ms": 120},
+        "per_minute": [],
+        "providers": [
+            {"id": "freepi", "display": "FreePi", "health": "healthy",
+             "accounts_ready": 1, "accounts_total": 1},
+            {"id": "gemini", "display": "Gemini", "health": "down",
+             "accounts_ready": 0, "accounts_total": 1}
+        ],
+        "attention": [{
+            "kind": "quota_low", "provider": "freepi", "account_id": "acc-1",
+            "account_name": "dewi", "message": "5h below reserve", "ts_ms": 1
+        }],
+        "activity": []
+    }))
+}
+
+async fn peer_accounts(
+    axum::extract::State(seen): axum::extract::State<Seen>,
+    headers: HeaderMap,
+) -> axum::Json<Value> {
+    note(&seen, &headers);
+    axum::Json(json!([
+        {
+            "id": "acc-1", "provider": "freepi", "name": "dewi", "label": "team",
+            "plan": "free", "status": "active",
+            "quota": [{
+                "bucket": "5h", "group": null, "remaining": 0.05, "total": null,
+                "reset_at_ms": null, "synthetic": false
+            }]
+        },
+        {
+            "id": "acc-2", "provider": "gemini", "name": "other", "label": null,
+            "plan": null, "status": "cooling", "quota": []
+        }
+    ]))
+}
+
+async fn peer_models(
+    axum::extract::State(seen): axum::extract::State<Seen>,
+    headers: HeaderMap,
+) -> axum::Json<Value> {
+    note(&seen, &headers);
+    axum::Json(json!([
+        {
+            "id": "freepi/glm-4.6", "provider": "freepi", "upstream_id": "glm-4.6",
+            "display": "GLM 4.6", "context": 200000,
+            "caps": {"tools": true, "vision": false, "reasoning": "unknown"},
+            "status": "ok", "new": true, "gone": false, "last_seen_ms": 1
+        },
+        {
+            "id": "gemini/g2", "provider": "gemini", "upstream_id": "g2",
+            "display": "G2", "context": 1000,
+            "caps": {"tools": false, "vision": true, "reasoning": "no"},
+            "status": "ok", "new": false, "gone": false, "last_seen_ms": 1
+        }
+    ]))
+}
+
+async fn peer_requests(
+    axum::extract::State(seen): axum::extract::State<Seen>,
+    headers: HeaderMap,
+) -> axum::Json<Value> {
+    note(&seen, &headers);
+    axum::Json(json!({
+        "items": [
+            {
+                "id": "r-1", "ts_ms": 1, "key_id": "key-1", "key_name": "cli",
+                "model": "freepi/glm-4.6", "served_model": "glm-4.6",
+                "provider": "freepi", "account_id": "acc-1", "account_name": "dewi",
+                "status": "ok", "error_code": null, "ttft_ms": 120, "duration_ms": 500,
+                "tokens": {"in": 10, "out": 20, "cached": 2, "reasoning": 1},
+                "failovers": 0
+            },
+            {
+                "id": "r-2", "ts_ms": 2, "key_id": "key-1", "key_name": "cli",
+                "model": "freepi/glm-4.6", "served_model": "glm-4.6",
+                "provider": "freepi", "account_id": null, "account_name": null,
+                "status": "error", "error_code": "rate_limited", "ttft_ms": null,
+                "duration_ms": 20,
+                "tokens": {"in": 10, "out": 20, "cached": 2, "reasoning": 1},
+                "failovers": 1
+            }
+        ],
+        "next_cursor": null
+    }))
+}
+
+async fn peer_usage(
+    axum::extract::State(seen): axum::extract::State<Seen>,
+    headers: HeaderMap,
+) -> axum::Json<Value> {
+    note(&seen, &headers);
+    axum::Json(json!({
+        "totals": {
+            "requests": 3, "tokens_in": 30, "tokens_out": 60, "tokens_cached": 3,
+            "tokens_reasoning": 1, "error_rate": 0.0, "ttft_p50_ms": 100
+        },
+        "daily": [],
+        "by_provider": [{"provider": "freepi", "requests": 3, "tokens": 90}],
+        "by_model": [{
+            "model": "glm-4.6", "provider": "freepi", "requests": 3, "tokens": 90,
+            "success_rate": 1.0, "ttft_p50_ms": 100, "tokens_per_s": 10.0
+        }]
+    }))
+}
+
+async fn fake_peer() -> (String, Seen) {
+    let seen: Seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route("/api/admin/overview", axum::routing::get(peer_overview))
+        .route("/api/admin/accounts", axum::routing::get(peer_accounts))
+        .route("/api/admin/models", axum::routing::get(peer_models))
+        .route("/api/admin/requests", axum::routing::get(peer_requests))
+        .route("/api/admin/usage", axum::routing::get(peer_usage))
+        .with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), seen)
+}
+
+fn add_peer(store: &Store, id: &str, url: &str, last_seen_ms: Option<i64>) {
+    store
+        .upsert_peer(
+            id,
+            "fake peer",
+            url,
+            Some(&Secret::new(b"peer-secret".to_vec())),
+            None,
+            None,
+        )
+        .expect("peer");
+    if let Some(last_seen_ms) = last_seen_ms {
+        store
+            .set_peer_status(id, "down", Some(last_seen_ms))
+            .expect("peer status");
+    }
+}
+
+#[tokio::test]
+async fn peer_argument_forwards_read_tools_to_the_peer_admin_api() {
+    let harness = harness(vec![Scope::Mcp]);
+    let (url, seen) = fake_peer().await;
+    let peer_id = format!("peer-{}", uuid::Uuid::new_v4());
+    add_peer(&harness.store, &peer_id, &url, None);
+
+    let (status, value) = rpc(
+        &harness,
+        call(
+            201,
+            "status",
+            json!({"peer": peer_id, "provider": "freepi"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(!is_error(&value), "{value}");
+    let providers = structured(&value)["providers"]
+        .as_array()
+        .expect("providers");
+    assert_eq!(providers.len(), 1, "{value}");
+    assert_eq!(providers[0]["provider"], "freepi");
+    assert_eq!(
+        structured(&value)["peer"]["endpoint"],
+        "GET /api/admin/overview"
+    );
+
+    let (status, value) = rpc(
+        &harness,
+        call(202, "quota", json!({"peer": peer_id, "label": "team"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(!is_error(&value), "{value}");
+    let accounts = structured(&value)["accounts"].as_array().expect("accounts");
+    assert_eq!(accounts.len(), 1, "{value}");
+    assert_eq!(accounts[0]["buckets"][0]["bucket"], "5h");
+    assert_eq!(accounts[0]["buckets"][0]["below_reserve"], true);
+    assert_eq!(
+        structured(&value)["peer"]["endpoint"],
+        "GET /api/admin/accounts"
+    );
+
+    let (status, value) = rpc(
+        &harness,
+        call(203, "models", json!({"peer": peer_id, "query": "glm"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(!is_error(&value), "{value}");
+    let models = structured(&value)["models"].as_array().expect("models");
+    assert_eq!(models.len(), 1, "{value}");
+    assert_eq!(models[0]["id"], "freepi/glm-4.6");
+    assert_eq!(models[0]["state"], "new");
+    assert_eq!(
+        structured(&value)["peer"]["endpoint"],
+        "GET /api/admin/models"
+    );
+
+    let (status, value) = rpc(
+        &harness,
+        call(204, "logs", json!({"peer": peer_id, "since": "1h"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(!is_error(&value), "{value}");
+    let requests = structured(&value)["requests"].as_array().expect("requests");
+    assert_eq!(requests.len(), 2, "{value}");
+    assert!(requests[0].get("prompt").is_none());
+    assert_eq!(requests[0]["provider"], "freepi");
+
+    let (status, value) = rpc(
+        &harness,
+        call(205, "usage", json!({"peer": peer_id, "period": "24h"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(!is_error(&value), "{value}");
+    assert_eq!(structured(&value)["requests"], 2);
+    assert_eq!(structured(&value)["tokens_in"], 20);
+    assert_eq!(structured(&value)["tokens_out"], 40);
+    let endpoint = structured(&value)["peer"]["endpoint"]
+        .as_str()
+        .expect("endpoint");
+    assert!(
+        endpoint.starts_with("GET /api/admin/requests?since_ms="),
+        "{endpoint}"
+    );
+    assert!(endpoint.contains("limit=500"), "{endpoint}");
+
+    let keys = seen.lock().expect("seen").clone();
+    assert!(keys.len() >= 5, "{keys:?}");
+    assert!(
+        keys.iter().all(|key| key == "Bearer peer-secret"),
+        "{keys:?}"
+    );
+}
+
+#[tokio::test]
+async fn peer_usage_week_uses_the_peer_usage_endpoint() {
+    let harness = harness(vec![Scope::Mcp]);
+    let (url, _seen) = fake_peer().await;
+    let peer_id = format!("peer-{}", uuid::Uuid::new_v4());
+    add_peer(&harness.store, &peer_id, &url, None);
+    let (status, value) = rpc(
+        &harness,
+        call(206, "usage", json!({"peer": peer_id, "period": "7d"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(!is_error(&value), "{value}");
+    assert_eq!(structured(&value)["requests"], 3);
+    assert_eq!(structured(&value)["tokens_in"], 30);
+    assert_eq!(structured(&value)["groups"][0]["model"], "glm-4.6");
+    assert_eq!(
+        structured(&value)["peer"]["endpoint"],
+        "GET /api/admin/usage?days=7"
+    );
+}
+
+#[tokio::test]
+async fn peer_argument_with_an_unknown_id_is_a_tool_error() {
+    let harness = harness(vec![Scope::Mcp]);
+    let (status, value) = rpc(&harness, call(210, "status", json!({"peer": "nope"}))).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(is_error(&value), "{value}");
+    assert_eq!(text(&value), "unknown peer");
+}
+
+#[tokio::test]
+async fn peer_down_names_the_peer_and_last_seen_time() {
+    let harness = harness(vec![Scope::Mcp]);
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = closed.local_addr().expect("addr");
+    drop(closed);
+    let peer_id = format!("dead-{}", uuid::Uuid::new_v4());
+    let last_seen = crate::surface::now_ms() - 12 * 60 * 1_000;
+    add_peer(
+        &harness.store,
+        &peer_id,
+        &format!("http://{addr}"),
+        Some(last_seen),
+    );
+
+    for id in 211..214 {
+        let (status, value) = rpc(
+            &harness,
+            call(id, "quota", json!({"peer": peer_id.clone()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert!(is_error(&value), "{value}");
+        let message = text(&value);
+        assert!(message.contains(&peer_id), "{message}");
+        assert!(message.contains("last seen"), "{message}");
+    }
+
+    let (status, value) = rpc(&harness, call(214, "quota", json!({"peer": peer_id}))).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(is_error(&value), "{value}");
+    assert!(text(&value).contains("circuit open"), "{value}");
+    assert!(text(&value).contains("last seen"), "{value}");
 }
 
 // --- optional tool providers -------------------------------------------------------------
