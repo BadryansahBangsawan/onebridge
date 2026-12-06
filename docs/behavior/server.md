@@ -12,7 +12,7 @@
 | `/v1`, `/p/*`, `/mcp` answer 404 when any Cloudflare tunnel header is present; API key only in `Authorization`; `?key=` rejected | PRD §5.8/§8 | `strict_unknown_model_is_404_and_scope_denial_is_400`, M0 tests |
 | Scopes: `pool` → Any, one `group:` → Group, one `account:` → Account; several non-pool scopes are denied fail-closed with `scope_denied` (router filter is single) | PRD §8, router API | `strict_unknown_model_is_404_and_scope_denial_is_400` |
 | `conversation_key` = `user` field, otherwise first user message hash, then the router's 30 min affinity applies | router contract | exercised through selection; no dedicated assert |
-| Model aliases from `aliases`: provider-scoped (`gemini-auto`, `deepcode…`-style) applied after resolve; a bare `/v1` alias expands only when one provider owns it; prefix aliases feed `RouterConfig.prefixes` | PRD §6.1, migration seed | `provider_route_keeps_bare_ids_and_models_are_canonical` (prefix path); alias rows loaded at assemble |
+| Aliases, combos and gone models are pushed into the router (`set_aliases` with model aliases expanded to `provider/model`, `set_combos`, `set_gone_models`); `/v1` and admin `test_model` call `Router::resolve` only (the old server-side alias pass is removed) | PRD §6.1, router API | `combos_and_aliases_round_trip_through_the_admin_api`, `provider_route_keeps_bare_ids_and_models_are_canonical` |
 | Every request writes one `requests` row through the non-blocking writer: requested model, served model, provider, account, status, TTFT, duration, four token counts, failovers = attempts − 1 | PRD §5.8 step 10 | `stream_and_non_stream_answers`, `failover_before_commit_then_post_commit_error` |
 | Router `account.status` events are persisted to `accounts` (`status`/`status_reason`) and republished as both the M0 `event` envelope and the contract-named `account.status`; a derived `provider.health` is emitted too | admin contract | `auth_failure_persists_the_account_status`, unit `account_status_events_publish_the_contract_payload` |
 | Admin provider object: health = down (disabled/all inactive), idle (no accounts), limited (any cooling/exhausted/degraded), else healthy; endpoint `/p/<id>/v1`; removable only for instances | admin contract | `admin_provider_crud_serves_an_instance_without_restart` |
@@ -24,6 +24,22 @@
 | Admin responses carry only public `meta` keys (`handle`, `email`, `tier`, `credits`, `in_flight`, `token_expires_ms`, `auto_ad`, `plan`) and `secret_hint` (last 4) | PRD §8 | `admin_never_returns_secrets` |
 | FreePi `/session/reset` from the dashboard uses the account `proxy_url`, else `ONEBRIDGE_EGRESS_FREEPI`; non-FreePi → 400 `unsupported` | PRD §5.6.1 | `freepi_session_reset_is_accepted` (fake hook) |
 
+## M3 additions
+
+| Behaviour | Origin | Test |
+|---|---|---|
+| `onebridge serve` builds Gemini (credential sink + events; `gemini_cookie_rotate` runs in the provider-job loop), the free lane (`ONEBRIDGE_EGRESS_FREE`) and Antigravity (`AntigravityConfig::from_env`, config egress wins, direct egress only on macOS, `AgyLease` attached) | PRD §5.6 | `linked_antigravity_accounts_are_leased`, `pasted_credentials_are_inspected_without_a_network` |
+| `freelane_probe` runs hourly, rereads `provider.free.settings.probe_enabled` each run and replaces `probe_reports` for `free` | PRD §5.6.1 | none (needs a fake upstream inside the job) |
+| Pasted credentials go through an `AccountImporter` per provider: Gemini takes a cookie header or gsb JSON, Antigravity a refresh-token JSON; unusable input is `400 credential_rejected` before saving; one verification call (`models`) with a 60 s window; an empty name falls back to the credential identity | PRD §5.4 | `pasted_credentials_create_an_account_and_are_verified_once` |
+| `GET /api/admin/requests`: filters (time, provider, model, account, key, `ok`/`error`/`<code>`, text), keyset cursor `"<ts>:<id>"`, 100 default / 500 max, newest first; detail adds a `timeline` from the request's events | admin observe contract | `requests_detail_and_usage_serve_the_observe_contract` |
+| Request timeline events: `request.attempt` per account call and `request.failover` on a pre-commit error (from `TrackingProvider`), `request.commit`, `request.error`, `request.done` from the handler; `request.logged` is broadcast on SSE without a second `events` row | admin observe contract | same |
+| `usage` aggregates retained `requests` (lower-median TTFT, success rate, tokens/s) and fills every UTC day; `overview` gives today, the last 60 minutes in minute buckets, provider health, attention items and the last 20 events | admin observe contract | same |
+| Combos: name `[a-z0-9][a-z0-9._-]{0,47}`, unknown steps refused unless `force`, each step reports `gone`. Aliases: rowid id, `source` `seed`/`user`, duplicate `from` → 409 `alias_exists`, deleting a seed → 400 `seed_alias` | admin manage contract | `combos_and_aliases_round_trip_through_the_admin_api` |
+| System prompts (PRD §5.16): precedence model (`provider/model`, then bare) → combo/auto → provider; `prepend`/`append`/`replace`; `{{date}}` (UTC), `{{model}}`, `{{provider}}`; PUT bumps `version`; `requests.prompt_id/prompt_version` recorded | PRD §5.16 | `a_system_prompt_is_applied_and_recorded` |
+| Settings sections mask secrets (`bot_token_hint`, `secret_set`), seal Telegram/R2 secrets, validate retention ranges, egress URLs and the agy reserve (0–50). `GET /api/admin/system` reports version, uptime, DB path and size, backup freshness and doctor checks | admin manage contract | `settings_sections_system_and_peers_serve_the_manage_contract` |
+| Peers: secrets sealed, plain `http` only for loopback; the test endpoint calls `<url>/health` with the admin bearer and stores `status`/`last_seen_at` | PRD §7 | same |
+| `onebridge agy <args>` runs the agy profile manager (`ob_agy::run_cli`) on macOS | PRD §5.6.4 | `agy_takes_its_arguments_verbatim` (parsing only) |
+
 ## Known limits
 
 - Provider settings that configure a provider crate (for example FreePi `auto_ad`) are read when the provider is built; changing them from the dashboard needs a restart. Gates, strategy (`rotate`, `lru`, `priority`, `fill-first`, `sticky`), mode and enabled are live.
@@ -32,3 +48,9 @@
 - Model `status` is `ok`/`down` only.
 - Client disconnect (499 `client_disconnected`) is covered by the stream's drop path, not by its own test.
 - The dashboard FreePi session reset goes through a server-side hook in `onebridge` and does not share the provider's 5 s reset coalescing.
+- For a combo, the combo or auto system prompt is applied once before routing; a step's own model prompt is not re-applied after a failover (PRD §5.16 asks for per attempt).
+- `events_days` retention is stored, but no job prunes events yet.
+- Free-lane `probe_reports` are saved but not loaded back into the provider's hidden set after a restart.
+- Usage days are UTC, not `ONEBRIDGE_TZ`.
+- Egress proxy URLs in settings are stored as plain JSON.
+- `telegram/test` and the Gemini media store are not wired to their real implementations yet.
