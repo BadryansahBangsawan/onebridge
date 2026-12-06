@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RequestRow } from "../../lib/api";
-import { hasFilters, matchesFilters, toRequestFilters } from "./filters";
+import { hasFilters, matchesFilters, timelineOffset, toRequestFilters } from "./filters";
 
 const row: RequestRow = {
   id: "req_1",
@@ -43,5 +43,45 @@ describe("log filters", () => {
     expect(matchesFilters({ ...row, status: "ok" }, { q: "", provider: "", status: "ok" })).toBe(true);
     expect(matchesFilters({ ...row, status: "ok" }, { q: "", provider: "", status: "error" })).toBe(false);
     expect(matchesFilters(row, { q: "nope", provider: "", status: "" })).toBe(false);
+  });
+});
+
+describe("timelineOffset", () => {
+  const timeline = [
+    {
+      kind: "attempt",
+      ts_ms: 1000,
+      message: "a",
+      provider: "free",
+      account_id: null,
+      account_name: null,
+      code: null,
+    },
+    {
+      kind: "commit",
+      ts_ms: 3465,
+      message: "c",
+      provider: "free",
+      account_id: null,
+      account_name: null,
+      code: null,
+    },
+    {
+      kind: "done",
+      ts_ms: 3549,
+      message: "d",
+      provider: "free",
+      account_id: null,
+      account_name: null,
+      code: null,
+    },
+  ] as Parameters<typeof timelineOffset>[0];
+
+  it("counts from the first entry, not from the request end", () => {
+    expect(timeline.map((_, i) => timelineOffset(timeline, i))).toEqual([0, 2465, 2549]);
+  });
+
+  it("is zero for an empty timeline", () => {
+    expect(timelineOffset([], 0)).toBe(0);
   });
 });

@@ -1,4 +1,4 @@
-import type { RequestFilters, RequestRow } from "../../lib/api";
+import type { RequestFilters, RequestRow, TimelineEntry } from "../../lib/api";
 
 export interface LogFilters {
   q: string;
@@ -51,4 +51,11 @@ export function matchesFilters(
     row.key_name ?? "",
     row.error_code ?? "",
   ].some((v) => v.toLowerCase().includes(q));
+}
+
+/** Milliseconds since the first timeline entry. The request row's `ts_ms` is written when the
+ * request ends, so it cannot be the base: every offset would be negative. */
+export function timelineOffset(timeline: TimelineEntry[], index: number): number {
+  const first = timeline[0]?.ts_ms ?? 0;
+  return Math.max(0, (timeline[index]?.ts_ms ?? first) - first);
 }

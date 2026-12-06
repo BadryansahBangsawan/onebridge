@@ -9,6 +9,7 @@ import { Dialog } from "../../ui/Dialog";
 import { Pill } from "../../ui/Pill";
 import { ErrorState, Skeleton } from "../../ui/States";
 import { useCopy } from "../shell/clipboard";
+import { timelineOffset } from "./filters";
 
 const TIMELINE_LABEL: Record<TimelineEntry["kind"], string> = {
   attempt: "Attempt",
@@ -123,7 +124,7 @@ export function RequestDetail({ row, onClose }: { row: RequestRow | null; onClos
                           {TIMELINE_LABEL[t.kind]}
                         </span>
                         <span className="text-[11px] text-fg-3 num">
-                          +{formatMs(Math.max(0, t.ts_ms - row.ts_ms))}
+                          +{formatMs(timelineOffset(d.timeline, i))}
                         </span>
                         {t.provider && <span className="text-[11px] text-fg-2">{t.provider}</span>}
                         {t.account_name && <span className="text-[11px] text-fg-3">· {t.account_name}</span>}
