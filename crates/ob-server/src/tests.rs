@@ -654,10 +654,24 @@ async fn unknown_api_paths_answer_404_in_the_envelope() {
 }
 
 #[tokio::test]
-async fn ui_reports_an_unbuilt_dashboard() {
+async fn ui_serves_the_built_dashboard_or_the_unbuilt_note() {
+    // The embedder reads `webui/dist` at compile time; `make web` may not have run.
+    let built = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("webui/dist/index.html");
     let (router, _dir, _) = router();
-    let (status, _, _) = call(&router, request(Method::GET, "/ui", LOOPBACK)).await;
+    let (status, _, body) = call(&router, request(Method::GET, "/ui", LOOPBACK)).await;
     assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8_lossy(&body);
+    if built.exists() {
+        assert!(
+            body.contains("id=\"root\""),
+            "expected the built index.html, got: {body}"
+        );
+    } else {
+        assert!(
+            body.contains("was not built"),
+            "expected the unbuilt note, got: {body}"
+        );
+    }
 }
 
 #[cfg(feature = "webui")]
