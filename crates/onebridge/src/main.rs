@@ -8,6 +8,7 @@ mod doctor;
 mod home;
 mod import;
 mod jobs;
+mod notify;
 mod schedule;
 mod serve;
 

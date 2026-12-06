@@ -182,10 +182,19 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         }
     }
     let (stop_tx, stop_rx) = watch::channel(false);
-    let mut scheduler_stop = stop_rx;
+    let mut scheduler_stop = stop_rx.clone();
     let scheduler = tokio::spawn(scheduler.run(async move {
         let _ = scheduler_stop.changed().await;
     }));
+    let notifier = tokio::spawn(
+        crate::notify::Notifier::new(
+            store.clone(),
+            events.clone(),
+            Arc::new(crate::notify::HttpTelegram::new()),
+            Arc::new(crate::notify::SettingsNotificationState::new(store.clone())),
+        )
+        .run(stop_rx),
+    );
 
     let listener = TcpListener::bind(bind)
         .await
@@ -197,6 +206,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     let served = ob_server::serve(listener, app, shutdown_signal()).await;
     let _ = stop_tx.send(true);
     let _ = scheduler.await;
+    let _ = notifier.await;
     let closed = store.close();
     served.context("serve: http")?;
     closed.context("stop: store close")?;
