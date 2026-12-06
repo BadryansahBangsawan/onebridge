@@ -69,3 +69,45 @@ impl Job for RollupJob {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ob_store::{MasterKey, MasterKeySource};
+
+    use super::*;
+
+    fn open_store(dir: &std::path::Path) -> Store {
+        let key =
+            MasterKey::load_or_create(MasterKeySource::File(&dir.join("master.key"))).unwrap();
+        Store::open(&dir.join("onebridge.db"), key).unwrap()
+    }
+
+    #[tokio::test]
+    async fn backup_job_writes_a_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        let backups = dir.path().join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+
+        BackupJob::new(store.clone(), backups.clone())
+            .run()
+            .await
+            .unwrap();
+
+        let snapshots: Vec<_> = std::fs::read_dir(&backups)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("onebridge-"))
+            .collect();
+        assert_eq!(snapshots.len(), 1);
+        store.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rollup_job_runs_on_an_empty_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        RollupJob::new(store.clone()).run().await.unwrap();
+        store.close().unwrap();
+    }
+}
