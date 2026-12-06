@@ -1,0 +1,17 @@
+[package]
+name = "ob-router"
+description = "Model resolution, account selection, admission gates and failover (PRD §5.8, §5.9)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ob-core.workspace = true
+
+[dev-dependencies]
+ob-core = { workspace = true, features = ["testkit"] }
+
+[lints]
+workspace = true

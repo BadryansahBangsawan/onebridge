@@ -1,0 +1,17 @@
+[package]
+name = "ob-freepi"
+description = "FreePi provider: multi-account, client version, ads, session reset, capacity fallback (PRD §5.6)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ob-core.workspace = true
+
+[dev-dependencies]
+ob-core = { workspace = true, features = ["testkit"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "ob-openai-compat"
+description = "Generic OpenAI-compatible provider instances registered from the dashboard (PRD §5.6.2)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ob-core.workspace = true
+
+[dev-dependencies]
+ob-core = { workspace = true, features = ["testkit"] }
+
+[lints]
+workspace = true

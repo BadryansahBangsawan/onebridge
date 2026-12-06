@@ -1773,6 +1773,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ob-commandcode"
+version = "0.1.0"
+dependencies = [
+ "ob-core",
+]
+
+[[package]]
 name = "ob-core"
 version = "0.1.0"
 dependencies = [
@@ -1786,6 +1793,34 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ob-freecode"
+version = "0.1.0"
+dependencies = [
+ "ob-core",
+]
+
+[[package]]
+name = "ob-freepi"
+version = "0.1.0"
+dependencies = [
+ "ob-core",
+]
+
+[[package]]
+name = "ob-openai-compat"
+version = "0.1.0"
+dependencies = [
+ "ob-core",
+]
+
+[[package]]
+name = "ob-router"
+version = "0.1.0"
+dependencies = [
+ "ob-core",
 ]
 
 [[package]]

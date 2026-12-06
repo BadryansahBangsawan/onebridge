@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/onebridge", "crates/ob-core", "crates/ob-store", "crates/ob-server"]
+members = [
+    "crates/onebridge",
+    "crates/ob-core",
+    "crates/ob-store",
+    "crates/ob-server",
+    "crates/ob-router",
+    "crates/providers/*",
+]
 
 [workspace.package]
 edition = "2024"
@@ -13,6 +20,11 @@ rust-version = "1.100"
 ob-core = { path = "crates/ob-core" }
 ob-store = { path = "crates/ob-store" }
 ob-server = { path = "crates/ob-server" }
+ob-router = { path = "crates/ob-router" }
+ob-freecode = { path = "crates/providers/freecode" }
+ob-freepi = { path = "crates/providers/freepi" }
+ob-commandcode = { path = "crates/providers/commandcode" }
+ob-openai-compat = { path = "crates/providers/openai-compat" }
 
 anyhow = "1"
 async-trait = "0.1.92"
