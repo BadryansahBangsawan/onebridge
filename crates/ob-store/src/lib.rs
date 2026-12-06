@@ -234,8 +234,15 @@ impl Store {
             if let Some(existing) = existing {
                 let id = AccountId(existing);
                 let sealed = sealer.seal(&format!("account:{}", id.0), new.secret.expose())?;
+                // A successful re-login clears a health failure (expired, cooling, exhausted…),
+                // but the owner's quarantine and pause stay until the owner lifts them
+                // (PRD §5.5 and §5.9).
                 conn.execute(
                     "UPDATE accounts SET
+                        status_reason = CASE WHEN status IN ('quarantined', 'paused')
+                            THEN status_reason ELSE NULL END,
+                        status = CASE WHEN status IN ('quarantined', 'paused')
+                            THEN status ELSE 'active' END,
                         secret = ?1, meta = ?2, identity = COALESCE(?3, identity),
                         label = COALESCE(?4, label), group_name = COALESCE(?5, group_name),
                         plan = COALESCE(?6, plan), proxy_url = COALESCE(?7, proxy_url),

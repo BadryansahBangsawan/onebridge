@@ -252,6 +252,84 @@ fn dedupes_by_identity_then_by_name() {
 }
 
 #[test]
+fn relogin_reactivates_an_expired_account() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let id = store
+        .upsert_account(account(
+            "gemini",
+            "default",
+            Some("me@example.com"),
+            "old",
+            serde_json::json!({}),
+        ))
+        .expect("first");
+    store
+        .update_account(
+            &id,
+            AccountPatch {
+                status: Some((AccountStatus::Expired, Some("token expired".into()))),
+                ..AccountPatch::default()
+            },
+        )
+        .expect("expire");
+
+    store
+        .upsert_account(account(
+            "gemini",
+            "default",
+            Some("me@example.com"),
+            "new",
+            serde_json::json!({}),
+        ))
+        .expect("re-login");
+
+    let row = &store.list_accounts().expect("list")[0];
+    assert_eq!(row.status, AccountStatus::Active);
+    assert_eq!(row.status_reason, None);
+}
+
+#[test]
+fn relogin_keeps_quarantined_and_paused_status() {
+    for status in [AccountStatus::Quarantined, AccountStatus::Paused] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (store, _) = open_store(dir.path());
+        let id = store
+            .upsert_account(account(
+                "gemini",
+                "default",
+                Some("me@example.com"),
+                "old",
+                serde_json::json!({}),
+            ))
+            .expect("first");
+        store
+            .update_account(
+                &id,
+                AccountPatch {
+                    status: Some((status, Some("kept by an owner".into()))),
+                    ..AccountPatch::default()
+                },
+            )
+            .expect("set status");
+
+        store
+            .upsert_account(account(
+                "gemini",
+                "default",
+                Some("me@example.com"),
+                "new",
+                serde_json::json!({}),
+            ))
+            .expect("re-login");
+
+        let row = &store.list_accounts().expect("list")[0];
+        assert_eq!(row.status, status, "{status:?} must survive a re-login");
+        assert_eq!(row.status_reason.as_deref(), Some("kept by an owner"));
+    }
+}
+
+#[test]
 fn api_keys_verify_constant_time_style_and_revoke() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, db) = open_store(dir.path());
