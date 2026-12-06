@@ -32,6 +32,11 @@ use super::{
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 const INTERVAL_BACKOFF: Duration = Duration::from_secs(5);
 const DEFAULT_EXPIRY: Duration = Duration::from_secs(15 * 60);
+/// One login at a time is the dashboard's rule; this many is already generous.
+const MAX_ATTEMPTS: usize = 32;
+/// How long a finished attempt stays pollable after its flow expires, so a dashboard
+/// that polls late still sees `Done` instead of `unknown_attempt`.
+const RETAIN_AFTER_EXPIRY: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Default)]
 pub(crate) struct Attempts {
@@ -40,11 +45,31 @@ pub(crate) struct Attempts {
 
 impl Attempts {
     fn insert(&self, attempt: Arc<Attempt>) {
-        lock(&self.map).insert(attempt.id.clone(), attempt);
+        let mut map = lock(&self.map);
+        Self::prune(&mut map);
+        if map.len() >= MAX_ATTEMPTS
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, attempt)| attempt.expires_at_ms)
+                .map(|(id, _)| id.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(attempt.id.clone(), attempt);
     }
 
     fn get(&self, id: &str) -> Option<Arc<Attempt>> {
-        lock(&self.map).get(id).cloned()
+        let mut map = lock(&self.map);
+        Self::prune(&mut map);
+        map.get(id).cloned()
+    }
+
+    /// Drops attempts whose flow expired long enough ago that no dashboard will poll
+    /// them again. Without this, every abandoned login keeps its `NewCredential` (and
+    /// its OAuth tokens) resident for the process lifetime.
+    fn prune(map: &mut HashMap<String, Arc<Attempt>>) {
+        let cutoff = now_ms() - RETAIN_AFTER_EXPIRY.as_millis() as i64;
+        map.retain(|_, attempt| attempt.expires_at_ms > cutoff);
     }
 }
 
@@ -494,5 +519,30 @@ mod tests {
         let token = format!("header.{payload}.signature");
         assert_eq!(identity_from_id_token(&token).as_deref(), Some("user-1"));
         assert!(identity_from_id_token("garbage").is_none());
+    }
+
+    fn attempt(id: &str, expires_at_ms: i64) -> Arc<Attempt> {
+        Arc::new(Attempt {
+            id: id.to_string(),
+            expires_at_ms,
+            cancelled: AtomicBool::new(false),
+            state: Mutex::new(AttemptState::Pending),
+        })
+    }
+
+    #[test]
+    fn finished_attempts_do_not_accumulate_forever() {
+        let attempts = Attempts::default();
+        let stale = now_ms() - RETAIN_AFTER_EXPIRY.as_millis() as i64 - 1;
+        attempts.insert(attempt("stale", stale));
+        attempts.insert(attempt("live", now_ms() + 60_000));
+        assert!(attempts.get("stale").is_none(), "expired attempts are evicted");
+        assert!(attempts.get("live").is_some());
+
+        let now = now_ms();
+        for index in 0..(MAX_ATTEMPTS * 2) {
+            attempts.insert(attempt(&format!("a{index}"), now + index as i64));
+        }
+        assert!(lock(&attempts.map).len() <= MAX_ATTEMPTS);
     }
 }
