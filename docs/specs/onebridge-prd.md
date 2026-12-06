@@ -61,6 +61,7 @@ Satu pengguna: owner (plus agent omp/agy/Claude yang memanggil API dan MCP-nya).
 | **Provider adalah modul dalam** | Semua logika upstream (auth, terjemah format, kuota, quirk) tersembunyi di balik satu trait kecil `Provider`. Inti aplikasi tidak tahu apa itu DPoP, cookie Google, iklan FreePi, atau NDJSON Command Code. |
 | **Satu format internal** | Semua request masuk diubah ke `ChatRequest` (bentuk OpenAI Chat Completions) dan semua jawaban keluar sebagai stream `ChatEvent`. Responses API, jalur kompatibel, dan MCP memakai format yang sama. |
 | **Dibangun dari perilaku, bukan dari kode** | Setiap provider dimulai dari catatan perilaku (`docs/behavior/<provider>.md`): endpoint, header, alur auth, bentuk stream, kode error, batas, quirk. Catatan ini disusun dari kode sumber lama dan rekaman trafik asli yang sudah disensor. Kode lama tidak disalin. |
+| **Model dan provider tidak dikodekan** | OneBridge akan terus ditambah bridge baru, jadi tidak ada daftar model di kode. Katalog model ditemukan saat runtime dari tiap provider (§5.6.2); alias, prefiks lama, dan kemampuan model adalah data di DB yang bisa diubah dari dashboard. Bridge baru yang sudah bicara OpenAI cukup didaftarkan dari dashboard tanpa build ulang; hanya protokol baru yang butuh crate. |
 | **Jalur panas tanpa disk dan tanpa lock global** | Pemilihan akun, kuota, cooldown, RPM, dan concurrency ada di memori. SQLite hanya ditulis di belakang lewat antrean. Satu request tidak pernah menunggu disk. |
 | **Dependency dioper, bukan dibuat** | Setiap crate menerima dependency lewat constructor (`Gemini::new(cfg, deps)`). Tidak ada DI container, tidak ada `static` yang bisa diubah selain versi build. |
 | **Library sedikit dan teruji** | Lihat §5.3. Library baru masuk hanya dengan alasan tertulis di PR. |
@@ -81,7 +82,8 @@ OneBrige/
 │   │   ├── freecode/             # perilaku freecode-bridge: device code, DPoP ES256, terjemah Anthropic ⇄ OpenAI
 │   │   ├── freepi/               # perilaku freepi-bridge: client version, iklan, reset session, fallback capacity
 │   │   ├── freelane/             # perilaku OFM free lane: OpenCode, Kilo, probe ketersediaan
-│   │   └── commandcode/          # perilaku CommandCode-Bridge: alpha/generate, NDJSON → event, katalog, plan
+│   │   ├── commandcode/          # perilaku CommandCode-Bridge: alpha/generate, NDJSON → event, katalog, plan
+│   │   └── openai-compat/        # provider generik untuk bridge OpenAI-compatible yang didaftarkan dari dashboard
 │   ├── ob-router/                # resolusi model, pemilihan akun, failover, combo chain, gerbang RPM dan concurrency
 │   ├── ob-agy/                   # port agyp ke Rust: vault, keyring, usage, best/auto, login terisolasi, drift model
 │   ├── ob-store/                 # SQLite (rusqlite): migrasi tertanam, repository, penulis log ber-batch, segel kredensial
@@ -138,7 +140,7 @@ Trait dasar sengaja kecil. Kemampuan tambahan diekspos lewat method yang mengemb
 ```rust
 #[async_trait]
 pub trait Provider: Send + Sync {
-    fn id(&self) -> &'static str;          // "gemini", "freecode", "freepi", "freelane", "commandcode"
+    fn id(&self) -> &str;                  // "gemini", "freecode", …, atau id instance openai-compat ("nexa")
     async fn models(&self, acc: &Account) -> Result<Vec<Model>, ChatError>;
     async fn chat(&self, acc: &Account, req: ChatRequest) -> Result<EventStream, ChatError>;
     async fn quota(&self, acc: &Account) -> Result<Quota, ChatError>;
@@ -188,6 +190,20 @@ Rincian endpoint, header, dan kode error per provider disimpan di `docs/behavior
 | `commandcode` | Header `Authorization: Bearer`, `Content-Type`, `X-Cli-Environment: production`, `X-Command-Code-Version: 1.26.0`, `X-Session-Id` baru tiap request. Akun tanpa model terpilih tidak mengekspos model; request ke model tak terpilih 400. Alias client-visible ditulis ke model upstream; bridge lama menolak `:` di alias/model — OneBridge menghapus batasan itu (keputusan, bukan bug). Prioritas preset (Go 7, GOAT 6, Pro 5, Team 4, Max 10x 3, Max 20x 2, Provider 1, unspecified 0) + override 1–10. NDJSON `text-delta`, `reasoning-delta`, `tool-input-start/delta/end`, `tool-call`, `finish-step`, `finish`, `error`; `finish-step` membawa usage, `finish` menutup stream. Usage lengkap di non-stream dan terminal chunk hanya bila `stream_options.include_usage`. Error: `invalid_credentials` 401, model tak terpilih 400, upstream/stream 502, malformed 502, shutdown 503. |
 | `freelane` | OpenCode: `https://opencode.ai/inference/v1/chat/completions`, `authorization: Bearer public`, `x-opencode-session-id` = `x-opencode-session`, id sesi `ses_` + 12 hex, UA tanpa `deepseek-harness`, tool `bash` dan `read` wajib punya minimal satu properti schema; 403 region, 429 kuota (buka window lokal 6 jam). Kilo: `https://api.kilo.ai/api/gateway/chat/completions`, daftar `isFree: true` termasuk `kilo-auto/free`, tanpa key; prompt bisa dicatat upstream. Probe opt-in dan disimpan; run pertama tidak probe; model tak tersedia dibuang dari picker; cache bertahan saat upstream gagal. Combo `fallback` selalu mulai dari head; `round-robin` dengan stickiness N putaran; langkah yang gagal sebelum body delta dibuang, thinking tidak dihitung body. |
 | `agy` | Bukan provider `/v1`; perilaku perintah dan exit ada di §5.7. |
+
+### 5.6.2 Katalog model dinamis dan provider tambahan
+
+Daftar model dan jumlah provider tidak diketahui di depan, jadi keduanya diperlakukan sebagai data:
+
+| Aturan | Perilaku |
+|---|---|
+| Penemuan model | `models()` tiap akun dipanggil saat start, saat akun ditambah, tiap 6 jam (job `catalog_sync`), dan dari tombol Sync catalog. Hasilnya di-upsert ke tabel `models` dengan `first_seen_at`, `last_seen_at`, `state` (`new` → `active` → `gone`). Model yang tidak muncul lagi 2× sync berturut-turut menjadi `gone`, tidak dihapus, supaya log dan combo lama tetap terbaca. |
+| Model belum dikenal | Request `<provider>/<model>` yang belum ada di katalog tetap diteruskan ke provider (mode default `passthrough`); jawaban sukses menambah model itu ke katalog. Mode `strict` per provider menolak dengan 404 `model_not_found`. Jadi model baru upstream langsung bisa dipakai tanpa menunggu sync. |
+| Kemampuan | Diambil dari metadata upstream bila ada (konteks, tools, vision, reasoning). Yang tidak diketahui ditandai `unknown`, bukan ditebak; probe opsional dari halaman Models mengisi `tools`/`vision`. Override manual disimpan di `model_overrides` dan menang atas hasil sync. |
+| Alias dan prefiks | Alias model (`gemini-auto`, `deepseek-4.1-flash-10-17` → `free`) dan prefiks lama (`gsb/`, `fpi/`, `fp/`, `ofm/`, `cmc/`) disimpan di tabel `aliases`, diisi seed migrasi, bisa ditambah dari dashboard. Router membacanya dari snapshot; tidak ada `match` nama model di kode. |
+| Combo | Langkah combo menyimpan id model sebagai teks. Langkah yang modelnya `gone` dilewati, dicatat sebagai event, dan ditandai merah di editor combo. |
+| Provider OpenAI-compatible | Provider `openai-compat` bisa punya banyak instance yang didaftarkan dari dashboard (Providers → Add provider): `id`/prefiks, base URL, jenis auth (`bearer`, header kustom, tanpa auth), header tambahan, sumber model (`GET /models` atau daftar manual), egress, gerbang RPM/concurrency. Instance tersimpan di tabel `provider_instances`, kredensialnya disegel seperti akun. Ini pola yang sama dengan provider node di 9router-go. |
+| Protokol baru | Bridge yang protokolnya bukan OpenAI (cookie web, NDJSON, DPoP, iklan) tetap menjadi crate di `crates/providers/` di balik trait yang sama (§5.5). |
 
 ### 5.7 Modul agy (`ob-agy`)
 
@@ -273,7 +289,10 @@ Satu file `onebridge.db`, mode WAL, satu thread penulis dan pool pembaca. Migras
 | `accounts` | `id`, `provider`, `name`, `label`, `group_name`, `plan`, `priority`, `disabled`, `status`, `status_reason`, `proxy_url`, `secret` (tersegel), `meta` (JSON), `last_used_at`; unik `(provider, name)` |
 | `account_models` | `account_id`, `model`, `alias` (pilihan model per akun, dari Command Code) |
 | `quota_buckets` | `account_id`, `bucket` (`5h`, `week`, `credits`, `hour`, `day`), `group`, `remaining`, `total`, `reset_at`, `synthetic`, `fetched_at` |
-| `models` | `provider`, `id`, `display`, `context`, `caps` (JSON), `seen_at` |
+| `models` | `provider`, `id`, `display`, `context`, `caps` (JSON, nilai `unknown` diperbolehkan), `state` (`new`/`active`/`gone`), `first_seen_at`, `last_seen_at`, `missed_syncs` |
+| `model_overrides` | `provider`, `id`, `display`, `context`, `caps` (override manual dari dashboard) |
+| `aliases` | `kind` (`model`/`prefix`), `from`, `to`, `source` (`seed`/`user`) |
+| `provider_instances` | `id`, `kind` (`openai-compat`), `base_url`, `auth_kind`, `secret` (tersegel), `headers` (JSON), `model_source`, `mode` (`passthrough`/`strict`), `egress`, `rpm`, `concurrency`, `disabled` |
 | `combos` | `name`, `steps` (JSON) |
 | `api_keys` | `id`, `name`, `hash` (SHA-256), `scope`, `scope_ref`, `last_used_at`, `revoked_at` |
 | `requests` | `id`, `ts`, `key_id`, `model`, `provider`, `account_id`, `status`, `error_code`, `ttft_ms`, `duration_ms`, `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_reasoning`, `failovers`; indeks `ts`, `(provider, ts)` |
@@ -370,7 +389,7 @@ Error selalu envelope OpenAI `{"error":{"message","type","code"}}`; kode upstrea
 
 ### 6.1 Kompatibilitas model id
 
-Tabel ini daftar id yang benar-benar dipakai omp dan 9router-go per 2026-12-06, beserta id OneBridge. Baris yang tidak menyebut OneBridge tetap di 9router atau omp.
+Tabel ini potret id yang dipakai omp dan 9router-go per 2026-12-06, beserta id OneBridge. Ini data uji migrasi M5 (setiap baris harus resolve), bukan daftar yang dikodekan: katalog sebenarnya dinamis (§5.6.2). Baris yang tidak menyebut OneBridge tetap di 9router atau omp.
 
 | current id | served by | used by | OneBridge id |
 |---|---|---|---|
@@ -411,16 +430,16 @@ Desain: `design/onebridge-dashboard.fig` (Pairdraw). Page **v2 — Modern** adal
 | Halaman | Desktop | Mobile |
 |---|---|---|
 | Overview | Grafik request, Needs attention, provider, activity | Kartu ringkas + drawer navigasi terbuka |
-| Providers | Kartu per provider (status, statistik, akun siap, setting khusus, endpoint `/p/<provider>/v1`, Test/Configure) + kartu urutan failover | Daftar kartu provider dengan toggle |
+| Providers | Kartu per provider (status, statistik, akun siap, setting khusus, endpoint `/p/<provider>/v1`, Test/Configure) + kartu urutan failover + tombol **Add provider** (form instance `openai-compat`, §5.6.2) | Daftar kartu provider dengan toggle |
 | Accounts | Tabel dengan bar kuota dan toolbar bulk mengambang, dialog Add account | Kartu akun dengan bar kuota dan tombol Log in |
-| Models | Katalog (konteks, kemampuan, TTFT, status, Test), panel test, editor combo | Daftar model dengan status dan Test |
+| Models | Katalog dinamis (konteks, kemampuan atau `unknown`, TTFT, status, Test; penanda **New** dan **Gone**; tab provider dibangun dari data, bukan tetap), Sync catalog, override kemampuan, panel test, editor combo | Daftar model dengan status dan Test |
 | Logs | Tabel request live tail + panel detail dengan timeline failover | Daftar request dengan kode status |
 | Usage | KPI, heatmap token per hari, porsi per provider, token harian bertumpuk, performa per model | KPI 2×2, heatmap 16 minggu, porsi per provider |
 | Settings | API keys, server (bind, port, admin key, master key), egress per provider, retensi, import dari bridge lama, peers, Telegram, R2, System + `doctor` | API keys, server, retensi, peers, backup |
 
 Sidebar (desktop dan drawer mobile) berbentuk jalur rute, sesuai tema bridge: kartu **live pulse** (req/menit, TTFT, sparkline, endpoint siap salin), menu dikelompokkan Monitor (Overview, Logs, Usage) · Manage (Providers, Accounts, Models) · System (Settings) dengan tiap menu sebagai titik di satu garis dan titik aktif menyala lime, angka kecil di kanan (log per menit, provider sehat, akun bermasalah, jumlah model), **dock upstream** berisi logo tiap provider dengan titik status, dan pilihan host dari daftar peer (default Mac / bbserver).
 
-Ikon provider memakai logo asli aplikasinya: Gemini, FreePi, freecode, Antigravity untuk agy, dan gabungan OpenCode + Kilo untuk Free lane. Board **Brand logos** di atas Overview menyimpan logo itu sebagai komponen. Command Code belum ada di desain; ia masuk sebagai provider keenam dengan pola kartu dan baris yang sama. Page **v1 — Light** adalah draf pertama, disimpan untuk pembanding.
+Ikon provider memakai logo asli aplikasinya: Gemini, FreePi, freecode, Antigravity untuk agy, dan gabungan OpenCode + Kilo untuk Free lane. Board **Brand logos** di atas Overview menyimpan logo itu sebagai komponen. Command Code sudah masuk desain sebagai provider keenam (aksen `#FB923C`). Belum ada di desain: form Add provider untuk `openai-compat`, penanda New/Gone di Models, dan editor alias; provider instance tanpa logo memakai inisial di chip netral. Page **v1 — Light** adalah draf pertama, disimpan untuk pembanding.
 
 | Halaman | Isi |
 |---|---|
@@ -481,7 +500,7 @@ web/src/
 | Fase | Isi | Crate | Selesai bila | Perkiraan |
 |---|---|---|---|---|
 | M0 | Skeleton: workspace, config, store + migrasi, segel kredensial, auth, bus event, server, trait Provider + testkit, benchmark dasar, dashboard shell | `onebridge`, `ob-core`, `ob-store`, `ob-server`, `web/` | `/health` jalan, `make check` hijau, dashboard terbuka di desktop dan HP, benchmark overhead < 5 ms p95 | 3–4 hari |
-| M1 | Router + provider `freecode`, `freepi`, `commandcode` + jalur `/p/*`; catatan perilaku ketiganya | `ob-router`, `providers/freecode`, `providers/freepi`, `providers/commandcode` | Tes kesetaraan dengan bridge lama lulus; kasus FreePi (ads, reset session, capacity, antre 429) dan fixture NDJSON Command Code lulus; kontrak lulus | 5–7 hari |
+| M1 | Router + katalog dinamis + provider `freecode`, `freepi`, `commandcode`, `openai-compat` + jalur `/p/*`; catatan perilaku ketiganya | `ob-router`, `providers/freecode`, `providers/freepi`, `providers/commandcode`, `providers/openai-compat` | Tes kesetaraan dengan bridge lama lulus; kasus FreePi (ads, reset session, capacity, antre 429) dan fixture NDJSON Command Code lulus; kontrak lulus; model yang belum ada di katalog bisa dipanggil (passthrough); instance `openai-compat` yang didaftarkan lewat API admin langsung melayani tanpa restart | 6–8 hari |
 | M2 | Provider `gemini` + Responses + media + MCP | `providers/gemini`, `ob-server` (`/mcp`) | Tes kesetaraan dengan gsb lulus; chat, responses, gambar, MCP `web_search` jalan dengan akun asli | 7–10 hari |
 | M3 | `freelane` + combo chain + jobs + halaman Logs & Usage + notifikasi Telegram | `providers/freelane`, `onebridge` (jobs), `web/features/logs,usage` | Model free lane muncul dan menjawab; combo pindah model saat upstream 429; notifikasi terkirim dengan dedupe 1/jam | 4–5 hari |
 | M4 | Modul agy | `ob-agy` | Ke-100 test case agyp lulus dalam Rust; `onebridge agy use best` memilih akun yang sama dengan `agyp use best` pada data yang sama | 4–6 hari |
@@ -508,7 +527,8 @@ Perkiraan dihitung untuk owner + agent paruh waktu: total sekitar 5–7 minggu s
 - Token/s yang diterima klien = token/s upstream (selisih < 1%).
 - RAM idle `onebridge` di bbserver < 30 MB.
 - Tidak ada perubahan config di omp untuk model yang sudah dipakai; prefix `gsb/`, `fpi/`, `fp/`, `ofm/`, `cmc/` tetap diterima.
-- Menambah provider baru = satu crate baru di `crates/providers/` + satu baris di registry, tanpa mengubah router atau API.
+- Bridge OpenAI-compatible baru = isi form Add provider di dashboard, tanpa build ulang. Protokol baru = satu crate di `crates/providers/` + satu baris di registry, tanpa mengubah router atau API.
+- Model baru dari upstream bisa dipanggil tanpa perubahan kode atau config, dan muncul di katalog paling lambat pada sync berikutnya.
 
 ## 13. Keputusan (owner, 2026-12-06)
 
@@ -522,3 +542,4 @@ Perkiraan dihitung untuk owner + agent paruh waktu: total sekitar 5–7 minggu s
 8. **Akses publik**: tidak ada hostname API publik. `/v1/*`, `/p/*`, `/mcp` loopback-only di bbserver; 9router memanggil `127.0.0.1:20140`. Hanya dashboard `onebridge.badry.engineer` yang publik lewat Cloudflare Tunnel + Access (email owner) + admin key. Peer Mac → bbserver `/api/admin` memakai service token Access + admin key, keduanya disegel.
 9. **`/readyz`**: proses siap melayani (DB terbuka, router terbangun, HTTP up); tidak bergantung pada kesehatan provider/akun, supaya akun yang cooldown tidak memicu rollback deploy.
 10. **Telegram**: notifikasi masuk milestone M3.
+11. **Model dan provider terus bertambah**: tidak ada daftar model di kode; katalog dinamis, alias sebagai data, dan provider `openai-compat` yang didaftarkan dari dashboard (§5.6.2).
