@@ -323,7 +323,13 @@ async fn two_parallel_errors_report_one_ad() {
     ];
     fixtures.extend(ad_chain(&pixel));
     let upstream = FakeUpstream::start(fixtures).await.unwrap();
-    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), ad_config);
+    // Both requests must really overlap on the account: with the default in-flight gate of 1
+    // the second one waits behind the first's whole ad chain, which is a timing race against
+    // the 150 ms queue wait under load, and it would only prove the throttle, not single-flight.
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
+        ad_config(config);
+        config.max_inflight = 2;
+    });
     let acc = account("acc-parallel", "t", json!({"session_id": "s"}));
     let freepi_one = freepi.clone();
     let acc_one = acc.clone();
