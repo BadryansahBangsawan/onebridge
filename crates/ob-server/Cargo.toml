@@ -33,8 +33,24 @@ uuid.workspace = true
 rust-embed = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The upstream benchmark drives the real client + SSE parser against the fake upstream.
+ob-core = { workspace = true, features = ["testkit"] }
 tempfile.workspace = true
 tower = { workspace = true, features = ["util"] }
+
+# M0 baseline benches (PRD §5.9.1, §10). Manual harnesses so every case reports
+# p50/p95/p99 and runs the same code path a request takes in production.
+[[bench]]
+name = "stack"
+harness = false
+
+[[bench]]
+name = "upstream"
+harness = false
+
+[[bench]]
+name = "sse"
+harness = false
 
 [lints]
 workspace = true
