@@ -364,7 +364,7 @@ Tujuan utama jalur request adalah latensi serendah mungkin tanpa melanggar penga
 | Stream upstream berformat OpenAI (freepi, free, openai-compat) diteruskan apa adanya bila tidak ada yang perlu ditulis ulang; parse hanya bila perlu (rewrite model, cloaking tool, usage) | Tidak ada serialisasi ulang per token |
 | Akun yang baru gagal atau cooldown dilewati dari snapshot, bukan dicoba dulu | Failover tidak membayar percobaan yang pasti gagal |
 | Timeout first-byte adaptif (§5.9) | Upstream yang macet ditinggal cepat, bukan setelah 30 dtk |
-| Pemilihan akun di antara akun setara (prioritas sama, sama-sama sehat) memakai TTFT EWMA terendah 1 jam terakhir sebagai pemecah seri, seperti `latency-based-routing` LiteLLM; `auto/*` memakai TTFT p50 di skornya | Akun lewat proxy lambat otomatis jarang dipilih |
+| Pemilihan akun di antara akun setara (prioritas sama, sama-sama sehat) memakai TTFT EWMA terendah 1 jam terakhir sebagai pemecah seri, seperti `latency-based-routing` LiteLLM (dijadwalkan M6; M1 memakai round-robin di dalam tier prioritas); `auto/*` memakai TTFT p50 di skornya | Akun lewat proxy lambat otomatis jarang dipilih |
 | FreePi: iklan dilaporkan di latar untuk akun aktif sebelum `403 ads_required`; `fill-first` dengan pinjam akun idle | Tidak ada antrean atau putaran iklan di tengah request pada kasus normal |
 | Klien di Mac (omp) memakai instance Mac; 9router memakai instance bbserver | Tidak ada lompatan tambahan Mac ⇄ bbserver untuk klien lokal |
 
