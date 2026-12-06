@@ -1,0 +1,411 @@
+//! `FreepiProvider`: one instance for every FreePi account (PRD §5.6 decision 16).
+//!
+//! Per-account mutable state is keyed by [`AccountId`] and never crosses accounts: the
+//! in-flight gate, the session reset mutex, the ad throttle, and the cached `x-session-id`.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use ob_core::{
+    Account, AccountId, ChatError, ChatRequest, CredentialSink, EventStream, JobSpec, Kind, Model,
+    Provider, Quota, QuotaBucket,
+    http::{HttpOpts, send_with_header_timeout},
+    provider::Loginer,
+};
+use serde_json::{Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::{
+    ads::AdState, config::FreepiConfig, error, login::LoginStore, meta, version::VersionCache,
+};
+
+pub(crate) struct ResetState {
+    pub(crate) lock: tokio::sync::Mutex<()>,
+    pub(crate) last_success: StdMutex<Option<Instant>>,
+}
+
+impl Default for ResetState {
+    fn default() -> Self {
+        Self {
+            lock: tokio::sync::Mutex::new(()),
+            last_success: StdMutex::new(None),
+        }
+    }
+}
+
+pub(crate) struct Inner {
+    pub(crate) cfg: FreepiConfig,
+    pub(crate) sink: Arc<dyn CredentialSink>,
+    pub(crate) version: Arc<VersionCache>,
+    pub(crate) login: LoginStore,
+    pub(crate) ads: StdMutex<HashMap<AccountId, AdState>>,
+    default_client: reqwest::Client,
+    clients: StdMutex<HashMap<String, reqwest::Client>>,
+    gates: StdMutex<HashMap<AccountId, Arc<Semaphore>>>,
+    resets: StdMutex<HashMap<AccountId, Arc<ResetState>>>,
+    sessions: StdMutex<HashMap<AccountId, String>>,
+    session_lock: tokio::sync::Mutex<()>,
+}
+
+/// The FreePi provider. Cloning is cheap; every clone shares the same state.
+#[derive(Clone)]
+pub struct FreepiProvider {
+    pub(crate) inner: Arc<Inner>,
+}
+
+impl FreepiProvider {
+    pub fn new(sink: Arc<dyn CredentialSink>, config: FreepiConfig) -> Result<Self, ChatError> {
+        let default_client = ob_core::http::client(&config.http).map_err(|error| {
+            ChatError::new(
+                Kind::BadRequest,
+                format!("freepi HTTP client could not be built: {error}"),
+            )
+            .with_code("bad_http_config")
+        })?;
+        let version = Arc::new(VersionCache::new(
+            default_client.clone(),
+            config.base_url.clone(),
+            config.client_version_ttl,
+            config.fallback_client_version.clone(),
+            config.http.header_timeout,
+        ));
+        Ok(Self {
+            inner: Arc::new(Inner {
+                cfg: config,
+                sink,
+                version,
+                login: LoginStore::default(),
+                ads: StdMutex::new(HashMap::new()),
+                default_client,
+                clients: StdMutex::new(HashMap::new()),
+                gates: StdMutex::new(HashMap::new()),
+                resets: StdMutex::new(HashMap::new()),
+                sessions: StdMutex::new(HashMap::new()),
+                session_lock: tokio::sync::Mutex::new(()),
+            }),
+        })
+    }
+}
+
+impl Inner {
+    /// A pooled client for this account's egress. An invalid proxy never falls back to direct.
+    pub(crate) fn client_for(&self, acc: &Account) -> Result<reqwest::Client, ChatError> {
+        self.client_for_proxy(acc.proxy_url.as_deref())
+    }
+
+    pub(crate) fn client_for_proxy(
+        &self,
+        proxy: Option<&str>,
+    ) -> Result<reqwest::Client, ChatError> {
+        let Some(proxy) = proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) else {
+            return Ok(self.default_client.clone());
+        };
+        if let Some(client) = self
+            .clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(proxy)
+            .cloned()
+        {
+            return Ok(client);
+        }
+        let options = HttpOpts {
+            proxy: Some(proxy.to_string()),
+            ..self.cfg.http.clone()
+        };
+        let client = ob_core::http::client(&options).map_err(|_| {
+            // The proxy URL can carry credentials; never put it in an error or a log line.
+            ChatError::new(Kind::BadRequest, "freepi proxy URL is invalid").with_code("bad_proxy")
+        })?;
+        self.clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(proxy.to_string(), client.clone());
+        Ok(client)
+    }
+
+    /// The account's stable `x-session-id`. Missing from meta means a new UUID is generated
+    /// once and saved through the credential sink; it is never random per request.
+    pub(crate) async fn session_id(&self, acc: &Account) -> Result<String, ChatError> {
+        if let Some(session) = self.cached_session(acc) {
+            return Ok(session);
+        }
+        let _ensure = self.session_lock.lock().await;
+        if let Some(session) = self.cached_session(acc) {
+            return Ok(session);
+        }
+        if let Some(session) = meta::session_id(&acc.meta) {
+            let session = session.to_string();
+            self.remember_session(acc, &session);
+            return Ok(session);
+        }
+
+        let session = uuid::Uuid::new_v4().to_string();
+        self.sink
+            .save(
+                &acc.id,
+                acc.secret.clone(),
+                Some(json!({ "session_id": session })),
+            )
+            .await
+            .map_err(|error| {
+                ChatError::new(
+                    Kind::Upstream,
+                    format!("could not persist the freepi session id: {error}"),
+                )
+                .with_code("session_save_failed")
+            })?;
+        self.remember_session(acc, &session);
+        Ok(session)
+    }
+
+    fn cached_session(&self, acc: &Account) -> Option<String> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&acc.id)
+            .cloned()
+    }
+
+    fn remember_session(&self, acc: &Account, session: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(acc.id.clone(), session.to_string());
+    }
+
+    pub(crate) fn effective_auto_ad(&self, acc: &Account) -> bool {
+        self.cfg.auto_ad && meta::auto_ad(&acc.meta)
+    }
+
+    /// `POST /session/reset`, coalesced: concurrent 409s on one account share one reset.
+    pub(crate) async fn reset_session(&self, acc: &Account) -> bool {
+        let state = self
+            .resets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(acc.id.clone())
+            .or_insert_with(|| Arc::new(ResetState::default()))
+            .clone();
+        let _single_flight = state.lock.lock().await;
+        {
+            let last = state
+                .last_success
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+                return true;
+            }
+        }
+
+        let Some(token) = acc.secret.expose_str().filter(|token| !token.is_empty()) else {
+            return false;
+        };
+        let Ok(client) = self.client_for(acc) else {
+            return false;
+        };
+        let Ok(request) = client
+            .post(format!(
+                "{}/session/reset",
+                self.cfg.base_url.trim_end_matches('/')
+            ))
+            .bearer_auth(token)
+            .build()
+        else {
+            return false;
+        };
+        match send_with_header_timeout(
+            &client,
+            request,
+            Duration::from_secs(5).min(self.cfg.http.header_timeout),
+        )
+        .await
+        {
+            Ok(response) if response.status().is_success() => {
+                *state
+                    .last_success
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn gate(&self, acc: &Account) -> Option<Arc<Semaphore>> {
+        let limit = meta::max_inflight(&acc.meta)
+            .unwrap_or(self.cfg.max_inflight)
+            .min(1024);
+        if limit == 0 {
+            return None;
+        }
+        Some(
+            self.gates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(acc.id.clone())
+                .or_insert_with(|| Arc::new(Semaphore::new(limit)))
+                .clone(),
+        )
+    }
+
+    /// The per-account in-flight gate. A timeout is the PRD's `queue_wait` 429.
+    pub(crate) async fn acquire(
+        &self,
+        acc: &Account,
+    ) -> Result<Option<OwnedSemaphorePermit>, ChatError> {
+        let Some(gate) = self.gate(acc) else {
+            return Ok(None);
+        };
+        match tokio::time::timeout(self.cfg.queue_wait, gate.acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(Some(permit)),
+            _ => Err(ChatError::new(
+                Kind::RateLimit,
+                "another request is still using this FreePi account; the bridge waited and gave up",
+            )
+            .with_code("queue_wait")
+            .with_retry_after(Duration::from_secs(5))),
+        }
+    }
+
+    pub(crate) async fn quota(&self, acc: &Account) -> Result<Quota, ChatError> {
+        let client = self.client_for(acc)?;
+        let token = acc
+            .secret
+            .expose_str()
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| {
+                ChatError::new(Kind::Auth, "freepi account has no token").with_code("missing_token")
+            })?;
+        let request = client
+            .get(format!(
+                "{}/me/stats",
+                self.cfg.base_url.trim_end_matches('/')
+            ))
+            .bearer_auth(token)
+            .build()
+            .map_err(|error| {
+                ChatError::new(
+                    Kind::Upstream,
+                    format!("could not build the freepi quota request: {error}"),
+                )
+            })?;
+        let response =
+            send_with_header_timeout(&client, request, self.cfg.http.header_timeout).await?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        if !response.status().is_success() {
+            let raw = crate::chat::read_limited(response, 256 * 1024)
+                .await
+                .unwrap_or_default();
+            return Err(error::map_upstream(status, &headers, &raw, error::now_ms()));
+        }
+        let raw = crate::chat::read_limited(response, 256 * 1024).await?;
+        let value: Value = serde_json::from_slice(&raw).map_err(|error| {
+            ChatError::new(
+                Kind::Upstream,
+                format!("freepi /me/stats returned malformed JSON: {error}"),
+            )
+            .with_code("malformed_response")
+        })?;
+        Ok(quota_from(&value, error::now_ms()))
+    }
+}
+
+fn quota_from(value: &Value, now_ms: i64) -> Quota {
+    let mut buckets = Vec::new();
+    let number = |field: &str| value.get(field).and_then(Value::as_f64);
+
+    if let (Some(spent), Some(cap)) = (number("spent_usd_today"), number("cap_usd_today"))
+        && cap > 0.0
+    {
+        {
+            buckets.push(QuotaBucket {
+                bucket: "day".to_string(),
+                group: None,
+                remaining: (1.0 - spent / cap).clamp(0.0, 1.0),
+                total: Some(cap),
+                reset_at_ms: Some(error::next_utc_midnight_ms(now_ms)),
+                synthetic: false,
+            });
+        }
+    }
+
+    let refill_at = value.get("refill_at").and_then(error::parse_timestamp_ms);
+    match (
+        number("remaining_credits_today"),
+        number("allowance_credits"),
+    ) {
+        (Some(remaining), Some(total)) if total > 0.0 => {
+            buckets.push(QuotaBucket {
+                bucket: "credits".to_string(),
+                group: None,
+                remaining: (remaining / total).clamp(0.0, 1.0),
+                total: Some(total),
+                reset_at_ms: refill_at,
+                synthetic: false,
+            });
+        }
+        _ => {
+            if let Some(total) = number("credit_credits") {
+                buckets.push(QuotaBucket {
+                    bucket: "credits".to_string(),
+                    group: None,
+                    remaining: if total > 0.0 { 1.0 } else { 0.0 },
+                    total: Some(total),
+                    reset_at_ms: refill_at,
+                    synthetic: false,
+                });
+            }
+        }
+    }
+    Quota { buckets }
+}
+
+#[async_trait]
+impl Provider for FreepiProvider {
+    fn id(&self) -> &str {
+        "freepi"
+    }
+
+    async fn models(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
+        let catalog = self.inner.version.ensure().await?;
+        let credits = meta::has_credits(&acc.meta);
+        Ok(catalog
+            .models
+            .into_iter()
+            .filter(|model| credits || !requires_credits(model))
+            .collect())
+    }
+
+    async fn chat(&self, acc: &Account, request: ChatRequest) -> Result<EventStream, ChatError> {
+        self.inner.start_chat(acc, request).await
+    }
+
+    async fn quota(&self, acc: &Account) -> Result<Quota, ChatError> {
+        self.inner.quota(acc).await
+    }
+
+    fn login(&self) -> Option<&dyn Loginer> {
+        Some(self)
+    }
+
+    fn jobs(&self) -> Vec<JobSpec> {
+        // The reactive ad flow covers the request path. The scheduled "report for recently
+        // used accounts" job needs the account list, which lives in the router snapshot.
+        Vec::new()
+    }
+}
+
+fn requires_credits(model: &Model) -> bool {
+    model
+        .caps
+        .flags
+        .get("requires_credits")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}

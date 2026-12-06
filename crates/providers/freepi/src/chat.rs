@@ -1,0 +1,498 @@
+//! One FreePi chat attempt: headers, gate, reactive retries, capacity fallback, and the
+//! event stream.
+//!
+//! The upstream is OpenAI-shaped, so a stream is parsed only enough to turn it into
+//! [`ob_core::ChatEvent`]s; payloads are not re-serialised per token. The one rewrite the
+//! PRD asks for (the client's model name after a `default_model` fallback) is carried by
+//! `ChatEvent::Start { served_model }`; chunks do not name a model.
+
+use std::{collections::VecDeque, pin::Pin, time::Duration};
+
+use bytes::Bytes;
+use futures::{Stream, StreamExt, stream};
+use ob_core::{
+    Account, ChatError, ChatEvent, ChatRequest, FinishReason, Kind, Usage,
+    http::{from_reqwest_error, send_with_header_timeout, with_idle_timeout},
+    sse::{SseEvent, SseParser},
+};
+use serde_json::{Value, json};
+use tokio::sync::OwnedSemaphorePermit;
+use uuid::Uuid;
+
+use crate::{ads, error};
+
+const MAX_CHAT_BODY: usize = 16 * 1024 * 1024;
+const MAX_ERROR_BODY: usize = 64 * 1024;
+const MAX_ATTEMPTS: usize = 8;
+
+impl super::provider::Inner {
+    pub(crate) async fn start_chat(
+        &self,
+        acc: &Account,
+        request: ChatRequest,
+    ) -> Result<ob_core::EventStream, ChatError> {
+        let session = self.session_id(acc).await?;
+        let client = self.client_for(acc)?;
+        let permit = self.acquire(acc).await?;
+        let token = acc
+            .secret
+            .expose_str()
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| {
+                ChatError::new(Kind::Auth, "freepi account has no token").with_code("missing_token")
+            })?;
+        let mut body = serde_json::to_value(&request).map_err(|error| {
+            ChatError::new(
+                Kind::BadRequest,
+                format!("request could not be encoded: {error}"),
+            )
+        })?;
+        if !body.is_object() {
+            return Err(ChatError::new(
+                Kind::BadRequest,
+                "request must encode as a JSON object",
+            ));
+        }
+
+        let requested = request.model.clone();
+        let mut target = requested.clone();
+        let mut ads_retried = false;
+        let mut reset_retried = false;
+        let mut capacity_retried = false;
+        let mut fallback_used = false;
+        let mut upgrade_retried = false;
+        let mut last_error: Option<ChatError> = None;
+
+        for _ in 0..MAX_ATTEMPTS {
+            let turn_id = Uuid::new_v4().to_string();
+            body["model"] = json!(target);
+            self.version.spawn_refresh_if_stale();
+            let version = self.version.current();
+
+            let request_body = serde_json::to_vec(&body).map_err(|error| {
+                ChatError::new(
+                    Kind::BadRequest,
+                    format!("request could not be encoded: {error}"),
+                )
+            })?;
+            let upstream = client
+                .post(format!(
+                    "{}/v1/chat/completions",
+                    self.cfg.base_url.trim_end_matches('/')
+                ))
+                .bearer_auth(token)
+                .header("content-type", "application/json")
+                .header("x-client-version", version)
+                .header("x-session-id", session.clone())
+                .header("x-turn-id", turn_id.clone())
+                .body(request_body)
+                .build()
+                .map_err(|error| {
+                    ChatError::new(
+                        Kind::BadRequest,
+                        format!("could not build the freepi request: {error}"),
+                    )
+                })?;
+            let response =
+                send_with_header_timeout(&client, upstream, self.cfg.http.header_timeout).await?;
+
+            if response.status().is_success() {
+                return self.success_stream(response, target, permit).await;
+            }
+
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let raw = read_limited(response, MAX_ERROR_BODY)
+                .await
+                .unwrap_or_default();
+            let code = error::error_code(&raw);
+            let mapped = error::map_upstream(status, &headers, &raw, error::now_ms());
+            last_error = Some(mapped.clone());
+
+            if status == 426 || code.as_deref() == Some("upgrade_required") {
+                if upgrade_retried {
+                    return Err(mapped);
+                }
+                upgrade_retried = true;
+                if self.version.force_refresh().await.is_ok() {
+                    continue;
+                }
+                return Err(mapped);
+            }
+
+            if status == 403
+                && code.as_deref() == Some("ads_required")
+                && !ads_retried
+                && self.effective_auto_ad(acc)
+            {
+                ads_retried = true;
+                self.report_ad(acc, &turn_id, ads::context_header(&request).as_deref())
+                    .await;
+                continue;
+            }
+
+            if status == 409 && code.as_deref() == Some("concurrent_session") && !reset_retried {
+                reset_retried = true;
+                if self.reset_session(acc).await {
+                    continue;
+                }
+                return Err(mapped);
+            }
+
+            if status == 409 && code.as_deref() == Some("model_at_capacity") {
+                if !capacity_retried {
+                    capacity_retried = true;
+                    if self.effective_auto_ad(acc) {
+                        self.report_ad(acc, &turn_id, ads::context_header(&request).as_deref())
+                            .await;
+                    }
+                    continue;
+                }
+                if request.allow_model_fallback
+                    && !fallback_used
+                    && let Some(default_model) = self.version.default_model()
+                    && default_model != requested
+                    && default_model != target
+                {
+                    fallback_used = true;
+                    target = default_model;
+                    continue;
+                }
+                return Err(mapped);
+            }
+
+            return Err(mapped);
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            ChatError::new(
+                Kind::Capacity,
+                "freepi did not settle after repeated model retries",
+            )
+            .with_code("model_at_capacity")
+        }))
+    }
+
+    async fn success_stream(
+        &self,
+        response: reqwest::Response,
+        sent_model: String,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<ob_core::EventStream, ChatError> {
+        let event_stream = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"));
+        if event_stream {
+            return Ok(sse_stream(
+                response,
+                sent_model,
+                permit,
+                self.cfg.http.idle_timeout,
+            ));
+        }
+
+        let raw = read_limited(response, MAX_CHAT_BODY).await?;
+        let value: Value = serde_json::from_slice(&raw).map_err(|error| {
+            ChatError::new(
+                Kind::Upstream,
+                format!("freepi returned malformed JSON: {error}"),
+            )
+            .with_code("malformed_response")
+        })?;
+        if value.get("error").is_some() {
+            return Err(error::map_body_error(&value, error::now_ms()));
+        }
+        let served_model = value
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string)
+            .unwrap_or(sent_model);
+        let events = json_events(&value, served_model)?;
+        drop(permit);
+        Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+    }
+}
+
+/// Reads at most `limit` bytes of a body. A larger body is truncated; callers that need more
+/// treat the result as malformed.
+pub(crate) async fn read_limited(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, ChatError> {
+    let mut stream = response.bytes_stream();
+    let mut buffer = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(from_reqwest_error)?;
+        let remaining = limit.saturating_sub(buffer.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buffer.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            break;
+        }
+    }
+    Ok(buffer)
+}
+
+fn sse_stream(
+    response: reqwest::Response,
+    served_model: String,
+    permit: Option<OwnedSemaphorePermit>,
+    idle_timeout: Duration,
+) -> ob_core::EventStream {
+    let inner: Pin<Box<dyn Stream<Item = Result<Bytes, ChatError>> + Send>> = Box::pin(
+        with_idle_timeout(Box::pin(response.bytes_stream()), idle_timeout),
+    );
+    let mut pending = VecDeque::new();
+    pending.push_back(Ok(ChatEvent::Start { served_model }));
+    let state = SseState {
+        inner,
+        parser: SseParser::new(),
+        pending,
+        usage: None,
+        finish: None,
+        done: false,
+        _permit: permit,
+    };
+
+    Box::pin(stream::unfold(state, |mut state| async move {
+        loop {
+            if let Some(item) = state.pending.pop_front() {
+                return Some((item, state));
+            }
+            if state.done {
+                return None;
+            }
+            match state.inner.as_mut().next().await {
+                Some(Ok(chunk)) => {
+                    for event in state.parser.feed(&chunk) {
+                        process_sse(event, &mut state);
+                        if state.done {
+                            break;
+                        }
+                    }
+                }
+                Some(Err(error)) => {
+                    state.pending.clear();
+                    state.done = true;
+                    return Some((Err(error), state));
+                }
+                None => {
+                    for event in state.parser.finish() {
+                        process_sse(event, &mut state);
+                        if state.done {
+                            break;
+                        }
+                    }
+                    if !state.done {
+                        finish_stream(&mut state);
+                    }
+                }
+            }
+        }
+    }))
+}
+
+struct SseState {
+    inner: Pin<Box<dyn Stream<Item = Result<Bytes, ChatError>> + Send>>,
+    parser: SseParser,
+    pending: VecDeque<Result<ChatEvent, ChatError>>,
+    usage: Option<Usage>,
+    finish: Option<FinishReason>,
+    done: bool,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+fn process_sse(event: SseEvent, state: &mut SseState) {
+    match event {
+        SseEvent::Done => finish_stream(state),
+        SseEvent::Data(data) => {
+            let Ok(value) = serde_json::from_str::<Value>(&data) else {
+                push_error(
+                    state,
+                    ChatError::new(Kind::Upstream, "freepi sent an SSE event that is not JSON")
+                        .with_code("malformed_response"),
+                );
+                return;
+            };
+            if value.get("error").is_some() {
+                push_error(state, error::map_body_error(&value, error::now_ms()));
+                return;
+            }
+            if let Some(usage) = usage_from(value.get("usage")) {
+                state.usage = Some(usage);
+            }
+            let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+                return;
+            };
+            let Some(choice) = choices.first() else {
+                return;
+            };
+            if let Some(delta) = choice.get("delta") {
+                if let Some(reasoning) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(Value::as_str)
+                    .filter(|reasoning| !reasoning.is_empty())
+                {
+                    state
+                        .pending
+                        .push_back(Ok(ChatEvent::Reasoning(reasoning.to_string())));
+                }
+                if let Some(content) = content_text(delta.get("content"))
+                    && !content.is_empty()
+                {
+                    state.pending.push_back(Ok(ChatEvent::Delta(content)));
+                }
+                if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for (index, call) in calls.iter().enumerate() {
+                        state.pending.push_back(Ok(ChatEvent::ToolCall {
+                            index: call
+                                .get("index")
+                                .and_then(Value::as_u64)
+                                .and_then(|index| u32::try_from(index).ok())
+                                .unwrap_or(index as u32),
+                            id: call.get("id").and_then(Value::as_str).map(str::to_string),
+                            name: call
+                                .pointer("/function/name")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            arguments: call
+                                .pointer("/function/arguments")
+                                .map(arguments_text)
+                                .unwrap_or_default(),
+                        }));
+                    }
+                }
+            }
+            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                state.finish = Some(finish_reason(reason));
+            }
+        }
+    }
+}
+
+fn finish_stream(state: &mut SseState) {
+    if state.done {
+        return;
+    }
+    if let Some(usage) = state.usage.take() {
+        state.pending.push_back(Ok(ChatEvent::Usage(usage)));
+    }
+    state.pending.push_back(Ok(ChatEvent::Done(
+        state.finish.take().unwrap_or(FinishReason::Stop),
+    )));
+    state.done = true;
+}
+
+fn push_error(state: &mut SseState, error: ChatError) {
+    state.pending.clear();
+    state.done = true;
+    state.pending.push_back(Err(error));
+}
+
+fn json_events(value: &Value, served_model: String) -> Result<Vec<ChatEvent>, ChatError> {
+    let choices = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ChatError::new(Kind::Upstream, "freepi response has no choices")
+                .with_code("malformed_response")
+        })?;
+    let choice = choices.first().ok_or_else(|| {
+        ChatError::new(Kind::Upstream, "freepi response has no choices")
+            .with_code("malformed_response")
+    })?;
+    let message = choice.get("message").unwrap_or(&Value::Null);
+    let mut events = vec![ChatEvent::Start { served_model }];
+    if let Some(reasoning) = message
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .filter(|reasoning| !reasoning.is_empty())
+    {
+        events.push(ChatEvent::Reasoning(reasoning.to_string()));
+    }
+    if let Some(content) = content_text(message.get("content"))
+        && !content.is_empty()
+    {
+        events.push(ChatEvent::Delta(content));
+    }
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for (index, call) in calls.iter().enumerate() {
+            events.push(ChatEvent::ToolCall {
+                index: call
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| u32::try_from(index).ok())
+                    .unwrap_or(index as u32),
+                id: call.get("id").and_then(Value::as_str).map(str::to_string),
+                name: call
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                arguments: call
+                    .pointer("/function/arguments")
+                    .map(arguments_text)
+                    .unwrap_or_default(),
+            });
+        }
+    }
+    if let Some(usage) = usage_from(value.get("usage")) {
+        events.push(ChatEvent::Usage(usage));
+    }
+    events.push(ChatEvent::Done(
+        choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .map(finish_reason)
+            .unwrap_or(FinishReason::Stop),
+    ));
+    Ok(events)
+}
+
+fn content_text(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => Some(
+            parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(""),
+        ),
+        _ => None,
+    }
+}
+
+fn arguments_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn usage_from(value: Option<&Value>) -> Option<Usage> {
+    let usage = value?;
+    let number = |path: &str| usage.pointer(path).and_then(Value::as_u64).unwrap_or(0);
+    let mapped = Usage {
+        input: number("/prompt_tokens"),
+        output: number("/completion_tokens"),
+        cached: number("/prompt_tokens_details/cached_tokens"),
+        reasoning: number("/completion_tokens_details/reasoning_tokens"),
+    };
+    (mapped != Usage::default()).then_some(mapped)
+}
+
+fn finish_reason(reason: &str) -> FinishReason {
+    match reason {
+        "length" => FinishReason::Length,
+        "tool_calls" | "function_call" => FinishReason::ToolCalls,
+        "content_filter" => FinishReason::ContentFilter,
+        _ => FinishReason::Stop,
+    }
+}

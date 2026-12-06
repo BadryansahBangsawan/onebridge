@@ -1,0 +1,4 @@
+{
+  "_source": "9router-go internal/providers/testdata/freepi/auth-token-granted.json",
+  "token": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyXzAxSjhXVCIsImV4cCI6MTc2NzIyNTYwMH0.signature"
+}
