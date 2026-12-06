@@ -23,7 +23,9 @@ use tokio::sync::{broadcast, watch};
 
 /// Telegram answers slowly at times; a hung call must not stop the worker.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(5);
-/// Dedupe window per `event_key` (PRD §5.10).
+/// Dedupe window per `event_key` (PRD §5.10). Production dedupe lives in
+/// `Store::notification_claim`; this copy keeps the in-memory test state honest.
+#[cfg(test)]
 pub const DEDUPE_WINDOW_MS: i64 = 60 * 60 * 1_000;
 /// How often quotas are examined for the `quota:low` trigger. Events do not carry quota
 /// updates today, so the worker reads the store snapshot on this interval.
@@ -142,43 +144,30 @@ impl TelegramApi for HttpTelegram {
 // Dedupe state
 // -----------------------------------------------------------------------------------------
 
-/// Dedupe over the settings table. The store's `notification_state` table has no public
-/// method yet; the trait is the seam, and this adapter persists the same `(key, last_sent)`
-/// pair under a `notification_state:` setting key until ob-store exposes the table.
+/// Dedupe over the `notification_state` table. The one statement inside
+/// `Store::notification_claim` makes concurrent workers agree on a single send.
 #[derive(Clone)]
-pub struct SettingsNotificationState {
+pub struct StoreNotificationState {
     store: Store,
 }
 
-impl SettingsNotificationState {
+impl StoreNotificationState {
     pub fn new(store: Store) -> Self {
         Self { store }
     }
-
-    fn setting_key(event_key: &str) -> String {
-        format!("notification_state:{event_key}")
-    }
 }
 
-impl NotificationState for SettingsNotificationState {
+impl NotificationState for StoreNotificationState {
     fn claim(&self, event_key: &str, now_ms: i64) -> bool {
-        let key = Self::setting_key(event_key);
-        let last = self
-            .store
-            .setting(&key)
-            .ok()
-            .flatten()
-            .and_then(|value| value.as_i64());
-        if last.is_some_and(|sent| now_ms.saturating_sub(sent) < DEDUPE_WINDOW_MS) {
-            return false;
-        }
         // Fail closed: if the claim cannot be recorded, a duplicate would be worse than a
         // skipped alert that the next event retries.
-        if let Err(error) = self.store.set_setting(&key, &json!(now_ms)) {
-            tracing::warn!(event_key, error = %error, "notification state write failed");
-            return false;
+        match self.store.notification_claim(event_key, now_ms) {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                tracing::warn!(event_key, error = %error, "notification state write failed");
+                false
+            }
         }
-        true
     }
 }
 
@@ -233,6 +222,7 @@ struct TelegramSettings {
     chat_id: String,
 }
 
+#[derive(Clone)]
 pub struct Notifier {
     store: Store,
     events: EventBus,
@@ -426,9 +416,31 @@ impl Notifier {
             return;
         }
         let text = truncate(text);
+        if let Err(error) = self.send_with_retry(&settings, &text).await {
+            // The error never carries the URL or token (see TelegramError).
+            tracing::warn!(event_key, error = %error, "telegram notification failed");
+        }
+    }
+
+    /// A dashboard `telegram/test`: the same settings, retry and redaction as a real alert,
+    /// without the dedupe key (the owner asked for this message).
+    pub async fn send_text(&self, text: &str) -> Result<(), String> {
+        let settings = self
+            .settings()
+            .ok_or_else(|| "telegram is disabled or has no bot token".to_string())?;
+        self.send_with_retry(&settings, &truncate(text.to_string()))
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn send_with_retry(
+        &self,
+        settings: &TelegramSettings,
+        text: &str,
+    ) -> Result<(), TelegramError> {
         let mut result = self
             .api
-            .send(&settings.token, &settings.chat_id, &text)
+            .send(&settings.token, &settings.chat_id, text)
             .await;
         if let Err(TelegramError::RateLimited(retry_after)) = &result {
             // Respect Telegram's retry_after once, bounded so a worker cannot sleep for an
@@ -437,13 +449,10 @@ impl Notifier {
             tokio::time::sleep(wait).await;
             result = self
                 .api
-                .send(&settings.token, &settings.chat_id, &text)
+                .send(&settings.token, &settings.chat_id, text)
                 .await;
         }
-        if let Err(error) = result {
-            // The error never carries the URL or token (see TelegramError).
-            tracing::warn!(event_key, error = %error, "telegram notification failed");
-        }
+        result
     }
 
     fn settings(&self) -> Option<TelegramSettings> {
@@ -459,7 +468,7 @@ impl Notifier {
             .to_string();
         let token = self
             .store
-            .secret_setting("telegram_bot_token")
+            .secret_setting("telegram.bot_token")
             .ok()
             .flatten()?
             .expose_str()?
@@ -478,6 +487,14 @@ impl Notifier {
                     .map(|account| account.name)
             })
             .unwrap_or_else(|| id.to_string())
+    }
+}
+
+/// The server's `telegram/test` hook. The worker and the endpoint share one HTTP path, so a
+/// test message proves the same token, chat id and redaction as a real alert.
+impl ob_server::surface::Notifier for Notifier {
+    fn send<'a>(&'a self, text: &'a str) -> futures::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move { self.send_text(text).await })
     }
 }
 

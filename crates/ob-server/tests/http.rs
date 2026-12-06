@@ -35,7 +35,7 @@ use ob_server::{
     media::MediaStore,
     surface::{
         AccountImporter, Assembly, BuiltinProvider, ImportedAccount, InstanceFactory, InstanceSpec,
-        SessionReset, Surface,
+        Notifier, SessionReset, Surface,
     },
 };
 use ob_store::{MasterKey, MasterKeySource, NewAccount, Scope, Store};
@@ -336,6 +336,20 @@ struct Harness {
 }
 
 #[derive(Default)]
+struct RecordingNotifier {
+    sent: Mutex<Vec<String>>,
+}
+
+impl Notifier for RecordingNotifier {
+    fn send<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.sent.lock().unwrap().push(text.to_string());
+            Ok(())
+        })
+    }
+}
+
+#[derive(Default)]
 struct FakeLease {
     leased: Mutex<Option<AccountId>>,
 }
@@ -354,6 +368,7 @@ struct HarnessOptions {
     importers: Vec<(String, Arc<dyn AccountImporter>)>,
     media: Option<Arc<MediaStore>>,
     lease: Option<Arc<dyn AccountLease>>,
+    notifier: Option<Arc<dyn Notifier>>,
 }
 
 impl Default for HarnessOptions {
@@ -366,6 +381,7 @@ impl Default for HarnessOptions {
             importers: Vec::new(),
             media: None,
             lease: None,
+            notifier: None,
         }
     }
 }
@@ -404,7 +420,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         instance_factory: Some(Arc::new(TestFactory)),
         importers: options.importers.into_iter().collect(),
         session_reset: Some(Arc::new(OkReset)),
-        notifier: None,
+        notifier: options.notifier,
         media: options.media,
         lease: options.lease,
     })
@@ -1305,6 +1321,46 @@ async fn responses_refuse_previous_response_id_instead_of_ignoring_it() {
     let (status, _, bytes) = call(&harness.router, req).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(String::from_utf8_lossy(&bytes).contains("unsupported_input"));
+}
+
+#[tokio::test]
+async fn telegram_test_sends_through_the_installed_notifier() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let notifier = Arc::new(RecordingNotifier::default());
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            settings: vec![("telegram", json!({"enabled": true, "chat_id": "42"}))],
+            notifier: Some(Arc::clone(&notifier) as Arc<dyn Notifier>),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    harness
+        .store
+        .set_secret_setting("telegram.bot_token", &Secret::new(b"123:abc".to_vec()))
+        .unwrap();
+
+    let req = request(Method::POST, "/api/admin/settings/telegram/test");
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(
+        notifier.sent.lock().unwrap().as_slice(),
+        ["<b>OneBridge</b> test notification".to_string()]
+    );
+
+    harness
+        .store
+        .set_setting("telegram", &json!({"enabled": false, "chat_id": "42"}))
+        .unwrap();
+    let req = request(Method::POST, "/api/admin/settings/telegram/test");
+    let (_, _, body) = call(&harness.router, req).await;
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["ok"], false);
+    assert!(value["error"].as_str().unwrap().contains("disabled"));
+    assert_eq!(notifier.sent.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

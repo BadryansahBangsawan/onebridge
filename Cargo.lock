@@ -2311,6 +2311,7 @@ dependencies = [
  "ob-store",
  "rand",
  "reqwest",
+ "rmcp",
  "serde",
  "serde_json",
  "sha2",

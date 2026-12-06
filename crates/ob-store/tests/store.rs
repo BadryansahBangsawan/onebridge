@@ -10,6 +10,35 @@ use ob_store::{
     AccountPatch, MasterKey, MasterKeySource, NewAccount, RequestFilter, RequestLog, Scope, Store,
 };
 
+#[test]
+fn notification_claim_allows_one_send_per_hour_per_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let now = now_ms();
+    assert!(
+        store
+            .notification_claim("acct:cooldown24h:x", now)
+            .expect("claim")
+    );
+    assert!(
+        !store
+            .notification_claim("acct:cooldown24h:x", now + 1_000)
+            .expect("claim"),
+        "a second event inside the window must not send"
+    );
+    assert!(
+        store
+            .notification_claim("acct:tos_ban:x", now)
+            .expect("claim")
+    );
+    assert!(
+        store
+            .notification_claim("acct:cooldown24h:x", now + 60 * 60 * 1_000 + 1)
+            .expect("claim"),
+        "the next hour may send again"
+    );
+}
+
 fn master_key(dir: &Path) -> MasterKey {
     MasterKey::load_or_create(MasterKeySource::File(&dir.join("master.key"))).expect("master key")
 }

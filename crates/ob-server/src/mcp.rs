@@ -94,8 +94,8 @@ pub struct Hooks {
     pub media: Option<Arc<dyn MediaProvider>>,
     pub agy: Option<Arc<dyn AgyAdmin>>,
     pub peers: Option<Arc<dyn PeerStatus>>,
-    /// Combo storage the admin API already uses. Without it, combos live in the
-    /// `router.combos` setting (see [`SettingsComboStore`]).
+    /// Combo storage the dashboard already writes. Without it, `combo_upsert` is hidden:
+    /// a second store would let the two surfaces drift apart.
     pub combos: Option<Arc<dyn ComboStore>>,
 }
 
@@ -1069,7 +1069,7 @@ impl McpServer {
     }
 
     async fn combo_upsert(&self, args: &JsonObject) -> Result<CallToolResult, String> {
-        let Some(combos) = &self.combos else {
+        let Some(storage) = &self.combos else {
             return Err("combo storage is not available on this instance".to_string());
         };
         let name = str_arg(args, "name").ok_or_else(|| "name is required".to_string())?;
@@ -1108,7 +1108,7 @@ impl McpServer {
                 .into_iter()
                 .map(|entry| entry.public_id)
                 .collect();
-            let combos = self.combos.list()?;
+            let combos = storage.list()?;
             let mut unknown: Vec<&str> = Vec::new();
             for step in &steps {
                 let is_combo = step
@@ -1136,8 +1136,8 @@ impl McpServer {
             steps,
             stickiness,
         };
-        self.combos.upsert(combo.clone())?;
-        let all = self.combos.list()?;
+        storage.upsert(combo.clone())?;
+        let all = storage.list()?;
         self.surface.router().set_combos(all);
         self.audit("combo_upsert", args);
         Ok(result(
@@ -1248,91 +1248,11 @@ impl McpServer {
 // Combo storage seam
 // -----------------------------------------------------------------------------------------
 
-/// Combo persistence. The server's combo API is another piece; until it exposes a method this
-/// adapter keeps the chains in the `router.combos` setting and applies them to the live router.
+/// Combo persistence. The binary installs the store-backed adapter, so MCP and the
+/// dashboard edit the same `combos` rows.
 pub trait ComboStore: Send + Sync {
     fn list(&self) -> Result<Vec<ob_router::Combo>, String>;
     fn upsert(&self, combo: ob_router::Combo) -> Result<(), String>;
-}
-
-/// Setting-backed combos. Shape: `[{"name","mode","steps","stickiness"}]`.
-#[derive(Clone)]
-pub struct SettingsComboStore {
-    store: Store,
-}
-
-impl SettingsComboStore {
-    pub fn new(store: Store) -> Self {
-        Self { store }
-    }
-}
-
-impl ComboStore for SettingsComboStore {
-    fn list(&self) -> Result<Vec<ob_router::Combo>, String> {
-        let value = self
-            .store
-            .setting("router.combos")
-            .map_err(db_error)?
-            .unwrap_or(Value::Array(Vec::new()));
-        let Value::Array(rows) = value else {
-            return Ok(Vec::new());
-        };
-        let mut combos = Vec::new();
-        for row in rows {
-            let Some(name) = row.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let steps: Vec<String> = row
-                .get("steps")
-                .and_then(Value::as_array)
-                .map(|steps| {
-                    steps
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            combos.push(ob_router::Combo {
-                name: name.to_string(),
-                mode: if row.get("mode").and_then(Value::as_str) == Some("round-robin") {
-                    ob_router::ComboMode::RoundRobin
-                } else {
-                    ob_router::ComboMode::Fallback
-                },
-                steps,
-                stickiness: row
-                    .get("stickiness")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1)
-                    .max(1) as u32,
-            });
-        }
-        Ok(combos)
-    }
-
-    fn upsert(&self, combo: ob_router::Combo) -> Result<(), String> {
-        let mut combos = self.list()?;
-        combos.retain(|existing| existing.name != combo.name);
-        combos.push(combo);
-        let rows: Vec<Value> = combos
-            .iter()
-            .map(|combo| {
-                json!({
-                    "name": combo.name,
-                    "mode": match combo.mode {
-                        ob_router::ComboMode::RoundRobin => "round-robin",
-                        ob_router::ComboMode::Fallback => "fallback",
-                    },
-                    "steps": combo.steps,
-                    "stickiness": combo.stickiness,
-                })
-            })
-            .collect();
-        self.store
-            .set_setting("router.combos", &Value::Array(rows))
-            .map_err(db_error)
-    }
 }
 
 // -----------------------------------------------------------------------------------------

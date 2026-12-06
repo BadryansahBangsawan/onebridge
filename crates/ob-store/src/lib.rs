@@ -749,6 +749,24 @@ impl Store {
         })
     }
 
+    /// Dedupe for a notification: `true` only when this event key may send now, and the call
+    /// records the time. One message per key per hour (PRD §5.10), decided in one statement so
+    /// two workers cannot both win the same key.
+    pub fn notification_claim(&self, event_key: &str, now_ms: i64) -> Result<bool> {
+        const WINDOW_MS: i64 = 60 * 60 * 1_000;
+        let key = event_key.to_string();
+        let cutoff = now_ms.saturating_sub(WINDOW_MS);
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "INSERT INTO notification_state (event_key, last_sent_at) VALUES (?1, ?2)
+                 ON CONFLICT(event_key) DO UPDATE SET last_sent_at = excluded.last_sent_at
+                 WHERE notification_state.last_sent_at <= ?3",
+                params![key, now_ms, cutoff],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     // --- logs and events (written by the writer thread) ----------------------------------
 
     // --- M1 admin: accounts, quota, catalog, aliases, instances ------------------------

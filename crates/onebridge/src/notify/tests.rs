@@ -66,6 +66,36 @@ impl TelegramApi for FakeApi {
     }
 }
 
+#[tokio::test]
+async fn the_test_endpoint_sends_through_the_live_settings() {
+    let fixture = fixture();
+    let notifier = Notifier::new(
+        fixture.store.clone(),
+        fixture.events.clone(),
+        fixture.api.clone(),
+        fixture.state.clone(),
+    );
+    notifier
+        .send_text("<b>OneBridge</b> test notification")
+        .await
+        .expect("the test message is sent");
+    assert_eq!(
+        fixture.api.sent(),
+        vec![(
+            "42".to_string(),
+            "<b>OneBridge</b> test notification".to_string()
+        )]
+    );
+
+    // The dashboard's own check also refuses a disabled client before any HTTP call.
+    fixture
+        .store
+        .set_setting("telegram", &json!({"enabled": false, "chat_id": "42"}))
+        .expect("setting");
+    let error = notifier.send_text("hello").await.unwrap_err();
+    assert!(error.contains("disabled"), "{error}");
+}
+
 struct Fixture {
     _dir: TempDir,
     store: Store,
@@ -84,7 +114,7 @@ fn fixture() -> Fixture {
         .set_setting("telegram", &json!({"enabled": true, "chat_id": "42"}))
         .expect("telegram setting");
     store
-        .set_secret_setting("telegram_bot_token", &Secret::new(b"123:abc".to_vec()))
+        .set_secret_setting("telegram.bot_token", &Secret::new(b"123:abc".to_vec()))
         .expect("token");
     let account = store
         .upsert_account(NewAccount {

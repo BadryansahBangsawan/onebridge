@@ -146,7 +146,11 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         MEDIA_MAX_BYTES,
         MEDIA_TTL,
     ));
-    let (builtins, extra_jobs) = build_providers(
+    let BuiltProviders {
+        builtins,
+        extra_jobs,
+        gemini,
+    } = build_providers(
         &config,
         &store,
         Arc::clone(&credential_sink),
@@ -167,6 +171,14 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         provider_proxy: config.egress.get("freepi").map(|value| value.value.clone()),
     });
     let lease: Arc<dyn AccountLease> = Arc::new(build_agy_lease(&store));
+    // One notifier for the worker and the dashboard's test endpoint, so a test message
+    // proves the same token, chat id and retry path as a real alert.
+    let notifier = Arc::new(crate::notify::Notifier::new(
+        store.clone(),
+        events.clone(),
+        Arc::new(crate::notify::HttpTelegram::new()),
+        Arc::new(crate::notify::StoreNotificationState::new(store.clone())),
+    ));
     let surface = Surface::assemble(Assembly {
         store: store.clone(),
         events: Arc::new(events.clone()),
@@ -176,13 +188,15 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         instance_factory: Some(Arc::new(OpenaiInstances)),
         importers,
         session_reset: Some(session_reset),
-        notifier: None,
+        notifier: Some(Arc::clone(&notifier) as Arc<dyn ob_server::surface::Notifier>),
         media: Some(Arc::clone(&media)),
         lease: Some(lease),
     })
     .await
     .map_err(anyhow::Error::msg)
     .context("start: providers")?;
+    // One install before the first request: the media, agy, peer and combo tools.
+    crate::mcp_hooks::install(store.clone(), surface.clone(), Arc::clone(&media), gemini);
 
     let state = AppState {
         store: store.clone(),
@@ -224,15 +238,8 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     let scheduler = tokio::spawn(scheduler.run(async move {
         let _ = scheduler_stop.changed().await;
     }));
-    let notifier = tokio::spawn(
-        crate::notify::Notifier::new(
-            store.clone(),
-            events.clone(),
-            Arc::new(crate::notify::HttpTelegram::new()),
-            Arc::new(crate::notify::SettingsNotificationState::new(store.clone())),
-        )
-        .run(stop_rx),
-    );
+    let worker = (*notifier).clone();
+    let notifier_task = tokio::spawn(worker.run(stop_rx));
 
     let listener = TcpListener::bind(bind)
         .await
@@ -244,7 +251,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     let served = ob_server::serve(listener, app, shutdown_signal()).await;
     let _ = stop_tx.send(true);
     let _ = scheduler.await;
-    let _ = notifier.await;
+    let _ = notifier_task.await;
     let closed = store.close();
     served.context("serve: http")?;
     closed.context("stop: store close")?;
@@ -259,7 +266,7 @@ fn build_providers(
     sink: Arc<dyn CredentialSink>,
     events: Arc<dyn EventSink>,
     media: Arc<dyn ob_gemini::media::MediaStore>,
-) -> Result<(Vec<BuiltinProvider>, Vec<JobSpec>)> {
+) -> Result<BuiltProviders> {
     let http_for = |provider: &str| ob_core::http::HttpOpts {
         proxy: config.egress.get(provider).map(|value| value.value.clone()),
         ..ob_core::http::HttpOpts::default()
@@ -311,18 +318,20 @@ fn build_providers(
         display: "Command Code".to_string(),
     });
 
-    let gemini = ob_gemini::GeminiProvider::new(
-        ob_gemini::GeminiConfig::default(),
-        ob_gemini::GeminiDeps {
-            sink: Some(Arc::clone(&sink)),
-            events: Some(Arc::clone(&events)),
-            media_store: Some(media),
-            browser: None,
-        },
-    )
-    .map_err(|error| anyhow::anyhow!("gemini provider: {error}"))?;
+    let gemini = Arc::new(
+        ob_gemini::GeminiProvider::new(
+            ob_gemini::GeminiConfig::default(),
+            ob_gemini::GeminiDeps {
+                sink: Some(Arc::clone(&sink)),
+                events: Some(Arc::clone(&events)),
+                media_store: Some(media),
+                browser: None,
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("gemini provider: {error}"))?,
+    );
     builtins.push(BuiltinProvider {
-        provider: Arc::new(gemini),
+        provider: gemini.clone(),
         kind: "gemini".to_string(),
         display: "Gemini".to_string(),
     });
@@ -395,7 +404,19 @@ fn build_providers(
             );
         }
     }
-    Ok((builtins, extra_jobs))
+    Ok(BuiltProviders {
+        builtins,
+        extra_jobs,
+        gemini: Some(gemini),
+    })
+}
+
+/// Everything `build_providers` hands back: the registered providers, the jobs only they know
+/// about, and the concrete Gemini handle the MCP media tools call.
+struct BuiltProviders {
+    builtins: Vec<BuiltinProvider>,
+    extra_jobs: Vec<JobSpec>,
+    gemini: Option<Arc<ob_gemini::GeminiProvider>>,
 }
 
 /// `openai-compat` instances registered from the dashboard, built without a restart.

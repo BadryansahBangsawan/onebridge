@@ -338,6 +338,10 @@ fn build(ctx: Ctx) -> Router {
         .route("/api/admin/peers/{id}", delete(admin::delete_peer))
         .route("/api/admin/peers/{id}/test", post(admin::test_peer))
         .route("/api/admin/telegram/test", post(admin::telegram_test))
+        .route(
+            "/api/admin/settings/telegram/test",
+            post(admin::telegram_test),
+        )
         .route_layer(middleware::from_fn_with_state(
             ctx.clone(),
             auth::require_admin,
