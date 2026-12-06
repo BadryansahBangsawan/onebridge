@@ -17,7 +17,8 @@ No old bridge sent notifications; the rules come from PRD §5.10.
 
 ## Notes
 
-- Dedupe state is stored as settings rows `notification_state:<event_key>`, because `ob-store` has no public API for the `notification_state` table yet.
+- Dedupe uses `Store::notification_claim` on the `notification_state` table: one UPSERT, one send per key per hour, safe with two workers.
+- The worker and `POST /api/admin/settings/telegram/test` share one `Notifier`. The token is read from the sealed `telegram.bot_token`, which the dashboard writes.
 - `quota:low` comes from a scan of `Store::quotas()` every 60 s, since nothing emits quota events.
 - Any transition to `cooling` uses the `acct:cooldown24h` key, because `account.status` events do not carry the cooldown length.
 - The threshold setting is `telegram.quota_low_percent` (default 10). The dashboard Settings form does not edit it yet.

@@ -23,12 +23,14 @@ No old bridge or 9router-go spoke MCP, so every rule comes from PRD §6.2 and is
 
 ## Hooks
 
+`onebridge serve` installs them in `crates/onebridge/src/mcp_hooks.rs`: Gemini `web_search`/`generate_image`/`generate_video` (results link to `/v1/media/<id>`), `agy_status`/`agy_use` on macOS only (they run `onebridge agy …`, 90 s timeout), and the peer list from the `peers` table.
+
 `ob_server::mcp::install_hooks(Hooks { media, agy, peers, combos })` must run once before the first request. Each field is optional:
 
 - `media`: Gemini media tools (`MediaProvider`); not listed when absent.
 - `agy`: `agy_status` / `agy_use` (`AgyAdmin`, Mac only); not listed when absent.
 - `peers`: feeds the `status` tool's `peers` array (`PeerStatus`).
-- `combos`: storage used by `combo_upsert` (`ComboStore`). Without it, `SettingsComboStore` reads and writes the setting `router.combos` (`[{name, mode, steps, stickiness}]`) and calls `Router::set_combos`.
+- `combos`: optional override for `combo_upsert` storage. By default `TableComboStore` uses the `combos` table of the server's store (the same rows as `/api/admin/combos`) and then calls `Router::set_combos`.
 
 ## Not in this slice
 
