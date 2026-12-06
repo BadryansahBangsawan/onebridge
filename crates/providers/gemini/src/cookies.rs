@@ -502,18 +502,25 @@ fn parse_http_date(raw: &str) -> Option<i64> {
         // RFC 1123 ("Mon, 02 Jan 2006 ...") or RFC 850 ("Monday, 02-Jan-06 ...").
         first = parts.next()?;
     }
-    // ANSI C: "Mon Jan  2 15:04:05 2006" — reorder.
+    // ANSI C: "Mon Jan  2 15:04:05 2006" — weekday, month, day, clock, year.
     if !first.contains('-') && !first.chars().next()?.is_ascii_digit() {
-        let month = month_number(first)?;
+        let month_token = if is_weekday(first) {
+            parts.next()?
+        } else {
+            first
+        };
+        let month = month_number(month_token)?;
         let day = parts.next()?.parse::<u32>().ok()?;
         let (hour, minute, second) = parse_clock(parts.next()?)?;
         let year = parts.next()?.parse::<i32>().ok()?;
         return Some(to_unix(year, month, day, hour, minute, second));
     }
     let (day, month, year) = if let Some((day, rest)) = first.split_once('-') {
-        // RFC 850: day-Mon-year.
-        let month = month_number(rest)?;
-        let year = parts.next()?.parse::<i32>().ok()?;
+        // RFC 850: day-Mon-year, where the year is part of the same token
+        // ("02-Jan-06" / "02-Jan-2006").
+        let (month, year) = rest.split_once('-')?;
+        let month = month_number(month)?;
+        let year = year.parse::<i32>().ok()?;
         (day.parse::<u32>().ok()?, month, normalize_year(year))
     } else {
         let day = first.parse::<u32>().ok()?;
@@ -523,6 +530,15 @@ fn parse_http_date(raw: &str) -> Option<i64> {
     };
     let (hour, minute, second) = parse_clock(parts.next()?)?;
     Some(to_unix(year, month, day, hour, minute, second))
+}
+
+fn is_weekday(value: &str) -> bool {
+    value.get(..3).is_some_and(|prefix| {
+        matches!(
+            prefix.to_ascii_lowercase().as_str(),
+            "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun"
+        )
+    })
 }
 
 fn normalize_year(year: i32) -> i32 {
@@ -679,6 +695,18 @@ mod tests {
         }
         assert_eq!(jar.get("AEC"), Some("still-here"));
         assert!(!jar.header().contains("UNKNOWN"));
+    }
+
+    #[test]
+    fn rfc850_and_ansi_dates_are_understood() {
+        assert_eq!(
+            parse_http_date("Monday, 02-Jan-06 15:04:05 GMT"),
+            Some(1_136_214_245)
+        );
+        assert_eq!(
+            parse_http_date("Mon Jan  2 15:04:05 2006"),
+            Some(1_136_214_245)
+        );
     }
 
     #[test]
