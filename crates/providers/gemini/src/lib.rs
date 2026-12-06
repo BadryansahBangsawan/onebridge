@@ -13,6 +13,7 @@ pub mod config;
 pub mod cookies;
 pub mod error;
 pub mod grounding;
+pub mod login;
 pub mod media;
 pub mod request;
 pub mod rotate;
@@ -49,6 +50,7 @@ use crate::{
     client::{Clients, USER_AGENT},
     error::classify_http_status,
     grounding::{GroundedAnswer, GroundingSource},
+    login::{BrowserLauncher, ChromeLauncher, LOGIN_TIMEOUT},
     media::{GeneratedMedia, MediaStore},
     session::{SessionCache, SessionSaver},
     stream::events,
@@ -63,6 +65,9 @@ pub struct GeminiDeps {
     /// Server-owned storage for generated image/video bytes. Without it the provider still
     /// returns the bytes through `MediaMaker`; it just cannot register a public URL.
     pub media_store: Option<Arc<dyn MediaStore>>,
+    /// Local Chrome launcher for Login with Google. Tests supply a fake; production falls
+    /// back to the installed stable Chrome.
+    pub browser: Option<Arc<dyn BrowserLauncher>>,
 }
 
 /// Handles one stream writes when it closes: grounding for MCP, generated media for
@@ -85,9 +90,19 @@ struct Inner {
     sink: Option<Arc<dyn CredentialSink>>,
     events: Option<Arc<dyn EventSink>>,
     media_store: Option<Arc<dyn MediaStore>>,
+    browser: Arc<dyn BrowserLauncher>,
     rotator: rotate::Rotator,
     sessions: Arc<SessionCache>,
+    login: Mutex<Option<LoginRuntime>>,
     accounts: Mutex<HashMap<AccountId, Arc<AccountState>>>,
+}
+
+struct LoginRuntime {
+    id: String,
+    expires_at: Instant,
+    state: Arc<Mutex<ob_core::login::LoginState>>,
+    task: tokio::task::JoinHandle<()>,
+    profile: std::path::PathBuf,
 }
 
 struct AccountState {
@@ -156,7 +171,9 @@ impl GeminiProvider {
                 sink: deps.sink,
                 events: deps.events,
                 media_store: deps.media_store,
+                browser: deps.browser.unwrap_or_else(|| Arc::new(ChromeLauncher)),
                 rotator: rotate::Rotator::new(),
+                login: Mutex::new(None),
                 sessions: Arc::new(SessionCache::new(session_ttl, session_max_entries)),
                 accounts: Mutex::new(HashMap::new()),
             }),
@@ -871,6 +888,10 @@ impl Provider for GeminiProvider {
         Some(self)
     }
 
+    fn login(&self) -> Option<&dyn ob_core::provider::Loginer> {
+        Some(self)
+    }
+
     fn jobs(&self) -> Vec<JobSpec> {
         vec![JobSpec {
             name: "gemini_cookie_rotate",
@@ -894,6 +915,162 @@ impl ob_core::provider::MediaMaker for GeminiProvider {
     ) -> Result<Vec<ob_core::provider::MediaOutput>, ChatError> {
         self.generate_media(account, kind, prompt, options).await
     }
+}
+
+#[async_trait]
+impl ob_core::provider::Loginer for GeminiProvider {
+    async fn start(
+        &self,
+        req: ob_core::login::LoginStart,
+    ) -> Result<ob_core::login::LoginAttempt, ChatError> {
+        let mut slot = self.inner.login.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = slot.as_ref() {
+            let pending = matches!(
+                *current.state.lock().unwrap_or_else(|e| e.into_inner()),
+                ob_core::login::LoginState::Pending
+            );
+            if pending && current.expires_at > Instant::now() {
+                return Err(login::busy_error());
+            }
+        }
+        if let Some(previous) = slot.take() {
+            previous.task.abort();
+            let _ = std::fs::remove_dir_all(&previous.profile);
+        }
+        let profile = login::temp_profile()?;
+        let port = login::free_port()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let state = Arc::new(Mutex::new(ob_core::login::LoginState::Pending));
+        let provider = self.clone();
+        let task_profile = profile.clone();
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            run_login(provider, task_profile, port, task_state, req.proxy_url).await;
+        });
+        let expires_at = Instant::now() + LOGIN_TIMEOUT;
+        *slot = Some(LoginRuntime {
+            id: id.clone(),
+            expires_at,
+            state,
+            task,
+            profile,
+        });
+        Ok(ob_core::login::LoginAttempt {
+            id,
+            flow: ob_core::login::LoginFlow::Popup,
+            expires_at_ms: unix_ms() + LOGIN_TIMEOUT.as_millis() as i64,
+        })
+    }
+
+    async fn poll(&self, attempt_id: &str) -> ob_core::login::LoginState {
+        let slot = self.inner.login.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(runtime) = slot.as_ref().filter(|runtime| runtime.id == attempt_id) else {
+            return ob_core::login::LoginState::Failed(login::cancelled_error());
+        };
+        {
+            let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+            if runtime.expires_at <= Instant::now()
+                && matches!(*state, ob_core::login::LoginState::Pending)
+            {
+                *state = ob_core::login::LoginState::Failed(login::timeout_error());
+            }
+            match &*state {
+                ob_core::login::LoginState::Pending => ob_core::login::LoginState::Pending,
+                ob_core::login::LoginState::Done(credential) => {
+                    ob_core::login::LoginState::Done(credential.clone())
+                }
+                ob_core::login::LoginState::Failed(error) => {
+                    ob_core::login::LoginState::Failed(error.clone())
+                }
+            }
+        }
+    }
+
+    async fn cancel(&self, attempt_id: &str) {
+        let mut slot = self.inner.login.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(runtime) = slot.take().filter(|runtime| runtime.id == attempt_id) else {
+            return;
+        };
+        *runtime.state.lock().unwrap_or_else(|e| e.into_inner()) =
+            ob_core::login::LoginState::Failed(login::cancelled_error());
+        runtime.task.abort();
+        let _ = std::fs::remove_dir_all(&runtime.profile);
+    }
+
+    async fn verify(
+        &self,
+        cred: &ob_core::login::NewCredential,
+        proxy_url: Option<&str>,
+    ) -> Result<(), ChatError> {
+        let text = cred
+            .secret
+            .expose_str()
+            .ok_or_else(|| ChatError::new(Kind::Auth, "login credential is not UTF-8 text"))?;
+        let client = self.inner.clients.get(proxy_url)?;
+        login::verify_cookies(&client, &self.inner.config, text)
+            .await
+            .map(|_| ())
+    }
+}
+
+async fn run_login(
+    provider: GeminiProvider,
+    profile: std::path::PathBuf,
+    port: u16,
+    state: Arc<Mutex<ob_core::login::LoginState>>,
+    proxy_url: Option<String>,
+) {
+    let result = login_loop(&provider, &profile, port, proxy_url.as_deref()).await;
+    match result {
+        Ok((credential, email, user_agent)) => {
+            *state.lock().unwrap_or_else(|error| error.into_inner()) =
+                ob_core::login::LoginState::Done(ob_core::login::NewCredential {
+                    identity: email.clone(),
+                    secret: credential.to_secret(),
+                    meta: login::login_metadata(&email, &user_agent),
+                });
+        }
+        Err(error) => {
+            *state.lock().unwrap_or_else(|inner| inner.into_inner()) =
+                ob_core::login::LoginState::Failed(error);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+async fn login_loop(
+    provider: &GeminiProvider,
+    profile: &std::path::Path,
+    port: u16,
+    proxy_url: Option<&str>,
+) -> Result<(crate::cookies::Credential, String, String), ChatError> {
+    let deadline = Instant::now() + LOGIN_TIMEOUT;
+    let mut session = provider.inner.browser.launch(profile, port).await?;
+    let outcome = loop {
+        if Instant::now() >= deadline {
+            break Err(login::timeout_error());
+        }
+        match session.poll(port).await {
+            Ok(Some(cookies)) => break Ok(cookies),
+            Ok(None) => {}
+            Err(error) => break Err(error),
+        }
+        if session.exited() {
+            break Err(ChatError::new(
+                Kind::BadRequest,
+                "browser window was closed before Google sign-in completed",
+            )
+            .with_code("login_window_closed")
+            .with_status(409));
+        }
+        tokio::time::sleep(Duration::from_millis(900)).await;
+    };
+    session.close().await;
+    let cookies = outcome?;
+    let client = provider.inner.clients.get(proxy_url)?;
+    let (credential, email) =
+        login::verify_cookies(&client, &provider.inner.config, &cookies.cookie_header).await?;
+    Ok((credential, email, cookies.user_agent))
 }
 
 /// The scheduler job: rotate every tracked account whose own interval is due.

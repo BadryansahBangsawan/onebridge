@@ -891,6 +891,139 @@ async fn media_generation_downloads_bytes_and_hands_them_to_the_store() {
     assert_eq!(inner[45], 1);
 }
 
+struct FakeLoginSession {
+    polls: std::sync::atomic::AtomicUsize,
+    cookies: ob_gemini::login::BrowserCookies,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl ob_gemini::login::BrowserSession for FakeLoginSession {
+    async fn poll(
+        &self,
+        _port: u16,
+    ) -> Result<Option<ob_gemini::login::BrowserCookies>, ob_core::ChatError> {
+        let poll = self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok((poll >= 1).then(|| self.cookies.clone()))
+    }
+
+    fn exited(&self) -> bool {
+        false
+    }
+
+    async fn close(&mut self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct FakeLauncher {
+    cookies: ob_gemini::login::BrowserCookies,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    profile: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+}
+
+#[async_trait]
+impl ob_gemini::login::BrowserLauncher for FakeLauncher {
+    async fn launch(
+        &self,
+        profile: &std::path::Path,
+        _port: u16,
+    ) -> Result<Box<dyn ob_gemini::login::BrowserSession>, ob_core::ChatError> {
+        *self.profile.lock().unwrap() = Some(profile.to_path_buf());
+        Ok(Box::new(FakeLoginSession {
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            cookies: self.cookies.clone(),
+            closed: Arc::clone(&self.closed),
+        }))
+    }
+}
+
+fn login_fixtures(quota_body: String) -> Vec<Fixture> {
+    vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", batch_path("qpEbW"), 200).chunk(quota_body.clone(), 0),
+        Fixture::new("POST", batch_path("qpEbW"), 200).chunk(quota_body, 0),
+    ]
+}
+
+#[tokio::test]
+async fn login_with_google_returns_a_verified_credential_and_cleans_the_profile() {
+    let quota_payload: Value =
+        serde_json::from_str(include_str!("fixtures/quota_qpEbW.json")).unwrap();
+    let upstream = FakeUpstream::start(login_fixtures(batch_body("qpEbW", &quota_payload)))
+        .await
+        .unwrap();
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let profile = Arc::new(std::sync::Mutex::new(None));
+    let deps = GeminiDeps {
+        browser: Some(Arc::new(FakeLauncher {
+            cookies: ob_gemini::login::BrowserCookies {
+                cookie_header: cookie(),
+                user_agent: "FakeChrome/1".to_string(),
+            },
+            closed: Arc::clone(&closed),
+            profile: Arc::clone(&profile),
+        })),
+        ..Default::default()
+    };
+    let provider = provider(upstream.base_url(), deps);
+    let loginer = provider.login().expect("gemini supports login");
+    let attempt = loginer
+        .start(ob_core::login::LoginStart::default())
+        .await
+        .unwrap();
+    assert_eq!(attempt.flow, ob_core::login::LoginFlow::Popup);
+    assert!(
+        matches!(
+            loginer.start(ob_core::login::LoginStart::default()).await,
+            Err(ref error) if error.code.as_deref() == Some("login_busy")
+        ),
+        "a second login while one is pending is busy"
+    );
+    let mut done = None;
+    for _ in 0..60 {
+        match loginer.poll(&attempt.id).await {
+            ob_core::login::LoginState::Pending => {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+            state => {
+                done = Some(state);
+                break;
+            }
+        }
+    }
+    let ob_core::login::LoginState::Done(credential) = done.expect("login finished") else {
+        panic!("expected a completed login");
+    };
+    assert_eq!(credential.identity, "owner@example.test");
+    assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+    let path = profile.lock().unwrap().clone().expect("profile recorded");
+    assert!(!path.exists(), "the temporary Chrome profile is removed");
+}
+
+#[tokio::test]
+async fn login_verify_runs_bootstrap_models_and_quota_before_saving() {
+    let quota_payload: Value =
+        serde_json::from_str(include_str!("fixtures/quota_qpEbW.json")).unwrap();
+    let upstream = FakeUpstream::start(login_fixtures(batch_body("qpEbW", &quota_payload)))
+        .await
+        .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let credential = ob_core::login::NewCredential {
+        identity: "owner@example.test".to_string(),
+        secret: Secret::new(cookie().into_bytes()),
+        meta: json!({"email": "owner@example.test"}),
+    };
+    provider
+        .login()
+        .unwrap()
+        .verify(&credential, None)
+        .await
+        .unwrap();
+    assert!(!upstream.requests().is_empty());
+}
+
 #[tokio::test]
 async fn missing_core_cookies_are_auth_without_network() {
     let upstream = FakeUpstream::start(vec![]).await.unwrap();
