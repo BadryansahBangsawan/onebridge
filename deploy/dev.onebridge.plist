@@ -1,11 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  OneBridge dev LaunchAgent for the owner's Mac. Install by hand until `make deploy-mac`
-  lands (M5):
+  OneBridge dev LaunchAgent for the owner's Mac. First install is manual
+  (`make deploy-mac` only swaps a release binary afterwards):
+    mkdir -p ~/apps/onebridge ~/.onebridge/logs
     cp deploy/dev.onebridge.plist ~/Library/LaunchAgents/
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.onebridge.plist
-  Logs land in ~/.onebridge/logs; ExitTimeOut is longer than the 30 s drain (PRD §5.12).
+    curl -fsS 127.0.0.1:20140/readyz
+  Logs land in ~/.onebridge/logs; ExitTimeOut is longer than the 30 s drain
+  (PRD §5.12).
 -->
 <plist version="1.0">
 <dict>
