@@ -254,6 +254,19 @@ impl Config {
                 self.port.value
             );
         }
+        // Fail closed: serve drops Access verification unless both halves are set, so a half
+        // pair must stop the start (and doctor) with the variable that is missing.
+        match (&self.cf_access_aud.value, &self.cf_access_team.value) {
+            (Some(_), None) => bail!(
+                "ONEBRIDGE_CF_ACCESS_AUD is set but ONEBRIDGE_CF_ACCESS_TEAM is missing: set both \
+                 or neither"
+            ),
+            (None, Some(_)) => bail!(
+                "ONEBRIDGE_CF_ACCESS_TEAM is set but ONEBRIDGE_CF_ACCESS_AUD is missing: set both \
+                 or neither"
+            ),
+            _ => {}
+        }
         Ok(())
     }
 
@@ -625,6 +638,55 @@ NOT_A_SETTING
         )
         .unwrap();
         assert!(!cfg.is_loopback());
+    }
+
+    #[test]
+    fn half_a_cf_access_pair_is_refused() {
+        let err = Config::from_layers(
+            &layers(
+                &[],
+                &[("ONEBRIDGE_CF_ACCESS_AUD", "aud-tag")],
+                &[],
+                &BTreeMap::new(),
+            ),
+            PathBuf::from("/tmp/home"),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("ONEBRIDGE_CF_ACCESS_TEAM"),
+            "{err}"
+        );
+
+        let err = Config::from_layers(
+            &layers(
+                &[],
+                &[("ONEBRIDGE_CF_ACCESS_TEAM", "team")],
+                &[],
+                &BTreeMap::new(),
+            ),
+            PathBuf::from("/tmp/home"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ONEBRIDGE_CF_ACCESS_AUD"), "{err}");
+    }
+
+    #[test]
+    fn a_complete_cf_access_pair_is_accepted() {
+        let cfg = Config::from_layers(
+            &layers(
+                &[],
+                &[
+                    ("ONEBRIDGE_CF_ACCESS_AUD", "aud-tag"),
+                    ("ONEBRIDGE_CF_ACCESS_TEAM", "team"),
+                ],
+                &[],
+                &BTreeMap::new(),
+            ),
+            PathBuf::from("/tmp/home"),
+        )
+        .unwrap();
+        assert_eq!(cfg.cf_access_aud.value.as_deref(), Some("aud-tag"));
+        assert_eq!(cfg.cf_access_team.value.as_deref(), Some("team"));
     }
 
     #[test]
