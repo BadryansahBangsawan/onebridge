@@ -1,8 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Boxes,
+  BrainCircuit,
   FileText,
   FilterX,
+  FlaskConical,
   ListOrdered,
   MessageSquareText,
   RefreshCw,
@@ -22,6 +24,8 @@ import { ProviderLogo } from "../../ui/ProviderLogo";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
 import { TestPanel } from "../../ui/TestPanel";
 import { AliasesPanel } from "./AliasesPanel";
+import { AutoPanel } from "./AutoPanel";
+import { BenchPanel } from "./BenchPanel";
 import { CombosPanel } from "./CombosPanel";
 import {
   type Capability,
@@ -48,10 +52,12 @@ const STATUS_LABEL: Record<Model["status"], string> = {
   unknown: "Unknown",
 };
 
-type TopTab = "catalog" | "combos" | "aliases" | "prompts";
+type TopTab = "catalog" | "auto" | "bench" | "combos" | "aliases" | "prompts";
 
 const TOP_TABS: { value: TopTab; label: string; icon: typeof Boxes }[] = [
   { value: "catalog", label: "Catalog", icon: Boxes },
+  { value: "auto", label: "Auto", icon: BrainCircuit },
+  { value: "bench", label: "Bench", icon: FlaskConical },
   { value: "combos", label: "Combos", icon: ListOrdered },
   { value: "aliases", label: "Aliases", icon: Route },
   { value: "prompts", label: "System prompts", icon: FileText },
@@ -116,6 +122,8 @@ export function ModelsPage() {
         ))}
       </div>
 
+      {tab === "auto" && <AutoPanel />}
+      {tab === "bench" && <BenchPanel />}
       {tab === "combos" && <CombosPanel />}
       {tab === "aliases" && <AliasesPanel />}
       {tab === "prompts" && <PromptsPanel />}

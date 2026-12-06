@@ -23,6 +23,8 @@ const STALE: Record<string, QueryKey[]> = {
   catalog: [["models"]],
   login: [["login"]],
   setting: [["settings"]],
+  auto: [["auto-profiles"]],
+  bench: [["bench"]],
   request: [["overview"], ["usage"]],
 };
 

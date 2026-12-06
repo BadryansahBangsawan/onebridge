@@ -8,8 +8,9 @@ import { Field, Select, TextInput } from "../../ui/Fields";
 import { errorText } from "../../ui/States";
 import { Toggle } from "../../ui/Toggle";
 
-const STRATEGIES: Strategy[] = ["rotate", "lru", "priority", "fill-first"];
-const GATE_LABEL: Record<keyof Gates, string> = {
+const STRATEGIES: Strategy[] = ["rotate", "lru", "priority", "fill-first", "sticky"];
+type GateKey = "rpm" | "concurrency" | "queue_wait_ms" | "min_interval_ms";
+const GATE_LABEL: Record<GateKey, string> = {
   rpm: "Requests / minute",
   concurrency: "Parallel requests",
   queue_wait_ms: "Queue wait (ms)",
@@ -50,6 +51,7 @@ function SettingsForm({
 }) {
   const [strategy, setStrategy] = useState<Strategy>(provider.strategy);
   const [gates, setGates] = useState<Gates>(provider.gates);
+  const [reserve, setReserve] = useState(provider.gates.reserve_percent ?? 5);
   const [display, setDisplay] = useState(provider.display);
   const autoAd = provider.settings.auto_ad === true;
   const [autoAdOn, setAutoAdOn] = useState(autoAd);
@@ -59,7 +61,13 @@ function SettingsForm({
     mutationFn: () =>
       api.providers.update(provider.id, {
         strategy,
-        gates,
+        gates: {
+          rpm: gates.rpm,
+          concurrency: gates.concurrency,
+          queue_wait_ms: gates.queue_wait_ms,
+          min_interval_ms: gates.min_interval_ms,
+          ...(strategy === "sticky" ? { reserve_percent: reserve } : {}),
+        },
         display: display.trim() || undefined,
         ...(provider.kind === "freepi" ? { settings: { ...provider.settings, auto_ad: autoAdOn } } : {}),
       }),
@@ -71,11 +79,20 @@ function SettingsForm({
 
   function submit(e: FormEvent) {
     e.preventDefault();
-    for (const [key, value] of Object.entries(gates)) {
+    for (const [key, value] of Object.entries({
+      rpm: gates.rpm,
+      concurrency: gates.concurrency,
+      queue_wait_ms: gates.queue_wait_ms,
+      min_interval_ms: gates.min_interval_ms,
+    })) {
       if (!Number.isFinite(value) || value < 0) {
-        setError(`${GATE_LABEL[key as keyof Gates]} must be zero or more.`);
+        setError(`${GATE_LABEL[key as GateKey]} must be zero or more.`);
         return;
       }
+    }
+    if (strategy === "sticky" && (!Number.isInteger(reserve) || reserve < 0 || reserve > 100)) {
+      setError("Reserve must be a whole percent between 0 and 100.");
+      return;
     }
     setError(null);
     save.mutate();
@@ -109,7 +126,7 @@ function SettingsForm({
       <fieldset className="flex flex-col gap-3">
         <legend className="mb-1 text-[13px] font-medium">Gates</legend>
         <div className="grid gap-3 sm:grid-cols-2">
-          {(Object.keys(GATE_LABEL) as (keyof Gates)[]).map((key) => (
+          {(Object.keys(GATE_LABEL) as GateKey[]).map((key) => (
             <Field key={key} label={GATE_LABEL[key]}>
               {(ids) => (
                 <TextInput
@@ -117,7 +134,7 @@ function SettingsForm({
                   type="number"
                   min={0}
                   step={1}
-                  value={gates[key]}
+                  value={gates[key] ?? 0}
                   onChange={(e) => setGates((g) => ({ ...g, [key]: Number(e.target.value) }))}
                   className="num"
                 />
@@ -125,6 +142,25 @@ function SettingsForm({
             </Field>
           ))}
         </div>
+        {strategy === "sticky" && (
+          <Field
+            label="Reserve %"
+            hint="Hand the account over once its lowest quota bucket drops to this percent."
+          >
+            {(ids) => (
+              <TextInput
+                {...ids}
+                type="number"
+                min={0}
+                max={100}
+                step={1}
+                value={reserve}
+                onChange={(e) => setReserve(Number(e.target.value))}
+                className="num"
+              />
+            )}
+          </Field>
+        )}
       </fieldset>
 
       {provider.kind === "freepi" && (

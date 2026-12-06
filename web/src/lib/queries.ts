@@ -66,6 +66,20 @@ export function settingQuery<K extends SettingsKey>(key: K) {
 
 export const systemQuery = queryOptions({ queryKey: ["system"], queryFn: api.system });
 
+export const autoProfilesQuery = queryOptions({
+  queryKey: ["auto-profiles"],
+  queryFn: api.autoProfiles.list,
+});
+
+/** Bench runs, optionally narrowed to one model id. */
+export function benchQuery(model?: string) {
+  return queryOptions({
+    queryKey: ["bench", model ?? ""],
+    queryFn: () => api.bench.list(model),
+    staleTime: 10_000,
+  });
+}
+
 export const peersQuery = queryOptions({
   queryKey: ["peers"],
   queryFn: api.peers.list,

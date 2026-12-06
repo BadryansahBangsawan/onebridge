@@ -11,12 +11,14 @@ import { Dialog } from "../../ui/Dialog";
 import { Field, TextInput } from "../../ui/Fields";
 import { errorText } from "../../ui/States";
 import { useCopy } from "../shell/clipboard";
+import { GoogleStep } from "./GoogleStep";
 
 type Step =
   | { kind: "choose" }
   | { kind: "key"; provider: string }
   | { kind: "login"; provider: string }
-  | { kind: "session"; start: LoginStart };
+  | { kind: "google"; provider: "gemini" | "antigravity" }
+  | { kind: "session"; start: LoginStart; restart: "login" | "google" };
 
 export function AddAccountDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const qc = useQueryClient();
@@ -37,7 +39,11 @@ export function AddAccountDialog({ open, onClose }: { open: boolean; onClose: ()
   return (
     <Dialog open={open} onClose={close} title="Add account" width={600}>
       {step.kind === "choose" && (
-        <ChooseStep compat={compat} onPick={(kind, provider) => setStep({ kind, provider })} />
+        <ChooseStep
+          compat={compat}
+          onPick={(kind, provider) => setStep({ kind, provider })}
+          onGoogle={(provider) => setStep({ kind: "google", provider })}
+        />
       )}
       {step.kind === "key" && (
         <KeyStep
@@ -56,13 +62,32 @@ export function AddAccountDialog({ open, onClose }: { open: boolean; onClose: ()
           provider={step.provider}
           providerLabel={label(step.provider)}
           onBack={() => setStep({ kind: "choose" })}
-          onStarted={(start) => setStep({ kind: "session", start })}
+          onStarted={(start) => setStep({ kind: "session", start, restart: "login" })}
+        />
+      )}
+      {step.kind === "google" && (
+        <GoogleStep
+          provider={step.provider}
+          providerLabel={label(step.provider)}
+          onBack={() => setStep({ kind: "choose" })}
+          onStarted={(start) => setStep({ kind: "session", start, restart: "google" })}
+          onDone={() => {
+            void qc.invalidateQueries({ queryKey: ["accounts"] });
+            void qc.invalidateQueries({ queryKey: ["providers"] });
+            close();
+          }}
         />
       )}
       {step.kind === "session" && (
         <SessionStep
           start={step.start}
-          onRestart={() => setStep({ kind: "login", provider: step.start.provider })}
+          onRestart={() =>
+            setStep(
+              step.restart === "google"
+                ? { kind: "google", provider: step.start.provider as "gemini" | "antigravity" }
+                : { kind: "login", provider: step.start.provider },
+            )
+          }
           onDone={() => {
             void qc.invalidateQueries({ queryKey: ["accounts"] });
             void qc.invalidateQueries({ queryKey: ["providers"] });
@@ -77,9 +102,11 @@ export function AddAccountDialog({ open, onClose }: { open: boolean; onClose: ()
 function ChooseStep({
   compat,
   onPick,
+  onGoogle,
 }: {
   compat: Provider[];
   onPick: (kind: "key" | "login", provider: string) => void;
+  onGoogle: (provider: "gemini" | "antigravity") => void;
 }) {
   const option = (title: string, hint: string, onClick: () => void, icon: string) => (
     <button
@@ -101,6 +128,18 @@ function ChooseStep({
     <div className="flex flex-col gap-5">
       <section className="flex flex-col gap-2">
         <h3 className="text-[13px] font-medium text-fg-2">Sign in</h3>
+        {option(
+          "Gemini",
+          "Login with Google in a Chrome window on the Mac, or paste cookies.",
+          () => onGoogle("gemini"),
+          "GM",
+        )}
+        {option(
+          "Antigravity",
+          "Login with Google, or paste a refresh-token JSON.",
+          () => onGoogle("antigravity"),
+          "AG",
+        )}
         {option("FreePi", "Sign in with GitHub in your browser.", () => onPick("login", "freepi"), "FP")}
         {option(
           "freecode",
@@ -461,6 +500,18 @@ function SessionStep({
             </p>
           )}
         </>
+      ) : start.flow === "popup" ? (
+        <>
+          <p className="text-[13px] text-fg-2">
+            A Chrome window opened on the machine running OneBridge. Sign in with Google there; the window
+            closes by itself once the login is captured.
+          </p>
+          {start.message && (
+            <p className="rounded-xl border border-line bg-panel-2 px-3 py-2 text-xs leading-relaxed text-fg-2">
+              {start.message}
+            </p>
+          )}
+        </>
       ) : (
         <>
           <p className="text-[13px] text-fg-2">
@@ -491,7 +542,7 @@ function SessionStep({
 
       <div className="flex items-center gap-2 text-[13px] text-fg-2" role="status">
         <Loader2 size={15} className="animate-spin text-lime" />
-        Waiting for the provider…
+        {start.flow === "popup" ? "Waiting for the Chrome window…" : "Waiting for the provider…"}
         <span className="ml-auto text-xs text-fg-3 num">
           expires in {formatCountdown(start.expires_at_ms, now)}
         </span>

@@ -91,6 +91,7 @@ export const STRATEGY_LABEL: Record<Strategy, string> = {
   lru: "Least recently used",
   priority: "Priority",
   "fill-first": "Fill first",
+  sticky: "Sticky",
 };
 
 export const STRATEGY_HINT: Record<Strategy, string> = {
@@ -98,6 +99,7 @@ export const STRATEGY_HINT: Record<Strategy, string> = {
   lru: "Prefer the account that has been idle longest.",
   priority: "Highest priority first, round-robin inside a priority.",
   "fill-first": "Stay on one account until its quota runs out.",
+  sticky: "Stay on one account while its lowest quota stays above the reserve.",
 };
 
 export function maskHint(hint: string | undefined): string {
