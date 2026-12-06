@@ -475,6 +475,41 @@ fn writes_a_refreshed_token_back_to_the_profile_when_the_session_ends() {
 }
 
 #[test]
+fn falls_back_to_the_last_written_profile_when_the_refresh_token_rotates() {
+    let harness = Harness::new();
+    let e = harness.seed_three();
+    let rotated = format!(
+        r#"{{"extra":1,"token":{{"access_token":"new-access","refresh_token":"rotated-{}"}}}}"#,
+        e[1]
+    );
+    harness.set_launch_live(&rotated);
+
+    harness.run_ok(&["run", "2"]);
+    assert_eq!(harness.secret(&e[1]).as_deref(), Some(rotated.as_str()));
+    let index = harness.vault().load_index().expect("index");
+    assert_eq!(
+        index.find(&e[1]).expect("b").fingerprint,
+        fingerprint(&format!("rotated-{}", e[1]))
+    );
+    assert_eq!(harness.active().as_deref(), Some(e[1].as_str()));
+}
+
+#[test]
+fn falls_back_to_the_active_profile_when_a_plain_run_rotates_the_token() {
+    let harness = Harness::new();
+    let e = harness.seed_three();
+    let rotated = format!(
+        r#"{{"extra":1,"token":{{"access_token":"new-access","refresh_token":"rotated-{}"}}}}"#,
+        e[0]
+    );
+    harness.set_launch_live(&rotated);
+
+    harness.run_ok(&["run"]);
+    assert_eq!(harness.secret(&e[0]).as_deref(), Some(rotated.as_str()));
+    assert_eq!(harness.active().as_deref(), Some(e[0].as_str()));
+}
+
+#[test]
 fn restores_a_login_left_pending_by_an_interrupted_sign_in() {
     let harness = Harness::new();
     let e = harness.seed_three();
