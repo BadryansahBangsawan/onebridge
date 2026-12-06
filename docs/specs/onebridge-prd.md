@@ -413,7 +413,7 @@ Satu file `onebridge.db`, mode WAL, satu thread penulis dan pool pembaca. Migras
 | `requests` | `id`, `ts`, `key_id`, `model` (diminta), `served_model`, `provider`, `account_id` (null untuk provider tanpa akun), `prompt_id`, `prompt_version`, `status`, `error_code`, `ttft_ms`, `duration_ms`, `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_reasoning`, `failovers`; indeks `ts`, `(provider, ts)` |
 | `usage_daily` | rollup per hari × provider × model untuk heatmap dan tren |
 | `events` | `ts`, `level`, `kind`, `provider`, `account_id`, `request_id`, `message`, `data` |
-| `settings` | setting yang bisa diubah dari dashboard (strategi, RPM, auto-ad, mode provider, reserve agy, retensi, Telegram, R2, installation id freecode); nilai rahasia disegel |
+| `settings` | setting yang bisa diubah dari dashboard (strategi, RPM, auto-ad, mode provider, reserve agy, retensi, Telegram, R2); nilai rahasia disegel. Installation id freecode ada di `accounts.meta.installation`, bukan di sini |
 | `peers` | `id`, `name`, `url`, `admin_key_enc`, `cf_client_id_enc`, `cf_client_secret_enc`, `last_seen_at`, `status` |
 | `notification_state` | `event_key`, `last_sent_at` |
 | `auto_profiles` | `name`, `caps_required` (JSON), `min_context`, `providers_allow`, `providers_deny`, `weights` (JSON), `enabled` |
