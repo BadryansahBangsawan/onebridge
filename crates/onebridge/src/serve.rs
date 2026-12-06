@@ -10,9 +10,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use ob_core::{AccountId, EventSink};
-use ob_server::{AppState, CfAccess, EventBus, ServerConfig};
-use ob_store::{AccountRow, ApiKey, MasterKey, MasterKeySource, Scope, Store};
+use futures::future::BoxFuture;
+use ob_core::{Account, AccountId, ChatError, CredentialSink, EventSink, Kind, Provider, Secret};
+use ob_router::RouterConfig;
+use ob_server::{
+    AppState, CfAccess, EventBus, ServerConfig,
+    surface::{Assembly, BuiltinProvider, InstanceFactory, InstanceSpec, SessionReset, Surface},
+};
+use ob_store::{AccountPatch, AccountRow, ApiKey, MasterKey, MasterKeySource, Scope, Store};
 use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
@@ -116,11 +121,40 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         browser_login: config.browser_login.value,
     };
     let ready = Arc::new(AtomicBool::new(false));
+
+    // Provider crates are built here, not in ob-server: the HTTP crate only sees the
+    // `Provider` trait (PRD §5.4).
+    let credential_sink: Arc<dyn CredentialSink> = Arc::new(StoreCredentials {
+        store: store.clone(),
+    });
+    let builtins = build_providers(&config, &store, credential_sink)?;
+    let provider_jobs: Vec<Arc<dyn Provider>> = builtins
+        .iter()
+        .map(|builtin| Arc::clone(&builtin.provider))
+        .collect();
+    let session_reset: Arc<dyn SessionReset> = Arc::new(FreepiSessionReset {
+        base_url: "https://api.freepi.ai".to_string(),
+        provider_proxy: config.egress.get("freepi").map(|value| value.value.clone()),
+    });
+    let surface = Surface::assemble(Assembly {
+        store: store.clone(),
+        events: Arc::new(events.clone()),
+        router_config: RouterConfig::default(),
+        providers: builtins,
+        enabled: config.providers.value.clone(),
+        instance_factory: Some(Arc::new(OpenaiInstances)),
+        session_reset: Some(session_reset),
+    })
+    .await
+    .map_err(anyhow::Error::msg)
+    .context("start: providers")?;
+
     let state = AppState {
         store: store.clone(),
         events: events.clone(),
         config: Arc::new(server_config),
         ready: ready.clone(),
+        surface: surface.clone(),
     };
 
     let sink: Arc<dyn EventSink> = Arc::new(events.clone());
@@ -139,6 +173,14 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         MAINTENANCE_TIMEOUT,
         Arc::new(RollupJob::new(store.clone())),
     );
+    for spec in surface.jobs() {
+        scheduler.add(spec);
+    }
+    for provider in provider_jobs {
+        for spec in provider.jobs() {
+            scheduler.add(spec);
+        }
+    }
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut scheduler_stop = stop_rx;
     let scheduler = tokio::spawn(scheduler.run(async move {
@@ -150,7 +192,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         .with_context(|| format!("start: http bind {bind}"))?;
     let app = ob_server::app(state.clone());
     ready.store(true, Ordering::SeqCst);
-    tracing::info!(%bind, "onebridge ready");
+    tracing::info!(%bind, providers = ?config.providers.value, "onebridge ready");
 
     let served = ob_server::serve(listener, app, shutdown_signal()).await;
     let _ = stop_tx.send(true);
@@ -159,6 +201,212 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     served.context("serve: http")?;
     closed.context("stop: store close")?;
     Ok(())
+}
+
+// --- provider assembly --------------------------------------------------------------------
+
+fn build_providers(
+    config: &Config,
+    store: &Store,
+    sink: Arc<dyn CredentialSink>,
+) -> Result<Vec<BuiltinProvider>> {
+    let http_for = |provider: &str| ob_core::http::HttpOpts {
+        proxy: config.egress.get(provider).map(|value| value.value.clone()),
+        ..ob_core::http::HttpOpts::default()
+    };
+    let mut builtins: Vec<BuiltinProvider> = Vec::new();
+
+    let freecode = ob_freecode::FreecodeProvider::new(
+        ob_freecode::FreecodeConfig {
+            http: http_for("freecode"),
+            ..ob_freecode::FreecodeConfig::default()
+        },
+        Arc::clone(&sink),
+    );
+    builtins.push(BuiltinProvider {
+        provider: Arc::new(freecode),
+        kind: "freecode".to_string(),
+        display: "FreeCode".to_string(),
+    });
+
+    let auto_ad = store
+        .setting("provider.freepi.settings")
+        .ok()
+        .flatten()
+        .and_then(|value| value.get("auto_ad").and_then(serde_json::Value::as_bool))
+        .unwrap_or(true);
+    let mut freepi_config = ob_freepi::FreepiConfig {
+        http: http_for("freepi"),
+        auto_ad,
+        ..ob_freepi::FreepiConfig::default()
+    };
+    freepi_config.identity.timezone = config.tz.value.clone();
+    let freepi = ob_freepi::FreepiProvider::new(Arc::clone(&sink), freepi_config)
+        .map_err(|error| anyhow::anyhow!("freepi provider: {error}"))?;
+    builtins.push(BuiltinProvider {
+        provider: Arc::new(freepi),
+        kind: "freepi".to_string(),
+        display: "FreePi".to_string(),
+    });
+
+    let commandcode = ob_commandcode::CommandcodeProvider::new(ob_commandcode::CommandcodeConfig {
+        http: http_for("commandcode"),
+        ..ob_commandcode::CommandcodeConfig::default()
+    })
+    .map_err(|error| anyhow::anyhow!("commandcode provider: {error}"))?;
+    builtins.push(BuiltinProvider {
+        provider: Arc::new(commandcode),
+        kind: "commandcode".to_string(),
+        display: "Command Code".to_string(),
+    });
+
+    for provider in &config.providers.value {
+        if !matches!(
+            provider.as_str(),
+            "freecode" | "freepi" | "commandcode" | "openai-compat"
+        ) {
+            tracing::warn!(
+                provider = %provider,
+                "provider is not available in this build yet; skipping"
+            );
+        }
+    }
+    Ok(builtins)
+}
+
+/// `openai-compat` instances registered from the dashboard, built without a restart.
+struct OpenaiInstances;
+
+impl InstanceFactory for OpenaiInstances {
+    fn build(&self, spec: &InstanceSpec) -> std::result::Result<Arc<dyn Provider>, ChatError> {
+        use ob_core::Model;
+        use ob_openai_compat::{AuthKind, InstanceConfig, Mode, ModelSource};
+
+        let mut config = InstanceConfig::new(&spec.id, &spec.base_url);
+        config.auth = match spec.auth_kind.as_str() {
+            "bearer" => AuthKind::Bearer,
+            "header" => AuthKind::Header,
+            _ => AuthKind::None,
+        };
+        config.auth_header = spec.auth_header.clone();
+        config.secret = spec.secret.clone();
+        config.headers = spec.headers.clone().into_iter().collect();
+        config.egress = spec.egress.clone();
+        config.model_source = if spec.model_source == "static" {
+            ModelSource::Static(
+                spec.models
+                    .iter()
+                    .map(|id| Model {
+                        id: id.clone(),
+                        display: None,
+                        context: None,
+                        caps: Default::default(),
+                    })
+                    .collect(),
+            )
+        } else {
+            ModelSource::Fetch
+        };
+        config.mode = if spec.mode == "strict" {
+            Mode::Strict
+        } else {
+            Mode::Passthrough
+        };
+        let provider = ob_openai_compat::OpenaiCompatProvider::new(config)?;
+        Ok(Arc::new(provider))
+    }
+}
+
+/// Persists every credential a provider rotates (PRD §5.5, §8).
+struct StoreCredentials {
+    store: Store,
+}
+
+#[async_trait::async_trait]
+impl CredentialSink for StoreCredentials {
+    async fn save(
+        &self,
+        account: &AccountId,
+        secret: Secret,
+        meta_patch: Option<serde_json::Value>,
+    ) -> std::result::Result<(), ChatError> {
+        let store = self.store.clone();
+        let account = account.clone();
+        tokio::task::spawn_blocking(move || {
+            store
+                .save_secret(&account, &secret)
+                .map_err(|error| format!("saving the credential: {error}"))?;
+            if let Some(meta_patch) = meta_patch {
+                store
+                    .update_account(
+                        &account,
+                        AccountPatch {
+                            meta_patch: Some(meta_patch),
+                            ..AccountPatch::default()
+                        },
+                    )
+                    .map_err(|error| format!("saving account metadata: {error}"))?;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|error| ChatError::new(Kind::Upstream, format!("credential task: {error}")))?
+        .map_err(|error| ChatError::new(Kind::Upstream, error).with_code("credential_not_saved"))
+    }
+}
+
+/// FreePi `/session/reset` (PRD §5.6.1): releases the account's other sessions so the next
+/// request can take one of its four slots. The provider keeps its own single-flight reset
+/// on a 409; this is the owner-triggered action from the dashboard.
+struct FreepiSessionReset {
+    base_url: String,
+    provider_proxy: Option<String>,
+}
+
+impl SessionReset for FreepiSessionReset {
+    fn reset<'a>(
+        &'a self,
+        account: &'a Account,
+    ) -> BoxFuture<'a, std::result::Result<(), ChatError>> {
+        Box::pin(async move {
+            let opts = ob_core::http::HttpOpts {
+                proxy: account
+                    .proxy_url
+                    .clone()
+                    .or_else(|| self.provider_proxy.clone()),
+                ..ob_core::http::HttpOpts::default()
+            };
+            let client = ob_core::http::client(&opts).map_err(ob_core::http::from_reqwest_error)?;
+            let mut request = client
+                .post(format!(
+                    "{}/session/reset",
+                    self.base_url.trim_end_matches('/')
+                ))
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("Bearer {}", account.secret.expose_str().unwrap_or_default()),
+                );
+            if let Some(session) = account
+                .meta
+                .get("session_id")
+                .and_then(serde_json::Value::as_str)
+            {
+                request = request.header("x-session-id", session);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(ob_core::http::from_reqwest_error)?;
+            if !response.status().is_success() {
+                return Err(ChatError::new(
+                    Kind::Upstream,
+                    format!("FreePi session reset answered {}", response.status()),
+                )
+                .with_code("reset_failed"));
+            }
+            Ok(())
+        })
+    }
 }
 
 async fn shutdown_signal() {
