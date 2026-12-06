@@ -218,7 +218,6 @@ pub struct Credential {
     /// gsb `BRIDGE_BL_OVERRIDE`: pin the build label instead of taking cfb2h from /app.
     pub bl_override: Option<String>,
     document: Option<serde_json::Value>,
-    raw: String,
 }
 
 /// Bootstrap values from the /app page. `at` is the SNlM0e XSRF token.
@@ -344,7 +343,6 @@ impl Credential {
             auth_user,
             bl_override,
             document,
-            raw: trimmed.to_string(),
         })
     }
 
@@ -375,7 +373,6 @@ impl Credential {
             }
             return Secret::new(serde_json::to_vec(&object).unwrap_or_default());
         }
-        let _ = &self.raw;
         Secret::new(self.jar.header().into_bytes())
     }
 }
