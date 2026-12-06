@@ -95,3 +95,9 @@ Known limits from this slice:
 - `bench.hour` is UTC. A manual `POST /api/admin/bench/run` is not capped by the nightly budget.
 - Bench traffic writes no `requests` rows, so it does not move the 24 h success/TTFT stats.
 - The peer SSE proxy has the 2 s connect limit but no total limit; peer SSE forwarding has no test.
+
+## Live-test fixes (2026-12-07)
+
+- `requests.routed_model` (migration `0007_routed_model`) stores the catalog id the router chose. Per-model stats key on it; rows written before it fall back to the client id without its `<provider>/` prefix. Failed requests that never routed keep the client id. Test: `ob-store tests/store.rs::request_stats_use_the_routed_catalog_id`.
+- The auto-profile candidate list uses `ob_router::auto_score`, so the dashboard shows the order the router routes by.
+- MCP `status` lists every configured provider, including one whose only account is a shared account.

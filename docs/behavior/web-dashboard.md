@@ -56,3 +56,7 @@ Models has Combos, Aliases and System prompts tabs (plus the System prompt tab o
 - Stream kinds `auto.*` invalidate `["auto-profiles"]`, `bench.*` invalidate `["bench"]` (`web/src/lib/stream.test.ts`).
 
 Verified against the contract mock at 1440×900 and 390×844; not yet against a live `ob-server`.
+
+## Live-test fixes (2026-12-07)
+
+- The request timeline counts offsets from the first event (`timelineOffset` in `web/src/features/logs/filters.ts`): the request row's `ts_ms` is the end time.
