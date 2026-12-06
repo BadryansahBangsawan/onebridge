@@ -33,8 +33,8 @@ export function KeysPanel() {
 
   return (
     <section className="panel overflow-hidden" aria-labelledby="keys-title">
-      <div className="flex flex-wrap items-start justify-between gap-3 px-5 pt-5 pb-3.5 sm:px-[22px]">
-        <div>
+      <div className="flex items-start justify-between gap-3 px-5 pt-5 pb-3.5 sm:px-[22px]">
+        <div className="min-w-0">
           <h2 id="keys-title" className="text-[15.5px] font-semibold">
             API keys
           </h2>
@@ -43,7 +43,7 @@ export function KeysPanel() {
             <code className="text-fg-2">/p/:provider/v1</code>.
           </p>
         </div>
-        {keys.data && keys.data.length > 0 && newKey}
+        {keys.data && keys.data.length > 0 && <div className="shrink-0">{newKey}</div>}
       </div>
 
       {keys.isPending && (
@@ -86,11 +86,11 @@ export function KeysPanel() {
                     revoked ? "opacity-55" : ""
                   }`}
                 >
-                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <div className="flex min-w-0 basis-full items-center gap-2.5 sm:basis-auto">
                     <span className="grid size-[30px] shrink-0 place-items-center rounded-[10px] border border-line bg-raise text-fg-2">
                       <KeyRound size={14} />
                     </span>
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <p className="truncate text-[13.5px] font-semibold text-fg">{k.name}</p>
                       <p className="truncate text-[11.5px] text-fg-3 num">
                         ob_••••{k.id.slice(-4)} · created {formatDate(k.created_at_ms)}

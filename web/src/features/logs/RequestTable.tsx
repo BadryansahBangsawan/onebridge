@@ -9,7 +9,7 @@ import { useMediaQuery } from "../../lib/useMediaQuery";
 import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 
-const DESKTOP_GRID = "grid-cols-[70px_minmax(0,1.4fr)_100px_96px_76px_62px_68px_98px]";
+const DESKTOP_GRID = "grid-cols-[64px_minmax(0,2fr)_78px_78px_68px_56px_62px_88px]";
 
 function Tokens({ row }: { row: RequestRow }) {
   return (

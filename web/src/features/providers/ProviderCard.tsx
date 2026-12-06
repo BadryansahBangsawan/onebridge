@@ -63,7 +63,9 @@ export function ProviderCard({
   const result = tested ? (test.data ?? null) : (externalTest ?? null);
 
   return (
-    <article className={`panel flex flex-col gap-3.5 p-5 sm:p-[22px] ${p.enabled ? "" : "opacity-65"}`}>
+    <article
+      className={`panel min-w-0 flex flex-col gap-3.5 p-5 sm:p-[22px] ${p.enabled ? "" : "opacity-65"}`}
+    >
       <div className="flex items-center gap-3">
         <ProviderLogo kind={p.kind} name={providerTitle(p)} size={42} />
         <div className="min-w-0 flex-1">
@@ -87,7 +89,7 @@ export function ProviderCard({
       <div className="flex items-center justify-between gap-2.5">
         <Pill tone={HEALTH_TONE[p.health]}>{HEALTH_LABEL[p.health]}</Pill>
         <span className="text-xs text-fg-3">
-          {p.enabled ? (p.removable ? "Custom" : `${p.models} models`) : "Disabled"}
+          {p.enabled ? (p.removable ? "Custom" : "Built in") : "Disabled"}
         </span>
       </div>
 
@@ -102,8 +104,8 @@ export function ProviderCard({
         <Stat label="Requests" value={metrics ? exact(metrics.requests) : "0"} />
         <Stat label="TTFT p50" value={metrics?.ttftMs !== undefined ? formatMs(metrics.ttftMs) : "—"} />
         <Stat
-          label={metrics?.successRate !== undefined ? "Success" : "Models"}
-          value={metrics?.successRate !== undefined ? formatPercent(metrics.successRate) : String(p.models)}
+          label="Success"
+          value={metrics?.successRate !== undefined ? formatPercent(metrics.successRate) : "—"}
         />
       </div>
 
@@ -120,7 +122,10 @@ export function ProviderCard({
 
       <dl className="hidden flex-col gap-2 text-[12.5px] sm:flex">
         <Row label="Strategy" value={STRATEGY_LABEL[p.strategy]} />
-        <Row label="Limits" value={`${p.gates.rpm} RPM · ${p.gates.concurrency} parallel`} />
+        <Row
+          label="Limits"
+          value={`${p.gates.rpm != null ? `${p.gates.rpm} RPM` : "No RPM limit"} · ${p.gates.concurrency} parallel`}
+        />
         <div className="flex items-center justify-between gap-2">
           <dt className="text-fg-3">Endpoint</dt>
           <dd className="flex min-w-0 items-center gap-1.5">

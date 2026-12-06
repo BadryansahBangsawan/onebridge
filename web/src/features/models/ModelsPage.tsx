@@ -174,8 +174,8 @@ export function ModelsPage() {
     <Page>
       <PageHeader title="Models" count={models.data ? all.length : undefined} actions={headerActions} />
 
-      <div className="mb-4 flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
-        <div className="hidden sm:block">
+      <div className="mb-4 flex min-w-0 flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
+        <div className="hidden min-w-0 sm:block">
           <Segmented
             options={filterOptions}
             value={filterTabValue}
@@ -185,7 +185,7 @@ export function ModelsPage() {
         </div>
 
         <div
-          className="flex items-center gap-2 overflow-x-auto pb-1 sm:hidden"
+          className="flex w-full min-w-0 items-center gap-2 overflow-x-auto pb-1 sm:hidden"
           role="tablist"
           aria-label="Models views"
         >
@@ -321,17 +321,22 @@ export function ModelsPage() {
                 </Empty>
               </section>
             ) : (
-              <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
-                <section className="panel flex flex-col gap-2 p-2.5 sm:p-3" aria-label="Model catalog">
-                  <div className="hidden grid-cols-[minmax(0,1.8fr)_64px_150px_64px_112px_76px] gap-3 border-b border-line px-3.5 py-2.5 text-xs text-fg-3 md:grid">
-                    <span>Model</span>
-                    <span>Context</span>
-                    <span>Capabilities</span>
-                    <span>TTFT</span>
-                    <span>Status</span>
+              <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
+                <section
+                  className="panel min-w-0 flex flex-col gap-2 p-2.5 sm:p-3"
+                  aria-label="Model catalog"
+                >
+                  <div className="hidden grid-cols-[minmax(0,1fr)_76px] gap-3 border-b border-line px-3.5 py-2.5 text-xs text-fg-3 md:grid">
+                    <div className="grid grid-cols-[minmax(0,2.2fr)_56px_132px_58px_110px] gap-3">
+                      <span>Model</span>
+                      <span>Context</span>
+                      <span>Capabilities</span>
+                      <span>TTFT</span>
+                      <span>Status</span>
+                    </div>
                     <span className="text-right">Action</span>
                   </div>
-                  <ul className="flex flex-col gap-1">
+                  <ul className="flex min-w-0 flex-col gap-1">
                     {current.items.map((m) => {
                       const active = selectedModel?.id === m.id;
                       const caps = capLabels(m.caps);
@@ -342,7 +347,7 @@ export function ModelsPage() {
                         <li
                           key={m.id}
                           aria-current={active ? "true" : undefined}
-                          className={`flex items-center justify-between gap-3 rounded-[14px] border px-3 py-2 transition-colors md:grid md:grid-cols-[minmax(0,1fr)_76px] ${
+                          className={`flex min-w-0 items-center justify-between gap-2.5 rounded-[14px] border px-3 py-2 transition-colors md:grid md:grid-cols-[minmax(0,1fr)_76px] md:gap-3 ${
                             active
                               ? "border-lime/25 bg-lime/[0.04]"
                               : "border-transparent hover:bg-panel-2/70"
@@ -351,11 +356,11 @@ export function ModelsPage() {
                           <button
                             type="button"
                             onClick={() => setSelectedId(m.id)}
-                            className="flex min-w-0 flex-1 items-center gap-3 text-left md:grid md:grid-cols-[minmax(0,1.8fr)_64px_150px_64px_112px]"
+                            className="flex min-w-0 flex-1 items-center gap-2.5 text-left md:grid md:grid-cols-[minmax(0,2.2fr)_56px_132px_58px_110px] md:gap-3"
                           >
-                            <div className="flex min-w-0 items-center gap-2.5">
+                            <div className="flex min-w-0 flex-1 items-center gap-2.5">
                               <ProviderLogo kind={m.provider} name={kindLabel(m.provider)} size={30} />
-                              <div className="min-w-0">
+                              <div className="min-w-0 flex-1">
                                 <p className="flex items-center gap-1.5">
                                   <span className="truncate text-[13.5px] font-semibold text-fg">
                                     {m.display || m.upstream_id}

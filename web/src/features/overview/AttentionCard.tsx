@@ -15,7 +15,7 @@ function actionLabel(kind: string): string {
 
 export function AttentionCard({ attention }: { attention: Attention[] }) {
   return (
-    <section className="panel p-5 sm:p-[22px]" aria-labelledby="attention-title">
+    <section className="panel min-w-0 p-5 sm:p-[22px]" aria-labelledby="attention-title">
       <div className="flex items-center justify-between gap-3">
         <h2 id="attention-title" className="text-[15px] font-semibold">
           Needs attention

@@ -148,7 +148,7 @@ export function LogsPage() {
       <PageHeader title="Logs" badge={<LiveBadge />} actions={headerActions} />
 
       <div className="mb-4 flex flex-wrap items-center gap-2">
-        <div className="relative min-w-0 flex-1 sm:w-[270px] sm:flex-none">
+        <div className="relative w-full min-w-0 sm:w-[250px] sm:flex-none">
           <Search
             size={14}
             aria-hidden

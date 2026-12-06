@@ -45,17 +45,17 @@ export function SystemSection() {
               <li className="py-2 text-xs text-fg-3">No checks reported.</li>
             ) : (
               system.data.doctor.map((c) => (
-                <li key={c.check} className="flex items-center justify-between gap-3 py-2.5 text-[13px]">
-                  <span className="flex min-w-0 items-center gap-2 font-medium text-fg">
+                <li key={c.check} className="flex items-center justify-between gap-4 py-2.5 text-[13px]">
+                  <span className="flex shrink-0 items-center gap-2 font-medium text-fg">
                     {c.ok ? (
                       <CheckCircle2 size={14} className="shrink-0 text-ok" />
                     ) : (
                       <XCircle size={14} className="shrink-0 text-bad" />
                     )}
-                    <span className="truncate">{c.check}</span>
+                    <span>{c.check}</span>
                   </span>
                   <span
-                    className={`truncate text-right text-xs num ${c.ok ? "text-fg-3" : "text-bad"}`}
+                    className={`min-w-0 truncate text-right text-xs num ${c.ok ? "text-fg-3" : "text-bad"}`}
                     title={c.detail}
                   >
                     {c.detail}

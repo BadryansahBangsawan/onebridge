@@ -179,8 +179,8 @@ export function OverviewPage() {
     <Page>
       {header}
 
-      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
-        <section className="panel p-5 sm:p-[22px]" aria-labelledby="traffic-title">
+      <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
+        <section className="panel min-w-0 p-5 sm:p-[22px]" aria-labelledby="traffic-title">
           <div className="mb-3 flex items-center justify-between gap-2 sm:hidden">
             <LiveBadge
               label={totalProviders > 0 ? `Live · ${healthyCount} of ${totalProviders}` : undefined}
@@ -262,8 +262,8 @@ export function OverviewPage() {
         <AttentionCard attention={o.attention} />
       </div>
 
-      <div className="mt-4 grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
-        <section className="panel p-5 sm:p-[22px]" aria-labelledby="providers-title">
+      <div className="mt-4 grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
+        <section className="panel min-w-0 p-5 sm:p-[22px]" aria-labelledby="providers-title">
           <div className="flex items-center justify-between gap-3">
             <h2 id="providers-title" className="text-[15px] font-semibold">
               Providers
@@ -316,19 +316,18 @@ export function OverviewPage() {
                         <div className="sm:hidden">
                           <Pill tone={HEALTH_TONE[p.health]}>{HEALTH_LABEL[p.health]}</Pill>
                         </div>
-                        {providerUsage.get(p.id) ? (
-                          <div className="hidden text-right lg:block">
-                            <p className="text-[13px] font-semibold num">
-                              {exact(providerUsage.get(p.id)?.requests ?? 0)}
-                            </p>
-                            <p className="text-[10.5px] text-fg-3">requests</p>
-                          </div>
-                        ) : meta ? (
+                        <div className="hidden text-right lg:block">
+                          <p className="text-[13px] font-semibold num">
+                            {exact(providerUsage.get(p.id)?.requests ?? 0)}
+                          </p>
+                          <p className="text-[10.5px] text-fg-3">requests</p>
+                        </div>
+                        {meta && (
                           <div className="hidden text-right lg:block">
                             <p className="text-[13px] font-semibold num">{meta.models}</p>
                             <p className="text-[10.5px] text-fg-3">models</p>
                           </div>
-                        ) : null}
+                        )}
                         <ChevronRight size={15} className="hidden text-fg-3 sm:block" />
                       </div>
                     </Link>
@@ -339,7 +338,7 @@ export function OverviewPage() {
           )}
         </section>
 
-        <section className="panel p-5 sm:p-[22px]" aria-labelledby="activity-title">
+        <section className="panel min-w-0 p-5 sm:p-[22px]" aria-labelledby="activity-title">
           <div className="flex items-center justify-between gap-3">
             <h2 id="activity-title" className="text-[15px] font-semibold">
               Activity
@@ -358,7 +357,7 @@ export function OverviewPage() {
             </PanelEmpty>
           ) : (
             <ol className="mt-4 flex flex-col">
-              {o.activity.slice(0, 8).map((e, i, arr) => {
+              {o.activity.slice(0, 6).map((e, i, arr) => {
                 const dotColor =
                   e.level === "error"
                     ? "bg-bad"

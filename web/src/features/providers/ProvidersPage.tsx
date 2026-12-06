@@ -174,7 +174,7 @@ export function ProvidersPage() {
       )}
 
       {list.length > 0 && (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+        <div className="grid min-w-0 gap-4 md:grid-cols-2 xl:grid-cols-4">
           {list.map((p) => (
             <ProviderCard
               key={p.id}
@@ -187,7 +187,7 @@ export function ProvidersPage() {
           ))}
 
           {comboList.length > 0 && (
-            <section className="panel flex flex-col justify-between gap-4 p-5 sm:p-[22px] md:col-span-2">
+            <section className="panel min-w-0 flex flex-col gap-3 p-5 sm:p-[22px] md:col-span-2">
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <h2 className="text-[15.5px] font-semibold">Routing & combos</h2>

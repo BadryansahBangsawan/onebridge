@@ -348,7 +348,7 @@ function ProfileForm({
           ].map((w) => {
             const numVal = Math.max(0, Math.min(100, Number(w.value) || 0));
             return (
-              <div key={w.key} className="grid grid-cols-[110px_minmax(0,1fr)_52px] items-center gap-3">
+              <div key={w.key} className="grid grid-cols-[105px_minmax(0,1fr)_64px] items-center gap-3">
                 <span className="text-xs text-fg-2">{w.label}</span>
                 <input
                   type="range"
@@ -364,11 +364,11 @@ function ProfileForm({
                   type="number"
                   aria-label={`${w.label} numeric weight`}
                   min={0}
-                  step={1}
+                  step={0.1}
                   invalid={!!w.err}
                   value={w.value}
                   onChange={(e) => set(w.key, e.target.value)}
-                  className="h-7 px-1.5 text-right text-xs font-semibold num"
+                  className="h-7 px-2 text-right text-xs font-semibold num"
                 />
               </div>
             );

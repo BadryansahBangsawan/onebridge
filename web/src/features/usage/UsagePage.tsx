@@ -28,6 +28,7 @@ export function UsagePage() {
   const [days, setDays] = useState<Days>(30);
   const [provider, setProvider] = useState("");
   const usage = useQuery(usageQuery(days, provider || undefined));
+  const heatmap = useQuery(usageQuery(112, provider || undefined));
   const providers = useQuery(providersQuery);
 
   const header = (
@@ -126,6 +127,8 @@ export function UsagePage() {
   const shareSum = shareByTokens ? shareTotal : u.by_provider.reduce((s, p) => s + p.requests, 0);
   const rangeLabel = days === 112 ? "16 weeks" : `${days} days`;
 
+  const heatmapDays = heatmap.data?.daily ?? u.daily;
+
   return (
     <Page>
       {header}
@@ -158,14 +161,14 @@ export function UsagePage() {
                 Tokens per day
               </h2>
               <p className="mt-0.5 text-xs text-fg-3">
-                {u.daily.length > 0
-                  ? `${formatDay(u.daily[0]?.day ?? "")} — ${formatDay(u.daily.at(-1)?.day ?? "")}`
-                  : `Last ${rangeLabel}`}
+                {heatmapDays.length > 0
+                  ? `${formatDay(heatmapDays[0]?.day ?? "")} — ${formatDay(heatmapDays.at(-1)?.day ?? "")}`
+                  : "Last 16 weeks"}
               </p>
             </div>
           </div>
           <Heatmap
-            days={u.daily.map((d) => ({ day: d.day, value: dayTotal(d) }))}
+            days={heatmapDays.map((d) => ({ day: d.day, value: dayTotal(d) }))}
             format={(n) => `${exact(n)} tokens`}
           />
         </section>
@@ -246,7 +249,7 @@ export function UsagePage() {
           <div className="mt-5 flex items-stretch gap-3">
             <div className="flex flex-col justify-between text-[10.5px] text-fg-3 num">
               <span>{compact(trendMax)}</span>
-              <span>{compact(Math.round(trendMax / 2))}</span>
+              {trendMax > 1 && <span>{compact(Math.round(trendMax / 2))}</span>}
               <span>0</span>
             </div>
             <div className="flex-1">

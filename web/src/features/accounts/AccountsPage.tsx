@@ -159,15 +159,11 @@ export function AccountsPage() {
         <Plus size={15} />
         Add account
       </Button>
-      <Button
-        variant="primary"
-        size="icon"
-        onClick={() => openAdd()}
-        aria-label="Add account"
-        className="sm:hidden"
-      >
-        <Plus size={17} />
-      </Button>
+      <span className="sm:hidden">
+        <Button variant="primary" size="icon" onClick={() => openAdd()} aria-label="Add account">
+          <Plus size={17} />
+        </Button>
+      </span>
     </>
   );
 

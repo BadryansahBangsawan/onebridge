@@ -282,7 +282,8 @@ export function AddAccountDialog({
           </div>
 
           {choices.length > 5 && (
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-fg-3">Custom instances:</span>
               {choices.slice(5).map((item) => {
                 const active = item.id === provider;
                 return (
@@ -442,13 +443,13 @@ export function AddAccountDialog({
                 />
               )}
             </Field>
-            <Field label="Group" hint="Optional.">
+            <Field label="Group">
               {(ids) => (
                 <TextInput
                   {...ids}
                   value={group}
                   onChange={(e) => setGroup(e.target.value)}
-                  placeholder={provider === "commandcode" ? "go" : "pro"}
+                  placeholder={provider === "commandcode" ? "go" : "pro (optional)"}
                   autoComplete="off"
                 />
               )}
