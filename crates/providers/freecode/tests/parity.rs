@@ -374,3 +374,49 @@ async fn model_list_requires_no_credential_parse_after_cache() {
     // The cached catalogue answers even when the account's secret is unreadable.
     assert_eq!(provider.models(&broken).await.unwrap().len(), 2);
 }
+
+/// The router swaps account snapshots asynchronously after a refresh is persisted. A
+/// request holding the pre-rotation snapshot must not replace the gate with the token
+/// the upstream just rotated away from, or the next refresh spends a dead token.
+#[tokio::test]
+async fn a_stale_account_snapshot_keeps_the_rotated_gate() {
+    let upstream = FakeUpstream::start(vec![
+        fixture("token_refresh.json"),
+        fixture("stream.json"),
+        fixture("stream.json"),
+    ])
+    .await
+    .unwrap();
+    let sink = RecordingSink::new();
+    let provider = provider(upstream.base_url(), sink.clone());
+    let stale = account("a1", "old-token", "refresh-1", EXPIRED);
+
+    let first = provider
+        .chat(&stale, contract_request("contract"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(first.last(), Some(Ok(ChatEvent::Done(_)))));
+    assert_eq!(sink.saved_refresh_tokens(), vec!["rotated-refresh"]);
+
+    // Same account row, old secret: the router has not swapped its snapshot yet.
+    let second = provider
+        .chat(&stale, contract_request("contract"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(second.last(), Some(Ok(ChatEvent::Done(_)))));
+
+    let requests = upstream.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == "/api/auth/oauth2/token")
+            .count(),
+        1,
+        "the rotated refresh token is never spent again"
+    );
+    assert_eq!(requests.last().unwrap().headers["authorization"], "DPoP new-token");
+}
