@@ -673,6 +673,11 @@ async fn check_stream(provider: &dyn Provider, account: &Account, case: &Contrac
                             fail(case, "Usage was sent more than once");
                         }
                     }
+                    ChatEvent::Delta(_) | ChatEvent::Reasoning(_) | ChatEvent::ToolCall { .. } => {
+                        if usage > 0 {
+                            fail(case, format!("content after Usage: {event:?}"));
+                        }
+                    }
                     ChatEvent::Done(_) => done = true,
                     _ => {}
                 }
@@ -1186,6 +1191,34 @@ mod tests {
             message.contains("Usage was sent more than once"),
             "{message}"
         );
+    }
+
+    #[tokio::test]
+    async fn contract_rejects_content_after_usage() {
+        for late in [
+            ChatEvent::Delta("late".to_string()),
+            ChatEvent::Reasoning("late".to_string()),
+            ChatEvent::ToolCall {
+                index: 0,
+                id: None,
+                name: None,
+                arguments: "{}".to_string(),
+            },
+        ] {
+            let provider = broken(vec![
+                ScriptStep::Event(ChatEvent::Start {
+                    served_model: "m".to_string(),
+                }),
+                ScriptStep::Event(ChatEvent::Usage(Default::default())),
+                ScriptStep::Event(late.clone()),
+                ScriptStep::Event(ChatEvent::Done(FinishReason::Stop)),
+            ]);
+            let message = panic_message(async { contract(&provider, &account()).await }).await;
+            assert!(
+                message.contains("after Usage"),
+                "{late:?} was accepted: {message}"
+            );
+        }
     }
 
     #[tokio::test]
