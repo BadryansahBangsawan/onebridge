@@ -16,14 +16,16 @@ ob-core.workspace = true
 ob-store.workspace = true
 axum.workspace = true
 futures.workspace = true
-jsonwebtoken.workspace = true
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
+rand.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
+tokio-stream = { workspace = true, features = ["sync"] }
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
@@ -32,6 +34,7 @@ rust-embed = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+tower = { workspace = true, features = ["util"] }
 
 [lints]
 workspace = true
