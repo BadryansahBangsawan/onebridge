@@ -234,8 +234,15 @@ impl Store {
             if let Some(existing) = existing {
                 let id = AccountId(existing);
                 let sealed = sealer.seal(&format!("account:{}", id.0), new.secret.expose())?;
+                // A successful re-login clears a health failure (expired, cooling, exhausted…),
+                // but the owner's quarantine and pause stay until the owner lifts them
+                // (PRD §5.5 and §5.9).
                 conn.execute(
                     "UPDATE accounts SET
+                        status_reason = CASE WHEN status IN ('quarantined', 'paused')
+                            THEN status_reason ELSE NULL END,
+                        status = CASE WHEN status IN ('quarantined', 'paused')
+                            THEN status ELSE 'active' END,
                         secret = ?1, meta = ?2, identity = COALESCE(?3, identity),
                         label = COALESCE(?4, label), group_name = COALESCE(?5, group_name),
                         plan = COALESCE(?6, plan), proxy_url = COALESCE(?7, proxy_url),
@@ -687,25 +694,62 @@ impl Store {
 
     /// Deletes request rows older than the retention and refreshes `usage_daily`.
     pub fn rollup_and_prune(&self, retention_days: u32) -> Result<()> {
-        let cutoff = db::now_ms() - i64::from(retention_days) * 86_400_000;
+        self.rollup_and_prune_at(retention_days, db::now_ms())
+    }
+
+    /// [`Self::rollup_and_prune`] with an explicit clock, for tests and repeatable jobs.
+    pub fn rollup_and_prune_at(&self, retention_days: u32, now_ms: i64) -> Result<()> {
+        let cutoff = now_ms - i64::from(retention_days) * 86_400_000;
+        // Only whole UTC days that ended before the cutoff are pruned, so no row is deleted
+        // while its day can still receive requests. The boundary day keeps all its rows.
+        let prune_before = cutoff - cutoff.rem_euclid(86_400_000);
+        // The writer runs every closure inside one transaction, so the rollup, the seal and the
+        // delete below commit together or not at all.
         self.write(move |conn| {
+            // Open days still hold every row: recompute, replacing any earlier total.
             conn.execute(
                 "INSERT INTO usage_daily (
                     day, provider, model, requests, tokens_in, tokens_out, tokens_cached,
-                    tokens_reasoning
+                    tokens_reasoning, sealed
                  )
                  SELECT date(ts / 1000, 'unixepoch'), COALESCE(provider, ''), model, COUNT(*),
                         COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0),
-                        COALESCE(SUM(tokens_cached), 0), COALESCE(SUM(tokens_reasoning), 0)
+                        COALESCE(SUM(tokens_cached), 0), COALESCE(SUM(tokens_reasoning), 0), 0
                  FROM requests WHERE ts >= ?1
                  GROUP BY 1, 2, 3
                  ON CONFLICT (day, provider, model) DO UPDATE SET
                     requests = excluded.requests, tokens_in = excluded.tokens_in,
                     tokens_out = excluded.tokens_out, tokens_cached = excluded.tokens_cached,
-                    tokens_reasoning = excluded.tokens_reasoning",
-                [cutoff],
+                    tokens_reasoning = excluded.tokens_reasoning, sealed = 0",
+                [prune_before],
             )?;
-            conn.execute("DELETE FROM requests WHERE ts < ?1", [cutoff])?;
+            // Days about to lose their rows merge into usage_daily exactly once. An unsealed
+            // day is fully present, so its total replaces; a sealed day can only hold late
+            // rows, which are added to the total already stored for it.
+            conn.execute(
+                "INSERT INTO usage_daily (
+                    day, provider, model, requests, tokens_in, tokens_out, tokens_cached,
+                    tokens_reasoning, sealed
+                 )
+                 SELECT date(ts / 1000, 'unixepoch'), COALESCE(provider, ''), model, COUNT(*),
+                        COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0),
+                        COALESCE(SUM(tokens_cached), 0), COALESCE(SUM(tokens_reasoning), 0), 1
+                 FROM requests WHERE ts < ?1
+                 GROUP BY 1, 2, 3
+                 ON CONFLICT (day, provider, model) DO UPDATE SET
+                    requests = (CASE WHEN sealed = 1 THEN requests ELSE 0 END) + excluded.requests,
+                    tokens_in = (CASE WHEN sealed = 1 THEN tokens_in ELSE 0 END)
+                        + excluded.tokens_in,
+                    tokens_out = (CASE WHEN sealed = 1 THEN tokens_out ELSE 0 END)
+                        + excluded.tokens_out,
+                    tokens_cached = (CASE WHEN sealed = 1 THEN tokens_cached ELSE 0 END)
+                        + excluded.tokens_cached,
+                    tokens_reasoning = (CASE WHEN sealed = 1 THEN tokens_reasoning ELSE 0 END)
+                        + excluded.tokens_reasoning,
+                    sealed = 1",
+                [prune_before],
+            )?;
+            conn.execute("DELETE FROM requests WHERE ts < ?1", [prune_before])?;
             Ok(())
         })
     }
