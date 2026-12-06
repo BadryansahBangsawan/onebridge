@@ -1,5 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Boxes, FilterX, RefreshCw, Search } from "lucide-react";
+import {
+  Boxes,
+  FileText,
+  FilterX,
+  ListOrdered,
+  MessageSquareText,
+  RefreshCw,
+  Route,
+  Search,
+} from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { api, type Model } from "../../lib/api";
 import { CAP_LABEL, capLabels, formatContext, kindLabel } from "../../lib/entities";
@@ -12,6 +21,8 @@ import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
 import { TestPanel } from "../../ui/TestPanel";
+import { AliasesPanel } from "./AliasesPanel";
+import { CombosPanel } from "./CombosPanel";
 import {
   type Capability,
   EMPTY_MODEL_VIEW,
@@ -20,6 +31,8 @@ import {
   providerTabs,
   syncSummary,
 } from "./catalog";
+import { ModelPrompt } from "./ModelPrompt";
+import { PromptsPanel } from "./PromptsPanel";
 
 const STATUS_TONE: Record<Model["status"], Tone> = {
   ok: "ok",
@@ -35,10 +48,20 @@ const STATUS_LABEL: Record<Model["status"], string> = {
   unknown: "Unknown",
 };
 
+type TopTab = "catalog" | "combos" | "aliases" | "prompts";
+
+const TOP_TABS: { value: TopTab; label: string; icon: typeof Boxes }[] = [
+  { value: "catalog", label: "Catalog", icon: Boxes },
+  { value: "combos", label: "Combos", icon: ListOrdered },
+  { value: "aliases", label: "Aliases", icon: Route },
+  { value: "prompts", label: "System prompts", icon: FileText },
+];
+
 export function ModelsPage() {
   const models = useQuery(modelsQuery);
   const qc = useQueryClient();
   const [view, setView] = useState<ModelView>(EMPTY_MODEL_VIEW);
+  const [tab, setTab] = useState<TopTab>("catalog");
 
   const sync = useMutation({
     mutationFn: () => api.models.sync(),
@@ -56,139 +79,181 @@ export function ModelsPage() {
     <Page>
       <PageHeader
         title="Models"
-        badge={models.data && <span className="text-[15px] text-fg-3 num">{all.length}</span>}
+        badge={
+          tab === "catalog" && models.data ? (
+            <span className="text-[15px] text-fg-3 num">{all.length}</span>
+          ) : undefined
+        }
         actions={
-          <Button size="sm" onClick={() => sync.mutate()} disabled={sync.isPending} busy={sync.isPending}>
-            <RefreshCw size={14} className={sync.isPending ? "animate-spin" : ""} />
-            {sync.isPending ? "Syncing…" : "Sync catalog"}
-          </Button>
+          tab === "catalog" ? (
+            <Button size="sm" onClick={() => sync.mutate()} disabled={sync.isPending} busy={sync.isPending}>
+              <RefreshCw size={14} className={sync.isPending ? "animate-spin" : ""} />
+              {sync.isPending ? "Syncing…" : "Sync catalog"}
+            </Button>
+          ) : undefined
         }
       />
 
-      {sync.isSuccess && (
-        <p role="status" className="mb-4 rounded-xl bg-ok/10 px-3 py-2 text-[13px] text-ok">
-          Catalog synced: {syncSummary(sync.data)}.
-        </p>
-      )}
-      {sync.isError && (
-        <p role="alert" className="mb-4 rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-          Sync failed. {errorText(sync.error)}
-        </p>
-      )}
-
-      {models.isPending && (
-        <div className="flex flex-col gap-2" role="status" aria-label="Loading models">
-          {[0, 1, 2, 3, 4, 5].map((i) => (
-            <Skeleton key={i} className="h-14" />
-          ))}
-        </div>
-      )}
-
-      {models.isError && (
-        <section className="panel">
-          <ErrorState error={models.error} onRetry={() => models.refetch()} retrying={models.isFetching} />
-        </section>
-      )}
-
-      {models.data && all.length === 0 && (
-        <section className="panel">
-          <Empty
-            icon={<Boxes size={20} />}
-            title="No models yet"
-            action={
-              <Button variant="primary" size="sm" onClick={() => sync.mutate()} disabled={sync.isPending}>
-                Sync catalog
-              </Button>
-            }
+      <div
+        className="mb-5 flex items-center gap-1 overflow-x-auto rounded-[13px] border border-line bg-panel p-1"
+        role="tablist"
+        aria-label="Models sections"
+      >
+        {TOP_TABS.map((t) => (
+          <button
+            key={t.value}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.value}
+            onClick={() => setTab(t.value)}
+            className={`inline-flex h-[34px] shrink-0 items-center gap-1.5 rounded-[9px] px-3 text-[13px] whitespace-nowrap transition-colors ${
+              tab === t.value ? "bg-raise font-semibold text-fg" : "font-medium text-fg-3 hover:text-fg"
+            }`}
           >
-            The catalog fills in from the providers enabled on this host.
-          </Empty>
-        </section>
-      )}
+            <t.icon size={14} />
+            {t.label}
+          </button>
+        ))}
+      </div>
 
-      {all.length > 0 && (
+      {tab === "combos" && <CombosPanel />}
+      {tab === "aliases" && <AliasesPanel />}
+      {tab === "prompts" && <PromptsPanel />}
+
+      {tab === "catalog" && (
         <>
-          <div className="mb-4 flex flex-col gap-3">
-            <div
-              className="flex items-center gap-2 overflow-x-auto pb-1"
-              role="tablist"
-              aria-label="Provider"
-            >
-              <Tab
-                active={view.provider === ""}
-                onClick={() => setView((v) => ({ ...v, provider: "" }))}
-                label="All"
-                count={all.length}
-              />
-              {tabs.map((t) => (
-                <Tab
-                  key={t.provider}
-                  active={view.provider === t.provider}
-                  onClick={() => setView((v) => ({ ...v, provider: t.provider }))}
-                  label={kindLabel(t.provider)}
-                  count={t.count}
-                />
+          {sync.isSuccess && (
+            <p role="status" className="mb-4 rounded-xl bg-ok/10 px-3 py-2 text-[13px] text-ok">
+              Catalog synced: {syncSummary(sync.data)}.
+            </p>
+          )}
+          {sync.isError && (
+            <p role="alert" className="mb-4 rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+              Sync failed. {errorText(sync.error)}
+            </p>
+          )}
+
+          {models.isPending && (
+            <div className="flex flex-col gap-2" role="status" aria-label="Loading models">
+              {[0, 1, 2, 3, 4, 5].map((i) => (
+                <Skeleton key={i} className="h-14" />
               ))}
             </div>
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-              <label className="relative flex min-w-0 flex-1 items-center sm:max-w-[300px]">
-                <Search size={15} className="pointer-events-none absolute left-3 text-fg-3" />
-                <span className="sr-only">Search models</span>
-                <input
-                  type="search"
-                  value={view.search}
-                  onChange={(e) => setView((v) => ({ ...v, search: e.target.value }))}
-                  placeholder="Search models"
-                  className="h-[38px] w-full rounded-xl border border-line bg-panel pr-3 pl-9 text-[13px] placeholder:text-fg-3 focus:border-lime/50 focus:outline-none"
-                />
-              </label>
-              <label className="sr-only" htmlFor="model-capability">
-                Capability
-              </label>
-              <select
-                id="model-capability"
-                value={view.capability}
-                onChange={(e) => setView((v) => ({ ...v, capability: e.target.value as "" | Capability }))}
-                className="h-[38px] self-start rounded-xl border border-line bg-panel px-3 text-[13px] focus:border-lime/50 focus:outline-none"
-              >
-                <option value="">Any capability</option>
-                <option value="tools">Tools</option>
-                <option value="vision">Vision</option>
-                <option value="reasoning">Reasoning</option>
-              </select>
-            </div>
-          </div>
+          )}
 
-          {filtered.length === 0 ? (
+          {models.isError && (
+            <section className="panel">
+              <ErrorState
+                error={models.error}
+                onRetry={() => models.refetch()}
+                retrying={models.isFetching}
+              />
+            </section>
+          )}
+
+          {models.data && all.length === 0 && (
             <section className="panel">
               <Empty
-                icon={<FilterX size={20} />}
-                title="No models match"
+                icon={<Boxes size={20} />}
+                title="No models yet"
                 action={
-                  <Button size="sm" onClick={() => setView(EMPTY_MODEL_VIEW)}>
-                    Clear filters
+                  <Button variant="primary" size="sm" onClick={() => sync.mutate()} disabled={sync.isPending}>
+                    Sync catalog
                   </Button>
                 }
               >
-                Try another provider, capability or search term.
+                The catalog fills in from the providers enabled on this host.
               </Empty>
             </section>
-          ) : (
-            <section className="panel overflow-hidden" aria-label="Model catalog">
-              <div className="hidden grid-cols-[minmax(0,2fr)_70px_170px_70px_100px_74px] gap-3 border-b border-line px-5 py-3 text-xs text-fg-3 md:grid">
-                <span>Model</span>
-                <span>Context</span>
-                <span>Capabilities</span>
-                <span>Status</span>
-                <span>Last seen</span>
-                <span className="text-right">Test</span>
+          )}
+
+          {all.length > 0 && (
+            <>
+              <div className="mb-4 flex flex-col gap-3">
+                <div
+                  className="flex items-center gap-2 overflow-x-auto pb-1"
+                  role="tablist"
+                  aria-label="Provider"
+                >
+                  <Tab
+                    active={view.provider === ""}
+                    onClick={() => setView((v) => ({ ...v, provider: "" }))}
+                    label="All"
+                    count={all.length}
+                  />
+                  {tabs.map((t) => (
+                    <Tab
+                      key={t.provider}
+                      active={view.provider === t.provider}
+                      onClick={() => setView((v) => ({ ...v, provider: t.provider }))}
+                      label={kindLabel(t.provider)}
+                      count={t.count}
+                    />
+                  ))}
+                </div>
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <label className="relative flex min-w-0 flex-1 items-center sm:max-w-[300px]">
+                    <Search size={15} className="pointer-events-none absolute left-3 text-fg-3" />
+                    <span className="sr-only">Search models</span>
+                    <input
+                      type="search"
+                      value={view.search}
+                      onChange={(e) => setView((v) => ({ ...v, search: e.target.value }))}
+                      placeholder="Search models"
+                      className="h-[38px] w-full rounded-xl border border-line bg-panel pr-3 pl-9 text-[13px] placeholder:text-fg-3 focus:border-lime/50 focus:outline-none"
+                    />
+                  </label>
+                  <label className="sr-only" htmlFor="model-capability">
+                    Capability
+                  </label>
+                  <select
+                    id="model-capability"
+                    value={view.capability}
+                    onChange={(e) =>
+                      setView((v) => ({ ...v, capability: e.target.value as "" | Capability }))
+                    }
+                    className="h-[38px] self-start rounded-xl border border-line bg-panel px-3 text-[13px] focus:border-lime/50 focus:outline-none"
+                  >
+                    <option value="">Any capability</option>
+                    <option value="tools">Tools</option>
+                    <option value="vision">Vision</option>
+                    <option value="reasoning">Reasoning</option>
+                  </select>
+                </div>
               </div>
-              <ul>
-                {filtered.map((m) => (
-                  <ModelRow key={m.id} model={m} />
-                ))}
-              </ul>
-            </section>
+
+              {filtered.length === 0 ? (
+                <section className="panel">
+                  <Empty
+                    icon={<FilterX size={20} />}
+                    title="No models match"
+                    action={
+                      <Button size="sm" onClick={() => setView(EMPTY_MODEL_VIEW)}>
+                        Clear filters
+                      </Button>
+                    }
+                  >
+                    Try another provider, capability or search term.
+                  </Empty>
+                </section>
+              ) : (
+                <section className="panel overflow-hidden" aria-label="Model catalog">
+                  <div className="hidden grid-cols-[minmax(0,2fr)_70px_170px_70px_100px_74px] gap-3 border-b border-line px-5 py-3 text-xs text-fg-3 md:grid">
+                    <span>Model</span>
+                    <span>Context</span>
+                    <span>Capabilities</span>
+                    <span>Status</span>
+                    <span>Last seen</span>
+                    <span className="text-right">Test</span>
+                  </div>
+                  <ul>
+                    {filtered.map((m) => (
+                      <ModelRow key={m.id} model={m} />
+                    ))}
+                  </ul>
+                </section>
+              )}
+            </>
           )}
         </>
       )}
@@ -197,8 +262,11 @@ export function ModelsPage() {
 }
 
 function ModelRow({ model: m }: { model: Model }) {
-  const [tested, setTested] = useState(false);
-  const test = useMutation({ mutationFn: () => api.models.test(m.id), onSuccess: () => setTested(true) });
+  const [panel, setPanel] = useState<"test" | "prompt" | null>(null);
+  const test = useMutation({
+    mutationFn: () => api.models.test(m.id),
+    onSuccess: () => setPanel("test"),
+  });
   const caps = capLabels(m.caps);
 
   return (
@@ -244,9 +312,27 @@ function ModelRow({ model: m }: { model: Model }) {
           <span className="mr-1.5 md:hidden">Last seen</span>
           {new Date(m.last_seen_ms).toLocaleDateString()}
         </span>
-        <div className="md:text-right">
-          <Button size="sm" onClick={() => test.mutate()} disabled={test.isPending} busy={test.isPending}>
+        <div className="flex items-center gap-1.5 md:justify-end">
+          <Button
+            size="sm"
+            onClick={() => {
+              setPanel("test");
+              test.mutate();
+            }}
+            disabled={test.isPending}
+            busy={test.isPending}
+          >
             {test.isPending ? "Testing…" : "Test"}
+          </Button>
+          <Button
+            size="sm"
+            variant={panel === "prompt" ? "secondary" : "ghost"}
+            aria-label={`System prompt for ${m.id}`}
+            aria-pressed={panel === "prompt"}
+            title="System prompt"
+            onClick={() => setPanel(panel === "prompt" ? null : "prompt")}
+          >
+            <MessageSquareText size={14} />
           </Button>
         </div>
       </div>
@@ -255,9 +341,14 @@ function ModelRow({ model: m }: { model: Model }) {
           {errorText(test.error)}
         </p>
       )}
-      {tested && (
+      {panel === "test" && (test.data || test.isError) && (
         <div className="mt-2">
           <TestPanel result={test.data ?? null} />
+        </div>
+      )}
+      {panel === "prompt" && (
+        <div className="mt-2">
+          <ModelPrompt modelId={m.id} />
         </div>
       )}
     </li>
