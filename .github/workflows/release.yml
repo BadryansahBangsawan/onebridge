@@ -35,11 +35,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Native runners only (PRD §5.13); no cross-compiled release.
+          # Native runners only (PRD §5.13); no cross-compiled release. The two targets are
+          # the hosts OneBridge runs on (bbserver x86_64, the Mac aarch64); hosted Arm Linux
+          # runners are not available to this private repository without paid runners.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
           - target: aarch64-apple-darwin
             os: macos-14
     runs-on: ${{ matrix.os }}
