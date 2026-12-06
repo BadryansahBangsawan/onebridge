@@ -6,6 +6,7 @@ mod cli;
 mod config;
 mod doctor;
 mod home;
+mod import;
 mod jobs;
 mod schedule;
 mod serve;
@@ -52,6 +53,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         } => serve::export_key(&cli, &file),
         Command::Keys { cmd } => serve::keys(&cli, cmd),
         Command::Accounts { cmd } => serve::accounts(&cli, cmd),
+        Command::Import {
+            from,
+            dry_run,
+            path,
+        } => import::run_cli(&cli, &from, dry_run, path),
     }
 }
 
