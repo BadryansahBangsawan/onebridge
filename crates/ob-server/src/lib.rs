@@ -23,7 +23,7 @@ use axum::{
     routing::{any, delete, get, post},
 };
 use ob_core::{Event, EventSink, Secret};
-use ob_store::Store;
+use ob_store::{AccountPatch, Store};
 use tokio::{net::TcpListener, sync::broadcast};
 use tower_http::{
     catch_panic::CatchPanicLayer,
@@ -35,10 +35,13 @@ use tracing::Level;
 
 use crate::http_error::envelope;
 
+mod admin;
 mod auth;
 mod handlers;
 mod http_error;
 mod jwt;
+mod openai;
+pub mod surface;
 mod ui;
 
 const REQUEST_ID_HEADER: &str = "x-onebridge-request-id";
@@ -84,11 +87,88 @@ impl EventBus {
 
 impl EventSink for EventBus {
     fn emit(&self, event: Event) {
+        // A router status change is persisted before it is published, so the dashboard and
+        // the next account snapshot agree with what the router decided (PRD §5.9).
+        if event.kind == "account.status"
+            && let Some(id) = &event.account_id
+            && let Some((status, reason)) = surface::emitted_status(&event)
+        {
+            let patch = AccountPatch {
+                status: Some((status, reason)),
+                ..AccountPatch::default()
+            };
+            if let Err(error) = self.store.update_account(id, patch) {
+                tracing::warn!(error = %error, "persisting account status failed");
+            }
+            if let Some(provider) = &event.provider {
+                let health = provider_health(&self.store, provider);
+                let health_event = Event {
+                    ts_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_millis() as i64)
+                        .unwrap_or(0),
+                    level: tracing_level(health),
+                    kind: "provider.health".to_string(),
+                    provider: Some(provider.clone()),
+                    account_id: None,
+                    request_id: None,
+                    message: format!("provider {provider} is {health}"),
+                    data: serde_json::json!({"id": provider, "health": health}),
+                };
+                let _ = self.store.append_event(health_event.clone());
+                let _ = self.tx.send(health_event);
+            }
+        }
         // `append_event` is fire-and-forget by contract; its result only says whether the row
         // fit the writer queue, never whether the live subscribers got it.
         let _ = self.store.append_event(event.clone());
         // `Err` means nobody is subscribed right now, which is normal.
         let _ = self.tx.send(event);
+    }
+}
+
+fn provider_health(store: &Store, provider: &str) -> &'static str {
+    let enabled = match store.setting(&format!("provider.{provider}.enabled")) {
+        Ok(Some(serde_json::Value::Bool(value))) => value,
+        _ => true,
+    };
+    if !enabled {
+        return "down";
+    }
+    let rows: Vec<ob_store::AccountRow> = store
+        .list_accounts()
+        .map(|rows| {
+            rows.into_iter()
+                .filter(|row| row.provider == provider)
+                .collect()
+        })
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return "idle";
+    }
+    let ready = rows
+        .iter()
+        .filter(|row| !row.disabled && row.status == ob_core::AccountStatus::Active)
+        .count();
+    if ready == 0 {
+        return "down";
+    }
+    let limited = rows.iter().any(|row| {
+        matches!(
+            row.status,
+            ob_core::AccountStatus::Cooling
+                | ob_core::AccountStatus::Exhausted
+                | ob_core::AccountStatus::Degraded
+        )
+    });
+    if limited { "limited" } else { "healthy" }
+}
+
+fn tracing_level(health: &str) -> ob_core::Level {
+    if health == "down" {
+        ob_core::Level::Warn
+    } else {
+        ob_core::Level::Info
     }
 }
 
@@ -100,6 +180,8 @@ pub struct AppState {
     pub config: Arc<ServerConfig>,
     /// Flipped to true by the binary once the DB is open and the router is built.
     pub ready: Arc<std::sync::atomic::AtomicBool>,
+    /// Providers, router and admin operations (PRD §5.8).
+    pub surface: surface::Surface,
 }
 
 /// Internal router state, assembled once from [`AppState`].
@@ -112,11 +194,12 @@ pub(crate) struct Ctx {
     pub(crate) sessions: auth::Sessions,
     pub(crate) limiter: auth::RateLimiter,
     pub(crate) jwt: jwt::Validator,
+    pub(crate) surface: surface::Surface,
 }
 
 impl Ctx {
     #[cfg(test)]
-    pub(crate) fn for_test(config: ServerConfig, store: Store) -> Self {
+    pub(crate) fn for_test(config: ServerConfig, store: Store, surface: surface::Surface) -> Self {
         let jwt = jwt::Validator::new(config.cf_access.as_ref());
         Self {
             events: EventBus::new(store.clone(), 64),
@@ -126,6 +209,7 @@ impl Ctx {
             sessions: auth::Sessions::new(),
             limiter: auth::RateLimiter::new(),
             jwt,
+            surface,
         }
     }
 }
@@ -141,6 +225,7 @@ pub fn app(state: AppState) -> Router {
         config,
         sessions: auth::Sessions::new(),
         limiter: auth::RateLimiter::new(),
+        surface: state.surface,
     };
     build(ctx)
 }
@@ -158,6 +243,36 @@ fn build(ctx: Ctx) -> Router {
         )
         .route("/api/admin/keys/{id}", delete(handlers::revoke_key))
         .route("/api/admin/stream", get(handlers::stream))
+        .route(
+            "/api/admin/providers",
+            get(admin::list_providers).post(admin::add_provider),
+        )
+        .route(
+            "/api/admin/providers/{id}",
+            axum::routing::patch(admin::patch_provider).delete(admin::delete_provider),
+        )
+        .route("/api/admin/providers/{id}/test", post(admin::test_provider))
+        .route(
+            "/api/admin/accounts",
+            get(admin::list_accounts).post(admin::add_account),
+        )
+        .route(
+            "/api/admin/accounts/{id}",
+            axum::routing::patch(admin::patch_account).delete(admin::delete_account),
+        )
+        .route("/api/admin/accounts/{id}/probe", post(admin::probe_account))
+        .route(
+            "/api/admin/accounts/{id}/reset-session",
+            post(admin::reset_session),
+        )
+        .route("/api/admin/login/start", post(admin::login_start))
+        .route(
+            "/api/admin/login/{id}",
+            get(admin::login_status).delete(admin::login_cancel),
+        )
+        .route("/api/admin/models", get(admin::list_models))
+        .route("/api/admin/models/sync", post(admin::sync_models))
+        .route("/api/admin/models/test", post(admin::test_model))
         .route_layer(middleware::from_fn_with_state(
             ctx.clone(),
             auth::require_admin,
@@ -174,14 +289,27 @@ fn build(ctx: Ctx) -> Router {
         // credential attempts, so they never count against the rate limit.
         .layer(middleware::from_fn(auth::guard));
 
+    // The OpenAI surface (PRD §6). `/v1` accepts `<provider>/<model>`; `/p/<provider>/v1`
+    // keeps the bare upstream id as 9router sends it.
+    let v1 = Router::new()
+        .route("/v1/models", get(openai::list_models))
+        .route("/v1/chat/completions", post(openai::chat))
+        .route("/p/{provider}/v1/models", get(openai::provider_models))
+        .route(
+            "/p/{provider}/v1/chat/completions",
+            post(openai::provider_chat),
+        )
+        .layer(middleware::from_fn(auth::guard));
+
     let routes = Router::new()
         .route("/health", get(handlers::health))
         .route("/readyz", get(handlers::readyz))
         .route("/ui", get(ui::serve))
         .route("/ui/", get(ui::serve))
         .route("/ui/{*path}", get(ui::serve))
+        .merge(v1)
         .route("/v1/{*rest}", any(handlers::not_found))
-        .route("/p/{*rest}", any(handlers::not_found))
+        .route("/p/{provider}/{*rest}", any(handlers::not_found))
         .route("/mcp", any(handlers::not_found))
         .fallback(handlers::not_found)
         .merge(admin)
@@ -221,9 +349,11 @@ fn request_id_header() -> HeaderName {
 /// The body-limit layer rejects with an empty plain-text 413; `/api/admin/*` answers with the
 /// OpenAI envelope like every other route (PRD §6).
 async fn body_limit_envelope(req: Request<Body>, next: middleware::Next) -> Response {
-    let admin = req.uri().path().starts_with("/api/admin/");
+    let path = req.uri().path();
+    let envelope_route =
+        path.starts_with("/api/admin/") || path.starts_with("/v1") || path.starts_with("/p/");
     let response = next.run(req).await;
-    if admin && response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+    if envelope_route && response.status() == StatusCode::PAYLOAD_TOO_LARGE {
         return envelope(
             StatusCode::PAYLOAD_TOO_LARGE,
             "request body too large",
