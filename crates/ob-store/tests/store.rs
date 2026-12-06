@@ -59,6 +59,33 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+const DAY_MS: i64 = 86_400_000;
+
+/// `usage_daily` rows for the UTC day holding `ts_ms`: (requests, tokens_in, row count).
+fn usage_for_day(db: &Path, ts_ms: i64) -> (i64, i64, i64) {
+    let conn = rusqlite::Connection::open(db).expect("open db");
+    conn.query_row(
+        "SELECT COALESCE(SUM(requests), 0), COALESCE(SUM(tokens_in), 0), COUNT(*)
+         FROM usage_daily WHERE day = date(?1 / 1000, 'unixepoch')",
+        [ts_ms],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .expect("usage day")
+}
+
+fn request(id: &str, ts_ms: i64, tokens_in: u64) -> RequestLog {
+    RequestLog {
+        id: id.into(),
+        ts_ms,
+        provider: Some("gemini".into()),
+        model: "pro".into(),
+        status: 200,
+        duration_ms: 12,
+        tokens_in,
+        ..RequestLog::default()
+    }
+}
+
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).expect("metadata").permissions().mode() & 0o777
 }
@@ -104,11 +131,11 @@ fn migrations_apply_once_and_file_modes_are_0600() {
         })
         .expect("count")
     };
-    assert_eq!(count(&db), 1);
+    assert_eq!(count(&db), 2);
 
     let (store, _) = open_store(dir.path());
     store.close().expect("close");
-    assert_eq!(count(&db), 1, "reopen must not re-apply migrations");
+    assert_eq!(count(&db), 2, "reopen must not re-apply migrations");
 }
 
 #[test]
@@ -490,26 +517,10 @@ fn rollup_fills_usage_daily_and_prunes_old_requests() {
     let (store, db) = open_store(dir.path());
     let now = now_ms();
     let fresh = RequestLog {
-        id: "r-fresh".into(),
-        ts_ms: now,
-        provider: Some("gemini".into()),
-        model: "pro".into(),
-        status: 200,
-        duration_ms: 12,
-        tokens_in: 10,
         tokens_out: 20,
-        ..RequestLog::default()
+        ..request("r-fresh", now, 10)
     };
-    let old = RequestLog {
-        id: "r-old".into(),
-        ts_ms: now - 30 * 86_400_000,
-        provider: Some("gemini".into()),
-        model: "pro".into(),
-        status: 200,
-        duration_ms: 12,
-        tokens_in: 99,
-        ..RequestLog::default()
-    };
+    let old = request("r-old", now - 30 * DAY_MS, 99);
     assert!(store.log_request(fresh));
     assert!(store.log_request(old));
 
@@ -524,18 +535,133 @@ fn rollup_fills_usage_daily_and_prunes_old_requests() {
     assert_eq!(remaining[0].id, "r-fresh");
 
     let conn = rusqlite::Connection::open(&db).expect("open db");
-    let (day, requests, tokens_in): (String, i64, i64) = conn
-        .query_row(
-            "SELECT day, requests, tokens_in FROM usage_daily",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    let rows: Vec<(String, i64, i64)> = conn
+        .prepare("SELECT day, requests, tokens_in FROM usage_daily ORDER BY day")
+        .expect("prepare")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("query")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("rows");
+    assert_eq!(rows.len(), 2, "the pruned day keeps its own usage row");
+    assert_eq!(
+        rows.iter().map(|row| row.1).sum::<i64>(),
+        2,
+        "the old row is counted before it is deleted"
+    );
+    assert_eq!(
+        rows.iter().map(|row| row.2).sum::<i64>(),
+        10 + 99,
+        "the old row's tokens are in usage_daily"
+    );
+    for row in &rows {
+        assert_eq!(row.0.len(), 10);
+        assert_eq!(&row.0[4..5], "-");
+        assert_eq!(&row.0[7..8], "-");
+    }
+}
+
+#[test]
+fn rollup_counts_old_rows_before_pruning_them() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    let now = now_ms();
+    let old_ts = now - 30 * DAY_MS;
+    assert!(store.log_request(request("r-old", old_ts, 42)));
+
+    store.rollup_and_prune(14).expect("rollup");
+
+    let (requests, tokens_in, rows) = usage_for_day(&db, old_ts);
+    assert_eq!((requests, tokens_in, rows), (1, 42, 1));
+    assert!(
+        store
+            .query_requests(&RequestFilter {
+                limit: 100,
+                ..RequestFilter::default()
+            })
+            .expect("query")
+            .is_empty(),
+        "the counted row is then deleted"
+    );
+}
+
+#[test]
+fn rollup_keeps_a_day_split_by_the_cutoff_intact() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    // A fixed clock at 12:00 UTC so the cutoff lands mid-day.
+    let now = 1_800_000_000_000 / DAY_MS * DAY_MS + 12 * 3_600_000;
+    let cutoff = now - 7 * DAY_MS;
+    let old_ts = now - 20 * DAY_MS;
+    assert!(store.log_request(request("r-old", old_ts, 5)));
+    assert!(store.log_request(request("r-early", cutoff - 1_000, 7)));
+    assert!(store.log_request(request("r-late", cutoff + 1_000, 11)));
+
+    store.rollup_and_prune_at(7, now).expect("first rollup");
+    assert_eq!(
+        usage_for_day(&db, cutoff),
+        (2, 18, 1),
+        "the day holding the cutoff keeps both of its rows"
+    );
+    assert_eq!(usage_for_day(&db, old_ts), (1, 5, 1));
+    let remaining = store
+        .query_requests(&RequestFilter {
+            limit: 100,
+            ..RequestFilter::default()
+        })
+        .expect("query");
+    assert_eq!(remaining.len(), 2, "no row of the open day is deleted");
+
+    store
+        .rollup_and_prune_at(7, now + DAY_MS)
+        .expect("next day's rollup");
+    assert_eq!(
+        usage_for_day(&db, cutoff),
+        (2, 18, 1),
+        "the advanced cutoff must not shrink the day's total"
+    );
+    assert_eq!(usage_for_day(&db, old_ts), (1, 5, 1));
+    let remaining = store
+        .query_requests(&RequestFilter {
+            limit: 100,
+            ..RequestFilter::default()
+        })
+        .expect("query");
+    assert!(remaining.is_empty(), "the sealed day's rows are pruned");
+}
+
+#[test]
+fn rollup_is_idempotent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    let now = 1_800_000_000_000 / DAY_MS * DAY_MS + 6 * 3_600_000;
+    assert!(store.log_request(request("r-today", now - 60_000, 3)));
+    assert!(store.log_request(request("r-old", now - 9 * DAY_MS, 13)));
+    assert!(store.log_request(request("r-older", now - 40 * DAY_MS, 17)));
+
+    store.rollup_and_prune_at(7, now).expect("first rollup");
+    let conn = rusqlite::Connection::open(&db).expect("open db");
+    let snapshot = |conn: &rusqlite::Connection| -> Vec<(String, i64, i64, i64)> {
+        conn.prepare(
+            "SELECT day, requests, tokens_in, tokens_out FROM usage_daily ORDER BY day, provider, model",
         )
-        .expect("usage row");
-    assert_eq!(requests, 1);
-    assert_eq!(tokens_in, 10);
-    assert_eq!(day.len(), 10);
-    assert_eq!(&day[4..5], "-");
-    assert_eq!(&day[7..8], "-");
+        .expect("prepare")
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .expect("query")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("rows")
+    };
+    let first = snapshot(&conn);
+
+    store.rollup_and_prune_at(7, now).expect("second rollup");
+    store.rollup_and_prune_at(7, now).expect("third rollup");
+    assert_eq!(snapshot(&conn), first, "a rerun changes nothing");
+    assert_eq!(
+        first.iter().map(|row| row.1).sum::<i64>(),
+        3,
+        "every row is counted exactly once"
+    );
 }
 
 #[test]

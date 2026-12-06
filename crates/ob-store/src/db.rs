@@ -11,8 +11,13 @@ use rusqlite::{Connection, OpenFlags};
 use crate::Result;
 
 /// Applied in order at open. Never edit an entry once it has shipped; add the next file.
-pub(crate) const MIGRATIONS: &[(&str, &str)] =
-    &[("0001_init", include_str!("../migrations/0001_init.sql"))];
+pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
+    ("0001_init", include_str!("../migrations/0001_init.sql")),
+    (
+        "0002_usage_daily_sealed",
+        include_str!("../migrations/0002_usage_daily_sealed.sql"),
+    ),
+];
 
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
