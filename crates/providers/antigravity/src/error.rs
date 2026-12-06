@@ -22,14 +22,17 @@ pub fn from_upstream(status: u16, body: &[u8]) -> ChatError {
     if status == 403 && is_tos_violation(body) {
         // The appeal link carries a single-use continuation token, and the router copies
         // `envelope_code()` into client error envelopes, the event log and the persisted
-        // account status. Only a redacted marker goes out; the URL stays extractable for an
-        // owner-only channel (PRD §5.6.1 antigravity safeguard 7).
+        // account status. Only a redacted marker may travel there: the owner still sees in
+        // the status reason / Telegram that Google offered an appeal, without the token
+        // (PRD §5.6.1 antigravity safeguard 7).
         let mut message = "Antigravity account disabled for a ToS violation".to_string();
+        let mut code = "TOS_VIOLATION".to_string();
         if extract_appeal_url(body).is_some() {
             message.push_str("; Google offered an appeal link ([verification-url])");
+            code.push_str("::[verification-url]");
         }
         return ChatError::new(Kind::Banned, message)
-            .with_code("TOS_VIOLATION")
+            .with_code(code)
             .with_status(status);
     }
 
@@ -371,8 +374,11 @@ mod tests {
         assert_eq!(error.kind, Kind::Banned);
         // The router copies `envelope_code()` into the client envelope, the event log and
         // the stored account status, so the single-use continuation token cannot live there.
-        assert_eq!(error.code.as_deref(), Some("TOS_VIOLATION"));
-        assert_eq!(error.envelope_code(), "TOS_VIOLATION");
+        assert_eq!(
+            error.code.as_deref(),
+            Some("TOS_VIOLATION::[verification-url]")
+        );
+        assert_eq!(error.envelope_code(), "TOS_VIOLATION::[verification-url]");
         // The owner still learns that Google offered an appeal link, in redacted form.
         assert!(
             error.message.contains("[verification-url]"),
