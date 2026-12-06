@@ -177,6 +177,7 @@ fn build(ctx: Ctx) -> Router {
         .route("/health", get(handlers::health))
         .route("/readyz", get(handlers::readyz))
         .route("/ui", get(ui::serve))
+        .route("/ui/", get(ui::serve))
         .route("/ui/{*path}", get(ui::serve))
         .route("/v1/{*rest}", any(handlers::not_found))
         .route("/p/{*rest}", any(handlers::not_found))

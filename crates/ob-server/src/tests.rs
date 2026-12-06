@@ -545,6 +545,15 @@ async fn ui_reports_an_unbuilt_dashboard() {
 }
 
 #[tokio::test]
+async fn ui_root_with_trailing_slash_serves_the_dashboard() {
+    // Vite builds with base `/ui/`, so `/ui/` is the dashboard's home URL; the `{*path}`
+    // wildcard does not match an empty tail.
+    let (router, _dir, _) = router();
+    let (status, _, _) = call(&router, request(Method::GET, "/ui/", LOOPBACK)).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn stream_frames_events_with_the_event_name() {
     let (_dir, ctx) = default_ctx();
     let router = build(ctx.clone());
