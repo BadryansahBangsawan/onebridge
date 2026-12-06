@@ -388,6 +388,53 @@ async fn rate_limit_window_recovers() {
 }
 
 #[tokio::test]
+async fn unauthenticated_probes_do_not_burn_the_login_budget() {
+    let (router, _dir, _) = router();
+
+    // The dashboard asks for capabilities twice per visit while signed out; those probes
+    // carry no credential, so they must not count as failed logins.
+    for _ in 0..10 {
+        let (status, _, _) = call(
+            &router,
+            request(Method::GET, "/api/admin/capabilities", REMOTE),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    let req = with_json(
+        request(Method::POST, "/api/admin/session", REMOTE),
+        &format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}"),
+    );
+    let (status, _, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn unknown_session_cookie_does_not_burn_the_login_budget() {
+    let (router, _dir, _) = router();
+    let unknown = format!("ob_session={}", "a".repeat(64));
+
+    // A cookie from before a restart, or older than 12 h, is normal and not a failed login.
+    for _ in 0..10 {
+        let req = with_header(
+            request(Method::GET, "/api/admin/capabilities", REMOTE),
+            "cookie",
+            &unknown,
+        );
+        let (status, _, _) = call(&router, req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    let req = with_json(
+        request(Method::POST, "/api/admin/session", REMOTE),
+        &format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}"),
+    );
+    let (status, _, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn cross_site_and_non_json_writes_are_refused() {
     let (router, _dir, _) = router();
 
@@ -617,6 +664,40 @@ async fn cf_access_jwt_gates_tunnel_requests() {
         call(&router, tunnel_request(Some(&access_token("aud-123", 600)))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["auth"], "bearer");
+}
+
+#[tokio::test]
+async fn missing_access_jwt_does_not_burn_the_budget() {
+    let router = build(jwt_ctx());
+
+    // A tunneled request without the Access assertion presented no credential at all.
+    for _ in 0..10 {
+        let (status, _, _) = call(&router, tunnel_request(None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    let (status, _, _) = call(&router, tunnel_request(Some(&access_token("aud-123", 600)))).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn invalid_access_jwt_still_counts_toward_the_budget() {
+    let router = build(jwt_ctx());
+
+    for _ in 0..5 {
+        let (status, _, _) = call(
+            &router,
+            tunnel_request(Some(&access_token("other-aud", 600))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    let (status, headers, body) =
+        call(&router, tunnel_request(Some(&access_token("aud-123", 600)))).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(error_code(&body), "rate_limited");
+    assert!(headers.contains_key(header::RETRY_AFTER));
 }
 
 #[tokio::test]

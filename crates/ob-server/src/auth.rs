@@ -332,18 +332,40 @@ pub(crate) fn clear_cookie(secure: bool) -> header::HeaderValue {
     .unwrap_or_else(|_| header::HeaderValue::from_static("ob_session=; Max-Age=0"))
 }
 
+/// Result of validating Cloudflare Access for a request.
+enum TunnelCheck {
+    /// No assertion was needed, or the one presented was valid.
+    Ok,
+    /// Tunnel traffic arrived without an assertion: no credential was presented.
+    Missing,
+    /// An assertion was presented and failed validation.
+    Invalid,
+}
+
+async fn tunnel_check(ctx: &Ctx, headers: &HeaderMap) -> TunnelCheck {
+    if ctx.config.cf_access.is_none() {
+        return TunnelCheck::Ok;
+    }
+    let Some(value) = headers.get("cf-access-jwt-assertion") else {
+        return if has_tunnel_header(headers) {
+            TunnelCheck::Missing
+        } else {
+            TunnelCheck::Ok
+        };
+    };
+    let Ok(token) = value.to_str() else {
+        return TunnelCheck::Invalid;
+    };
+    if ctx.jwt.validate(token).await {
+        TunnelCheck::Ok
+    } else {
+        TunnelCheck::Invalid
+    }
+}
+
 /// When `cf_access` is configured, tunneled requests must carry a valid Access JWT.
 pub(crate) async fn tunnel_ok(ctx: &Ctx, headers: &HeaderMap) -> bool {
-    if ctx.config.cf_access.is_none() {
-        return true;
-    }
-    let Some(token) = headers
-        .get("cf-access-jwt-assertion")
-        .and_then(|value| value.to_str().ok())
-    else {
-        return !has_tunnel_header(headers);
-    };
-    ctx.jwt.validate(token).await
+    matches!(tunnel_check(ctx, headers).await, TunnelCheck::Ok)
 }
 
 // --- middleware -------------------------------------------------------------------------
@@ -418,16 +440,30 @@ pub(crate) async fn require_admin(
         return http_error::too_many(wait);
     }
 
-    let method = if is_direct_loopback(peer, headers) {
-        Some(AuthMethod::Loopback)
-    } else if !tunnel_ok(&ctx, headers).await {
-        None
-    } else if let Some(token) = bearer(headers) {
-        admin_key_matches(&ctx.config, token).then_some(AuthMethod::Bearer)
+    // A failure counts only when a presented credential failed: an unauthenticated probe
+    // (the dashboard asks for capabilities while signed out) or a stale session cookie is
+    // not a login attempt. A wrong bearer token or Access assertion is.
+    let (method, failed_credential) = if is_direct_loopback(peer, headers) {
+        (Some(AuthMethod::Loopback), false)
     } else {
-        session_id(headers)
-            .filter(|id| ctx.sessions.valid(id))
-            .map(|_| AuthMethod::Session)
+        match tunnel_check(&ctx, headers).await {
+            TunnelCheck::Ok => match bearer(headers) {
+                Some(token) if admin_key_matches(&ctx.config, token) => {
+                    (Some(AuthMethod::Bearer), false)
+                }
+                Some(_) => (None, true),
+                // Session ids are 256-bit and expire after 12 h, so an unknown or expired
+                // one is normal (restart, old tab) rather than a guess to throttle.
+                None => (
+                    session_id(headers)
+                        .filter(|id| ctx.sessions.valid(id))
+                        .map(|_| AuthMethod::Session),
+                    false,
+                ),
+            },
+            TunnelCheck::Invalid => (None, true),
+            TunnelCheck::Missing => (None, false),
+        }
     };
 
     match method {
@@ -436,7 +472,9 @@ pub(crate) async fn require_admin(
             next.run(req).await
         }
         None => {
-            ctx.limiter.record_failure(ip);
+            if failed_credential {
+                ctx.limiter.record_failure(ip);
+            }
             http_error::unauthorized()
         }
     }
