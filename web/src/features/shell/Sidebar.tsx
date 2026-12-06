@@ -1,15 +1,24 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { Check, Copy, LogOut, PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
+import { Check, Copy, LogOut, PanelLeftClose, PanelLeftOpen, Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import { api } from "../../lib/api";
-import { formatMs } from "../../lib/entities";
+import { api, type Health } from "../../lib/api";
+import { formatMs, HEALTH_LABEL, providerTitle } from "../../lib/entities";
 import { compact } from "../../lib/observe";
-import { overviewQuery } from "../../lib/queries";
+import {
+  accountsQuery,
+  modelsQuery,
+  overviewQuery,
+  peersQuery,
+  providersQuery,
+  systemQuery,
+} from "../../lib/queries";
 import { type StreamStatus, subscribeRequests } from "../../lib/stream";
 import { Sparkline } from "../../ui/Chart";
 import { Mark } from "../../ui/Mark";
+import { ProviderLogo } from "../../ui/ProviderLogo";
 import { requestsPerMinute, sparkValues } from "../overview/derive";
+import { formatUptime } from "../settings/form";
 import { useCopy } from "./clipboard";
 import { NAV } from "./nav";
 import { useShell } from "./ShellContext";
@@ -28,6 +37,31 @@ const STREAM_DOT: Record<StreamStatus, string> = {
   down: "bg-bad",
 };
 
+const HEALTH_DOT: Record<Health, string> = {
+  healthy: "bg-ok",
+  limited: "bg-warn",
+  down: "bg-bad",
+  idle: "bg-fg-4",
+};
+
+function endpointChip(apiBase: string): string {
+  try {
+    const u = new URL(apiBase);
+    if ((u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "0.0.0.0") && u.port) {
+      return `:${u.port}${u.pathname}`;
+    }
+    return `${u.host}${u.pathname}`;
+  } catch {
+    return apiBase.replace(/^https?:\/\//, "");
+  }
+}
+
+function compactUptime(seconds: number): string {
+  const days = Math.floor(seconds / 86_400);
+  if (days >= 1) return `up ${days} d`;
+  return `up ${formatUptime(seconds)}`;
+}
+
 export function StreamDot({ status }: { status: StreamStatus }) {
   return (
     <span aria-hidden className="relative grid size-2.5 place-items-center">
@@ -43,53 +77,57 @@ export function streamLabel(s: StreamStatus) {
   return STREAM_LABEL[s];
 }
 
-function Pulse() {
-  const { caps, stream } = useShell();
-  const { state, copy } = useCopy();
+function useLiveRpm() {
   const overview = useQuery(overviewQuery);
   const [live, setLive] = useState(0);
 
-  // Count requests since the overview snapshot; the next poll resets the counter.
   useEffect(() => subscribeRequests(() => setLive((n) => n + 1)), []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: resetting on a new snapshot is the point
   useEffect(() => setLive(0), [overview.dataUpdatedAt]);
 
-  const rpm = requestsPerMinute(overview.data) + live;
+  return {
+    overview,
+    rpm: requestsPerMinute(overview.data) + live,
+  };
+}
+
+function Pulse({ rpm }: { rpm: number }) {
+  const { caps, stream } = useShell();
+  const { state, copy } = useCopy();
+  const overview = useQuery(overviewQuery);
   const ttft = overview.data?.today.ttft_p50_ms;
   const spark = sparkValues(overview.data);
 
   return (
-    <div className="flex flex-col gap-2.5 rounded-[18px] border border-line bg-panel p-3.5">
-      <div className="flex items-center gap-[7px]">
-        <StreamDot status={stream} />
-        <span className="text-[13px] font-semibold">{STREAM_LABEL[stream]}</span>
-      </div>
-      <div className="grid grid-cols-2 gap-2">
-        <div>
-          <p className="text-[10px] tracking-[0.04em] text-fg-3 uppercase">Req/min</p>
-          <p className="mt-0.5 text-[17px] leading-none font-semibold num">
+    <div className="flex flex-col gap-2.5 rounded-[18px] border border-line bg-panel p-3.5 shadow-[inset_0_1px_0_rgb(255_255_255/0.03)]">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-baseline gap-1.5">
+          <span className="self-center">
+            <StreamDot status={stream} />
+          </span>
+          <span className="text-[18px] leading-none font-semibold tracking-[-0.02em] num">
             {overview.isPending ? "—" : compact(rpm)}
-          </p>
+          </span>
+          <span className="text-[11px] text-fg-3">req/min</span>
         </div>
-        <div>
-          <p className="text-[10px] tracking-[0.04em] text-fg-3 uppercase">TTFT</p>
-          <p className="mt-0.5 text-[17px] leading-none font-semibold num">
-            {ttft == null ? "—" : formatMs(ttft)}
-          </p>
-        </div>
+        <span className="shrink-0 text-[11.5px] text-fg-3 num">{ttft == null ? "—" : formatMs(ttft)}</span>
       </div>
-      <div className="h-[26px]" aria-hidden>
-        {spark.length > 1 && <Sparkline values={spark} width={200} height={26} className="w-full" />}
+      <div className="h-[28px]" aria-hidden>
+        {spark.length > 1 ? (
+          <Sparkline values={spark} width={180} height={28} className="w-full" />
+        ) : (
+          <div className="flex h-full items-center">
+            <div className="h-px w-full bg-line-2" />
+          </div>
+        )}
       </div>
       <button
         type="button"
         onClick={() => copy(caps.api_base)}
-        className="group flex h-[30px] items-center gap-2 rounded-[10px] bg-panel-2 px-2.5 text-left hover:bg-raise"
+        className="group flex h-[30px] items-center gap-2 rounded-[10px] border border-line bg-panel-2 px-2.5 text-left transition-colors hover:border-line-2 hover:bg-raise"
         aria-label={`Copy endpoint ${caps.api_base}`}
       >
-        <span className="min-w-0 flex-1 truncate text-xs text-fg-2 num">
-          {caps.api_base.replace(/^https?:\/\//, "")}
-        </span>
+        <span className="min-w-0 flex-1 truncate text-xs text-fg-2 num">{endpointChip(caps.api_base)}</span>
         {state === "copied" ? (
           <Check size={13} className="text-ok" />
         ) : (
@@ -103,7 +141,54 @@ function Pulse() {
   );
 }
 
-function Nav({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: () => void }) {
+function Nav({ collapsed, rpm, onNavigate }: { collapsed: boolean; rpm: number; onNavigate?: () => void }) {
+  const { stream } = useShell();
+  const providers = useQuery(providersQuery);
+  const accounts = useQuery(accountsQuery);
+  const models = useQuery(modelsQuery);
+  const overview = useQuery(overviewQuery);
+
+  const healthyCount = providers.data?.filter((p) => p.health === "healthy").length ?? 0;
+  const totalProviders = providers.data?.length ?? 0;
+  const issuesCount = accounts.data
+    ? accounts.data.filter(
+        (a) =>
+          a.status === "expired" ||
+          a.status === "exhausted" ||
+          a.status === "quarantined" ||
+          a.status === "degraded",
+      ).length
+    : (overview.data?.attention.length ?? 0);
+
+  function renderBadge(to: string) {
+    if (to === "/logs") {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-[11px] text-fg-3 num">
+          <span className={`size-1.5 rounded-full ${STREAM_DOT[stream]}`} />
+          {overview.isPending ? "0/m" : `${compact(rpm)}/m`}
+        </span>
+      );
+    }
+    if (to === "/providers" && providers.data) {
+      return (
+        <span className="text-[11px] text-fg-3 num">
+          {healthyCount}/{totalProviders}
+        </span>
+      );
+    }
+    if (to === "/accounts" && issuesCount > 0) {
+      return (
+        <span className="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-bad px-1 text-[10.5px] leading-none font-semibold text-white num">
+          {issuesCount}
+        </span>
+      );
+    }
+    if (to === "/models" && models.data) {
+      return <span className="text-[11px] text-fg-3 num">{compact(models.data.length)}</span>;
+    }
+    return null;
+  }
+
   return (
     <nav aria-label="Main" className="flex flex-col gap-3.5">
       {NAV.map(({ section, items }) => (
@@ -111,11 +196,11 @@ function Nav({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: () =>
           {collapsed ? (
             <div className="mx-auto my-1 h-px w-6 bg-line-2" aria-hidden />
           ) : (
-            <p className="px-2.5 text-[10px] font-semibold tracking-[0.08em] text-fg-3 uppercase">
+            <p className="px-2.5 text-[10px] font-semibold tracking-[0.08em] text-fg-4 uppercase">
               {section}
             </p>
           )}
-          <ul>
+          <ul className="flex flex-col gap-0.5">
             {items.map((item, i) => {
               const Icon = item.icon;
               return (
@@ -126,15 +211,15 @@ function Nav({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: () =>
                     activeOptions={{ exact: item.to === "/" }}
                     title={collapsed ? item.label : undefined}
                     aria-label={collapsed ? item.label : undefined}
-                    className={`group flex h-[38px] items-center gap-2.5 rounded-[11px] text-[13px] text-fg-2 transition-colors duration-150 hover:bg-panel-2 hover:text-fg data-[status=active]:bg-lime/[0.07] data-[status=active]:font-semibold data-[status=active]:text-fg ${collapsed ? "justify-center" : "pr-2.5 pl-1"}`}
+                    className={`group flex h-[38px] items-center gap-2.5 rounded-[12px] text-[13px] text-fg-2 transition-colors duration-150 hover:bg-panel-2 hover:text-fg data-[status=active]:bg-gradient-to-r data-[status=active]:from-lime/[0.11] data-[status=active]:to-lime/[0.03] data-[status=active]:font-semibold data-[status=active]:text-fg data-[status=active]:ring-1 data-[status=active]:ring-lime/20 ${collapsed ? "justify-center" : "pr-2.5 pl-1"}`}
                   >
                     {!collapsed && (
                       <span aria-hidden className="flex h-full w-4 flex-col items-center">
-                        <span className={`w-0.5 flex-1 ${i === 0 ? "" : "bg-line-2"}`} />
-                        <span className="grid size-4 place-items-center rounded-full group-data-[status=active]:bg-lime/10">
-                          <span className="size-[7px] rounded-full border-[1.5px] border-ring-off bg-panel group-data-[status=active]:size-2 group-data-[status=active]:border-0 group-data-[status=active]:bg-lime group-data-[status=active]:shadow-[0_0_10px_rgb(212_255_58/0.6)]" />
+                        <span className={`w-px flex-1 ${i === 0 ? "" : "bg-line-2"}`} />
+                        <span className="grid size-4 place-items-center rounded-full group-data-[status=active]:bg-lime/15">
+                          <span className="size-[6px] rounded-full border-[1.5px] border-ring-off bg-panel group-data-[status=active]:size-2 group-data-[status=active]:border-0 group-data-[status=active]:bg-lime group-data-[status=active]:shadow-[0_0_10px_rgb(212_255_58/0.75)]" />
                         </span>
-                        <span className={`w-0.5 flex-1 ${i === items.length - 1 ? "" : "bg-line-2"}`} />
+                        <span className={`w-px flex-1 ${i === items.length - 1 ? "" : "bg-line-2"}`} />
                       </span>
                     )}
                     <Icon
@@ -143,6 +228,7 @@ function Nav({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: () =>
                       className="shrink-0 text-fg-3 group-hover:text-fg-2 group-data-[status=active]:text-lime"
                     />
                     {!collapsed && <span className="flex-1 truncate">{item.label}</span>}
+                    {!collapsed && renderBadge(item.to)}
                   </Link>
                 </li>
               );
@@ -151,6 +237,99 @@ function Nav({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: () =>
         </div>
       ))}
     </nav>
+  );
+}
+
+function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
+  const providers = useQuery(providersQuery);
+  const list = providers.data ?? [];
+  const healthy = list.filter((p) => p.health === "healthy").length;
+
+  if (list.length === 0) return null;
+
+  return (
+    <div className="flex flex-col gap-2 px-1">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[10px] font-semibold tracking-[0.08em] text-fg-4 uppercase">Upstreams</span>
+        <span className="text-[11px] text-fg-3 num">
+          {healthy} of {list.length} healthy
+        </span>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {list.slice(0, 6).map((p) => (
+          <Link
+            key={p.id}
+            to="/providers"
+            onClick={onNavigate}
+            title={`${providerTitle(p)} · ${HEALTH_LABEL[p.health]}`}
+            className="relative rounded-[9px] transition-transform hover:scale-105"
+          >
+            <ProviderLogo kind={p.kind} name={providerTitle(p)} size={28} />
+            <span
+              aria-hidden
+              className={`absolute -right-0.5 -bottom-0.5 size-[9px] rounded-full border-2 border-bg ${HEALTH_DOT[p.health]}`}
+            />
+          </Link>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
+  const peers = useQuery(peersQuery);
+  const peerList = peers.data ?? [];
+  const localLabel =
+    typeof window !== "undefined" &&
+    (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost")
+      ? "Local"
+      : (typeof window !== "undefined" ? window.location.hostname.split(".")[0] : "Local") || "Local";
+
+  if (peerList.length === 0) {
+    return (
+      <div className="flex items-center justify-between rounded-[14px] border border-line bg-panel p-1">
+        <span className="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-[10px] bg-raise px-2.5 text-xs font-medium text-fg">
+          <span className="size-1.5 rounded-full bg-ok" />
+          <span className="truncate">{localLabel}</span>
+        </span>
+        <Link
+          to="/settings"
+          hash="peers"
+          onClick={onNavigate}
+          className="inline-flex h-7 items-center gap-1 rounded-[10px] px-2.5 text-xs text-fg-3 transition-colors hover:text-fg-2"
+          title="Add peer host in Settings"
+        >
+          <Plus size={12} />
+          Peer
+        </Link>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex items-center gap-1 rounded-[14px] border border-line bg-panel p-1">
+      <span className="inline-flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[10px] bg-raise px-2 text-xs font-medium text-fg">
+        <span className="size-1.5 shrink-0 rounded-full bg-ok" />
+        <span className="truncate">{localLabel}</span>
+      </span>
+      {peerList.slice(0, 1).map((peer) => (
+        <a
+          key={peer.id}
+          href={peer.url}
+          target="_blank"
+          rel="noreferrer"
+          className="inline-flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[10px] px-2 text-xs font-medium text-fg-3 transition-colors hover:bg-panel-2 hover:text-fg-2"
+          title={`Open ${peer.name} (${peer.url})`}
+        >
+          <span
+            className={`size-1.5 shrink-0 rounded-full ${
+              peer.status === "ok" ? "bg-ok" : peer.status === "down" ? "bg-bad" : "bg-fg-3"
+            }`}
+          />
+          <span className="truncate">{peer.name}</span>
+        </a>
+      ))}
+    </div>
   );
 }
 
@@ -194,8 +373,11 @@ export function Sidebar({
   onNavigate?: () => void;
 }) {
   const { caps } = useShell();
+  const { rpm } = useLiveRpm();
+  const system = useQuery(systemQuery);
+
   return (
-    <div className={`flex h-full flex-col justify-between gap-6 py-5 ${collapsed ? "px-3" : "px-3.5"}`}>
+    <div className={`flex h-full flex-col justify-between gap-5 py-5 ${collapsed ? "px-3" : "px-3.5"}`}>
       <div className="flex flex-col gap-5">
         <div className={`flex items-center ${collapsed ? "flex-col gap-3" : "justify-between px-1.5"}`}>
           <Link
@@ -205,7 +387,7 @@ export function Sidebar({
             aria-label="OneBridge home"
           >
             <Mark />
-            {!collapsed && <span className="text-base font-semibold">OneBridge</span>}
+            {!collapsed && <span className="text-[15px] font-semibold tracking-[-0.01em]">OneBridge</span>}
           </Link>
           {onToggle && (
             <button
@@ -214,9 +396,9 @@ export function Sidebar({
               aria-label={collapsed ? "Expand sidebar (Ctrl+B)" : "Collapse sidebar (Ctrl+B)"}
               aria-keyshortcuts="Control+B Meta+B"
               title={collapsed ? "Expand sidebar (⌘B)" : "Collapse sidebar (⌘B)"}
-              className="grid size-[30px] place-items-center rounded-[9px] text-fg-3 hover:bg-panel-2 hover:text-fg"
+              className="grid size-[30px] place-items-center rounded-[9px] border border-transparent text-fg-3 transition-colors hover:border-line hover:bg-panel-2 hover:text-fg"
             >
-              {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+              {collapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
             </button>
           )}
           {onClose && (
@@ -224,18 +406,28 @@ export function Sidebar({
               type="button"
               onClick={onClose}
               aria-label="Close menu"
-              className="grid size-9 place-items-center rounded-xl border border-line-2 bg-panel-2 text-fg-2 hover:text-fg"
+              className="grid size-8 place-items-center rounded-[10px] border border-line-2 bg-panel-2 text-fg-2 hover:text-fg"
             >
-              <X size={16} />
+              <X size={15} />
             </button>
           )}
         </div>
-        {!collapsed && <Pulse />}
-        <Nav collapsed={collapsed} onNavigate={onNavigate} />
+        {!collapsed && <Pulse rpm={rpm} />}
+        <Nav collapsed={collapsed} rpm={rpm} onNavigate={onNavigate} />
       </div>
-      <div className={`flex items-center ${collapsed ? "flex-col gap-2" : "justify-between px-1.5"}`}>
-        {!collapsed && <span className="text-[11px] text-fg-3 num">v{caps.version}</span>}
-        {caps.auth !== "loopback" && <SignOut compact={collapsed} />}
+
+      <div className="flex flex-col gap-3">
+        {!collapsed && <UpstreamsDock onNavigate={onNavigate} />}
+        {!collapsed && <HostSwitch onNavigate={onNavigate} />}
+        <div
+          className={`flex items-center ${collapsed ? "flex-col gap-2" : "justify-between px-1 text-[11px] text-fg-3 num"}`}
+        >
+          {!collapsed && <span>v{caps.version}</span>}
+          <div className="flex items-center gap-2">
+            {!collapsed && system.data && <span>{compactUptime(system.data.uptime_s)}</span>}
+            {caps.auth !== "loopback" && <SignOut compact={collapsed} />}
+          </div>
+        </div>
       </div>
     </div>
   );
