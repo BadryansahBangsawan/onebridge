@@ -301,6 +301,9 @@ Satu file `onebridge.db`, mode WAL, satu thread penulis dan pool pembaca. Migras
 | `settings` | setting yang bisa diubah dari dashboard (strategi, RPM, auto-ad, reserve agy, retensi, Telegram, R2) |
 | `peers` | `id`, `name`, `url`, `admin_key_enc`, `cf_client_id_enc`, `cf_client_secret_enc`, `last_seen_at`, `status` |
 | `notification_state` | `event_key`, `last_sent_at` |
+| `auto_profiles` | `name`, `caps_required` (JSON), `min_context`, `providers_allow`, `providers_deny`, `weights` (JSON), `enabled` |
+| `bench_runs` | `id`, `ts`, `provider`, `model`, `scores` (JSON per kategori), `total`, `ttft_ms`, `tok_s`, `tokens`, `error` |
+| `system_prompts` | `id`, `target_kind` (`model`/`combo`/`auto`/`provider`), `target`, `mode` (`prepend`/`append`/`replace`), `text`, `enabled`, `version`, `updated_at` |
 
 Log request dikirim lewat channel ber-batas ke satu thread penulis yang menulis per batch (maks 1 dtk atau 500 baris per transaksi). Kalau channel penuh, baris dibuang dan dihitung; inference tidak pernah menunggu disk.
 
@@ -361,7 +364,21 @@ BoringSSL (dipakai `wreq`) butuh `cmake` dan compiler C/C++ saat build; dicatat 
 
 Tidak dipakai: microservices, message broker, CQRS, event sourcing, OpenTelemetry, DI container, Postgres. Satu proses, satu pemilik, volume kecil; SQLite cukup.
 
-### 5.16 Keputusan yang dicatat sebagai ADR
+### 5.16 Routing cerdas, benchmark, ramalan kuota, dan system prompt
+
+Fitur ini berdiri di atas katalog dinamis (§5.6.2) dan log request (§5.11), jadi bekerja untuk model dan provider yang belum ada hari ini.
+
+**Model `auto/*`.** Profil auto adalah data (tabel `auto_profiles`), diisi seed `auto/fast`, `auto/coding`, `auto/vision`, `auto/reasoning`, dan bisa ditambah dari dashboard. Satu profil berisi kemampuan wajib (`tools`, `vision`, `reasoning`, konteks minimum), provider yang boleh/dilarang, dan bobot skor. Saat request masuk, router mengambil model `active` yang memenuhi syarat dan punya akun siap, lalu mengurutkan menurut skor = success rate 24 jam × bobot + TTFT p50 × bobot + skor benchmark × bobot. Tiga teratas menjadi rantai fallback seperti combo. Kandidat dihitung ulang dari snapshot tiap 60 dtk, bukan per request. Model yang dipilih dikirim balik di header `x-onebridge-model` dan dicatat di log. `auto/*` muncul di `/v1/models`.
+
+**Benchmark terjadwal.** Job `bench` (default 02:00) menguji model yang `new` atau belum diuji 7 hari dengan suite kecil yang dinilai skrip, bukan LLM: tool call sesuai skema, output JSON valid, perbaikan kode dengan tes deterministik, aritmetika bertahap, kepatuhan instruksi format. Hasil: skor 0–100 per kategori + total, TTFT, tok/s, token terpakai, disimpan di `bench_runs`. Anggaran per provider per malam (default 20 request, bisa 0 untuk provider yang kuotanya mahal) dan concurrency 1 per provider, supaya benchmark tidak memakan kuota kerja. Bisa dijalankan manual dari Models atau MCP `bench_run`.
+
+**Notifikasi model baru.** Setiap `catalog_sync` yang menemukan model `new` atau `gone` mengirim satu ringkasan Telegram per sync (bukan satu pesan per model) dan menandai badge di Models. Dedupe lewat `notification_state` seperti notifikasi lain.
+
+**Ramalan kuota.** Untuk tiap bucket kuota, laju pemakaian dihitung dengan rata-rata bergerak eksponensial dari 60 menit terakhir, lalu diproyeksikan ke waktu habis (`eta_exhausted`). Bila akun diperkirakan habis sebelum reset dan dalam ≤ 15 menit, router menurunkan prioritasnya (drain halus) sehingga request baru pindah ke akun lain sebelum kena limit keras. Bila seluruh pool satu provider diperkirakan habis dalam ≤ 1 jam, Telegram mengirim peringatan. Kartu akun menampilkan "habis ±14:20". Perhitungan di memori; tidak menambah tulis ke disk di jalur panas.
+
+**Custom system prompt per model.** Owner bisa menulis system prompt untuk satu model, satu combo, satu profil `auto/*`, atau semua model satu provider (tabel `system_prompts`: `target_kind`, `target`, `mode`, `text`, `enabled`, `updated_at`). Prioritas: model > combo/auto > provider. Mode: `prepend` (default, ditaruh sebelum system prompt klien), `append`, atau `replace`. Variabel `{{date}}`, `{{model}}`, `{{provider}}` diganti saat request. Prompt diterapkan setelah resolusi model dan sebelum provider, untuk setiap percobaan: jika combo atau failover pindah ke model lain, prompt model tujuan yang dipakai. Untuk Responses API prompt masuk ke `instructions`; untuk upstream tanpa peran system (mis. Gemini Web) provider menaruhnya di awal giliran user. Maks 8 KB per prompt. Log hanya mencatat id dan versi prompt, bukan isinya. Diubah dari dashboard (Models → System prompt), dibaca agent lewat MCP `models` (`has_system_prompt`), tidak bisa diubah lewat MCP.
+
+### 5.17 Keputusan yang dicatat sebagai ADR
 
 | ADR | Keputusan |
 |---|---|
@@ -440,6 +457,7 @@ Prinsip: sedikit tool yang dalam (satu tool dengan filter, bukan satu tool per f
 | `account_action` | ubah | `pause`, `resume`, `probe`, `refresh_quota`, `set_priority` untuk satu akun atau satu label. Tidak bisa menghapus akun |
 | `catalog_sync` | ubah, idempoten | Jalankan sync katalog untuk satu provider atau semua; balikan model `new` dan `gone` |
 | `combo_upsert` | ubah, idempoten | Buat atau ubah combo; menolak model yang tidak ada di katalog kecuali `force` |
+| `bench_run` | ubah, open world | Jalankan benchmark untuk satu model atau provider dalam batas anggaran §5.16; balikan skor |
 | `agy` | baca + ubah | `list`, `best` (saran tanpa pindah), `use <target\|best>`; hanya di instance yang menjalankan `ob-agy` (Mac) |
 
 Yang sengaja tidak ada di MCP: hapus akun, baca atau ekspor kredensial, buat atau cabut API key, login akun (tool membalas tautan halaman login dashboard), ubah settings keamanan. Itu hanya lewat dashboard.
@@ -456,8 +474,8 @@ Desain: `design/onebridge-dashboard.fig` (Pairdraw). Page **v2 — Modern** adal
 |---|---|---|
 | Overview | Grafik request, Needs attention, provider, activity | Kartu ringkas + drawer navigasi terbuka |
 | Providers | Kartu per provider (status, statistik, akun siap, setting khusus, endpoint `/p/<provider>/v1`, Test/Configure) + kartu urutan failover + tombol **Add provider** (form instance `openai-compat`, §5.6.2) | Daftar kartu provider dengan toggle |
-| Accounts | Grid kartu akun (4 kolom; logo, status, provider · grup, bar kuota, reset, Log in, checkbox untuk aksi bulk) dengan toolbar bulk mengambang, dialog Add account | Kartu akun dengan bar kuota dan tombol Log in |
-| Models | Katalog dinamis (konteks, kemampuan atau `unknown`, TTFT, status, Test; penanda **New** dan **Gone**; tab provider dibangun dari data, bukan tetap), Sync catalog, override kemampuan, panel test, editor combo | Daftar model dengan status dan Test |
+| Accounts | Grid kartu akun (4 kolom; logo, status, provider · grup, bar kuota, reset, ramalan habis, Log in, checkbox untuk aksi bulk) dengan toolbar bulk mengambang, dialog Add account | Kartu akun dengan bar kuota dan tombol Log in |
+| Models | Katalog dinamis (konteks, kemampuan atau `unknown`, TTFT, skor benchmark, status, Test; penanda **New** dan **Gone**; editor profil `auto/*`; editor **System prompt** per model/combo/auto/provider; tab provider dibangun dari data, bukan tetap), Sync catalog, override kemampuan, panel test, editor combo | Daftar model dengan status dan Test |
 | Logs | Tabel request live tail + panel detail dengan timeline failover | Daftar request dengan kode status |
 | Usage | KPI, heatmap token per hari, porsi per provider, token harian bertumpuk, performa per model | KPI 2×2, heatmap 16 minggu, porsi per provider |
 | Settings | API keys, server (bind, port, admin key, master key), egress per provider, retensi, import dari bridge lama, peers, Telegram, R2, System + `doctor` | API keys, server, retensi, peers, backup |
@@ -528,11 +546,12 @@ web/src/
 | M0 | Skeleton: workspace, config, store + migrasi, segel kredensial, auth, bus event, server, trait Provider + testkit, benchmark dasar, dashboard shell | `onebridge`, `ob-core`, `ob-store`, `ob-server`, `web/` | `/health` jalan, `make check` hijau, dashboard terbuka di desktop dan HP, benchmark overhead < 5 ms p95 | 3–4 hari |
 | M1 | Router + katalog dinamis + provider `freecode`, `freepi`, `commandcode`, `openai-compat` + jalur `/p/*`; catatan perilaku ketiganya | `ob-router`, `providers/freecode`, `providers/freepi`, `providers/commandcode`, `providers/openai-compat` | Tes kesetaraan dengan bridge lama lulus; kasus FreePi (ads, reset session, capacity, antre 429) dan fixture NDJSON Command Code lulus; kontrak lulus; model yang belum ada di katalog bisa dipanggil (passthrough); instance `openai-compat` yang didaftarkan lewat API admin langsung melayani tanpa restart | 6–8 hari |
 | M2 | Provider `gemini` + Responses + media + MCP inti | `providers/gemini`, `ob-server` (`/mcp`) | Tes kesetaraan dengan gsb lulus; chat, responses, gambar jalan dengan akun asli; tool MCP `web_search`, `status`, `quota`, `models`, `test_model`, `generate_image`/`generate_video` lulus tes kontrak MCP dan terpakai dari Claude Code | 7–10 hari |
-| M3 | `freelane` + combo chain + jobs + halaman Logs & Usage + notifikasi Telegram + tool MCP `logs`, `usage`, `account_action`, `catalog_sync`, `combo_upsert` + scope `mcp`/`mcp:admin` | `providers/freelane`, `onebridge` (jobs), `web/features/logs,usage` | Model free lane muncul dan menjawab; combo pindah model saat upstream 429; notifikasi terkirim dengan dedupe 1/jam | 4–5 hari |
+| M3 | `freelane` + combo chain + jobs + halaman Logs & Usage + notifikasi Telegram (termasuk ringkasan model baru/hilang) + custom system prompt + tool MCP `logs`, `usage`, `account_action`, `catalog_sync`, `combo_upsert` + scope `mcp`/`mcp:admin` | `providers/freelane`, `onebridge` (jobs), `web/features/logs,usage` | Model free lane muncul dan menjawab; combo pindah model saat upstream 429; notifikasi terkirim dengan dedupe 1/jam | 4–5 hari |
 | M4 | Modul agy + tool MCP `agy` | `ob-agy` | Ke-100 test case agyp lulus dalam Rust; `onebridge agy use best` memilih akun yang sama dengan `agyp use best` pada data yang sama | 4–6 hari |
 | M5 | Import + migrasi bbserver + Mac + skrip deploy/rollback otomatis + backup R2 | `onebridge` (`import`), `deploy/` | Semua node 9router lewat OneBridge 7 hari tanpa regresi; deploy/rollback diuji di bbserver dan Mac; service lama dihapus | 3–4 hari + 7 hari observasi |
+| M6 | Routing cerdas: `auto/*`, benchmark terjadwal, ramalan kuota + drain halus, tool MCP `bench_run` | `ob-router`, `onebridge` (jobs), `web/features/models` | `auto/coding` memilih model dengan tools yang sehat dan pindah saat model teratas 429; benchmark malam tidak melewati anggaran per provider; akun dengan ETA ≤ 15 mnt tidak dipilih lagi sebelum limit keras di tes router | 5–7 hari |
 
-Perkiraan dihitung untuk owner + agent paruh waktu: total sekitar 5–7 minggu sampai service lama dimatikan. M2 (gemini) paling berisiko molor karena perilaku gsb paling banyak. Fase berikutnya mulai hanya bila kriteria "Selesai bila" fase sebelumnya terbukti.
+Perkiraan dihitung untuk owner + agent paruh waktu: total sekitar 5–7 minggu sampai service lama dimatikan (M0–M5), ditambah ±1 minggu untuk M6. M2 (gemini) paling berisiko molor karena perilaku gsb paling banyak. Fase berikutnya mulai hanya bila kriteria "Selesai bila" fase sebelumnya terbukti.
 
 **Perkiraan.** Sanity check ukuran: angka LOC memakai baris produksi — gsb ~28k (58.160 termasuk tes), freecode ~4,2k, freepi ~3,6k, agyp ~3,6k + 1,4k tes. M2 tetap 7–10 hari (tidak diubah) karena yang mahal bukan jumlah baris, tapi quirk stream, cookie, dan kuota gsb; total 5–7 minggu tetap.
 
@@ -570,3 +589,4 @@ Perkiraan dihitung untuk owner + agent paruh waktu: total sekitar 5–7 minggu s
 10. **Telegram**: notifikasi masuk milestone M3.
 11. **Model dan provider terus bertambah**: tidak ada daftar model di kode; katalog dinamis, alias sebagai data, dan provider `openai-compat` yang didaftarkan dari dashboard (§5.6.2).
 12. **MCP**: server MCP penuh di `/mcp` (§6.2) dengan tool baca/ubah terpisah lewat scope key; aksi berisiko tetap hanya di dashboard.
+13. **Fitur tambahan**: model `auto/*`, notifikasi model baru, benchmark terjadwal, ramalan kuota (§5.16, M3 dan M6), dan custom system prompt per model/combo/auto/provider (§5.16, M3).
