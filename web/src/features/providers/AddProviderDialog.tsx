@@ -55,10 +55,10 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
       onClose={close}
       title="Add provider"
       subtitle="Any OpenAI-compatible endpoint. No rebuild needed."
-      width={560}
+      width={600}
       footer={
         <>
-          <Button variant="secondary" onClick={close}>
+          <Button variant="secondary" onClick={close} className="h-10 rounded-[12px] bg-panel-2 px-4 text-sm">
             Cancel
           </Button>
           <Button
@@ -67,15 +67,16 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
             form="add-provider"
             disabled={create.isPending}
             busy={create.isPending}
+            className="h-10 rounded-[12px] px-4 text-sm"
           >
             {create.isPending ? "Adding…" : "Add provider"}
           </Button>
         </>
       }
     >
-      <form id="add-provider" onSubmit={submit} noValidate className="flex flex-col gap-4">
+      <form id="add-provider" onSubmit={submit} noValidate className="flex flex-col gap-[18px]">
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Name" hint="Optional display name.">
+          <Field label="Name">
             {(ids) => (
               <TextInput
                 {...ids}
@@ -86,7 +87,7 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
               />
             )}
           </Field>
-          <Field label="Instance id" error={errors.id} hint="Used in /p/:id and model prefixes.">
+          <Field label="Model prefix" error={errors.id}>
             {(ids) => (
               <TextInput
                 {...ids}
@@ -100,12 +101,12 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
           </Field>
         </div>
 
-        <Field label="Base URL" error={errors.base_url} hint="The OpenAI-compatible root, ending in /v1.">
+        <Field label="Base URL" error={errors.base_url}>
           {(ids) => (
             <div className="relative">
               <Globe
                 size={15}
-                className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-3"
+                className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-fg-3"
               />
               <TextInput
                 {...ids}
@@ -113,7 +114,7 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
                 onChange={(e) => set("base_url", e.target.value)}
                 placeholder="https://api.nexa.dev/v1"
                 inputMode="url"
-                className="pl-9"
+                className="pl-10"
                 autoComplete="off"
                 spellCheck={false}
               />
@@ -121,10 +122,12 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
           )}
         </Field>
 
-        <div className="flex flex-col gap-1.5">
-          <span className="text-[13px] font-medium">Auth</span>
+        <div className="flex flex-col gap-[7px]">
+          <span className="text-[13px] font-medium text-fg-2">Auth</span>
           <Segmented
             ariaLabel="Authentication"
+            surface="inset"
+            fullWidth
             value={form.auth}
             onChange={(auth) => set("auth", auth)}
             options={[
@@ -151,23 +154,19 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
         )}
 
         {form.auth !== "none" && (
-          <Field
-            label="API key"
-            error={errors.secret}
-            hint="Stored encrypted; only the last 4 characters show later."
-          >
+          <Field label="API key" error={errors.secret}>
             {(ids) => (
               <div className="relative">
                 <KeyRound
                   size={14}
-                  className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-3"
+                  className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-fg-3"
                 />
                 <TextInput
                   {...ids}
                   type={showSecret ? "text" : "password"}
                   value={form.secret}
                   onChange={(e) => set("secret", e.target.value)}
-                  className="pr-11 pl-9 num"
+                  className="pr-11 pl-10 num"
                   placeholder="sk-…"
                   autoComplete="off"
                   spellCheck={false}
@@ -177,7 +176,7 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
                   onClick={() => setShowSecret((s) => !s)}
                   aria-label={showSecret ? "Hide API key" : "Show API key"}
                   aria-pressed={showSecret}
-                  className="absolute top-1/2 right-1.5 grid size-7 -translate-y-1/2 place-items-center rounded-lg text-fg-3 hover:text-fg"
+                  className="absolute top-1/2 right-2 grid size-7 -translate-y-1/2 place-items-center rounded-lg text-fg-3 hover:text-fg"
                 >
                   {showSecret ? <EyeOff size={15} /> : <Eye size={15} />}
                 </button>
@@ -186,10 +185,12 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
           </Field>
         )}
 
-        <div className="flex flex-col gap-1.5">
-          <span className="text-[13px] font-medium">Models from</span>
+        <div className="flex flex-col gap-[7px]">
+          <span className="text-[13px] font-medium text-fg-2">Models from</span>
           <Segmented
             ariaLabel="Model source"
+            surface="inset"
+            fullWidth
             value={form.model_source}
             onChange={(model_source) => set("model_source", model_source)}
             options={[
@@ -215,17 +216,21 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
           </Field>
         )}
 
-        <div className="rounded-xl border border-line bg-panel-2/60">
+        <div className="flex flex-col gap-3">
           <button
             type="button"
             onClick={() => setShowExtra((v) => !v)}
-            className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-xs font-medium text-fg-2 hover:text-fg"
+            className="inline-flex w-fit items-center gap-1.5 text-[13px] font-medium text-fg-2 transition-colors hover:text-fg"
           >
-            {showExtra ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            {showExtra ? (
+              <ChevronDown size={14} className="text-fg-3" />
+            ) : (
+              <ChevronRight size={14} className="text-fg-3" />
+            )}
             Extra headers
           </button>
           {showExtra && (
-            <div className="border-t border-line px-3 py-3">
+            <div className="rounded-[14px] border border-line-2 bg-panel-2/60 p-3.5">
               <Field label="Custom headers" error={errors.headers} hint="Optional. One Name: value per line.">
                 {(ids) => (
                   <TextArea

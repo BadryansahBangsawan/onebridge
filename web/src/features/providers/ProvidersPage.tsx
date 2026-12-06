@@ -187,10 +187,10 @@ export function ProvidersPage() {
           ))}
 
           {comboList.length > 0 && (
-            <section className="panel min-w-0 flex flex-col gap-3 p-5 sm:p-[22px] md:col-span-2">
+            <section className="panel flex min-w-0 flex-col gap-4 p-4 sm:p-[22px] md:col-span-2">
               <div className="flex items-start justify-between gap-3">
                 <div>
-                  <h2 className="text-[15.5px] font-semibold">Routing & combos</h2>
+                  <h2 className="text-base font-semibold">Failover & combos</h2>
                   <p className="mt-0.5 text-xs text-fg-3">
                     Explicit fallback chains tried top to bottom before the first token.
                   </p>
@@ -207,23 +207,37 @@ export function ProvidersPage() {
                 {comboList.slice(0, 4).map((combo, idx) => (
                   <li
                     key={combo.name}
-                    className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-[13px] ${
-                      idx === 0 ? "border-lime/25 bg-lime/[0.04]" : "border-line bg-panel-2"
+                    className={`flex h-12 items-center justify-between gap-3 rounded-[14px] border px-3 text-[13px] ${
+                      idx === 0 ? "border-lime/25 bg-panel-2" : "border-line bg-panel-2"
                     }`}
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <GitBranch size={14} className={idx === 0 ? "text-lime" : "text-fg-3"} />
+                      <GitBranch size={15} className={idx === 0 ? "text-lime" : "text-fg-3"} />
                       <span className="truncate font-semibold">{combo.name}</span>
                       <span className="truncate text-xs text-fg-3">
                         {combo.steps.map((s) => s.model).join(" → ")}
                       </span>
                     </div>
-                    <span className="shrink-0 text-xs font-medium text-fg-2 num">
-                      {combo.steps.length} steps
+                    <span
+                      className={`shrink-0 text-xs font-medium num ${idx === 0 ? "text-lime" : "text-fg-3"}`}
+                    >
+                      {idx === 0 ? "primary" : `${combo.steps.length} steps`}
                     </span>
                   </li>
                 ))}
               </ul>
+              <div className="mt-auto flex flex-col gap-2.5 border-t border-line pt-3.5 text-[12.5px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-fg-3">Active chains</span>
+                  <Link
+                    to="/models"
+                    className="inline-flex items-center gap-1 font-medium text-fg-2 hover:text-fg num"
+                  >
+                    {comboList.length} {comboList.length === 1 ? "chain" : "chains"}
+                    <ArrowUpRight size={13} className="text-fg-3" />
+                  </Link>
+                </div>
+              </div>
             </section>
           )}
         </div>

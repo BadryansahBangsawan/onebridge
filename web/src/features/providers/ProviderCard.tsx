@@ -1,15 +1,8 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, Play, SlidersHorizontal, Trash2 } from "lucide-react";
+import { Check, ChevronDown, Copy, Play, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { api, type Provider, type TestResult } from "../../lib/api";
-import {
-  formatMs,
-  HEALTH_LABEL,
-  HEALTH_TONE,
-  kindColor,
-  providerTitle,
-  STRATEGY_LABEL,
-} from "../../lib/entities";
+import { HEALTH_LABEL, HEALTH_TONE, kindColor, providerTitle, STRATEGY_LABEL } from "../../lib/entities";
 import { exact, formatPercent } from "../../lib/observe";
 import { Button } from "../../ui/Button";
 import { Pill } from "../../ui/Pill";
@@ -25,6 +18,12 @@ export interface ProviderMetrics {
   requests: number;
   ttftMs?: number;
   successRate?: number;
+}
+
+function compactMs(ms: number | undefined): string {
+  if (ms === undefined) return "—";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
 }
 
 export function ProviderCard({
@@ -64,20 +63,26 @@ export function ProviderCard({
 
   return (
     <article
-      className={`panel min-w-0 flex flex-col gap-3.5 p-5 sm:p-[22px] ${p.enabled ? "" : "opacity-65"}`}
+      className={`panel flex min-w-0 flex-col gap-3 p-4 sm:gap-4 sm:p-[22px] ${p.enabled ? "" : "opacity-65"}`}
     >
       <div className="flex items-center gap-3">
-        <ProviderLogo kind={p.kind} name={providerTitle(p)} size={42} />
-        <div className="min-w-0 flex-1">
-          <h2 className="truncate text-[15.5px] font-semibold leading-tight text-fg">{providerTitle(p)}</h2>
+        <ProviderLogo kind={p.kind} name={providerTitle(p)} size={40} />
+        <button
+          type="button"
+          onClick={onConfigure}
+          className="min-w-0 flex-1 text-left sm:pointer-events-none"
+        >
+          <h2 className="truncate text-[15px] leading-tight font-semibold text-fg sm:text-[15.5px]">
+            {providerTitle(p)}
+          </h2>
           <p className="mt-0.5 truncate text-xs text-fg-3">
             {p.accounts_total > 0
-              ? `Pool · ${p.accounts_total} accounts`
+              ? `Pool · ${p.accounts_total} ${p.accounts_total === 1 ? "account" : "accounts"}`
               : p.kind === "openai-compat"
                 ? `Instance · ${p.id}`
                 : STRATEGY_LABEL[p.strategy]}
           </p>
-        </div>
+        </button>
         <Toggle
           checked={p.enabled}
           onChange={(next) => toggle.mutate(next)}
@@ -88,21 +93,19 @@ export function ProviderCard({
 
       <div className="flex items-center justify-between gap-2.5">
         <Pill tone={HEALTH_TONE[p.health]}>{HEALTH_LABEL[p.health]}</Pill>
-        <span className="text-xs text-fg-3">
+        <span className="hidden text-xs text-fg-3 sm:inline">
           {p.enabled ? (p.removable ? "Custom" : "Built in") : "Disabled"}
+        </span>
+        <span className="truncate text-xs text-fg-2 num sm:hidden">
+          {metrics ? `${exact(metrics.requests)} req` : `${p.accounts_ready}/${p.accounts_total} ready`}
+          {metrics?.ttftMs !== undefined ? ` · ${compactMs(metrics.ttftMs)}` : ""}
+          {metrics?.successRate !== undefined ? ` · ${formatPercent(metrics.successRate)}` : ""}
         </span>
       </div>
 
-      <p className="text-xs text-fg-3 num sm:hidden">
-        {metrics ? `${exact(metrics.requests)} req` : `${p.accounts_ready}/${p.accounts_total} ready`}
-        {" · "}
-        {metrics?.ttftMs !== undefined ? formatMs(metrics.ttftMs) : `${p.models} models`}
-        {metrics?.successRate !== undefined ? ` · ${formatPercent(metrics.successRate)}` : ""}
-      </p>
-
       <div className="hidden grid-cols-3 gap-2 sm:grid">
         <Stat label="Requests" value={metrics ? exact(metrics.requests) : "0"} />
-        <Stat label="TTFT p50" value={metrics?.ttftMs !== undefined ? formatMs(metrics.ttftMs) : "—"} />
+        <Stat label="TTFT p50" value={compactMs(metrics?.ttftMs)} />
         <Stat
           label="Success"
           value={metrics?.successRate !== undefined ? formatPercent(metrics.successRate) : "—"}
@@ -110,18 +113,30 @@ export function ProviderCard({
       </div>
 
       <div className="flex flex-col gap-1.5">
-        <SegmentBar ready={segReady} total={segTotal} color={color} maxSlots={12} />
-        <p className="text-xs text-fg-3 num">
+        <SegmentBar ready={segReady} total={segTotal} color={color} maxSlots={12} height={6} />
+        <p className="hidden text-xs text-fg-3 num sm:block">
           {p.accounts_total > 0
-            ? `${p.accounts_ready} of ${p.accounts_total} accounts ready`
-            : `${p.models} models`}
+            ? `${p.accounts_ready} of ${p.accounts_total} ${p.accounts_total === 1 ? "account" : "accounts"} ready`
+            : `${p.models} ${p.models === 1 ? "model" : "models"}`}
         </p>
       </div>
 
       <div className="hidden h-px bg-line sm:block" />
 
       <dl className="hidden flex-col gap-2 text-[12.5px] sm:flex">
-        <Row label="Strategy" value={STRATEGY_LABEL[p.strategy]} />
+        <div className="flex items-center justify-between gap-2">
+          <dt className="text-fg-3">Strategy</dt>
+          <dd>
+            <button
+              type="button"
+              onClick={onConfigure}
+              className="inline-flex items-center gap-1 font-medium text-fg-2 transition-colors hover:text-fg"
+            >
+              <span>{STRATEGY_LABEL[p.strategy]}</span>
+              <ChevronDown size={13} className="text-fg-3" />
+            </button>
+          </dd>
+        </div>
         <Row
           label="Limits"
           value={`${p.gates.rpm != null ? `${p.gates.rpm} RPM` : "No RPM limit"} · ${p.gates.concurrency} parallel`}
@@ -147,26 +162,26 @@ export function ProviderCard({
         </div>
       </dl>
 
-      <div className="mt-auto flex items-center gap-2 pt-1">
+      <div className="mt-auto hidden items-center gap-2 pt-1 sm:flex">
         <Button
           size="sm"
-          className="flex-1"
+          className="h-[34px] px-3.5 text-[13px]"
           onClick={() => test.mutate()}
           disabled={test.isPending}
           busy={test.isPending}
         >
-          <Play size={12} />
+          <Play size={13} />
           {test.isPending ? "Testing…" : "Test"}
         </Button>
-        <Button size="sm" className="flex-1" onClick={onConfigure}>
-          <SlidersHorizontal size={12} />
+        <Button size="sm" className="h-[34px] px-3.5 text-[13px]" onClick={onConfigure}>
+          <SlidersHorizontal size={13} />
           Configure
         </Button>
         {p.removable && (
           <Button
             size="sm"
             variant="ghost"
-            className="px-2 text-bad hover:text-bad"
+            className="ml-auto h-[34px] px-2 text-bad hover:text-bad"
             onClick={onDelete}
             aria-label={`Delete ${providerTitle(p)}`}
           >
@@ -187,9 +202,9 @@ export function ProviderCard({
 
 function Stat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-[12px] border border-line/70 bg-panel-2 px-2.5 py-2">
-      <p className="text-[10.5px] text-fg-3">{label}</p>
-      <p className="mt-0.5 truncate text-[15px] font-semibold num">{value}</p>
+    <div className="rounded-[14px] bg-panel-2 px-2.5 py-2.5">
+      <p className="text-[11px] text-fg-3">{label}</p>
+      <p className="mt-1 truncate text-[17px] leading-none font-semibold text-fg num">{value}</p>
     </div>
   );
 }
