@@ -21,10 +21,10 @@ ob-core = { path = "crates/ob-core" }
 ob-store = { path = "crates/ob-store" }
 ob-server = { path = "crates/ob-server" }
 ob-router = { path = "crates/ob-router" }
+ob-commandcode = { path = "crates/providers/commandcode" }
 ob-freecode = { path = "crates/providers/freecode" }
 ob-freepi = { path = "crates/providers/freepi" }
 ob-gemini = { path = "crates/providers/gemini" }
-ob-commandcode = { path = "crates/providers/commandcode" }
 ob-openai-compat = { path = "crates/providers/openai-compat" }
 
 anyhow = "1"
