@@ -30,6 +30,9 @@ describe("queriesFor", () => {
   it("maps event kinds to the queries they make stale", () => {
     expect(queriesFor("key.created")).toEqual([["keys"]]);
     expect(queriesFor("account.status")).toEqual([["accounts"], ["providers"]]);
+    expect(queriesFor("provider.health")).toEqual([["providers"]]);
+    expect(queriesFor("catalog.changed")).toEqual([["models"]]);
+    expect(queriesFor("login.state")).toEqual([["login"]]);
     expect(queriesFor("something.else")).toEqual([]);
   });
 });

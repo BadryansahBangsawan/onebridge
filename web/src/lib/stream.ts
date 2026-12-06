@@ -19,6 +19,8 @@ const STALE: Record<string, QueryKey[]> = {
   account: [["accounts"], ["providers"]],
   provider: [["providers"]],
   model: [["models"]],
+  catalog: [["models"]],
+  login: [["login"]],
   setting: [["settings"]],
 };
 

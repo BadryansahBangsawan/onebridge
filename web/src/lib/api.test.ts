@@ -63,6 +63,55 @@ describe("api", () => {
     await expect(api.keys.list()).rejects.toMatchObject({ status: 0, code: "network" });
   });
 
+  it("builds the accounts filter query and skips empty values", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => reply(200, []));
+    vi.stubGlobal("fetch", fetchMock);
+    await api.accounts.list({ provider: "freepi", status: "", q: "a b" });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/admin/accounts?provider=freepi&q=a+b");
+    await api.accounts.list();
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/accounts");
+  });
+
+  it("patches a provider and posts a test without a body when no model is given", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => reply(200, { id: "nexa" }));
+    vi.stubGlobal("fetch", fetchMock);
+    await api.providers.update("nexa", { enabled: false, gates: { rpm: 10 } });
+    expect(fetchMock.mock.calls[0]).toEqual([
+      "/api/admin/providers/nexa",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ enabled: false, gates: { rpm: 10 } }),
+      }),
+    ]);
+
+    await api.providers.test("nexa");
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/providers/nexa/test");
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({});
+  });
+
+  it("drives the login flow endpoints", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
+      reply(200, { id: "l1", state: "pending" }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    await api.loginFlows.start({ provider: "freecode", label: "work" });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/admin/login/start");
+    await api.loginFlows.poll("l1");
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/login/l1");
+    await api.loginFlows.cancel("l1");
+    expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/admin/login/l1");
+    expect(fetchMock.mock.calls[2]?.[1]?.method).toBe("DELETE");
+  });
+
+  it("syncs models and keeps the upstream error code", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => reply(400, { error: { message: "nope", type: "invalid", code: "invalid_request" } })),
+    );
+    const err = await api.models.sync().catch((e: unknown) => e);
+    expect(err).toMatchObject({ status: 400, code: "invalid_request" });
+  });
+
   it("sends JSON with the right method and path, and handles 204", async () => {
     const fetchMock = vi.fn(async () => reply(204));
     vi.stubGlobal("fetch", fetchMock);

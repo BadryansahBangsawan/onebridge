@@ -32,6 +32,176 @@ export interface CreatedKey {
   token: string;
 }
 
+// ---- Providers, accounts, models (M1 admin contract) ----
+
+export type Health = "healthy" | "limited" | "down" | "idle";
+export type Strategy = "rotate" | "lru" | "priority" | "fill-first";
+
+export interface Gates {
+  rpm: number;
+  concurrency: number;
+  queue_wait_ms: number;
+  min_interval_ms: number;
+}
+
+export interface Provider {
+  id: string;
+  kind: string;
+  display: string;
+  enabled: boolean;
+  health: Health;
+  accounts_ready: number;
+  accounts_total: number;
+  models: number;
+  endpoint: string;
+  strategy: Strategy;
+  gates: Gates;
+  settings: Record<string, unknown>;
+  removable: boolean;
+}
+
+export interface NewProvider {
+  id: string;
+  display?: string;
+  base_url: string;
+  auth: "bearer" | "header" | "none";
+  auth_header?: string;
+  secret?: string;
+  headers?: Record<string, string>;
+  model_source: "fetch" | "static";
+  models?: string[];
+}
+
+export interface ProviderPatch {
+  enabled?: boolean;
+  strategy?: Strategy;
+  gates?: Partial<Gates>;
+  settings?: Record<string, unknown>;
+  display?: string;
+}
+
+export type AccountStatus =
+  | "active"
+  | "cooling"
+  | "expired"
+  | "exhausted"
+  | "degraded"
+  | "quarantined"
+  | "paused"
+  | "unknown";
+
+export interface QuotaBucket {
+  bucket: string;
+  group?: string;
+  remaining: number;
+  total?: number;
+  reset_at_ms?: number;
+  synthetic: boolean;
+}
+
+export interface Account {
+  id: string;
+  provider: string;
+  name: string;
+  label: string;
+  group: string;
+  plan: string;
+  priority: number;
+  status: AccountStatus;
+  status_reason: string;
+  cooldown_until_ms?: number;
+  quota: QuotaBucket[];
+  details: Record<string, unknown>;
+  proxy_url_set: boolean;
+  secret_hint: string;
+  last_used_ms?: number;
+  created_at_ms: number;
+}
+
+export interface AccountFilters {
+  provider?: string;
+  status?: string;
+  q?: string;
+}
+
+export interface NewAccount {
+  provider: string;
+  name: string;
+  label?: string;
+  group?: string;
+  secret: string;
+  plan?: string;
+  priority?: number;
+  proxy_url?: string;
+}
+
+export interface AccountPatch {
+  label?: string;
+  group?: string;
+  priority?: number;
+  plan?: string;
+  proxy_url?: string;
+  status?: "paused" | "active";
+}
+
+export interface ModelCaps {
+  tools: boolean;
+  vision: boolean;
+  reasoning: boolean;
+}
+
+export interface Model {
+  id: string;
+  provider: string;
+  upstream_id: string;
+  display?: string;
+  context?: number;
+  caps: ModelCaps | null;
+  status: "ok" | "limited" | "down" | "unknown";
+  new: boolean;
+  gone: boolean;
+  last_seen_ms: number;
+}
+
+export interface TestResult {
+  ok: boolean;
+  model: string;
+  account_id?: string;
+  ttft_ms?: number;
+  latency_ms: number;
+  sample?: string;
+  error?: { code: string; message: string };
+}
+
+export type LoginFlow = "device_code" | "connect_url";
+export type LoginState = "pending" | "done" | "failed" | "expired" | "cancelled";
+
+export interface LoginStart {
+  id: string;
+  provider: string;
+  flow: LoginFlow;
+  user_code?: string;
+  verification_url?: string;
+  confirm_code?: string;
+  connect_url?: string;
+  expires_at_ms: number;
+  interval_ms: number;
+}
+
+export interface LoginPoll {
+  id: string;
+  state: LoginState;
+  account_id?: string;
+  error?: { code: string; message: string };
+}
+
+function query(params: Record<string, string | undefined>): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v) q.set(k, v);
+  const s = q.toString();
+  return s ? `?${s}` : "";
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -91,5 +261,43 @@ export const api = {
     create: (name: string, scopes: Scope[]) =>
       request<CreatedKey>("POST", "/api/admin/keys", { name, scopes }),
     revoke: (id: string) => request<void>("DELETE", `/api/admin/keys/${enc(id)}`),
+  },
+  providers: {
+    list: () => request<Provider[]>("GET", "/api/admin/providers"),
+    create: (body: NewProvider) => request<Provider>("POST", "/api/admin/providers", body),
+    update: (id: string, patch: ProviderPatch) =>
+      request<Provider>("PATCH", `/api/admin/providers/${enc(id)}`, patch),
+    remove: (id: string) => request<void>("DELETE", `/api/admin/providers/${enc(id)}`),
+    test: (id: string, model?: string) =>
+      request<TestResult>("POST", `/api/admin/providers/${enc(id)}/test`, model ? { model } : {}),
+  },
+  accounts: {
+    list: (filters: AccountFilters = {}) =>
+      request<Account[]>(
+        "GET",
+        `/api/admin/accounts${query({ provider: filters.provider, status: filters.status, q: filters.q })}`,
+      ),
+    create: (body: NewAccount) => request<Account>("POST", "/api/admin/accounts", body),
+    update: (id: string, patch: AccountPatch) =>
+      request<Account>("PATCH", `/api/admin/accounts/${enc(id)}`, patch),
+    remove: (id: string) => request<void>("DELETE", `/api/admin/accounts/${enc(id)}`),
+    probe: (id: string) => request<Account>("POST", `/api/admin/accounts/${enc(id)}/probe`),
+    resetSession: (id: string) => request<void>("POST", `/api/admin/accounts/${enc(id)}/reset-session`),
+  },
+  loginFlows: {
+    start: (body: { provider: string; label?: string; group?: string; proxy_url?: string }) =>
+      request<LoginStart>("POST", "/api/admin/login/start", body),
+    poll: (id: string) => request<LoginPoll>("GET", `/api/admin/login/${enc(id)}`),
+    cancel: (id: string) => request<void>("DELETE", `/api/admin/login/${enc(id)}`),
+  },
+  models: {
+    list: (provider?: string) => request<Model[]>("GET", `/api/admin/models${query({ provider })}`),
+    sync: (provider?: string) =>
+      request<{ added: number; removed: number; total: number }>(
+        "POST",
+        "/api/admin/models/sync",
+        provider ? { provider } : {},
+      ),
+    test: (model: string) => request<TestResult>("POST", "/api/admin/models/test", { model }),
   },
 };

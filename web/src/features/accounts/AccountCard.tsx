@@ -1,0 +1,157 @@
+import { MoreHorizontal } from "lucide-react";
+import type { Account } from "../../lib/api";
+import {
+  accountSecondary,
+  accountTitle,
+  kindLabel,
+  quotaPercent,
+  STATUS_LABEL,
+  STATUS_TONE,
+} from "../../lib/entities";
+import { formatCountdown } from "../../lib/useNow";
+import { Pill } from "../../ui/Pill";
+import { ProviderLogo } from "../../ui/ProviderLogo";
+
+const DETAIL_KEYS: [string, string][] = [
+  ["handle", "Handle"],
+  ["tier", "Tier"],
+  ["credits", "Credits"],
+  ["in_flight", "In flight"],
+];
+
+export function AccountCard({
+  account,
+  selected,
+  onSelect,
+  onManage,
+  now,
+}: {
+  account: Account;
+  selected: boolean;
+  onSelect: (next: boolean) => void;
+  onManage: () => void;
+  now: number;
+}) {
+  const a = account;
+  const cooling = a.status === "cooling";
+  const resets = a.quota
+    .map((q) => q.reset_at_ms)
+    .filter((x): x is number => typeof x === "number" && x > now)
+    .sort((x, y) => x - y)[0];
+  const details = DETAIL_KEYS.map(([key, label]) => {
+    const v = a.details[key];
+    return typeof v === "string" || typeof v === "number" ? ([label, String(v)] as const) : null;
+  }).filter((x): x is readonly [string, string] => x !== null);
+  const isFreepi = a.provider === "freepi";
+
+  return (
+    <article
+      className={`panel flex flex-col gap-3.5 p-4 transition-colors ${selected ? "border-lime/40" : ""}`}
+    >
+      <div className="flex items-center gap-3">
+        <ProviderLogo kind={a.provider} name={accountTitle(a)} size={36} />
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-[15px] font-semibold">{accountTitle(a)}</p>
+          <p className="truncate text-xs text-fg-3">{accountSecondary(a)}</p>
+        </div>
+        <input
+          type="checkbox"
+          checked={selected}
+          onChange={(e) => onSelect(e.target.checked)}
+          aria-label={`Select ${accountTitle(a)}`}
+          className="size-[18px] shrink-0 cursor-pointer accent-[#d4ff3a]"
+        />
+      </div>
+
+      <div className="flex items-center justify-between gap-3">
+        <p className="min-w-0 truncate text-[13px] text-fg-2">
+          {kindLabel(a.provider)}
+          {a.group ? ` · ${a.group}` : a.plan ? ` · ${a.plan}` : ""}
+        </p>
+        <Pill tone={STATUS_TONE[a.status]}>{STATUS_LABEL[a.status]}</Pill>
+      </div>
+
+      {a.quota.length > 0 && (
+        <div className="flex flex-col gap-2">
+          {a.quota.slice(0, 3).map((q) => {
+            const pct = quotaPercent(q.remaining, q.total);
+            const label = q.group ? `${q.bucket} · ${q.group}` : q.bucket;
+            return (
+              <div key={`${q.bucket}:${q.group ?? ""}`} className="flex items-center gap-2.5">
+                <span className="w-14 shrink-0 truncate text-[11px] text-fg-3" title={label}>
+                  {label}
+                </span>
+                <div
+                  role="progressbar"
+                  aria-label={`${label} quota`}
+                  aria-valuenow={pct ?? undefined}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuetext={
+                    q.total !== undefined ? `${q.remaining} of ${q.total}` : `${q.remaining} left`
+                  }
+                  className="h-1.5 flex-1 overflow-hidden rounded-full bg-line-2"
+                >
+                  <div
+                    className={`h-full rounded-full ${pct === 0 ? "bg-bad" : pct !== null && pct < 20 ? "bg-warn" : "bg-lime"}`}
+                    style={{ width: `${pct ?? 100}%` }}
+                  />
+                </div>
+                <span className="w-9 shrink-0 text-right text-xs font-semibold num">
+                  {pct === null ? String(q.remaining) : `${pct}%`}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {isFreepi && details.length > 0 && (
+        <dl className="grid grid-cols-2 gap-x-3 gap-y-1 rounded-xl bg-panel-2 px-3 py-2 text-[11px]">
+          {details.map(([label, value]) => (
+            <div key={label} className="flex min-w-0 justify-between gap-2">
+              <dt className="text-fg-3">{label}</dt>
+              <dd className="truncate font-medium num" title={value}>
+                {value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+
+      <div className="mt-auto flex items-center gap-2 text-xs text-fg-3">
+        <span className="min-w-0 flex-1">
+          {cooling && a.cooldown_until_ms ? (
+            <>
+              Cooling <span className="num">{formatCountdown(a.cooldown_until_ms, now)}</span>
+              {a.status_reason && (
+                <>
+                  {" · "}
+                  <span className="text-warn" title={a.status_reason}>
+                    {a.status_reason}
+                  </span>
+                </>
+              )}
+            </>
+          ) : resets ? (
+            <>Resets in {formatCountdown(resets, now)}</>
+          ) : a.status_reason ? (
+            <span title={a.status_reason} className="line-clamp-1">
+              {a.status_reason}
+            </span>
+          ) : (
+            "No reset scheduled"
+          )}
+        </span>
+        <button
+          type="button"
+          onClick={onManage}
+          aria-label={`Actions for ${accountTitle(a)}`}
+          className="grid size-7 shrink-0 place-items-center rounded-lg text-fg-3 hover:bg-panel-2 hover:text-fg"
+        >
+          <MoreHorizontal size={16} />
+        </button>
+      </div>
+    </article>
+  );
+}
