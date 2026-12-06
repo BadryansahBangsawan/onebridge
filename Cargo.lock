@@ -1776,7 +1776,13 @@ dependencies = [
 name = "ob-agy"
 version = "0.1.0"
 dependencies = [
- "ob-core",
+ "base64",
+ "fd-lock",
+ "keyring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
