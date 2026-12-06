@@ -1,0 +1,1 @@
+{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Non-stream answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}}

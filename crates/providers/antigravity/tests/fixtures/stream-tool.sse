@@ -1,0 +1,2 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather_ide","args":{"city":"Bandung"},"id":"call_1"},"thoughtSignature":"sig-1"}]},"finishReason":"STOP"}]}
+

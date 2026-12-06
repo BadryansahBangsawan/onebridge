@@ -1792,7 +1792,17 @@ dependencies = [
 name = "ob-antigravity"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "base64",
+ "bytes",
+ "futures",
  "ob-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

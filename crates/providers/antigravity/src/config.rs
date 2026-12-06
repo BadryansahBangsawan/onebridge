@@ -1,0 +1,161 @@
+//! Wire identity and endpoints of the Antigravity direct path (PRD §5.6.1).
+//!
+//! Version, `cl` and platform are configuration, not code: Google moves them (PRD §11), and
+//! the three must describe the same client. `os_type`/`arch` in the User-Agent and the
+//! `platform` enum in `lcaMetadata` are derived from one pair, because 9router-go pinned the UA
+//! to `windows/amd64` while sending the host OS — the one identity inconsistency the PRD says
+//! not to copy.
+
+use ob_core::http::HttpOpts;
+
+/// Public OAuth client id of the Antigravity desktop app (the same id ships in 9router-go).
+/// The matching client secret is configuration (`ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`),
+/// so no secret-shaped literal lives in the repository; without it login and refresh fail
+/// with `oauth_client_secret_missing` before any network call.
+pub const PUBLIC_CLIENT_ID: &str =
+    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+
+/// Scopes of the Antigravity CLI login.
+pub const SCOPES: &[&str] = &[
+    "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile",
+    "https://www.googleapis.com/auth/cclog",
+    "https://www.googleapis.com/auth/experimentsandconfigs",
+];
+
+#[derive(Clone, Debug)]
+pub struct AntigravityConfig {
+    /// Chat host. Streams live on `daily-cloudcode-pa`.
+    pub chat_base: String,
+    /// Onboarding (`loadCodeAssist`/`onboardUser`) and discovery stay on the prod host; the
+    /// daily host rejects them.
+    pub prod_base: String,
+    pub oauth_authorization_url: String,
+    pub oauth_token_url: String,
+    pub client_id: String,
+    pub client_secret: String,
+    /// CLI version; the UA and `X-Client-Version` must carry it.
+    pub version: String,
+    /// `cl` build identifier captured from the CLI. Load-bearing for the UA only.
+    pub cl: String,
+    /// Client OS and arch. Both the UA and `lcaMetadata.platform` derive from these.
+    pub os_type: String,
+    pub arch: String,
+    /// Egress the provider must use: `direct`, or a proxy URL (`socks5h://…`). Empty means the
+    /// provider does not start (PRD §5.6.1 safeguard 5).
+    pub egress: Option<String>,
+    /// `direct` is allowed on the Mac instance only.
+    pub allow_direct: bool,
+    /// Delay between the two `onboardUser` attempts (12 s in 9router-go); tests use 0.
+    pub onboard_delay_ms: u64,
+    /// Browser command to open the consent page. `None` discovers Chrome and launches it
+    /// `--guest`; tests set one that does nothing.
+    pub browser_command: Option<String>,
+    pub http: HttpOpts,
+}
+
+impl Default for AntigravityConfig {
+    fn default() -> Self {
+        Self {
+            chat_base: "https://daily-cloudcode-pa.googleapis.com".to_string(),
+            prod_base: "https://cloudcode-pa.googleapis.com".to_string(),
+            oauth_authorization_url: "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
+            oauth_token_url: "https://oauth2.googleapis.com/token".to_string(),
+            client_id: PUBLIC_CLIENT_ID.to_string(),
+            client_secret: String::new(),
+            version: "1.5.9".to_string(),
+            cl: "1021519450".to_string(),
+            os_type: "linux".to_string(),
+            arch: "amd64".to_string(),
+            egress: None,
+            allow_direct: false,
+            onboard_delay_ms: 12_000,
+            browser_command: None,
+            http: HttpOpts::default(),
+        }
+    }
+}
+
+impl AntigravityConfig {
+    /// Reads the owner-facing environment. `ONEBRIDGE_EGRESS_ANTIGRAVITY` is the provider
+    /// egress; the OAuth client id defaults to the public CLI id; the client secret must come from
+    /// `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`.
+    pub fn from_env() -> Self {
+        let mut config = Self::default();
+        if let Ok(egress) = std::env::var("ONEBRIDGE_EGRESS_ANTIGRAVITY") {
+            let egress = egress.trim().to_string();
+            if !egress.is_empty() {
+                config.egress = Some(egress);
+            }
+        }
+        if let Ok(value) = std::env::var("ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID")
+            && !value.trim().is_empty()
+        {
+            config.client_id = value.trim().to_string();
+        }
+        if let Ok(value) = std::env::var("ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET")
+            && !value.trim().is_empty()
+        {
+            config.client_secret = value.trim().to_string();
+        }
+        if let Ok(value) = std::env::var("ONEBRIDGE_ANTIGRAVITY_VERSION")
+            && !value.trim().is_empty()
+        {
+            config.version = value.trim().to_string();
+        }
+        config
+    }
+
+    /// `antigravity/cli/<version> (aidev_client; os_type=<os>; arch=<arch>; cl=<cl>;
+    /// auth_method=consumer)`, the identity of the Antigravity CLI.
+    pub fn user_agent(&self) -> String {
+        format!(
+            "antigravity/cli/{} (aidev_client; os_type={}; arch={}; cl={}; auth_method=consumer)",
+            self.version, self.os_type, self.arch, self.cl
+        )
+    }
+
+    /// Platform enum of `lcaMetadata` for this client OS/arch, mirroring the captured CLI.
+    pub fn platform(&self) -> i64 {
+        platform_enum(&self.os_type, &self.arch)
+    }
+
+    /// `loadCodeAssist`/`onboardUser` metadata.
+    pub fn lca_metadata(&self) -> serde_json::Value {
+        serde_json::json!({
+            "ideType": 9,
+            "platform": self.platform(),
+            "pluginType": 2,
+        })
+    }
+
+    /// The provider-wide egress, validated. Empty means the provider must not start.
+    pub fn resolved_egress(&self) -> Result<String, String> {
+        let egress = self.egress.as_deref().unwrap_or("").trim();
+        if egress.is_empty() {
+            return Err(
+                "ONEBRIDGE_EGRESS_ANTIGRAVITY is required (residential proxy or direct on the Mac)"
+                    .to_string(),
+            );
+        }
+        if egress == "direct" && !self.allow_direct {
+            return Err("direct egress is only allowed on the Mac instance".to_string());
+        }
+        Ok(egress.to_string())
+    }
+}
+
+fn platform_enum(os: &str, arch: &str) -> i64 {
+    match (
+        os.to_ascii_lowercase().as_str(),
+        arch.to_ascii_lowercase().as_str(),
+    ) {
+        ("darwin", "arm64") => 2,
+        ("darwin", "amd64") | ("darwin", "x86_64") => 1,
+        ("linux", "amd64") | ("linux", "x86_64") => 3,
+        ("linux", "arm64") => 4,
+        ("windows", "amd64") | ("windows", "x86_64") => 5,
+        _ => 0,
+    }
+}
