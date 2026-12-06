@@ -119,7 +119,9 @@ impl Inner {
         };
         let client = ob_core::http::client(&options).map_err(|_| {
             // The proxy URL can carry credentials; never put it in an error or a log line.
-            ChatError::new(Kind::BadRequest, "freepi proxy URL is invalid").with_code("bad_proxy")
+            // A per-account egress failure is the account's, not the client's: the router
+            // may fail over to a healthy sibling (PRD §5.5, §5.6.1).
+            ChatError::new(Kind::Upstream, "freepi proxy URL is invalid").with_code("bad_proxy")
         })?;
         self.clients
             .lock()
