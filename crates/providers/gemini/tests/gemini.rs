@@ -405,7 +405,7 @@ async fn rotation_job_saves_rotated_cookies_through_the_sink() {
     .unwrap();
     let deps = GeminiDeps {
         sink: Some(sink.clone()),
-        events: None,
+        ..Default::default()
     };
     let provider = provider(upstream.base_url(), deps);
     let account = account(cookie());
@@ -471,28 +471,564 @@ async fn unknown_model_is_rejected_without_sending_a_turn() {
 }
 
 #[tokio::test]
-async fn tool_requests_are_rejected_before_any_upstream_call() {
-    let upstream = FakeUpstream::start(vec![]).await.unwrap();
+async fn tool_requests_are_bridged_into_the_prompt_and_back() {
+    let reply = r#"Checking the file.
+{"tool_calls":[{"name":"read_file","arguments":{"path":"/tmp/a"}}]}"#;
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            100_001,
+            &answer_inner(reply, "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
     let provider = provider(upstream.base_url(), GeminiDeps::default());
     let account = account(cookie());
+    provider.models(&account).await.unwrap();
     let mut request = normal_request("gemini-4-hydrogen");
     request.tools = Some(vec![json!({
         "type": "function",
-        "function": { "name": "run", "parameters": { "type": "object" } }
+        "function": {
+            "name": "read_file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }
+        }
     })]);
-    let Err(error) = provider.chat(&account, request).await else {
+    let events = collect(provider.chat(&account, request).await.unwrap()).await;
+    let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+    let calls: Vec<&ChatEvent> = events
+        .iter()
+        .filter(|event| matches!(event, ChatEvent::ToolCall { .. }))
+        .collect();
+    assert_eq!(calls.len(), 2, "one header + one arguments event");
+    assert_eq!(
+        events.last().unwrap(),
+        &ChatEvent::Done(ob_core::FinishReason::ToolCalls)
+    );
+    let body = String::from_utf8(upstream.requests()[2].body.clone()).unwrap();
+    assert!(
+        body.contains("Tool+calling"),
+        "the prompt carries gsb's tool instructions"
+    );
+
+    let mut bad = normal_request("gemini-4-hydrogen");
+    bad.tools = Some(vec![json!({"function": {"name": "run"}})]);
+    bad.tool_choice = Some(json!({"type": "function", "function": {"name": "other"}}));
+    let Err(error) = provider.chat(&account, bad).await else {
+        panic!("expected invalid_request_error");
+    };
+    assert_eq!(error.kind, Kind::BadRequest);
+    assert_eq!(error.code.as_deref(), Some("invalid_request_error"));
+}
+
+#[tokio::test]
+async fn response_format_json_object_unwraps_the_markdown_fence() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            100_001,
+            &answer_inner(
+                "```json\n{\"ok\":true}\n```",
+                "",
+                true,
+                "954c0abcba24364",
+                "4 Hydrogen",
+            ),
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let mut request = normal_request("gemini-4-hydrogen");
+    request.response_format = Some(json!({"type": "json_object"}));
+    let events = collect(provider.chat(&account, request).await.unwrap()).await;
+    let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Delta(text) if text == "{\"ok\":true}")),
+        "the fenced JSON is unwrapped before the client sees it: {events:?}"
+    );
+
+    let mut stopped = normal_request("gemini-4-hydrogen");
+    stopped.stop = Some(json!(["END"]));
+    let Err(error) = provider.chat(&account, stopped).await else {
+        panic!("expected unsupported_input for stop");
+    };
+    assert_eq!(error.code.as_deref(), Some("unsupported_input"));
+
+    let mut unsupported = normal_request("gemini-4-hydrogen");
+    unsupported.response_format = Some(json!({"type": "text"}));
+    let Err(error) = provider.chat(&account, unsupported).await else {
         panic!("expected unsupported_input");
     };
     assert_eq!(error.kind, Kind::Unsupported);
     assert_eq!(error.code.as_deref(), Some("unsupported_input"));
-    assert!(upstream.requests().is_empty());
+}
 
-    let mut request = normal_request("gemini-4-hydrogen");
-    request.response_format = Some(json!({ "type": "json_object" }));
-    let Err(error) = provider.chat(&account, request).await else {
-        panic!("expected unsupported_input for response_format");
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("00");
+                out.push(u8::from_str_radix(hex, 16).unwrap_or(b'?'));
+                index += 3;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn form_value(body: &str, name: &str) -> String {
+    body.split('&')
+        .find_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            (key == name).then(|| percent_decode(value))
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn second_turn_reuses_the_gemini_conversation_and_sends_only_the_new_turn() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            100_001,
+            &answer_inner("Hello", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+        stream_fixture(
+            100_002,
+            &answer_inner("Again", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+
+    let mut first = normal_request("gemini-4-hydrogen");
+    first.messages[0].content = json!("first turn");
+    let _ = collect(provider.chat(&account, first).await.unwrap()).await;
+
+    let mut second = normal_request("gemini-4-hydrogen");
+    second.messages = vec![
+        Message {
+            role: Role::User,
+            content: json!("first turn"),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+        Message {
+            role: Role::Assistant,
+            content: json!("Hello"),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+        Message {
+            role: Role::User,
+            content: json!("second turn"),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+    ];
+    let events = collect(provider.chat(&account, second).await.unwrap()).await;
+    let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Done(_)))
+    );
+
+    let requests = upstream.requests();
+    let body = String::from_utf8(requests.last().unwrap().body.clone()).unwrap();
+    let f_req = form_value(&body, "f.req");
+    let wrapper: Value = serde_json::from_str(&f_req).unwrap();
+    let inner: Value = serde_json::from_str(wrapper[1].as_str().unwrap()).unwrap();
+    let prompt = inner[0][0].as_str().unwrap();
+    assert!(prompt.contains("second turn"));
+    assert!(
+        !prompt.contains("first turn"),
+        "the cached history is not resent: {prompt}"
+    );
+    assert_eq!(inner[71][0], "c_123");
+    assert_eq!(inner[71][7], "ctx");
+    assert!(inner[2].as_array().unwrap().len() >= 10);
+}
+
+#[tokio::test]
+async fn web_search_returns_the_grounded_answer_and_sources() {
+    let inner = json!([
+        null,
+        ["c_123", "r_456"],
+        null,
+        null,
+        [["rc_789", ["Searched answer"], [null, [[null, null, [["https://example.com/a#:~:text=x", "Example A", "favicon", "snippet"]]]]], null, null, null, null, null, [2]]],
+        {"26": "ctx", "40": "954c0abcba24364", "43": "4 Hydrogen"}
+    ]);
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(100_001, &inner),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let answer = provider
+        .web_search(&account, "what is new", "gemini-4-hydrogen")
+        .await
+        .unwrap();
+    assert_eq!(answer.answer, "Searched answer");
+    assert_eq!(answer.sources.len(), 1);
+    assert_eq!(answer.sources[0].url, "https://example.com/a");
+    assert_eq!(answer.sources[0].title, "Example A");
+    let formatted = ob_gemini::grounding::format_search_result(&answer.answer, &answer.sources);
+    assert!(formatted.contains("1. Example A — https://example.com/a"));
+    assert!(formatted.contains("   snippet"));
+
+    let body = String::from_utf8(upstream.requests()[2].body.clone()).unwrap();
+    let f_req = form_value(&body, "f.req");
+    let wrapper: Value = serde_json::from_str(&f_req).unwrap();
+    let inner: Value = serde_json::from_str(wrapper[1].as_str().unwrap()).unwrap();
+    assert_eq!(inner[45], 1, "a search is a temporary conversation");
+}
+
+fn image_inner(url: &str) -> Value {
+    let item = json!([
+        [null, null, null, [null, 1024, 768, url]],
+        null,
+        null,
+        [null, null, null, null, null, ["a cat"], "Cat"]
+    ]);
+    let mut slot = vec![Value::Null; 8];
+    slot[7] = json!([[item]]);
+    let mut candidate = vec![Value::Null; 13];
+    candidate[8] = json!([2]);
+    candidate[12] = Value::Array(slot);
+    json!([
+        null,
+        ["c_123", "r_456"],
+        null,
+        null,
+        [candidate],
+        {"26": "ctx", "40": "954c0abcba24364", "43": "4 Hydrogen"}
+    ])
+}
+
+#[derive(Default)]
+struct RecordingStore {
+    saved: std::sync::Arc<std::sync::Mutex<Vec<(String, usize)>>>,
+}
+
+#[async_trait]
+impl ob_gemini::media::MediaStore for RecordingStore {
+    async fn save(
+        &self,
+        _kind: ob_core::provider::MediaKind,
+        mime: &str,
+        bytes: bytes::Bytes,
+    ) -> Result<String, ob_core::ChatError> {
+        self.saved
+            .lock()
+            .unwrap()
+            .push((mime.to_string(), bytes.len()));
+        Ok("media://saved".to_string())
+    }
+}
+
+#[tokio::test]
+async fn image_input_is_uploaded_and_referenced_in_the_inner_request() {
+    let png = [
+        0x89u8, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 1, 2, 3, 4,
+    ];
+    let encoded = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(png)
     };
-    assert_eq!(error.kind, Kind::Unsupported);
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", "/upload", 200).chunk("/uploaded/image_1.png", 0),
+        stream_fixture(
+            100_001,
+            &answer_inner("I see it", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        upload_url: format!("{}/upload", upstream.base_url()),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        header_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(5),
+        no_frame_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let mut request = normal_request("gemini-4-hydrogen");
+    request.messages[0].content = json!([
+        {"type": "text", "text": "look at this"},
+        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{encoded}")}}
+    ]);
+    let events = collect(provider.chat(&account, request).await.unwrap()).await;
+    let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Done(_)))
+    );
+
+    let requests = upstream.requests();
+    let upload = &requests[2];
+    assert_eq!(upload.method, "POST");
+    assert_eq!(upload.path, "/upload");
+    let body = String::from_utf8(requests[3].body.clone()).unwrap();
+    let f_req = form_value(&body, "f.req");
+    let wrapper: Value = serde_json::from_str(&f_req).unwrap();
+    let inner: Value = serde_json::from_str(wrapper[1].as_str().unwrap()).unwrap();
+    assert_eq!(inner[0][3][0][1], "image_1.png");
+    assert_eq!(inner[0][3][0][0][0], "/uploaded/image_1.png");
+    assert!(
+        inner[0][0]
+            .as_str()
+            .unwrap()
+            .contains("[Attached image #1]")
+    );
+}
+
+#[tokio::test]
+async fn media_generation_downloads_bytes_and_hands_them_to_the_store() {
+    let png = b"BMfake-bitmap";
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            100_001,
+            &image_inner("https://lh3.googleusercontent.com/generated=s512"),
+        ),
+        Fixture::new("GET", "/media/generated=s0-rp", 200)
+            .header("content-type", "image/png")
+            .chunk(std::str::from_utf8(png).unwrap(), 0),
+    ])
+    .await
+    .unwrap();
+    let store = std::sync::Arc::new(RecordingStore::default());
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        media_base_url: Some(format!("{}/media", upstream.base_url())),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        header_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(5),
+        no_frame_timeout: Duration::from_secs(5),
+        video_poll_attempts: 0,
+        ..Default::default()
+    };
+    let deps = GeminiDeps {
+        media_store: Some(store.clone()),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, deps).unwrap();
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    use ob_core::provider::MediaKind;
+    let maker = provider.media().expect("gemini is a MediaMaker");
+    let outputs = maker
+        .generate(
+            &account,
+            MediaKind::Image,
+            "a cat",
+            json!({"aspect_ratio": "16:9", "format": "png"}),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("media generation failed: {error}"));
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].mime, "image/png");
+    assert_eq!(&outputs[0].bytes[..], &png[..]);
+    assert_eq!(
+        *store.saved.lock().unwrap(),
+        vec![("image/png".to_string(), png.len())]
+    );
+
+    let requests = upstream.requests();
+    let download = requests.last().unwrap();
+    assert_eq!(download.path, "/media/generated=s0-rp");
+    let stream_body = String::from_utf8(requests[2].body.clone()).unwrap();
+    let f_req = form_value(&stream_body, "f.req");
+    let wrapper: Value = serde_json::from_str(&f_req).unwrap();
+    let inner: Value = serde_json::from_str(wrapper[1].as_str().unwrap()).unwrap();
+    assert!(
+        inner[0][0]
+            .as_str()
+            .unwrap()
+            .contains("Generate an image (aspect ratio 16:9)")
+    );
+    assert_eq!(inner[45], 1);
+}
+
+struct FakeLoginSession {
+    polls: std::sync::atomic::AtomicUsize,
+    cookies: ob_gemini::login::BrowserCookies,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl ob_gemini::login::BrowserSession for FakeLoginSession {
+    async fn poll(
+        &self,
+        _port: u16,
+    ) -> Result<Option<ob_gemini::login::BrowserCookies>, ob_core::ChatError> {
+        let poll = self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok((poll >= 1).then(|| self.cookies.clone()))
+    }
+
+    fn exited(&self) -> bool {
+        false
+    }
+
+    async fn close(&mut self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct FakeLauncher {
+    cookies: ob_gemini::login::BrowserCookies,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    profile: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+}
+
+#[async_trait]
+impl ob_gemini::login::BrowserLauncher for FakeLauncher {
+    async fn launch(
+        &self,
+        profile: &std::path::Path,
+        _port: u16,
+    ) -> Result<Box<dyn ob_gemini::login::BrowserSession>, ob_core::ChatError> {
+        *self.profile.lock().unwrap() = Some(profile.to_path_buf());
+        Ok(Box::new(FakeLoginSession {
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            cookies: self.cookies.clone(),
+            closed: Arc::clone(&self.closed),
+        }))
+    }
+}
+
+fn login_fixtures(quota_body: String) -> Vec<Fixture> {
+    vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", batch_path("qpEbW"), 200).chunk(quota_body.clone(), 0),
+        Fixture::new("POST", batch_path("qpEbW"), 200).chunk(quota_body, 0),
+    ]
+}
+
+#[tokio::test]
+async fn login_with_google_returns_a_verified_credential_and_cleans_the_profile() {
+    let quota_payload: Value =
+        serde_json::from_str(include_str!("fixtures/quota_qpEbW.json")).unwrap();
+    let upstream = FakeUpstream::start(login_fixtures(batch_body("qpEbW", &quota_payload)))
+        .await
+        .unwrap();
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let profile = Arc::new(std::sync::Mutex::new(None));
+    let deps = GeminiDeps {
+        browser: Some(Arc::new(FakeLauncher {
+            cookies: ob_gemini::login::BrowserCookies {
+                cookie_header: cookie(),
+                user_agent: "FakeChrome/1".to_string(),
+            },
+            closed: Arc::clone(&closed),
+            profile: Arc::clone(&profile),
+        })),
+        ..Default::default()
+    };
+    let provider = provider(upstream.base_url(), deps);
+    let loginer = provider.login().expect("gemini supports login");
+    let attempt = loginer
+        .start(ob_core::login::LoginStart::default())
+        .await
+        .unwrap();
+    assert_eq!(attempt.flow, ob_core::login::LoginFlow::Popup);
+    assert!(
+        matches!(
+            loginer.start(ob_core::login::LoginStart::default()).await,
+            Err(ref error) if error.code.as_deref() == Some("login_busy")
+        ),
+        "a second login while one is pending is busy"
+    );
+    let mut done = None;
+    for _ in 0..60 {
+        match loginer.poll(&attempt.id).await {
+            ob_core::login::LoginState::Pending => {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+            state => {
+                done = Some(state);
+                break;
+            }
+        }
+    }
+    let ob_core::login::LoginState::Done(credential) = done.expect("login finished") else {
+        panic!("expected a completed login");
+    };
+    assert_eq!(credential.identity, "owner@example.test");
+    assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+    let path = profile.lock().unwrap().clone().expect("profile recorded");
+    assert!(!path.exists(), "the temporary Chrome profile is removed");
+}
+
+#[tokio::test]
+async fn login_verify_runs_bootstrap_models_and_quota_before_saving() {
+    let quota_payload: Value =
+        serde_json::from_str(include_str!("fixtures/quota_qpEbW.json")).unwrap();
+    let upstream = FakeUpstream::start(login_fixtures(batch_body("qpEbW", &quota_payload)))
+        .await
+        .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let credential = ob_core::login::NewCredential {
+        identity: "owner@example.test".to_string(),
+        secret: Secret::new(cookie().into_bytes()),
+        meta: json!({"email": "owner@example.test"}),
+    };
+    provider
+        .login()
+        .unwrap()
+        .verify(&credential, None)
+        .await
+        .unwrap();
+    assert!(!upstream.requests().is_empty());
 }
 
 #[tokio::test]

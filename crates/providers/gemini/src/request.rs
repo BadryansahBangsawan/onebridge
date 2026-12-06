@@ -4,10 +4,12 @@
 //! `internal/gemini/stream.go:255` (`BuildInnerRequest`). The envelope is rebuilt from the
 //! behaviour, not copied: only the fields a chat turn needs are set.
 
+use std::collections::HashMap;
+
 use ob_core::{Message, Role};
 use serde_json::{Value, json};
 
-use crate::catalog::ModelInfo;
+use crate::{catalog::ModelInfo, media::UploadedFile, toolbridge::Contract};
 
 /// Prefixes gsb strips before matching a model (`models.go:384`). OneBridge's router passes
 /// them through on `/p/gemini`, so the provider must accept them too.
@@ -74,13 +76,28 @@ pub fn filter_role_prefixes(text: &str) -> String {
 }
 
 /// The text inside an OpenAI content value: plain string, or the text parts of an array.
-/// Images are out of slice 1 (no upload); their parts are skipped, never guessed.
+/// Image parts become gsb's `[Attached image #n]` placeholder; the bytes are uploaded
+/// separately and referenced in `inner[0][3]`.
 pub fn content_text(content: &Value) -> String {
+    let mut images = 0usize;
+    content_text_with_images(content, &mut images)
+}
+
+pub(crate) fn content_text_with_images(content: &Value, images: &mut usize) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(parts) => parts
             .iter()
-            .filter_map(|part| part.get("text").and_then(Value::as_str).map(str::to_string))
+            .filter_map(|part| {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    return Some(text.to_string());
+                }
+                if is_image_part(part) {
+                    *images += 1;
+                    return Some(format!("[Attached image #{}]", *images));
+                }
+                None
+            })
             .collect::<Vec<_>>()
             .join("\n"),
         Value::Null => String::new(),
@@ -88,17 +105,84 @@ pub fn content_text(content: &Value) -> String {
     }
 }
 
+pub(crate) fn is_image_part(part: &Value) -> bool {
+    matches!(
+        part.get("type").and_then(Value::as_str),
+        Some("image_url" | "input_image" | "image")
+    )
+}
+
+/// Map of `tool_call_id` to function name, so a `tool` message that carries only the id still
+/// renders a readable `[Harness tool result for read_file (call_1)]` turn.
+fn call_names(messages: &[Message]) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for message in messages {
+        if message.role != Role::Assistant {
+            continue;
+        }
+        for call in message.tool_calls.iter().flatten() {
+            let function = call.get("function").unwrap_or(call);
+            let id = call.get("id").and_then(Value::as_str).unwrap_or_default();
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !id.is_empty() && !name.is_empty() {
+                names.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Renders assistant `tool_calls` as the same JSON block the model is asked to produce, so
+/// the next turn sees its own prior calls in protocol shape (gsb `FlattenMessagesWithStats`).
+fn tool_calls_envelope(tool_calls: &[Value]) -> String {
+    let calls = tool_calls
+        .iter()
+        .map(|call| {
+            let function = call.get("function").unwrap_or(call);
+            let arguments = match function.get("arguments") {
+                Some(Value::String(text)) => {
+                    serde_json::from_str(text).unwrap_or_else(|_| json!({}))
+                }
+                Some(value) if !value.is_null() => value.clone(),
+                _ => json!({}),
+            };
+            json!({
+                "name": function.get("name").and_then(Value::as_str).unwrap_or_default(),
+                "arguments": arguments,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({ "tool_calls": calls }).to_string()
+}
+
 /// Flattens OpenAI messages into the labeled turns Gemini Web expects. Mirrors gsb
-/// `FlattenMessagesWithStats` for the no-tools/no-media path: one raw user turn stays raw,
-/// everything else becomes `User:` / `Assistant:` / `Instruction:` turns with a trailing
-/// `Assistant:` footer.
-pub fn flatten_prompt(messages: &[Message]) -> String {
+/// `FlattenMessagesWithStats`: one raw user turn stays raw without tools; with tools the turn
+/// is labeled and the tool instructions/reminder bracket it. Assistant tool calls and tool
+/// results stay in the conversation in the protocol's own shape.
+pub fn flatten_prompt(messages: &[Message], contract: Option<&Contract>) -> String {
+    flatten_prompt_from(messages, contract, 0, false)
+}
+
+/// Flattens only the turns after `start`. A continuation already carries the earlier history
+/// inside Gemini's own conversation, so resending it would duplicate every prior turn.
+pub fn flatten_prompt_from(
+    messages: &[Message],
+    contract: Option<&Contract>,
+    start: usize,
+    continuation: bool,
+) -> String {
+    let names = call_names(messages);
+    let tools = contract.filter(|contract| contract.enabled());
     let mut system: Vec<String> = Vec::new();
     let mut turns: Vec<(String, String)> = Vec::new();
-    let mut saw_turn = false;
+    let mut saw_turn = start > 0;
+    let mut image_counter = 0usize;
 
-    for message in messages {
-        let text = content_text(&message.content);
+    for message in messages.iter().skip(start) {
+        let text = content_text_with_images(&message.content, &mut image_counter);
         match message.role {
             Role::System | Role::Developer => {
                 let text = filter_role_prefixes(&text);
@@ -112,19 +196,42 @@ pub fn flatten_prompt(messages: &[Message]) -> String {
                 let name = message
                     .name
                     .as_deref()
-                    .or(message.tool_call_id.as_deref())
-                    .unwrap_or("tool");
+                    .map(str::to_string)
+                    .or_else(|| {
+                        message
+                            .tool_call_id
+                            .as_deref()
+                            .and_then(|id| names.get(id).cloned())
+                    })
+                    .or_else(|| message.tool_call_id.clone())
+                    .unwrap_or_else(|| "tool".to_string());
+                let id_suffix = message
+                    .tool_call_id
+                    .as_deref()
+                    .map(|id| format!(" ({id})"))
+                    .unwrap_or_default();
                 turns.push((
                     "User".to_string(),
                     format!(
-                        "[Harness tool result for {name}]:\n{}",
+                        "[Harness tool result for {name}{id_suffix}]:\n{}",
                         filter_role_prefixes(&text)
                     ),
                 ));
                 saw_turn = true;
             }
             Role::Assistant => {
-                // Tool calls are rendered by the tool bridge, which is out of slice 1.
+                let mut text = text;
+                if let Some(tool_calls) = message.tool_calls.as_deref()
+                    && !tool_calls.is_empty()
+                {
+                    let envelope = tool_calls_envelope(tool_calls);
+                    if text.is_empty() {
+                        text = envelope;
+                    } else {
+                        text.push('\n');
+                        text.push_str(&envelope);
+                    }
+                }
                 if !text.is_empty() {
                     turns.push(("Assistant".to_string(), text));
                 }
@@ -137,10 +244,24 @@ pub fn flatten_prompt(messages: &[Message]) -> String {
         }
     }
 
+    if let Some(contract) = tools
+        && !continuation
+    {
+        let instructions = contract.instructions();
+        if !instructions.is_empty() {
+            system.push(instructions);
+        }
+    }
+
     if turns.is_empty() {
         return system.join("\n\n");
     }
-    if system.is_empty() && turns.len() == 1 && turns[0].0 == "User" {
+    if tools.is_none()
+        && !continuation
+        && system.is_empty()
+        && turns.len() == 1
+        && turns[0].0 == "User"
+    {
         return turns[0].1.clone();
     }
 
@@ -154,6 +275,13 @@ pub fn flatten_prompt(messages: &[Message]) -> String {
         out.push_str(": ");
         out.push_str(&text);
         out.push_str("\n\n");
+    }
+    if let Some(contract) = tools {
+        let reminder = contract.reminder(continuation);
+        if !reminder.is_empty() {
+            out.push_str(&reminder);
+            out.push_str("\n\n");
+        }
     }
     out.push_str("Assistant:");
     out
@@ -262,6 +390,9 @@ pub fn model_header(model: &ModelInfo, think_level: i32, fsid: &str) -> String {
 
 /// Builds the 81-slot inner payload and the request UUID. Slots not listed stay null, as in
 /// gsb; `inner[59]` is the per-request UUID and `inner[79]` the model number.
+// The wire envelope needs the prompt, registry model, thinking level, locale, uuid,
+// continuation metadata, temporary flag and uploaded files.
+#[allow(clippy::too_many_arguments)]
 pub fn inner_request(
     prompt: &str,
     model: &ModelInfo,
@@ -269,9 +400,21 @@ pub fn inner_request(
     locale: &str,
     uuid: &str,
     metadata: Option<Value>,
+    temporary: bool,
+    files: &[UploadedFile],
 ) -> Value {
     let mut inner = vec![Value::Null; 81];
-    inner[0] = json!([prompt, 0, null, null, null, null, 0]);
+    let files_slot = if files.is_empty() {
+        Value::Null
+    } else {
+        Value::Array(
+            files
+                .iter()
+                .map(|file| json!([[file.path], file.filename]))
+                .collect(),
+        )
+    };
+    inner[0] = json!([prompt, 0, null, files_slot, null, null, 0]);
     inner[1] = json!([locale]);
     inner[2] =
         metadata.unwrap_or_else(|| json!(["", "", "", null, null, null, null, null, null, ""]));
@@ -284,7 +427,17 @@ pub fn inner_request(
     inner[27] = json!(1); // return_request_routing_early
     inner[30] = json!([4]);
     inner[41] = json!([1]);
+    if temporary {
+        inner[45] = json!(1);
+    }
     inner[53] = json!(0);
+    if let Some(metadata) = inner[2].as_array().cloned() {
+        let cid = metadata.first().and_then(Value::as_str).unwrap_or_default();
+        let context = metadata.get(9).and_then(Value::as_str).unwrap_or_default();
+        if !cid.is_empty() && !context.is_empty() {
+            inner[71] = json!([cid, null, null, null, null, null, null, context]);
+        }
+    }
     inner[59] = json!(uuid);
     inner[61] = json!([]);
     inner[67] = json!(1); // personal context disabled in bridge mode
@@ -411,7 +564,7 @@ mod tests {
             tool_call_id: None,
             reasoning_content: None,
         }];
-        assert_eq!(flatten_prompt(&single), "hello");
+        assert_eq!(flatten_prompt(&single, None), "hello");
 
         let mut messages = single.clone();
         messages.push(Message {
@@ -431,7 +584,7 @@ mod tests {
             reasoning_content: None,
         });
         assert_eq!(
-            flatten_prompt(&messages),
+            flatten_prompt(&messages, None),
             "User: hello\n\nAssistant: hi\n\nUser: next\n\nAssistant:"
         );
     }
@@ -457,8 +610,8 @@ mod tests {
             },
         ];
         assert_eq!(
-            flatten_prompt(&messages),
-            "be brief\n\nUser: [Harness tool result for run]:\n42\n\nAssistant:"
+            flatten_prompt(&messages, None),
+            "be brief\n\nUser: [Harness tool result for run (call_1)]:\n42\n\nAssistant:"
         );
     }
 
@@ -486,7 +639,7 @@ mod tests {
     #[test]
     fn inner_request_sets_the_slots_gsb_sets() {
         let m = model();
-        let inner = inner_request("Hi", &m, 2, "en", "UUID", None);
+        let inner = inner_request("Hi", &m, 2, "en", "UUID", None, false, &[]);
         let arr = inner.as_array().unwrap();
         assert_eq!(arr.len(), 81);
         assert_eq!(arr[0], json!(["Hi", 0, null, null, null, null, 0]));
@@ -512,7 +665,7 @@ mod tests {
     #[test]
     fn form_and_query_encoding_match_go() {
         assert_eq!(encode_component("a b&c/d"), "a+b%26c%2Fd");
-        let inner = inner_request("x", &model(), 1, "en", "U", None);
+        let inner = inner_request("x", &model(), 1, "en", "U", None, false, &[]);
         let body = form_body("at tok", &inner);
         assert!(body.starts_with("at=at+tok&f.req=%5Bnull%2C"));
         let query = stream_query("en", 42, 2, "bl", "fs");

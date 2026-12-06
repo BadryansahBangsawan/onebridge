@@ -12,10 +12,15 @@ pub mod client;
 pub mod config;
 pub mod cookies;
 pub mod error;
+pub mod grounding;
+pub mod login;
+pub mod media;
 pub mod request;
 pub mod rotate;
+pub mod session;
 pub mod stream;
 pub mod time;
+pub mod toolbridge;
 
 use std::{
     collections::HashMap,
@@ -31,7 +36,7 @@ use ob_core::{
     Account, AccountId, ChatError, ChatRequest, CredentialSink, Event, EventSink, EventStream, Job,
     JobSpec, Kind, Level, Model, Provider, Quota,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::time::timeout;
 use wreq::Client;
 
@@ -40,11 +45,16 @@ pub use cookies::{Credential, Jar, Tokens};
 pub use request::parse_model_request;
 
 use crate::{
-    bootstrap::{bootstrap, expired},
+    bootstrap::{batch_call, bootstrap, expired},
     catalog::{ModelInfo, fetch_models, fetch_quota},
     client::{Clients, USER_AGENT},
     error::classify_http_status,
+    grounding::{GroundedAnswer, GroundingSource},
+    login::{BrowserLauncher, ChromeLauncher, LOGIN_TIMEOUT},
+    media::{GeneratedMedia, MediaStore},
+    session::{SessionCache, SessionSaver},
     stream::events,
+    toolbridge::Contract,
 };
 
 /// Outward dependencies. `onebridge` wires the store and event bus here.
@@ -52,6 +62,20 @@ use crate::{
 pub struct GeminiDeps {
     pub sink: Option<Arc<dyn CredentialSink>>,
     pub events: Option<Arc<dyn EventSink>>,
+    /// Server-owned storage for generated image/video bytes. Without it the provider still
+    /// returns the bytes through `MediaMaker`; it just cannot register a public URL.
+    pub media_store: Option<Arc<dyn MediaStore>>,
+    /// Local Chrome launcher for Login with Google. Tests supply a fake; production falls
+    /// back to the installed stable Chrome.
+    pub browser: Option<Arc<dyn BrowserLauncher>>,
+}
+
+/// Handles one stream writes when it closes: grounding for MCP, generated media for
+/// MediaMaker, and the continuation the next turn may reuse.
+struct TurnOutputs {
+    grounding: Arc<Mutex<Vec<GroundingSource>>>,
+    media: Arc<Mutex<Vec<GeneratedMedia>>>,
+    continuation: Arc<Mutex<session::Continuation>>,
 }
 
 /// A provider over one or more Google accounts. Construction never touches the network.
@@ -65,8 +89,20 @@ struct Inner {
     clients: Clients,
     sink: Option<Arc<dyn CredentialSink>>,
     events: Option<Arc<dyn EventSink>>,
+    media_store: Option<Arc<dyn MediaStore>>,
+    browser: Arc<dyn BrowserLauncher>,
     rotator: rotate::Rotator,
+    sessions: Arc<SessionCache>,
+    login: Mutex<Option<LoginRuntime>>,
     accounts: Mutex<HashMap<AccountId, Arc<AccountState>>>,
+}
+
+struct LoginRuntime {
+    id: String,
+    expires_at: Instant,
+    state: Arc<Mutex<ob_core::login::LoginState>>,
+    task: tokio::task::JoinHandle<()>,
+    profile: std::path::PathBuf,
 }
 
 struct AccountState {
@@ -122,6 +158,8 @@ impl AccountState {
 
 impl GeminiProvider {
     pub fn new(config: GeminiConfig, deps: GeminiDeps) -> Result<Self, ChatError> {
+        let session_ttl = config.session_ttl;
+        let session_max_entries = config.session_max_entries;
         let clients = Clients::new();
         // Build the fingerprint once so an invalid TLS profile fails at assembly, not on the
         // first request.
@@ -132,7 +170,11 @@ impl GeminiProvider {
                 clients,
                 sink: deps.sink,
                 events: deps.events,
+                media_store: deps.media_store,
+                browser: deps.browser.unwrap_or_else(|| Arc::new(ChromeLauncher)),
                 rotator: rotate::Rotator::new(),
+                login: Mutex::new(None),
+                sessions: Arc::new(SessionCache::new(session_ttl, session_max_entries)),
                 accounts: Mutex::new(HashMap::new()),
             }),
         })
@@ -283,87 +325,269 @@ impl GeminiProvider {
     }
 }
 
-#[async_trait]
-impl Provider for GeminiProvider {
-    fn id(&self) -> &str {
-        "gemini"
+impl GeminiProvider {
+    /// Runs a grounded web search as a temporary Gemini chat so the research thread never
+    /// lands in the account's conversation list and never enters the continuation cache.
+    /// `model` empty means the account's first catalog entry (the router can pass an override).
+    pub async fn web_search(
+        &self,
+        account: &Account,
+        query: &str,
+        model: &str,
+    ) -> Result<GroundedAnswer, ChatError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(ChatError::new(Kind::BadRequest, "query is required")
+                .with_code("invalid_request_error")
+                .with_status(400));
+        }
+        let request = ChatRequest {
+            model: model.to_string(),
+            messages: vec![ob_core::Message {
+                role: ob_core::Role::User,
+                content: serde_json::Value::String(query.to_string()),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }],
+            tools: None,
+            tool_choice: None,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            stop: None,
+            response_format: None,
+            reasoning_effort: None,
+            extra: Default::default(),
+            allow_model_fallback: false,
+            conversation_key: None,
+        };
+        let (mut stream, outputs) = self.send_turn(account, request, true).await?;
+        use futures::StreamExt;
+        let mut answer = String::new();
+        while let Some(event) = stream.next().await {
+            match event? {
+                ob_core::ChatEvent::Delta(text) => answer.push_str(&text),
+                ob_core::ChatEvent::Reasoning(_) => {}
+                ob_core::ChatEvent::Done(_) => break,
+                ob_core::ChatEvent::Start { .. }
+                | ob_core::ChatEvent::ToolCall { .. }
+                | ob_core::ChatEvent::Usage(_) => {}
+            }
+        }
+        if answer.trim().is_empty() {
+            return Err(ChatError::new(
+                Kind::Upstream,
+                "upstream returned no content for the search",
+            )
+            .with_code("empty_upstream_response")
+            .with_status(502));
+        }
+        let sources = outputs
+            .grounding
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        Ok(GroundedAnswer { answer, sources })
     }
 
-    async fn models(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
-        let state = self.state(account)?;
-        let client = self.client(account)?;
-        let tokens = self.tokens(&client, &account.id, &state).await?;
-        let catalog = self
-            .fetch_catalog(&client, account, &state, &tokens)
-            .await?;
-        Ok(catalog.iter().map(ModelInfo::to_model).collect())
-    }
-
-    async fn quota(&self, account: &Account) -> Result<Quota, ChatError> {
-        let state = self.state(account)?;
-        let client = self.client(account)?;
-        let tokens = self.tokens(&client, &account.id, &state).await?;
-        let (mut jar, auth_user) = {
+    async fn generate_media(
+        &self,
+        account: &Account,
+        kind: ob_core::provider::MediaKind,
+        prompt: &str,
+        options: serde_json::Value,
+    ) -> Result<Vec<ob_core::provider::MediaOutput>, ChatError> {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            return Err(ChatError::new(
+                Kind::BadRequest,
+                "prompt is required for media generation",
+            )
+            .with_code("invalid_request_error")
+            .with_status(400));
+        }
+        let is_video = kind == ob_core::provider::MediaKind::Video;
+        let aspect = media::resolve_aspect_ratio(
+            options
+                .get("aspect_ratio")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            options
+                .get("size")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )?;
+        let format = options
+            .get("format")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let duration = options.get("duration").and_then(Value::as_u64).unwrap_or(0);
+        let mut qualifiers = Vec::new();
+        if let Some(aspect) = &aspect {
+            qualifiers.push(format!("aspect ratio {aspect}"));
+        }
+        if !is_video && format == "gif" {
+            qualifiers.push("animated GIF".to_string());
+        }
+        if is_video && duration > 0 {
+            qualifiers.push(format!("{duration} seconds"));
+        }
+        let suffix = if qualifiers.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", qualifiers.join(", "))
+        };
+        let gen_prompt = if is_video {
+            format!("Generate a video{suffix}: {prompt}")
+        } else {
+            format!("Generate an image{suffix}: {prompt}")
+        };
+        let model = options
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let request = ChatRequest {
+            model: model.to_string(),
+            messages: vec![ob_core::Message {
+                role: ob_core::Role::User,
+                content: Value::String(gen_prompt),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }],
+            tools: None,
+            tool_choice: None,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            stop: None,
+            response_format: None,
+            reasoning_effort: None,
+            extra: Default::default(),
+            allow_model_fallback: false,
+            conversation_key: None,
+        };
+        let (mut stream, outputs) = self.send_turn(account, request, true).await?;
+        {
+            use futures::StreamExt;
+            while let Some(event) = stream.next().await {
+                event?;
+            }
+        }
+        let mut generated = outputs
+            .media
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if generated.is_empty() && is_video && self.inner.config.video_poll_attempts > 0 {
+            let cid = outputs
+                .continuation
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .cid
+                .clone();
+            if !cid.is_empty() {
+                let state = self.state(account)?;
+                let client = self.client(account)?;
+                let tokens = self.tokens(&client, &account.id, &state).await?;
+                let (jar, auth_user) = {
+                    let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
+                    (credential.jar.clone(), credential.auth_user)
+                };
+                let payload = serde_json::json!([cid, 10, null, 1, [1], [4], null, 1]).to_string();
+                for _ in 0..self.inner.config.video_poll_attempts {
+                    tokio::time::sleep(self.inner.config.video_poll_interval).await;
+                    let value = batch_call(
+                        &client,
+                        &self.inner.config,
+                        &jar,
+                        &tokens,
+                        "hNvQHb",
+                        &payload,
+                        auth_user,
+                    )
+                    .await?;
+                    generated = media::from_poll_payload(&value);
+                    if !generated.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        if generated.is_empty() {
+            return Err(ChatError::new(
+                Kind::Upstream,
+                format!(
+                    "upstream did not return generated {}",
+                    if is_video { "video" } else { "image" }
+                ),
+            )
+            .with_code("no_media_returned")
+            .with_status(502));
+        }
+        let (jar, _) = {
+            let state = self.state(account)?;
             let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
             (credential.jar.clone(), credential.auth_user)
         };
-        let before = jar.header();
-        let quota =
-            match fetch_quota(&client, &self.inner.config, &mut jar, &tokens, auth_user).await {
-                Ok(quota) => quota,
-                Err(error) if error.kind == Kind::Auth => {
-                    self.invalidate_tokens(&state);
-                    let tokens = self.tokens(&client, &account.id, &state).await?;
-                    let (next_jar, next_auth_user) = {
-                        let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
-                        (credential.jar.clone(), credential.auth_user)
+        let mut outputs = Vec::new();
+        for item in generated {
+            let (raw_url, kind) = match &item {
+                GeneratedMedia::Image(image) => {
+                    let (url, _, _) = if is_video {
+                        (image.url.clone(), "", "")
+                    } else {
+                        media::format_image_url(&image.url, &format)
                     };
-                    jar = next_jar;
-                    fetch_quota(
-                        &client,
-                        &self.inner.config,
-                        &mut jar,
-                        &tokens,
-                        next_auth_user,
-                    )
-                    .await?
+                    (url, ob_core::provider::MediaKind::Image)
                 }
-                Err(error) => return Err(error),
+                GeneratedMedia::Video(video) => {
+                    (video.url.clone(), ob_core::provider::MediaKind::Video)
+                }
             };
-        if jar.header() != before {
-            let snapshot = {
-                let mut credential = state.credential.write().unwrap_or_else(|e| e.into_inner());
-                credential.jar = jar;
-                credential.clone()
-            };
-            self.persist(&account.id, &snapshot).await;
+            let (bytes, mime) =
+                media::download_media(&raw_url, &jar, self.inner.config.media_base_url.as_deref())
+                    .await?;
+            if let Some(store) = &self.inner.media_store {
+                store.save(kind, &mime, bytes.clone()).await?;
+            }
+            outputs.push(ob_core::provider::MediaOutput { mime, bytes });
         }
-        Ok(quota)
+        Ok(outputs)
     }
 
-    async fn chat(&self, account: &Account, req: ChatRequest) -> Result<EventStream, ChatError> {
+    async fn send_turn(
+        &self,
+        account: &Account,
+        req: ChatRequest,
+        temporary: bool,
+    ) -> Result<(EventStream, TurnOutputs), ChatError> {
         let state = self.state(account)?;
-        if req.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
-            return Err(ChatError::new(
-                Kind::Unsupported,
-                "gemini tool bridging is not enabled in this slice",
-            )
-            .with_code("unsupported_input")
-            .with_status(400));
+        let contract = Contract::parse(req.tools.as_deref(), req.tool_choice.as_ref())?;
+        if req.stop.is_some() {
+            return Err(
+                ChatError::new(Kind::Unsupported, "gemini Web has no stop-sequence mode")
+                    .with_code("unsupported_input")
+                    .with_status(400),
+            );
         }
-        if req.response_format.is_some() {
-            return Err(ChatError::new(
-                Kind::Unsupported,
-                "gemini Web has no response_format mode",
-            )
-            .with_code("unsupported_input")
-            .with_status(400));
-        }
+        let json_object = json_object_requested(&req)?;
         let client = self.client(account)?;
         let (clean_model, inline_think) = parse_model_request(&req.model);
         let tokens = self.tokens(&client, &account.id, &state).await?;
         let catalog = self.catalog_for(&client, account, &state, &tokens).await?;
-        let model = catalog
+        let model = if clean_model.is_empty() {
+            catalog.first().cloned().ok_or_else(|| {
+                ChatError::new(Kind::Upstream, "gemini catalog is empty")
+                    .with_code("model_not_found")
+                    .with_status(404)
+            })?
+        } else {
+            catalog
             .iter()
             .find(|model| model.matches(&clean_model))
             .cloned()
@@ -376,9 +600,44 @@ impl Provider for GeminiProvider {
                 )
                 .with_code("model_not_found")
                 .with_status(404)
-            })?;
+            })?
+        };
 
-        let prompt = request::flatten_prompt(&req.messages);
+        let images = media::extract_images(&req.messages).await?;
+        let mut files = Vec::new();
+        if !images.is_empty() {
+            let jar = {
+                let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
+                credential.jar.clone()
+            };
+            for image in &images {
+                files.push(media::upload_image(&client, &self.inner.config, &jar, image).await?);
+            }
+        }
+
+        let mut prompt_start = 0usize;
+        let mut metadata = None;
+        let mut lookup_key = None;
+        if !temporary
+            && self.inner.config.session_ttl > std::time::Duration::ZERO
+            && let Some((key, continuation)) = self.inner.sessions.find(
+                &account.id.0,
+                &model.name,
+                &req.messages,
+                req.tools.as_deref(),
+                req.tool_choice.as_ref(),
+            )
+        {
+            prompt_start = continuation.history_len;
+            metadata = Some(continuation.metadata());
+            lookup_key = Some(key);
+        }
+        let prompt = request::flatten_prompt_from(
+            &req.messages,
+            Some(&contract),
+            prompt_start,
+            prompt_start > 0,
+        );
         let think_level = request::thinking_level(
             req.reasoning_effort.as_deref(),
             inline_think.as_deref(),
@@ -391,7 +650,9 @@ impl Provider for GeminiProvider {
             think_level,
             &self.inner.config.locale,
             &uuid,
-            None,
+            metadata,
+            temporary,
+            &files,
         );
         let body = request::form_body(&tokens.at, &inner);
         let query = request::stream_query(
@@ -527,12 +788,115 @@ impl Provider for GeminiProvider {
         }
 
         let body = client::body_stream(response, self.inner.config.idle_timeout);
-        Ok(events(
+        let model_name = model.name.clone();
+        let saver = (!temporary).then(|| {
+            Arc::new(SessionSaver::new(
+                Arc::clone(&self.inner.sessions),
+                account.id.0.clone(),
+                model_name,
+                req.messages.clone(),
+                req.tools.clone(),
+                req.tool_choice.clone(),
+                lookup_key,
+            ))
+        });
+        let grounding_out = Arc::new(Mutex::new(Vec::new()));
+        let media_out = Arc::new(Mutex::new(Vec::new()));
+        let continuation_out = Arc::new(Mutex::new(session::Continuation::default()));
+        let stream = events(
             Box::pin(body),
             model,
             clean_model,
             self.inner.config.no_frame_timeout,
+            Some(contract),
+            json_object,
+            saver,
+            Some(Arc::clone(&grounding_out)),
+            !temporary,
+            Some(Arc::clone(&media_out)),
+            Some(Arc::clone(&continuation_out)),
+        );
+        Ok((
+            stream,
+            TurnOutputs {
+                grounding: grounding_out,
+                media: media_out,
+                continuation: continuation_out,
+            },
         ))
+    }
+}
+
+#[async_trait]
+impl Provider for GeminiProvider {
+    fn id(&self) -> &str {
+        "gemini"
+    }
+
+    async fn models(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
+        let state = self.state(account)?;
+        let client = self.client(account)?;
+        let tokens = self.tokens(&client, &account.id, &state).await?;
+        let catalog = self
+            .fetch_catalog(&client, account, &state, &tokens)
+            .await?;
+        Ok(catalog.iter().map(ModelInfo::to_model).collect())
+    }
+
+    async fn quota(&self, account: &Account) -> Result<Quota, ChatError> {
+        let state = self.state(account)?;
+        let client = self.client(account)?;
+        let tokens = self.tokens(&client, &account.id, &state).await?;
+        let (mut jar, auth_user) = {
+            let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
+            (credential.jar.clone(), credential.auth_user)
+        };
+        let before = jar.header();
+        let quota =
+            match fetch_quota(&client, &self.inner.config, &mut jar, &tokens, auth_user).await {
+                Ok(quota) => quota,
+                Err(error) if error.kind == Kind::Auth => {
+                    self.invalidate_tokens(&state);
+                    let tokens = self.tokens(&client, &account.id, &state).await?;
+                    let (next_jar, next_auth_user) = {
+                        let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
+                        (credential.jar.clone(), credential.auth_user)
+                    };
+                    jar = next_jar;
+                    fetch_quota(
+                        &client,
+                        &self.inner.config,
+                        &mut jar,
+                        &tokens,
+                        next_auth_user,
+                    )
+                    .await?
+                }
+                Err(error) => return Err(error),
+            };
+        if jar.header() != before {
+            let snapshot = {
+                let mut credential = state.credential.write().unwrap_or_else(|e| e.into_inner());
+                credential.jar = jar;
+                credential.clone()
+            };
+            self.persist(&account.id, &snapshot).await;
+        }
+        Ok(quota)
+    }
+
+    async fn chat(&self, account: &Account, req: ChatRequest) -> Result<EventStream, ChatError> {
+        self.send_turn(account, req, false)
+            .await
+            .map(|(stream, _outputs)| stream)
+    }
+
+    fn media(&self) -> Option<&dyn ob_core::provider::MediaMaker> {
+        Some(self)
+    }
+
+    fn login(&self) -> Option<&dyn ob_core::provider::Loginer> {
+        Some(self)
     }
 
     fn jobs(&self) -> Vec<JobSpec> {
@@ -545,6 +909,175 @@ impl Provider for GeminiProvider {
             }),
         }]
     }
+}
+
+#[async_trait]
+impl ob_core::provider::MediaMaker for GeminiProvider {
+    async fn generate(
+        &self,
+        account: &Account,
+        kind: ob_core::provider::MediaKind,
+        prompt: &str,
+        options: serde_json::Value,
+    ) -> Result<Vec<ob_core::provider::MediaOutput>, ChatError> {
+        self.generate_media(account, kind, prompt, options).await
+    }
+}
+
+#[async_trait]
+impl ob_core::provider::Loginer for GeminiProvider {
+    async fn start(
+        &self,
+        req: ob_core::login::LoginStart,
+    ) -> Result<ob_core::login::LoginAttempt, ChatError> {
+        let mut slot = self.inner.login.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = slot.as_ref() {
+            let pending = matches!(
+                *current.state.lock().unwrap_or_else(|e| e.into_inner()),
+                ob_core::login::LoginState::Pending
+            );
+            if pending && current.expires_at > Instant::now() {
+                return Err(login::busy_error());
+            }
+        }
+        if let Some(previous) = slot.take() {
+            previous.task.abort();
+            let _ = std::fs::remove_dir_all(&previous.profile);
+        }
+        let profile = login::temp_profile()?;
+        let port = login::free_port()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let state = Arc::new(Mutex::new(ob_core::login::LoginState::Pending));
+        let provider = self.clone();
+        let task_profile = profile.clone();
+        let task_state = Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            run_login(provider, task_profile, port, task_state, req.proxy_url).await;
+        });
+        let expires_at = Instant::now() + LOGIN_TIMEOUT;
+        *slot = Some(LoginRuntime {
+            id: id.clone(),
+            expires_at,
+            state,
+            task,
+            profile,
+        });
+        Ok(ob_core::login::LoginAttempt {
+            id,
+            flow: ob_core::login::LoginFlow::Popup,
+            expires_at_ms: unix_ms() + LOGIN_TIMEOUT.as_millis() as i64,
+        })
+    }
+
+    async fn poll(&self, attempt_id: &str) -> ob_core::login::LoginState {
+        let slot = self.inner.login.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(runtime) = slot.as_ref().filter(|runtime| runtime.id == attempt_id) else {
+            return ob_core::login::LoginState::Failed(login::cancelled_error());
+        };
+        {
+            let mut state = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+            if runtime.expires_at <= Instant::now()
+                && matches!(*state, ob_core::login::LoginState::Pending)
+            {
+                *state = ob_core::login::LoginState::Failed(login::timeout_error());
+            }
+            match &*state {
+                ob_core::login::LoginState::Pending => ob_core::login::LoginState::Pending,
+                ob_core::login::LoginState::Done(credential) => {
+                    ob_core::login::LoginState::Done(credential.clone())
+                }
+                ob_core::login::LoginState::Failed(error) => {
+                    ob_core::login::LoginState::Failed(error.clone())
+                }
+            }
+        }
+    }
+
+    async fn cancel(&self, attempt_id: &str) {
+        let mut slot = self.inner.login.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(runtime) = slot.take().filter(|runtime| runtime.id == attempt_id) else {
+            return;
+        };
+        *runtime.state.lock().unwrap_or_else(|e| e.into_inner()) =
+            ob_core::login::LoginState::Failed(login::cancelled_error());
+        runtime.task.abort();
+        let _ = std::fs::remove_dir_all(&runtime.profile);
+    }
+
+    async fn verify(
+        &self,
+        cred: &ob_core::login::NewCredential,
+        proxy_url: Option<&str>,
+    ) -> Result<(), ChatError> {
+        let text = cred
+            .secret
+            .expose_str()
+            .ok_or_else(|| ChatError::new(Kind::Auth, "login credential is not UTF-8 text"))?;
+        let client = self.inner.clients.get(proxy_url)?;
+        login::verify_cookies(&client, &self.inner.config, text)
+            .await
+            .map(|_| ())
+    }
+}
+
+async fn run_login(
+    provider: GeminiProvider,
+    profile: std::path::PathBuf,
+    port: u16,
+    state: Arc<Mutex<ob_core::login::LoginState>>,
+    proxy_url: Option<String>,
+) {
+    let result = login_loop(&provider, &profile, port, proxy_url.as_deref()).await;
+    match result {
+        Ok((credential, email, user_agent)) => {
+            *state.lock().unwrap_or_else(|error| error.into_inner()) =
+                ob_core::login::LoginState::Done(ob_core::login::NewCredential {
+                    identity: email.clone(),
+                    secret: credential.to_secret(),
+                    meta: login::login_metadata(&email, &user_agent),
+                });
+        }
+        Err(error) => {
+            *state.lock().unwrap_or_else(|inner| inner.into_inner()) =
+                ob_core::login::LoginState::Failed(error);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&profile);
+}
+
+async fn login_loop(
+    provider: &GeminiProvider,
+    profile: &std::path::Path,
+    port: u16,
+    proxy_url: Option<&str>,
+) -> Result<(crate::cookies::Credential, String, String), ChatError> {
+    let deadline = Instant::now() + LOGIN_TIMEOUT;
+    let mut session = provider.inner.browser.launch(profile, port).await?;
+    let outcome = loop {
+        if Instant::now() >= deadline {
+            break Err(login::timeout_error());
+        }
+        match session.poll(port).await {
+            Ok(Some(cookies)) => break Ok(cookies),
+            Ok(None) => {}
+            Err(error) => break Err(error),
+        }
+        if session.exited() {
+            break Err(ChatError::new(
+                Kind::BadRequest,
+                "browser window was closed before Google sign-in completed",
+            )
+            .with_code("login_window_closed")
+            .with_status(409));
+        }
+        tokio::time::sleep(Duration::from_millis(900)).await;
+    };
+    session.close().await;
+    let cookies = outcome?;
+    let client = provider.inner.clients.get(proxy_url)?;
+    let (credential, email) =
+        login::verify_cookies(&client, &provider.inner.config, &cookies.cookie_header).await?;
+    Ok((credential, email, cookies.user_agent))
 }
 
 /// The scheduler job: rotate every tracked account whose own interval is due.
@@ -681,6 +1214,34 @@ impl Job for RotateJob {
             }
         }
         Ok(())
+    }
+}
+
+/// gsb accepts `response_format` `json_object`/`json_schema` and unwraps Gemini's markdown
+/// fence; `text.format` is the Responses spelling of the same request.
+fn json_object_requested(req: &ChatRequest) -> Result<bool, ChatError> {
+    let mut format = req.response_format.as_ref();
+    if format.is_none()
+        && let Some(text) = req.extra.get("text").and_then(serde_json::Value::as_object)
+    {
+        format = text.get("format");
+    }
+    let Some(format) = format else {
+        return Ok(false);
+    };
+    let kind = format
+        .as_str()
+        .or_else(|| format.get("type").and_then(serde_json::Value::as_str))
+        .unwrap_or_default();
+    match kind {
+        "json_object" | "json_schema" => Ok(true),
+        "" => Ok(false),
+        other => Err(ChatError::new(
+            Kind::Unsupported,
+            format!("gemini Web does not support response_format {other:?}"),
+        )
+        .with_code("unsupported_input")
+        .with_status(400)),
     }
 }
 
