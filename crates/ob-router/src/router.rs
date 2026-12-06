@@ -1363,17 +1363,30 @@ impl StallTracker {
     }
 }
 
-/// Poll until the first event that is not `Start`. That event is the commit point: from then
-/// on the answer belongs to the client and the router never switches accounts.
+fn upstream_empty_stream() -> ChatError {
+    ChatError::new(Kind::Upstream, "upstream stream ended before answering")
+        .with_code("upstream_empty_stream")
+}
+
+/// Poll until the first event that actually answers: `Reasoning`, `Delta` or a tool call.
+/// `Start`, `Usage` and `Done` alone are not an answer: an upstream that ends (or reports
+/// usage) without content is an empty stream, and the router must fail over (PRD §5.8).
 async fn first_commit(mut stream: EventStream) -> Result<(Vec<ChatEvent>, EventStream), ChatError> {
     let mut prefix = Vec::new();
     while let Some(item) = stream.next().await {
         match item {
             Ok(event) => {
-                let committed = !matches!(event, ChatEvent::Start { .. });
+                let answered = matches!(
+                    event,
+                    ChatEvent::Reasoning(_) | ChatEvent::Delta(_) | ChatEvent::ToolCall { .. }
+                );
+                let done = matches!(event, ChatEvent::Done(_));
                 prefix.push(event);
-                if committed {
+                if answered {
                     return Ok((prefix, stream));
+                }
+                if done {
+                    return Err(upstream_empty_stream());
                 }
             }
             Err(error) => {
@@ -1388,8 +1401,5 @@ async fn first_commit(mut stream: EventStream) -> Result<(Vec<ChatEvent>, EventS
             }
         }
     }
-    Err(
-        ChatError::new(Kind::Upstream, "upstream stream ended before answering")
-            .with_code("upstream_empty_stream"),
-    )
+    Err(upstream_empty_stream())
 }

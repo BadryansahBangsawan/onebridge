@@ -416,6 +416,32 @@ async fn an_empty_stream_is_an_upstream_failure_and_fails_over() {
     assert_eq!(routed.attempts, 2);
 }
 
+#[tokio::test]
+async fn an_answer_with_only_usage_and_done_is_empty_and_fails_over() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script(
+        "a",
+        vec![
+            start(),
+            Ok(ChatEvent::Usage(Usage {
+                input: 3,
+                output: 0,
+                cached: 0,
+                reasoning: 0,
+            })),
+            done(),
+        ],
+    );
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn client_and_capacity_errors_do_not_switch_accounts() {
     for kind in [Kind::Capacity, Kind::BadRequest, Kind::Unsupported] {
