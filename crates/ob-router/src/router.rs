@@ -1289,6 +1289,12 @@ fn blocks_error(blocks: &[Block], policy: &ProviderPolicy) -> ChatError {
             .with_code("quota_exhausted")
             .with_retry_after(Duration::from_millis((reset - now_ms_value) as u64));
     }
+    // A depleted bucket with no `reset_at` (encoded as 0) never recovers on its own, but it is
+    // still a quota failure, not a missing account: 429 rather than 502 (PRD §5.5).
+    if blocks.iter().any(|block| matches!(block, Block::Quota(_))) {
+        return ChatError::new(Kind::Quota, "every account is out of quota for this model")
+            .with_code("quota_exhausted");
+    }
     let now = Instant::now();
     let cooldown = blocks
         .iter()
