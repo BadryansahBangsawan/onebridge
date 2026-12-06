@@ -18,7 +18,9 @@ mod runtime;
 mod stream;
 
 pub use alias::{Alias, AliasKind};
-pub use auto::{AutoProfile, AutoRequirements, ModelStats, ProviderScope, ScoreWeights};
+pub use auto::{
+    AutoProfile, AutoRequirements, ModelStats, ProviderScope, ScoreWeights, score as auto_score,
+};
 pub use catalog::CatalogEntry;
 pub use combo::{Combo, ComboMode};
 pub use config::{ProviderPolicy, RouterConfig, Strategy};

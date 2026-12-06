@@ -332,3 +332,23 @@ async fn auto_chains_rebuild_only_after_a_minute() {
     );
     support::collect(routed.stream).await;
 }
+
+#[test]
+fn a_measured_healthy_model_outranks_an_unmeasured_one() {
+    let weights = ScoreWeights {
+        success: 1.0,
+        ttft: 0.5,
+        bench: 1.0,
+    };
+    let measured = stat("free", "m1", 1.0, 900.0, 0.0);
+    let measured_score = ob_router::auto_score(Some(&measured), &weights);
+    assert!(
+        measured_score > ob_router::auto_score(None, &weights),
+        "a 100% / 900 ms model scored {measured_score}"
+    );
+    // Faster is better, and every term stays on a 0-1 scale.
+    let faster = stat("free", "m2", 1.0, 300.0, 0.0);
+    assert!(ob_router::auto_score(Some(&faster), &weights) > measured_score);
+    let best = stat("free", "m3", 1.0, 0.0, 100.0);
+    assert!((ob_router::auto_score(Some(&best), &weights) - 2.5).abs() < 1e-9);
+}

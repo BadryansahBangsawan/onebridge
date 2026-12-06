@@ -460,13 +460,10 @@ fn candidates(surface: &Surface, profile: &AutoProfile, stats: &[ModelStats]) ->
                 .is_none_or(|min| row.context.is_some_and(|context| context >= min))
         })
         .map(|row| {
-            let stat = stats.get(&(row.provider.clone(), row.id.clone()));
-            let success = stat.and_then(|stat| stat.success_rate).unwrap_or(0.0);
+            let stat = stats.get(&(row.provider.clone(), row.id.clone())).copied();
             let ttft = stat.and_then(|stat| stat.ttft_p50_ms);
-            let bench = stat.and_then(|stat| stat.bench_score).unwrap_or(0.0);
-            let score = success * profile.weights.success
-                - ttft.unwrap_or(0.0) * profile.weights.ttft
-                + bench * profile.weights.bench;
+            // The router's own formula, so the dashboard shows the order it routes by.
+            let score = ob_router::auto_score(stat, &profile.weights);
             (format!("{}/{}", row.provider, row.id), score, ttft)
         })
         .collect();

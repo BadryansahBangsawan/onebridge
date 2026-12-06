@@ -123,14 +123,20 @@ pub(crate) fn model_meets(model: &Model, require: &AutoRequirements) -> bool {
             .is_none_or(|min| model.context.is_some_and(|context| context >= min))
 }
 
-/// Score against the pushed stats. Missing metrics contribute zero to their term.
-pub(crate) fn score(stats: Option<&ModelStats>, weights: &ScoreWeights) -> f64 {
+/// Score against the pushed stats (PRD §5.16). Every term is on a 0–1 scale so the weights
+/// compare like with like: the 24 h success rate as is, speed as `1 / (1 + TTFT p50 in
+/// seconds)`, and the bench total divided by 100. A missing metric contributes zero, so a
+/// model nobody has measured never outranks a measured, healthy one.
+pub fn score(stats: Option<&ModelStats>, weights: &ScoreWeights) -> f64 {
     let Some(stats) = stats else {
         return 0.0;
     };
-    stats.success_rate.unwrap_or(0.0) * weights.success
-        - stats.ttft_p50_ms.unwrap_or(0.0) * weights.ttft
-        + stats.bench_score.unwrap_or(0.0) * weights.bench
+    let success = stats.success_rate.unwrap_or(0.0).clamp(0.0, 1.0);
+    let speed = stats
+        .ttft_p50_ms
+        .map_or(0.0, |ms| 1.0 / (1.0 + ms.max(0.0) / 1000.0));
+    let bench = stats.bench_score.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+    success * weights.success + speed * weights.ttft + bench * weights.bench
 }
 
 /// Ordering of two scored candidates: higher score first, then lower TTFT, then the public id
