@@ -71,3 +71,27 @@ Known limits from this slice:
 - No provider exposes a native `Responder`; `/v1/responses` always runs through the adapter.
 - Media generation picks the first active, non-leased account and does not go through `Router::chat` failover.
 - The Chrome popup login and the macOS `agy` subprocess tools were not run end to end in tests.
+
+## M6 additions (auto profiles, bench, peer proxy)
+
+Migration `0006_auto_bench` adds `auto_profiles.seed`, seeds `auto/fast`, `auto/coding`, `auto/vision`, `auto/reasoning`, and indexes `bench_runs(provider, model, ts DESC)`.
+
+| Behaviour | Origin | Test |
+|---|---|---|
+| `auto_profiles` rows hold caps/weights/provider scope as JSON; names are canonical `auto/<short>` (path accepted with `%2F` or bare); seeds ship from `0006` and DELETE answers `400 seed_profile` | PRD §5.16 | `auto_profiles_round_trip_and_label_the_served_model` |
+| Profiles + `ModelStats` are pushed into the router on every rebuild and after every profile edit; a 60 s job recomputes success rate (24 h `requests`), TTFT p50/p95 (nearest-rank) and the latest `bench_runs` score, then `refresh_auto_candidates` | PRD §5.16, lead note (`ttft_p95_ms`) | no direct job test; `auto_profiles_round_trip…` proves the push on edit and at assemble |
+| `GET /auto-profiles` returns current candidates from store data (catalog + active accounts + stats); router-only state (cooldown, live quota) is not visible, so the router stays the routing authority | PRD §5.16 | same |
+| Answers to `auto/<name>` carry `x-onebridge-model: <provider>/<model>` on stream and non-stream; other models carry no such header | PRD §5.16, m4-web contract | same |
+| Edits publish SSE `auto.updated`; a finished run publishes `bench.finished` (`{id, model, provider, score_total}`) and persists an events row | PRD §5.16 | event path implemented; not asserted end-to-end |
+| Bench sends five fixed prompts (tools, json, code, math, format) through `Router::chat`, scores each 0/100 with deterministic string/JSON checks, never an LLM judge; records total, TTFT, tok/s and tokens | PRD §5.16 | `a_bench_run_is_queued_and_its_result_is_listed` |
+| The nightly job wakes every 15 min, starts once per UTC day at or after `bench.hour` (after marking the day), tests `new` models or models older than 7 days, and spends at most `bench.nightly_budget[provider]` requests (default 20, antigravity 0), five per model | PRD §5.16 | selection/budget are unit-level (`default_budget`); not asserted end-to-end |
+| One bench run per provider at a time, shared by nightly and manual runs | PRD §5.16 | not separately asserted |
+| Peer admin routes forward to `<url>/api/admin/<rest>` with the sealed admin key as `Bearer` and `CF-Access-Client-Id/Secret` when set; 2 s connect / 5 s request limit; 30 s breaker after 3 consecutive failures; no retries; failures mark the peer `down`, answers mark it `healthy` + `last_seen_at` | PRD §7 | `the_peer_proxy_forwards_with_the_sealed_key_and_guards_ssrf` |
+| Peer URLs: link-local (`169.254.0.0/16`, `fe80::/10`) always refused; plain http only for loopback; every other peer needs https (a private-network peer too) | PRD §7 | `surface::peer_url_tests`, `the_peer_proxy_forwards_with_the_sealed_key_and_guards_ssrf` |
+| Keys never appear in logs or responses; the proxy whitelists request headers and replaces `Authorization` | PRD §8 | same (the fake peer sees only the sealed key) |
+
+Known limits from this slice:
+- Candidates shown by `GET /api/admin/auto-profiles` approximate the router ranking: cooldowns, live quota and leases live in router memory.
+- `bench.hour` is UTC. A manual `POST /api/admin/bench/run` is not capped by the nightly budget.
+- Bench traffic writes no `requests` rows, so it does not move the 24 h success/TTFT stats.
+- The peer SSE proxy has the 2 s connect limit but no total limit; peer SSE forwarding has no test.
