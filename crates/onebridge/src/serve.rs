@@ -195,8 +195,10 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     .await
     .map_err(anyhow::Error::msg)
     .context("start: providers")?;
-    // One install before the first request: the media, agy, peer and combo tools.
+    // One install before the first request: the media, agy and peer tools.
     crate::mcp_hooks::install(surface.clone(), Arc::clone(&media), gemini);
+    // Score the auto profiles before the first request, not a minute later (PRD §5.16).
+    surface.push_auto_stats();
 
     let state = AppState {
         store: store.clone(),
@@ -225,6 +227,19 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     for spec in surface.jobs() {
         scheduler.add(spec);
     }
+    // Auto scores every minute; the bench job checks the stored hour and nightly budget.
+    scheduler.add(JobSpec {
+        name: "auto_stats",
+        every: ob_server::auto::STATS_EVERY,
+        timeout: Duration::from_secs(30),
+        job: Arc::new(ob_server::auto::StatsJob::new(surface.clone())),
+    });
+    scheduler.add(JobSpec {
+        name: "bench_nightly",
+        every: ob_server::bench::NIGHTLY_EVERY,
+        timeout: Duration::from_secs(60 * 60),
+        job: Arc::new(ob_server::bench::NightlyJob::new(surface.clone())),
+    });
     for spec in extra_jobs {
         scheduler.add(spec);
     }

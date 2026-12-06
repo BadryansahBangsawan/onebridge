@@ -771,7 +771,14 @@ async fn provider_route_keeps_bare_ids_and_models_are_canonical() {
     let (status, _, body) = call(&harness.router, req).await;
     assert_eq!(status, StatusCode::OK);
     let value: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(value["data"][0]["id"], "fake/model");
+    assert!(
+        value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == "fake/model"),
+        "{value}"
+    );
 
     let req = authorized(request(Method::GET, "/p/fake/v1/models"), &harness.token);
     let (status, _, body) = call(&harness.router, req).await;
@@ -886,7 +893,15 @@ async fn admin_provider_crud_serves_an_instance_without_restart() {
     let req = authorized(request(Method::GET, "/v1/models"), &harness.token);
     let (_, _, body) = call(&harness.router, req).await;
     let value: Value = serde_json::from_slice(&body).unwrap();
-    assert!(value["data"].as_array().unwrap().is_empty(), "{value}");
+    // The seed auto profiles stay listed; the disabled provider's models do not.
+    assert!(
+        value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["owned_by"] == "auto"),
+        "{value}"
+    );
 
     let req = json_request(
         Method::PATCH,
@@ -2125,4 +2140,293 @@ fn status_names_match_the_contract() {
         serde_json::to_value(AccountStatus::Quarantined).unwrap(),
         json!("quarantined")
     );
+}
+
+// --- M6: auto profiles, bench and the peer proxy -----------------------------------------
+
+#[tokio::test]
+async fn auto_profiles_round_trip_and_label_the_served_model() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "model".to_string(),
+            },
+            ChatEvent::Delta("ok".to_string()),
+            ChatEvent::Usage(Usage {
+                input: 3,
+                output: 1,
+                cached: 0,
+                reasoning: 0,
+            }),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    // Seeds exist and cannot be deleted.
+    let (status, profiles) =
+        admin_call(&harness, Method::GET, "/api/admin/auto-profiles", None).await;
+    assert_eq!(status, StatusCode::OK, "{profiles}");
+    let seeds: Vec<&Value> = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["seed"] == true)
+        .collect();
+    assert_eq!(seeds.len(), 4, "{profiles}");
+    assert!(seeds.iter().any(|row| row["name"] == "auto/fast"));
+    let (status, value) = admin_call(
+        &harness,
+        Method::DELETE,
+        "/api/admin/auto-profiles/auto%2Ffast",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "seed_profile");
+
+    let body = json!({
+        "name": "auto/cheap",
+        "required": {"tools": false, "vision": false, "reasoning": false, "min_context": 1000},
+        "allow_providers": ["fake"],
+        "deny_providers": [],
+        "weights": {"success": 1.0, "ttft": 0.1, "bench": 0.5},
+    });
+    let (status, profile) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/auto-profiles/auto%2Fcheap",
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+    assert_eq!(profile["name"], "auto/cheap");
+    assert_eq!(profile["seed"], false);
+    assert_eq!(profile["required"]["tools"], false);
+    assert_eq!(profile["candidates"][0]["model"], "fake/model");
+
+    let (status, headers, bytes) = call(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/v1/chat/completions",
+                &chat_body("auto/cheap", false, false),
+            ),
+            &harness.token,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        headers
+            .get("x-onebridge-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("fake/model")
+    );
+
+    let (status, headers, _) = call(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/v1/chat/completions",
+                &chat_body("auto/cheap", true, false),
+            ),
+            &harness.token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get("x-onebridge-model")
+            .and_then(|v| v.to_str().ok()),
+        Some("fake/model")
+    );
+
+    let (status, _) = admin_call(
+        &harness,
+        Method::DELETE,
+        "/api/admin/auto-profiles/auto%2Fcheap",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_bench_run_is_queued_and_its_result_is_listed() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "model".to_string(),
+            },
+            ChatEvent::Delta("{\"answer\":42}".to_string()),
+            ChatEvent::Usage(Usage {
+                input: 10,
+                output: 2,
+                cached: 0,
+                reasoning: 0,
+            }),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/bench/run",
+        Some(&json!({"model": "fake/model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{value}");
+    assert_eq!(value["queued"], 1);
+
+    let mut runs = Value::Null;
+    for _ in 0..100 {
+        let (status, value) = admin_call(&harness, Method::GET, "/api/admin/bench", None).await;
+        assert_eq!(status, StatusCode::OK);
+        if value.as_array().is_some_and(|rows| !rows.is_empty()) {
+            runs = value;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let run = &runs.as_array().expect("runs")[0];
+    assert_eq!(run["provider"], "fake");
+    assert_eq!(run["model"], "model");
+    assert!(run["scores"]["tools"].is_u64());
+    assert!(run["score_total"].as_u64().unwrap() <= 100);
+    assert!(run["tokens_used"].as_u64().unwrap() > 0);
+
+    let (status, filtered) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/bench?model=fake%2Fmodel",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_peer_proxy_forwards_with_the_sealed_key_and_guards_ssrf() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = axum::Router::new().route(
+        "/api/admin/ping",
+        axum::routing::get(|headers: HeaderMap| async move {
+            let key = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            axum::Json(json!({"authorized": key == "Bearer peer-secret"}))
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, peer).await;
+    });
+
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/peers",
+        Some(&json!({
+            "name": "local",
+            "url": format!("http://{addr}"),
+            "admin_key": "peer-secret",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let peer_id = value["id"].as_str().unwrap().to_string();
+
+    let (status, body) = admin_call(
+        &harness,
+        Method::GET,
+        &format!("/api/admin/peers/{peer_id}/ping"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["authorized"], true);
+
+    // Link-local targets are refused before a request is attempted.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/peers",
+        Some(&json!({
+            "name": "metadata",
+            "url": "http://169.254.169.254",
+            "admin_key": "k",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+
+    // Three failures open the breaker for 30 s, without another connection attempt.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = closed.local_addr().unwrap();
+    drop(closed);
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/peers",
+        Some(&json!({
+            "name": "dead",
+            "url": format!("http://{dead}"),
+            "admin_key": "k",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let dead_id = value["id"].as_str().unwrap().to_string();
+    for _ in 0..3 {
+        let (status, _) = admin_call(
+            &harness,
+            Method::GET,
+            &format!("/api/admin/peers/{dead_id}/ping"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+    let (status, value) = admin_call(
+        &harness,
+        Method::GET,
+        &format!("/api/admin/peers/{dead_id}/ping"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+    assert_eq!(value["error"]["code"], "peer_circuit_open");
 }

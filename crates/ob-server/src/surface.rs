@@ -593,6 +593,7 @@ impl Surface {
             .collect();
         router.set_combos(combos);
         router.set_gone_models(self.gone_models()?);
+        crate::auto::push_into_router(&self.inner.store, router)?;
         Ok(())
     }
 
@@ -2394,7 +2395,10 @@ impl Surface {
     /// Typed settings sections (retention/egress/telegram/r2/agy). `None` means the key is not
     /// one of these and the generic key/value route handles it.
     pub fn settings_section(&self, key: &str) -> Option<Result<Value, ApiError>> {
-        if !matches!(key, "retention" | "egress" | "telegram" | "r2" | "agy") {
+        if !matches!(
+            key,
+            "retention" | "egress" | "telegram" | "r2" | "agy" | "bench"
+        ) {
             return None;
         }
         Some(self.settings_section_value(key))
@@ -2414,6 +2418,19 @@ impl Surface {
                     "request_days": stored.get("request_days").cloned().unwrap_or(json!(14)),
                     "events_days": stored.get("events_days").cloned().unwrap_or(json!(14)),
                     "backup_keep": stored.get("backup_keep").cloned().unwrap_or(json!(7)),
+                }))
+            }
+            "bench" => {
+                let stored = self
+                    .inner
+                    .store
+                    .setting("bench")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| json!({}));
+                Ok(json!({
+                    "nightly_budget": stored.get("nightly_budget").cloned().unwrap_or_else(|| json!({})),
+                    "hour": stored.get("hour").cloned().unwrap_or_else(|| json!("02:00")),
                 }))
             }
             "egress" => {
@@ -2487,7 +2504,10 @@ impl Surface {
     }
 
     pub fn put_settings_section(&self, key: &str, body: Value) -> Option<Result<(), ApiError>> {
-        if !matches!(key, "retention" | "egress" | "telegram" | "r2" | "agy") {
+        if !matches!(
+            key,
+            "retention" | "egress" | "telegram" | "r2" | "agy" | "bench"
+        ) {
             return None;
         }
         Some(self.put_settings_section_value(key, body))
@@ -2495,6 +2515,39 @@ impl Surface {
 
     fn put_settings_section_value(&self, key: &str, body: Value) -> Result<(), ApiError> {
         match key {
+            "bench" => {
+                let hour = body.get("hour").and_then(Value::as_str).unwrap_or("02:00");
+                let valid_hour = hour
+                    .split_once(':')
+                    .map(|(h, m)| {
+                        h.parse::<u8>().is_ok_and(|h| h < 24)
+                            && m.len() == 2
+                            && m.parse::<u8>().is_ok_and(|m| m < 60)
+                    })
+                    .unwrap_or(false);
+                if !valid_hour {
+                    return Err(ApiError::invalid("hour must be HH:MM"));
+                }
+                let mut budgets = serde_json::Map::new();
+                match body.get("nightly_budget") {
+                    Some(Value::Object(map)) => {
+                        for (provider, value) in map {
+                            let Some(budget) = value.as_u64() else {
+                                return Err(ApiError::invalid(format!(
+                                    "nightly_budget for `{provider}` must be a whole number"
+                                )));
+                            };
+                            budgets.insert(provider.clone(), json!(budget));
+                        }
+                    }
+                    None | Some(Value::Null) => {}
+                    Some(_) => return Err(ApiError::invalid("nightly_budget must be an object")),
+                }
+                self.inner
+                    .store
+                    .set_setting("bench", &json!({"nightly_budget": budgets, "hour": hour}))?;
+                Ok(())
+            }
             "retention" => {
                 let request_days = body.get("request_days").and_then(Value::as_u64);
                 let events_days = body.get("events_days").and_then(Value::as_u64);
@@ -3033,6 +3086,11 @@ impl Surface {
                 }),
             },
         ]
+    }
+
+    /// Publishes a named event (persisted + live) for background work that has no handler.
+    pub fn publish_event(&self, kind: &str, message: String, data: Value) {
+        self.emit(Level::Info, kind, None, None, message, data);
     }
 
     fn emit(
@@ -3762,18 +3820,44 @@ fn peer_json(peer: PeerRow) -> Value {
     })
 }
 
-fn peer_url_allowed(url: &str) -> bool {
-    if url.starts_with("https://") {
-        return true;
-    }
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
+/// Peer URLs: always reject link-local targets (SSRF), and plain http only on loopback or a
+/// private network (PRD §7). A peer on the owner's LAN is expected.
+pub(crate) fn peer_url_allowed(url: &str) -> bool {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
+        None => return false,
     };
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
     let authority = rest.split('/').next().unwrap_or("");
     let authority = authority.rsplit('@').next().unwrap_or(authority);
-    authority.starts_with("127.0.0.1")
-        || authority.starts_with("localhost")
-        || authority.starts_with("[::1]")
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let ip = host.parse::<std::net::IpAddr>().ok();
+    if let Some(ip) = ip
+        && is_link_local(ip)
+    {
+        return false;
+    }
+    if scheme == "https" {
+        return true;
+    }
+    match host {
+        "localhost" => true,
+        // PRD §7: plain http only to loopback; a private-network peer still needs https.
+        _ => ip.is_some_and(|ip| ip.is_loopback()),
+    }
+}
+
+fn is_link_local(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => ip.is_link_local(),
+        std::net::IpAddr::V6(ip) => (ip.segments()[0] & 0xffc0) == 0xfe80,
+    }
 }
 
 fn secret_hint(secret: &Secret) -> Option<String> {
@@ -3932,4 +4016,25 @@ pub fn emitted_status(event: &Event) -> Option<(AccountStatus, Option<String>)> 
         .and_then(Value::as_str)
         .map(str::to_string);
     Some((status, reason))
+}
+
+#[cfg(test)]
+mod peer_url_tests {
+    use super::peer_url_allowed;
+
+    #[test]
+    fn plain_http_is_only_for_loopback_and_link_local_is_never_allowed() {
+        assert!(peer_url_allowed("http://127.0.0.1:20140"));
+        assert!(peer_url_allowed("http://localhost:20140"));
+        assert!(peer_url_allowed("http://[::1]:20140"));
+        assert!(peer_url_allowed("https://10.0.0.5"));
+        assert!(peer_url_allowed("https://onebridge.badry.engineer"));
+        assert!(!peer_url_allowed("http://10.0.0.5:20140"));
+        assert!(!peer_url_allowed("http://192.168.1.2"));
+        assert!(!peer_url_allowed("http://[fc00::1]"));
+        assert!(!peer_url_allowed("https://169.254.169.254"));
+        assert!(!peer_url_allowed("http://169.254.169.254"));
+        assert!(!peer_url_allowed("https://[fe80::1]"));
+        assert!(!peer_url_allowed("ftp://127.0.0.1"));
+    }
 }
