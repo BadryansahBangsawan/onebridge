@@ -18,7 +18,7 @@ check: web
 build: web
 	cargo build --release -p onebridge --features webui
 
-# Pushing a v* tag runs .github/workflows/release.yml, which builds the three
+# Pushing a v* tag runs .github/workflows/release.yml, which builds the two
 # native artifacts and attaches them plus SHA256SUMS to a GitHub release.
 release:
 	version=$$(sed -n 's/^version = "\(.*\)"$$/\1/p' Cargo.toml | head -n 1); \
