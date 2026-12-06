@@ -1,5 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FilterX, Search, Trash2, Users } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  FilterX,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Trash2,
+  Users,
+  X,
+} from "lucide-react";
 import { useState } from "react";
 import { type Account, api } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
@@ -9,6 +21,8 @@ import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
+import { Pager } from "../../ui/Pager";
+import { Segmented } from "../../ui/Segmented";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
 import { AccountActionsDialog } from "./AccountActionsDialog";
 import { AccountCard } from "./AccountCard";
@@ -29,22 +43,26 @@ const SORTS: { value: SortKey; label: string }[] = [
   { value: "status", label: "Status" },
 ];
 
+const ACCOUNTS_PAGE_SIZE = 12;
+
 export function AccountsPage() {
   const accounts = useQuery(accountsQuery);
   const qc = useQueryClient();
   const [view, setView] = useState<AccountView>(EMPTY_VIEW);
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [adding, setAdding] = useState(false);
+  const [addingProvider, setAddingProvider] = useState<string | null>(null);
+  const [addingOpen, setAddingOpen] = useState(false);
   const [managing, setManaging] = useState<Account | null>(null);
   const [deleting, setDeleting] = useState<Account | null>(null);
   const [bulkDelete, setBulkDelete] = useState(false);
   const [bulkMessage, setBulkMessage] = useState<string | null>(null);
+  const [refreshingQuota, setRefreshingQuota] = useState(false);
   const now = useNow(1000);
 
   const all = accounts.data ?? [];
   const filtered = filterAccounts(all, view);
-  const current = paginate(filtered, page);
+  const current = paginate(filtered, page, ACCOUNTS_PAGE_SIZE);
   const tabs = providerCounts(all);
 
   const refresh = () => {
@@ -52,25 +70,48 @@ export function AccountsPage() {
     void qc.invalidateQueries({ queryKey: ["providers"] });
   };
 
+  async function refreshAllQuota() {
+    if (refreshingQuota) return;
+    setRefreshingQuota(true);
+    try {
+      const activeIds = all.filter((a) => a.status !== "paused").map((a) => a.id);
+      await Promise.allSettled(activeIds.map((id) => api.accounts.probe(id)));
+      refresh();
+    } finally {
+      setRefreshingQuota(false);
+    }
+  }
+
   const remove = useMutation({
     mutationFn: (id: string) => api.accounts.remove(id),
     onSuccess: refresh,
   });
 
   const bulk = useMutation({
-    mutationFn: async (action: "paused" | "active" | "delete") => {
+    mutationFn: async (action: "paused" | "active" | "probe" | "up" | "down" | "delete") => {
       const ids = [...selected];
+      const byId = new Map(all.map((a) => [a.id, a]));
       const results = await Promise.allSettled(
-        ids.map((id) =>
-          action === "delete" ? api.accounts.remove(id) : api.accounts.update(id, { status: action }),
-        ),
+        ids.map((id) => {
+          if (action === "delete") return api.accounts.remove(id);
+          if (action === "probe") return api.accounts.probe(id);
+          if (action === "up") {
+            const cur = byId.get(id)?.priority ?? 0;
+            return api.accounts.update(id, { priority: cur + 1 });
+          }
+          if (action === "down") {
+            const cur = byId.get(id)?.priority ?? 0;
+            return api.accounts.update(id, { priority: Math.max(0, cur - 1) });
+          }
+          return api.accounts.update(id, { status: action });
+        }),
       );
       const failed = results.filter((r) => r.status === "rejected").length;
       if (failed > 0) throw new Error(`${failed} of ${ids.length} accounts could not be updated.`);
     },
-    onSuccess: () => {
+    onSuccess: (_data, action) => {
       setBulkMessage(null);
-      setSelected(new Set());
+      if (action === "delete") setSelected(new Set());
       refresh();
     },
     onError: (e) => setBulkMessage(errorText(e)),
@@ -90,20 +131,49 @@ export function AccountsPage() {
     });
   }
 
-  const addButton = (
-    <Button variant="primary" size="sm" onClick={() => setAdding(true)}>
-      <Users size={14} />
-      Add account
-    </Button>
+  function openAdd(provider?: string) {
+    setAddingProvider(provider ?? null);
+    setAddingOpen(true);
+  }
+
+  const providerOptions = [
+    { value: "", label: "All", badge: all.length },
+    ...tabs.map((t) => ({ value: t.provider, label: kindLabel(t.provider), badge: t.count })),
+  ];
+
+  const headerActions = (
+    <>
+      {all.length > 0 && (
+        <Button
+          variant="secondary"
+          onClick={() => void refreshAllQuota()}
+          disabled={refreshingQuota}
+          busy={refreshingQuota}
+          className="hidden sm:inline-flex"
+        >
+          <RefreshCw size={14} className={refreshingQuota ? "animate-spin" : ""} />
+          Refresh quota
+        </Button>
+      )}
+      <Button variant="primary" onClick={() => openAdd()} className="hidden sm:inline-flex">
+        <Plus size={15} />
+        Add account
+      </Button>
+      <Button
+        variant="primary"
+        size="icon"
+        onClick={() => openAdd()}
+        aria-label="Add account"
+        className="sm:hidden"
+      >
+        <Plus size={17} />
+      </Button>
+    </>
   );
 
   return (
     <Page>
-      <PageHeader
-        title="Accounts"
-        badge={accounts.data && <span className="text-[15px] text-fg-3 num">{all.length}</span>}
-        actions={all.length > 0 ? addButton : undefined}
-      />
+      <PageHeader title="Accounts" count={accounts.data ? all.length : undefined} actions={headerActions} />
 
       {accounts.isPending && (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" role="status" aria-label="Loading accounts">
@@ -125,7 +195,16 @@ export function AccountsPage() {
 
       {accounts.data && all.length === 0 && (
         <section className="panel">
-          <Empty icon={<Users size={20} />} title="No accounts yet" action={addButton}>
+          <Empty
+            icon={<Users size={20} />}
+            title="No accounts yet"
+            action={
+              <Button variant="primary" onClick={() => openAdd()}>
+                <Plus size={15} />
+                Add account
+              </Button>
+            }
+          >
             Sign in to a provider or paste an API key, and its accounts show up here with quota and status.
           </Empty>
         </section>
@@ -133,37 +212,52 @@ export function AccountsPage() {
 
       {all.length > 0 && (
         <>
-          <div className="mb-4 flex flex-col gap-3">
+          <div className="mb-4 flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
+            <div className="hidden sm:block">
+              <Segmented
+                options={providerOptions}
+                value={view.provider}
+                onChange={(provider) => setFilters({ provider })}
+                ariaLabel="Provider"
+              />
+            </div>
+
             <div
-              className="flex items-center gap-2 overflow-x-auto pb-1"
+              className="flex items-center gap-2 overflow-x-auto pb-1 sm:hidden"
               role="tablist"
               aria-label="Provider"
             >
-              <Tab
-                active={view.provider === ""}
-                onClick={() => setFilters({ provider: "" })}
-                label="All"
-                count={all.length}
-              />
-              {tabs.map((t) => (
-                <Tab
-                  key={t.provider}
-                  active={view.provider === t.provider}
-                  onClick={() => setFilters({ provider: t.provider })}
-                  label={kindLabel(t.provider)}
-                  count={t.count}
-                />
-              ))}
+              {providerOptions.map((opt) => {
+                const active = opt.value === view.provider;
+                return (
+                  <button
+                    key={opt.value || "all"}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setFilters({ provider: opt.value })}
+                    className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs whitespace-nowrap transition-colors ${
+                      active
+                        ? "border-line-3 bg-line-2 font-semibold text-fg"
+                        : "border-line bg-panel text-fg-3"
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    <span className="text-[11px] text-fg-3 num">{opt.badge}</span>
+                  </button>
+                );
+              })}
             </div>
+
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-              <label className="relative flex min-w-0 flex-1 items-center sm:max-w-[300px]">
-                <Search size={15} className="pointer-events-none absolute left-3 text-fg-3" />
+              <label className="relative flex min-w-0 flex-1 items-center sm:w-[240px] sm:flex-none">
+                <Search size={14} className="pointer-events-none absolute left-3 text-fg-3" />
                 <span className="sr-only">Search accounts</span>
                 <input
                   type="search"
                   value={view.search}
                   onChange={(e) => setFilters({ search: e.target.value })}
-                  placeholder="Search name, group or email"
+                  placeholder="Filter by name or email"
                   className="h-[38px] w-full rounded-xl border border-line bg-panel pr-3 pl-9 text-[13px] placeholder:text-fg-3 focus:border-lime/50 focus:outline-none"
                 />
               </label>
@@ -231,31 +325,19 @@ export function AccountsPage() {
                     selected={selected.has(a.id)}
                     onSelect={(next) => toggle(a.id, next)}
                     onManage={() => setManaging(a)}
+                    onRelogin={() => openAdd(a.provider)}
                   />
                 ))}
               </div>
-              {current.pages > 1 && (
-                <nav className="mt-5 flex items-center justify-between gap-3" aria-label="Accounts pages">
-                  <p className="text-xs text-fg-3 num">
-                    {current.from}–{current.to} of {current.total}
-                  </p>
-                  <div className="flex items-center gap-2">
-                    <Button size="sm" onClick={() => setPage(current.page - 1)} disabled={current.page <= 1}>
-                      Previous
-                    </Button>
-                    <span className="text-xs text-fg-3 num">
-                      {current.page} / {current.pages}
-                    </span>
-                    <Button
-                      size="sm"
-                      onClick={() => setPage(current.page + 1)}
-                      disabled={current.page >= current.pages}
-                    >
-                      Next
-                    </Button>
-                  </div>
-                </nav>
-              )}
+              <div className="mt-5">
+                <Pager
+                  page={current.page}
+                  pages={current.pages}
+                  total={current.total}
+                  pageSize={ACCOUNTS_PAGE_SIZE}
+                  onPage={setPage}
+                />
+              </div>
             </>
           )}
 
@@ -263,14 +345,44 @@ export function AccountsPage() {
             <div
               role="toolbar"
               aria-label="Bulk actions"
-              className="fixed bottom-5 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-line-2 bg-panel px-3 py-2 shadow-[0_16px_40px_rgb(0_0_0/0.5)]"
+              className="fixed bottom-5 left-1/2 z-20 flex max-w-[calc(100vw-24px)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-[18px] border border-line-3 bg-elevated/95 px-3 py-2 shadow-[0_16px_40px_rgb(0_0_0/0.55)] backdrop-blur-md"
             >
-              <span className="px-1 text-[13px] font-semibold num">{selected.size} selected</span>
-              <Button size="sm" onClick={() => bulk.mutate("paused")} disabled={bulk.isPending}>
+              <span className="px-1.5 text-[13px] font-semibold num">{selected.size} selected</span>
+              <span aria-hidden className="mx-0.5 h-5 w-px bg-line-3" />
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => bulk.mutate("probe")}
+                disabled={bulk.isPending}
+              >
+                <RefreshCw size={13} />
+                Probe
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => bulk.mutate("paused")}
+                disabled={bulk.isPending}
+              >
+                <Pause size={13} />
                 Pause
               </Button>
-              <Button size="sm" onClick={() => bulk.mutate("active")} disabled={bulk.isPending}>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => bulk.mutate("active")}
+                disabled={bulk.isPending}
+              >
+                <Play size={13} />
                 Resume
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => bulk.mutate("up")} disabled={bulk.isPending}>
+                <ArrowUp size={13} />
+                Move up
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => bulk.mutate("down")} disabled={bulk.isPending}>
+                <ArrowDown size={13} />
+                Move down
               </Button>
               <Button
                 size="sm"
@@ -278,14 +390,19 @@ export function AccountsPage() {
                 onClick={() => setBulkDelete(true)}
                 disabled={bulk.isPending}
               >
-                <Trash2 size={14} />
-                Delete
+                <Trash2 size={13} />
+                Remove
               </Button>
-              <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>
-                Clear
-              </Button>
+              <button
+                type="button"
+                onClick={() => setSelected(new Set())}
+                aria-label="Clear selection"
+                className="grid size-7 place-items-center rounded-lg text-fg-3 hover:bg-panel-2 hover:text-fg"
+              >
+                <X size={14} />
+              </button>
               {bulkMessage && (
-                <p role="alert" className="max-w-[220px] text-xs text-bad">
+                <p role="alert" className="w-full px-1 text-center text-xs text-bad">
                   {bulkMessage}
                 </p>
               )}
@@ -294,7 +411,14 @@ export function AccountsPage() {
         </>
       )}
 
-      <AddAccountDialog open={adding} onClose={() => setAdding(false)} />
+      <AddAccountDialog
+        open={addingOpen}
+        initialProvider={addingProvider ?? undefined}
+        onClose={() => {
+          setAddingOpen(false);
+          setAddingProvider(null);
+        }}
+      />
       <AccountActionsDialog
         account={managing}
         onClose={() => setManaging(null)}
@@ -327,32 +451,5 @@ export function AccountsPage() {
         onConfirm={() => bulk.mutateAsync("delete")}
       />
     </Page>
-  );
-}
-
-function Tab({
-  active,
-  onClick,
-  label,
-  count,
-}: {
-  active: boolean;
-  onClick: () => void;
-  label: string;
-  count: number;
-}) {
-  return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={active}
-      onClick={onClick}
-      className={`inline-flex h-[34px] shrink-0 items-center gap-1.5 rounded-[9px] px-3 text-[13px] whitespace-nowrap ${
-        active ? "bg-raise font-semibold text-fg" : "font-medium text-fg-3 hover:text-fg"
-      }`}
-    >
-      {label}
-      <span className="text-xs text-fg-3 num">{count}</span>
-    </button>
   );
 }

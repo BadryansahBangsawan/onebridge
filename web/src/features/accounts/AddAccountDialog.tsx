@@ -1,387 +1,593 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, Copy, ExternalLink, Eye, EyeOff, Loader2 } from "lucide-react";
+import {
+  AppWindow,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cookie,
+  Copy,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  FileCode2,
+  KeyRound,
+  Loader2,
+} from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
-import { api, type LoginStart, type NewAccount, type Provider } from "../../lib/api";
+import { api, type LoginStart, type NewAccount } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
 import { loginPollQuery, providersQuery } from "../../lib/queries";
 import { formatCountdown } from "../../lib/useNow";
 import { useOnce } from "../../lib/useOnce";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
-import { Field, TextInput } from "../../ui/Fields";
+import { Field, TextArea, TextInput } from "../../ui/Fields";
+import { ProviderLogo } from "../../ui/ProviderLogo";
 import { errorText } from "../../ui/States";
 import { useCopy } from "../shell/clipboard";
-import { GoogleStep } from "./GoogleStep";
+import { useShell } from "../shell/ShellContext";
+import { antigravityPasteError, geminiPasteError } from "./paste";
 
-type Step =
-  | { kind: "choose" }
-  | { kind: "key"; provider: string }
-  | { kind: "login"; provider: string }
-  | { kind: "google"; provider: "gemini" | "antigravity" }
-  | { kind: "session"; start: LoginStart; restart: "login" | "google" };
+type Method = "browser" | "paste" | "login" | "apikey";
 
-export function AddAccountDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+interface ProviderChoice {
+  id: string;
+  kind: string;
+  label: string;
+  accentBorder: string;
+  accentBg: string;
+  accentDot: string;
+}
+
+const DEFAULT_CHOICE: ProviderChoice = {
+  id: "gemini",
+  kind: "gemini",
+  label: "Gemini",
+  accentBorder: "border-lime/60",
+  accentBg: "bg-lime/[0.08]",
+  accentDot: "border-lime bg-lime",
+};
+
+const BUILTIN_CHOICES: ProviderChoice[] = [
+  DEFAULT_CHOICE,
+  {
+    id: "freepi",
+    kind: "freepi",
+    label: "FreePi",
+    accentBorder: "border-[#2dd4bf]/60",
+    accentBg: "bg-[#2dd4bf]/[0.08]",
+    accentDot: "border-[#2dd4bf] bg-[#2dd4bf]",
+  },
+  {
+    id: "freecode",
+    kind: "freecode",
+    label: "freecode",
+    accentBorder: "border-[#f472b6]/60",
+    accentBg: "bg-[#f472b6]/[0.08]",
+    accentDot: "border-[#f472b6] bg-[#f472b6]",
+  },
+  {
+    id: "antigravity",
+    kind: "antigravity",
+    label: "agy",
+    accentBorder: "border-lime/60",
+    accentBg: "bg-lime/[0.08]",
+    accentDot: "border-lime bg-lime",
+  },
+  {
+    id: "commandcode",
+    kind: "commandcode",
+    label: "Command Code",
+    accentBorder: "border-[#fb923c]/60",
+    accentBg: "bg-[#fb923c]/[0.08]",
+    accentDot: "border-[#fb923c] bg-[#fb923c]",
+  },
+];
+
+export function AddAccountDialog({
+  open,
+  initialProvider,
+  onClose,
+}: {
+  open: boolean;
+  initialProvider?: string;
+  onClose: () => void;
+}) {
   const qc = useQueryClient();
+  const { caps } = useShell();
   const providers = useQuery({ ...providersQuery, enabled: open });
-  const [step, setStep] = useState<Step>({ kind: "choose" });
-
   const compat = (providers.data ?? []).filter((p) => p.kind === "openai-compat");
-  const label = (id: string): string => {
-    const found: Provider | undefined = providers.data?.find((p) => p.id === id);
-    return found ? found.display || found.id : kindLabel(id);
-  };
+
+  const choices: ProviderChoice[] = [
+    ...BUILTIN_CHOICES,
+    ...compat.map((p) => ({
+      id: p.id,
+      kind: p.kind,
+      label: p.display || p.id,
+      accentBorder: "border-lime/60",
+      accentBg: "bg-lime/[0.08]",
+      accentDot: "border-lime bg-lime",
+    })),
+  ];
+
+  const [provider, setProvider] = useState(initialProvider || "gemini");
+  const [method, setMethod] = useState<Method>("browser");
+  const [name, setName] = useState("");
+  const [group, setGroup] = useState("");
+  const [label, setLabel] = useState("");
+  const [secret, setSecret] = useState("");
+  const [paste, setPaste] = useState("");
+  const [proxy, setProxy] = useState("");
+  const [priority, setPriority] = useState(0);
+  const [showKey, setShowKey] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [touched, setTouched] = useState(false);
+  const [session, setSession] = useState<LoginStart | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const target = initialProvider || "gemini";
+    setProvider(target);
+    if (target === "gemini" || target === "antigravity") {
+      setMethod(caps.browser_login ? "browser" : "paste");
+    } else if (target === "freepi" || target === "freecode") {
+      setMethod("login");
+    } else {
+      setMethod("apikey");
+    }
+    setSession(null);
+    setTouched(false);
+  }, [caps.browser_login, initialProvider, open]);
+
+  function selectProvider(next: string) {
+    setProvider(next);
+    setTouched(false);
+    if (next === "gemini" || next === "antigravity") {
+      setMethod(caps.browser_login ? "browser" : "paste");
+    } else if (next === "freepi" || next === "freecode") {
+      setMethod("login");
+    } else {
+      setMethod("apikey");
+    }
+  }
 
   function close() {
     onClose();
-    setTimeout(() => setStep({ kind: "choose" }), 200);
+    setTimeout(() => {
+      setSession(null);
+      setName("");
+      setGroup("");
+      setLabel("");
+      setSecret("");
+      setPaste("");
+      setProxy("");
+      setTouched(false);
+    }, 200);
   }
+
+  const invalidate = () => {
+    void qc.invalidateQueries({ queryKey: ["accounts"] });
+    void qc.invalidateQueries({ queryKey: ["providers"] });
+  };
+
+  const startLogin = useMutation({
+    mutationFn: () =>
+      api.loginFlows.start({
+        provider,
+        label: label.trim() || name.trim() || undefined,
+        group: group.trim() || undefined,
+        proxy_url: proxy.trim() || undefined,
+      }),
+    onSuccess: (s) => setSession(s),
+  });
+  const launchFlow = useOnce(() => startLogin.mutateAsync());
+
+  const createAccount = useMutation({
+    mutationFn: (body: NewAccount) => api.accounts.create(body),
+    onSuccess: () => {
+      invalidate();
+      close();
+    },
+  });
+  const saveAccount = useOnce((body: NewAccount) => createAccount.mutateAsync(body));
+
+  const choice = choices.find((c) => c.id === provider) ?? DEFAULT_CHOICE;
+  const isGoogle = provider === "gemini" || provider === "antigravity";
+  const isFlow = provider === "freepi" || provider === "freecode";
+  const isKey = !isGoogle && !isFlow;
+
+  const pasteError =
+    touched && method === "paste"
+      ? provider === "gemini"
+        ? geminiPasteError(paste)
+        : antigravityPasteError(paste)
+      : null;
+  const nameError =
+    touched && (method === "paste" || method === "apikey") && !name.trim()
+      ? "Name the account so you can tell it apart later."
+      : null;
+  const keyError = touched && method === "apikey" && !secret.trim() ? "Paste the API key." : null;
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    if (method === "browser" || method === "login") {
+      void launchFlow();
+      return;
+    }
+    setTouched(true);
+    const trimmedName = name.trim();
+    if (!trimmedName) return;
+    if (method === "apikey") {
+      if (!secret.trim()) return;
+      void saveAccount({
+        provider,
+        name: trimmedName,
+        label: label.trim() || undefined,
+        group: group.trim() || undefined,
+        secret: secret.trim(),
+        priority,
+        proxy_url: proxy.trim() || undefined,
+      });
+      return;
+    }
+    if (method === "paste") {
+      const err = provider === "gemini" ? geminiPasteError(paste) : antigravityPasteError(paste);
+      if (err) return;
+      void saveAccount({
+        provider,
+        name: trimmedName,
+        label: label.trim() || undefined,
+        group: group.trim() || undefined,
+        secret: paste.trim(),
+        priority,
+        proxy_url: proxy.trim() || undefined,
+      });
+    }
+  }
+
+  const busy = startLogin.isPending || createAccount.isPending;
 
   return (
     <Dialog open={open} onClose={close} title="Add account" width={600}>
-      {step.kind === "choose" && (
-        <ChooseStep
-          compat={compat}
-          onPick={(kind, provider) => setStep({ kind, provider })}
-          onGoogle={(provider) => setStep({ kind: "google", provider })}
-        />
-      )}
-      {step.kind === "key" && (
-        <KeyStep
-          provider={step.provider}
-          providerLabel={label(step.provider)}
-          onBack={() => setStep({ kind: "choose" })}
-          onDone={() => {
-            void qc.invalidateQueries({ queryKey: ["accounts"] });
-            void qc.invalidateQueries({ queryKey: ["providers"] });
-            close();
-          }}
-        />
-      )}
-      {step.kind === "login" && (
-        <LoginStep
-          provider={step.provider}
-          providerLabel={label(step.provider)}
-          onBack={() => setStep({ kind: "choose" })}
-          onStarted={(start) => setStep({ kind: "session", start, restart: "login" })}
-        />
-      )}
-      {step.kind === "google" && (
-        <GoogleStep
-          provider={step.provider}
-          providerLabel={label(step.provider)}
-          onBack={() => setStep({ kind: "choose" })}
-          onStarted={(start) => setStep({ kind: "session", start, restart: "google" })}
-          onDone={() => {
-            void qc.invalidateQueries({ queryKey: ["accounts"] });
-            void qc.invalidateQueries({ queryKey: ["providers"] });
-            close();
-          }}
-        />
-      )}
-      {step.kind === "session" && (
+      {session ? (
         <SessionStep
-          start={step.start}
-          onRestart={() =>
-            setStep(
-              step.restart === "google"
-                ? { kind: "google", provider: step.start.provider as "gemini" | "antigravity" }
-                : { kind: "login", provider: step.start.provider },
-            )
-          }
+          start={session}
+          onRestart={() => setSession(null)}
           onDone={() => {
-            void qc.invalidateQueries({ queryKey: ["accounts"] });
-            void qc.invalidateQueries({ queryKey: ["providers"] });
+            invalidate();
             close();
           }}
         />
+      ) : (
+        <form onSubmit={submit} noValidate className="flex flex-col gap-4">
+          <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
+            {choices.slice(0, 5).map((item) => {
+              const active = item.id === provider;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => selectProvider(item.id)}
+                  className={`flex flex-col items-center gap-2 rounded-2xl border px-2 py-3 text-center transition-colors ${
+                    active
+                      ? `${item.accentBorder} ${item.accentBg}`
+                      : "border-line bg-panel-2/60 hover:border-line-2 hover:bg-panel-2"
+                  }`}
+                >
+                  <ProviderLogo kind={item.kind} name={item.label} size={34} />
+                  <span className="truncate text-xs font-medium text-fg">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {choices.length > 5 && (
+            <div className="flex flex-wrap gap-1.5">
+              {choices.slice(5).map((item) => {
+                const active = item.id === provider;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => selectProvider(item.id)}
+                    className={`inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                      active
+                        ? "border-lime/50 bg-lime/10 text-fg"
+                        : "border-line bg-panel-2 text-fg-2 hover:border-line-2"
+                    }`}
+                  >
+                    <ProviderLogo kind={item.kind} name={item.label} size={18} />
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {isGoogle && (
+            <div className="flex flex-col gap-2.5">
+              <MethodCard
+                selected={method === "browser"}
+                onSelect={() => setMethod("browser")}
+                accentBorder={choice.accentBorder}
+                accentBg={choice.accentBg}
+                accentDot={choice.accentDot}
+                icon={<AppWindow size={16} />}
+                title="Isolated browser"
+                badge="Recommended"
+                description={
+                  caps.browser_login
+                    ? "Opens a clean browser window and saves the session once you sign in."
+                    : "Requires running the dashboard on the Mac host to open Chrome."
+                }
+              />
+              <MethodCard
+                selected={method === "paste"}
+                onSelect={() => setMethod("paste")}
+                accentBorder={choice.accentBorder}
+                accentBg={choice.accentBg}
+                accentDot={choice.accentDot}
+                icon={<Cookie size={16} />}
+                title={provider === "gemini" ? "Paste cookies" : "Paste refresh-token JSON"}
+                description={
+                  provider === "gemini"
+                    ? "From an Incognito window. Close it without signing out."
+                    : "JSON containing refresh_token from Antigravity login."
+                }
+              />
+            </div>
+          )}
+
+          {isFlow && (
+            <div className="flex flex-col gap-2.5">
+              <MethodCard
+                selected
+                onSelect={() => setMethod("login")}
+                accentBorder={choice.accentBorder}
+                accentBg={choice.accentBg}
+                accentDot={choice.accentDot}
+                icon={provider === "freepi" ? <ExternalLink size={16} /> : <FileCode2 size={16} />}
+                title={provider === "freepi" ? "Sign in with GitHub" : "Device code sign-in"}
+                badge="Recommended"
+                description={
+                  provider === "freepi"
+                    ? "OneBridge provides a verification link and waits for completion."
+                    : "Approve a short verification code in your browser."
+                }
+              />
+            </div>
+          )}
+
+          {isKey && (
+            <div className="flex flex-col gap-2.5">
+              <MethodCard
+                selected
+                onSelect={() => setMethod("apikey")}
+                accentBorder={choice.accentBorder}
+                accentBg={choice.accentBg}
+                accentDot={choice.accentDot}
+                icon={<KeyRound size={16} />}
+                title="API key"
+                badge="Recommended"
+                description={
+                  provider === "commandcode"
+                    ? "Keys start with user_. Paste one from commandcode.ai."
+                    : `Paste an API key for ${choice.label}. Checked once before saving.`
+                }
+              />
+            </div>
+          )}
+
+          {method === "apikey" && (
+            <Field label="API key" error={keyError ?? undefined}>
+              {(ids) => (
+                <div className="relative">
+                  <TextInput
+                    {...ids}
+                    type={showKey ? "text" : "password"}
+                    value={secret}
+                    onChange={(e) => setSecret(e.target.value)}
+                    className="pr-11 num"
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder={provider === "commandcode" ? "user_…" : "sk-…"}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowKey((s) => !s)}
+                    aria-label={showKey ? "Hide API key" : "Show API key"}
+                    aria-pressed={showKey}
+                    className="absolute top-1/2 right-1.5 grid size-7 -translate-y-1/2 place-items-center rounded-lg text-fg-3 hover:text-fg"
+                  >
+                    {showKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                </div>
+              )}
+            </Field>
+          )}
+
+          {method === "paste" && (
+            <Field
+              label={provider === "gemini" ? "Cookies" : "Refresh-token JSON"}
+              error={pasteError ?? undefined}
+            >
+              {(ids) => (
+                <TextArea
+                  {...ids}
+                  value={paste}
+                  onChange={(e) => setPaste(e.target.value)}
+                  rows={4}
+                  placeholder={
+                    provider === "gemini"
+                      ? "SAPISID=…; __Secure-1PSID=…; HSID=…"
+                      : '{"refresh_token":"1//…","email":"…"}'
+                  }
+                  className="text-xs num"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              )}
+            </Field>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Name" error={nameError ?? undefined}>
+              {(ids) => (
+                <TextInput
+                  {...ids}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder={provider === "commandcode" ? "cc1" : "acc9"}
+                  autoComplete="off"
+                />
+              )}
+            </Field>
+            <Field label="Group" hint="Optional.">
+              {(ids) => (
+                <TextInput
+                  {...ids}
+                  value={group}
+                  onChange={(e) => setGroup(e.target.value)}
+                  placeholder={provider === "commandcode" ? "go" : "pro"}
+                  autoComplete="off"
+                />
+              )}
+            </Field>
+          </div>
+
+          <div className="rounded-xl border border-line bg-panel-2/60">
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-xs font-medium text-fg-2 hover:text-fg"
+            >
+              {showAdvanced ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              Proxy and egress
+            </button>
+            {showAdvanced && (
+              <div className="grid gap-3 border-t border-line px-3 py-3 sm:grid-cols-3">
+                <Field label="Label">
+                  {(ids) => <TextInput {...ids} value={label} onChange={(e) => setLabel(e.target.value)} />}
+                </Field>
+                <Field label="Priority">
+                  {(ids) => (
+                    <TextInput
+                      {...ids}
+                      type="number"
+                      min={0}
+                      max={10}
+                      value={priority}
+                      onChange={(e) => setPriority(Math.max(0, Math.min(10, Number(e.target.value))))}
+                      className="num"
+                    />
+                  )}
+                </Field>
+                <Field label="Proxy URL">
+                  {(ids) => (
+                    <TextInput
+                      {...ids}
+                      value={proxy}
+                      onChange={(e) => setProxy(e.target.value)}
+                      placeholder="socks5://127.0.0.1:1080"
+                      spellCheck={false}
+                    />
+                  )}
+                </Field>
+              </div>
+            )}
+          </div>
+
+          {(startLogin.isError || createAccount.isError) && (
+            <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+              {errorText(startLogin.error ?? createAccount.error)}
+            </p>
+          )}
+
+          <div className="mt-1 flex justify-end gap-2 border-t border-line pt-4">
+            <Button variant="secondary" onClick={close}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              disabled={busy || (method === "browser" && !caps.browser_login)}
+              busy={busy}
+            >
+              {method === "browser" ? (
+                <>
+                  <ExternalLink size={14} />
+                  {startLogin.isPending ? "Opening…" : "Launch browser"}
+                </>
+              ) : method === "login" ? (
+                <>
+                  <ExternalLink size={14} />
+                  {startLogin.isPending ? "Starting…" : `Sign in to ${kindLabel(provider)}`}
+                </>
+              ) : createAccount.isPending ? (
+                "Checking…"
+              ) : (
+                "Add account"
+              )}
+            </Button>
+          </div>
+        </form>
       )}
     </Dialog>
   );
 }
 
-function ChooseStep({
-  compat,
-  onPick,
-  onGoogle,
+function MethodCard({
+  selected,
+  onSelect,
+  accentBorder,
+  accentBg,
+  accentDot,
+  icon,
+  title,
+  badge,
+  description,
 }: {
-  compat: Provider[];
-  onPick: (kind: "key" | "login", provider: string) => void;
-  onGoogle: (provider: "gemini" | "antigravity") => void;
+  selected: boolean;
+  onSelect: () => void;
+  accentBorder: string;
+  accentBg: string;
+  accentDot: string;
+  icon: React.ReactNode;
+  title: string;
+  badge?: string;
+  description: string;
 }) {
-  const option = (title: string, hint: string, onClick: () => void, icon: string) => (
+  return (
     <button
       type="button"
-      onClick={onClick}
-      className="flex w-full items-center gap-3 rounded-xl border border-line px-3.5 py-3 text-left hover:border-line-2 hover:bg-panel-2"
+      onClick={onSelect}
+      className={`flex w-full items-center gap-3.5 rounded-2xl border px-3.5 py-3 text-left transition-colors ${
+        selected ? `${accentBorder} ${accentBg}` : "border-line bg-panel-2/60 hover:border-line-2"
+      }`}
     >
-      <span className="grid size-9 shrink-0 place-items-center rounded-[10px] bg-raise text-xs font-semibold text-fg-2">
+      <span className="grid size-9 shrink-0 place-items-center rounded-xl border border-line-2 bg-panel text-fg-2">
         {icon}
       </span>
-      <span className="min-w-0">
-        <span className="block text-[13px] font-semibold">{title}</span>
-        <span className="block text-xs text-fg-3">{hint}</span>
+      <span className="min-w-0 flex-1">
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="text-[13.5px] font-semibold text-fg">{title}</span>
+          {badge && (
+            <span className="rounded-full border border-ok/25 bg-ok/12 px-2 py-0.5 text-[10.5px] font-medium text-ok">
+              {badge}
+            </span>
+          )}
+        </span>
+        <span className="mt-0.5 block text-xs text-fg-3">{description}</span>
+      </span>
+      <span
+        aria-hidden
+        className={`grid size-4 shrink-0 place-items-center rounded-full border ${
+          selected ? accentDot : "border-ring-off"
+        }`}
+      >
+        {selected && <span className="size-1.5 rounded-full bg-ink" />}
       </span>
     </button>
-  );
-
-  return (
-    <div className="flex flex-col gap-5">
-      <section className="flex flex-col gap-2">
-        <h3 className="text-[13px] font-medium text-fg-2">Sign in</h3>
-        {option(
-          "Gemini",
-          "Login with Google in a Chrome window on the Mac, or paste cookies.",
-          () => onGoogle("gemini"),
-          "GM",
-        )}
-        {option(
-          "Antigravity",
-          "Login with Google, or paste a refresh-token JSON.",
-          () => onGoogle("antigravity"),
-          "AG",
-        )}
-        {option("FreePi", "Sign in with GitHub in your browser.", () => onPick("login", "freepi"), "FP")}
-        {option(
-          "freecode",
-          "Approve a device code in your browser.",
-          () => onPick("login", "freecode"),
-          "FC",
-        )}
-      </section>
-      <section className="flex flex-col gap-2">
-        <h3 className="text-[13px] font-medium text-fg-2">API key</h3>
-        {compat.map((p) => option(p.display || p.id, `Instance · ${p.id}`, () => onPick("key", p.id), "OC"))}
-        {option("Command Code", "Paste a user_… API key.", () => onPick("key", "commandcode"), "CC")}
-      </section>
-    </div>
-  );
-}
-
-function KeyStep({
-  provider,
-  providerLabel,
-  onBack,
-  onDone,
-}: {
-  provider: string;
-  providerLabel: string;
-  onBack: () => void;
-  onDone: () => void;
-}) {
-  const [name, setName] = useState("");
-  const [label, setLabel] = useState("");
-  const [group, setGroup] = useState("");
-  const [secret, setSecret] = useState("");
-  const [plan, setPlan] = useState("");
-  const [priority, setPriority] = useState(0);
-  const [proxy, setProxy] = useState("");
-  const [show, setShow] = useState(false);
-  const [touched, setTouched] = useState(false);
-
-  const create = useMutation({
-    mutationFn: (body: NewAccount) => api.accounts.create(body),
-    onSuccess: onDone,
-  });
-  const send = useOnce((body: NewAccount) => create.mutateAsync(body));
-
-  const nameError = touched && !name.trim() ? "Name the account so you can tell it apart later." : null;
-  const secretError = touched && !secret.trim() ? "Paste the API key." : null;
-
-  function submit(e: FormEvent) {
-    e.preventDefault();
-    setTouched(true);
-    if (!name.trim() || !secret.trim()) return;
-    void send({
-      provider,
-      name: name.trim(),
-      label: label.trim() || undefined,
-      group: group.trim() || undefined,
-      secret: secret.trim(),
-      plan: plan.trim() || undefined,
-      priority,
-      proxy_url: proxy.trim() || undefined,
-    });
-  }
-
-  return (
-    <form onSubmit={submit} noValidate className="flex flex-col gap-4">
-      <p className="text-[13px] text-fg-2">
-        Add a <span className="font-semibold text-fg">{providerLabel}</span> account. The key is checked once
-        before it is saved.
-      </p>
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Name" error={nameError ?? undefined}>
-          {(ids) => (
-            <TextInput {...ids} value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" />
-          )}
-        </Field>
-        <Field label="Label" hint="Optional, shown on the card.">
-          {(ids) => (
-            <TextInput {...ids} value={label} onChange={(e) => setLabel(e.target.value)} autoComplete="off" />
-          )}
-        </Field>
-      </div>
-      <Field label="API key" error={secretError ?? undefined}>
-        {(ids) => (
-          <div className="relative">
-            <TextInput
-              {...ids}
-              type={show ? "text" : "password"}
-              value={secret}
-              onChange={(e) => setSecret(e.target.value)}
-              className="pr-11 num"
-              autoComplete="off"
-              spellCheck={false}
-              placeholder="user_…"
-            />
-            <button
-              type="button"
-              onClick={() => setShow((s) => !s)}
-              aria-label={show ? "Hide API key" : "Show API key"}
-              aria-pressed={show}
-              className="absolute top-1/2 right-1.5 grid size-7 -translate-y-1/2 place-items-center rounded-lg text-fg-3 hover:text-fg"
-            >
-              {show ? <EyeOff size={15} /> : <Eye size={15} />}
-            </button>
-          </div>
-        )}
-      </Field>
-      <div className="grid gap-3 sm:grid-cols-3">
-        <Field label="Group" hint="Optional.">
-          {(ids) => (
-            <TextInput {...ids} value={group} onChange={(e) => setGroup(e.target.value)} autoComplete="off" />
-          )}
-        </Field>
-        <Field label="Plan" hint="Optional.">
-          {(ids) => (
-            <TextInput {...ids} value={plan} onChange={(e) => setPlan(e.target.value)} autoComplete="off" />
-          )}
-        </Field>
-        <Field label="Priority">
-          {(ids) => (
-            <TextInput
-              {...ids}
-              type="number"
-              min={0}
-              max={10}
-              value={priority}
-              onChange={(e) => setPriority(Math.max(0, Math.min(10, Number(e.target.value))))}
-              className="num"
-            />
-          )}
-        </Field>
-      </div>
-      <Field label="Proxy URL" hint="Optional. Requests for this account go through it.">
-        {(ids) => (
-          <TextInput
-            {...ids}
-            value={proxy}
-            onChange={(e) => setProxy(e.target.value)}
-            placeholder="socks5://127.0.0.1:1080"
-            autoComplete="off"
-            spellCheck={false}
-          />
-        )}
-      </Field>
-
-      {create.isError && (
-        <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-          {errorText(create.error)}
-        </p>
-      )}
-
-      <div className="mt-1 flex justify-between gap-2">
-        <Button variant="ghost" onClick={onBack}>
-          <ArrowLeft size={15} />
-          Back
-        </Button>
-        <Button variant="primary" type="submit" disabled={create.isPending} busy={create.isPending}>
-          {create.isPending ? "Checking key…" : "Add account"}
-        </Button>
-      </div>
-    </form>
-  );
-}
-
-function LoginStep({
-  provider,
-  providerLabel,
-  onBack,
-  onStarted,
-}: {
-  provider: string;
-  providerLabel: string;
-  onBack: () => void;
-  onStarted: (start: LoginStart) => void;
-}) {
-  const [label, setLabel] = useState("");
-  const [group, setGroup] = useState("");
-  const [proxy, setProxy] = useState("");
-
-  const start = useMutation({
-    mutationFn: () =>
-      api.loginFlows.start({
-        provider,
-        label: label.trim() || undefined,
-        group: group.trim() || undefined,
-        proxy_url: proxy.trim() || undefined,
-      }),
-    onSuccess: onStarted,
-  });
-  const send = useOnce(() => start.mutateAsync());
-
-  return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        void send();
-      }}
-      noValidate
-      className="flex flex-col gap-4"
-    >
-      <p className="text-[13px] text-fg-2">
-        Sign in to <span className="font-semibold text-fg">{providerLabel}</span>. OneBridge shows the code or
-        link and waits for the provider.
-      </p>
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Label" hint="Optional, shown on the card.">
-          {(ids) => (
-            <TextInput {...ids} value={label} onChange={(e) => setLabel(e.target.value)} autoComplete="off" />
-          )}
-        </Field>
-        <Field label="Group" hint="Optional.">
-          {(ids) => (
-            <TextInput {...ids} value={group} onChange={(e) => setGroup(e.target.value)} autoComplete="off" />
-          )}
-        </Field>
-      </div>
-      <Field label="Proxy URL" hint="Optional. Sign-in and requests use it.">
-        {(ids) => (
-          <TextInput
-            {...ids}
-            value={proxy}
-            onChange={(e) => setProxy(e.target.value)}
-            placeholder="socks5://127.0.0.1:1080"
-            autoComplete="off"
-            spellCheck={false}
-          />
-        )}
-      </Field>
-      {start.isError && (
-        <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-          {errorText(start.error)}
-        </p>
-      )}
-      <div className="mt-1 flex justify-between gap-2">
-        <Button variant="ghost" onClick={onBack}>
-          <ArrowLeft size={15} />
-          Back
-        </Button>
-        <Button variant="primary" type="submit" disabled={start.isPending} busy={start.isPending}>
-          {start.isPending ? "Starting…" : "Start sign-in"}
-        </Button>
-      </div>
-    </form>
   );
 }
 

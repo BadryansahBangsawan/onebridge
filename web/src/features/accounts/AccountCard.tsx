@@ -1,4 +1,4 @@
-import { MoreHorizontal } from "lucide-react";
+import { AlertTriangle, Check, MoreHorizontal } from "lucide-react";
 import type { Account } from "../../lib/api";
 import {
   accountSecondary,
@@ -25,16 +25,19 @@ export function AccountCard({
   selected,
   onSelect,
   onManage,
+  onRelogin,
   now,
 }: {
   account: Account;
   selected: boolean;
   onSelect: (next: boolean) => void;
   onManage: () => void;
+  onRelogin?: () => void;
   now: number;
 }) {
   const a = account;
   const cooling = a.status === "cooling";
+  const expired = a.status === "expired";
   const resets = a.quota
     .map((q) => q.reset_at_ms)
     .filter((x): x is number => typeof x === "number" && x > now)
@@ -46,28 +49,41 @@ export function AccountCard({
   const isFreepi = a.provider === "freepi";
   const eta = soonestEta(a);
   const etaText = eta ? forecastText(eta.eta, now) : null;
+  const urgentEta = etaText === "any minute" || Boolean(eta && eta.eta - now < 3_600_000);
 
   return (
     <article
-      className={`panel flex flex-col gap-3.5 p-4 transition-colors ${selected ? "border-lime/40" : ""}`}
+      className={`panel flex flex-col gap-3.5 rounded-[20px] p-4 transition-colors ${
+        selected ? "border-lime/35 bg-gradient-to-b from-lime/[0.06] to-panel" : "hover:border-line-2"
+      }`}
     >
       <div className="flex items-center gap-3">
-        <ProviderLogo kind={a.provider} name={accountTitle(a)} size={36} />
+        <ProviderLogo kind={a.provider} name={accountTitle(a)} size={34} />
         <div className="min-w-0 flex-1">
-          <p className="truncate text-[15px] font-semibold">{accountTitle(a)}</p>
-          <p className="truncate text-xs text-fg-3">{accountSecondary(a)}</p>
+          <p className="truncate text-[14.5px] font-semibold leading-tight text-fg">{accountTitle(a)}</p>
+          <p className="mt-0.5 truncate text-xs text-fg-3">{accountSecondary(a)}</p>
         </div>
-        <input
-          type="checkbox"
-          checked={selected}
-          onChange={(e) => onSelect(e.target.checked)}
-          aria-label={`Select ${accountTitle(a)}`}
-          className="size-[18px] shrink-0 cursor-pointer accent-[#d4ff3a]"
-        />
+        <label className="relative grid size-6 shrink-0 cursor-pointer place-items-center">
+          <input
+            type="checkbox"
+            checked={selected}
+            onChange={(e) => onSelect(e.target.checked)}
+            aria-label={`Select ${accountTitle(a)}`}
+            className="peer sr-only"
+          />
+          <span
+            aria-hidden
+            className={`grid size-[18px] place-items-center rounded-[5px] border transition-colors peer-focus-visible:outline-2 peer-focus-visible:outline-lime ${
+              selected ? "border-lime bg-lime text-ink" : "border-[#3f3f46] bg-transparent hover:border-fg-3"
+            }`}
+          >
+            {selected && <Check size={12} strokeWidth={3} />}
+          </span>
+        </label>
       </div>
 
-      <div className="flex items-center justify-between gap-3">
-        <p className="min-w-0 truncate text-[13px] text-fg-2">
+      <div className="flex items-center justify-between gap-2.5">
+        <p className="min-w-0 truncate text-[12.5px] text-fg-2">
           {kindLabel(a.provider)}
           {a.group ? ` · ${a.group}` : a.plan ? ` · ${a.plan}` : ""}
         </p>
@@ -75,7 +91,7 @@ export function AccountCard({
           {a.linked_to_agy && (
             <span
               title="Shared with the agy CLI on this Mac. The provider leaves it alone while agy runs."
-              className="rounded-[7px] bg-raise px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-fg-2"
+              className="rounded-[7px] bg-raise px-1.5 py-0.5 text-[10px] font-semibold tracking-wide text-fg-2 uppercase"
             >
               agy
             </span>
@@ -87,7 +103,7 @@ export function AccountCard({
       {a.quota.length > 0 && (
         <div className="flex flex-col gap-2">
           {a.quota.slice(0, 3).map((q) => {
-            const pct = quotaPercent(q.remaining, q.total);
+            const pct = expired ? null : quotaPercent(q.remaining, q.total);
             const label = q.group ? `${q.bucket} · ${q.group}` : q.bucket;
             return (
               <div key={`${q.bucket}:${q.group ?? ""}`} className="flex items-center gap-2.5">
@@ -101,26 +117,39 @@ export function AccountCard({
                   aria-valuemin={0}
                   aria-valuemax={100}
                   aria-valuetext={
-                    q.total !== undefined ? `${q.remaining} of ${q.total}` : `${q.remaining} left`
+                    expired
+                      ? "Expired"
+                      : q.total !== undefined
+                        ? `${q.remaining} of ${q.total}`
+                        : `${q.remaining} left`
                   }
                   className="h-1.5 flex-1 overflow-hidden rounded-full bg-line-2"
                 >
-                  <div
-                    className={`h-full rounded-full ${pct === 0 ? "bg-bad" : pct !== null && pct < 20 ? "bg-warn" : "bg-lime"}`}
-                    style={{ width: `${pct ?? 100}%` }}
-                  />
+                  {!expired && (
+                    <div
+                      className={`h-full rounded-full ${
+                        pct === 0 ? "bg-bad" : pct !== null && pct < 25 ? "bg-warn" : "bg-lime"
+                      }`}
+                      style={{ width: `${pct ?? 100}%` }}
+                    />
+                  )}
                 </div>
-                <span className="w-9 shrink-0 text-right text-xs font-semibold num">
-                  {pct === null ? String(q.remaining) : `${pct}%`}
+                <span
+                  className={`w-9 shrink-0 text-right text-xs font-semibold num ${
+                    expired ? "text-fg-4" : pct !== null && pct <= 5 ? "text-bad" : "text-fg"
+                  }`}
+                >
+                  {expired ? "—" : pct === null ? String(q.remaining) : `${pct}%`}
                 </span>
               </div>
             );
           })}
           {eta && etaText && (
             <p
-              className={`text-[11px] ${etaText === "any minute" ? "text-warn" : "text-fg-3"}`}
+              className={`flex items-center gap-1.5 text-[11px] ${urgentEta ? "text-warn" : "text-fg-3"}`}
               title={`Projected from the last hour of use on ${eta.bucket}.`}
             >
+              {urgentEta && <AlertTriangle size={12} className="shrink-0" />}
               Runs out ~{etaText}
             </p>
           )}
@@ -140,8 +169,8 @@ export function AccountCard({
         </dl>
       )}
 
-      <div className="mt-auto flex items-center gap-2 text-xs text-fg-3">
-        <span className="min-w-0 flex-1">
+      <div className="mt-auto flex items-center gap-2 pt-0.5 text-xs text-fg-3">
+        <span className="min-w-0 flex-1 truncate">
           {cooling && a.cooldown_until_ms ? (
             <>
               Cooling <span className="num">{formatCountdown(a.cooldown_until_ms, now)}</span>
@@ -157,13 +186,20 @@ export function AccountCard({
           ) : resets ? (
             <>Resets in {formatCountdown(resets, now)}</>
           ) : a.status_reason ? (
-            <span title={a.status_reason} className="line-clamp-1">
-              {a.status_reason}
-            </span>
+            <span title={a.status_reason}>{a.status_reason}</span>
           ) : (
             "No reset scheduled"
           )}
         </span>
+        {expired && onRelogin && (
+          <button
+            type="button"
+            onClick={onRelogin}
+            className="inline-flex h-7 shrink-0 items-center rounded-[9px] bg-lime px-2.5 text-[11.5px] font-semibold text-ink transition-colors hover:bg-lime-hover"
+          >
+            Log in
+          </button>
+        )}
         <button
           type="button"
           onClick={onManage}
