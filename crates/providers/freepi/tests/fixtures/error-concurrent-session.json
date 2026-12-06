@@ -1,0 +1,4 @@
+{
+  "code": "concurrent_session",
+  "message": "You've already got 4 free-pi CLI sessions running. Run /close-other-session to clear them, then retry."
+}

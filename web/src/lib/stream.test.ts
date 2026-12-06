@@ -1,6 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { connectStream, queriesFor, type StreamStatus } from "./stream";
+import { connectStream, queriesFor, type StreamStatus, subscribeRequests } from "./stream";
 
 class FakeEventSource {
   static last: FakeEventSource | undefined;
@@ -30,6 +30,11 @@ describe("queriesFor", () => {
   it("maps event kinds to the queries they make stale", () => {
     expect(queriesFor("key.created")).toEqual([["keys"]]);
     expect(queriesFor("account.status")).toEqual([["accounts"], ["providers"]]);
+    expect(queriesFor("provider.health")).toEqual([["providers"]]);
+    expect(queriesFor("catalog.changed")).toEqual([["models"]]);
+    expect(queriesFor("login.state")).toEqual([["login"]]);
+    expect(queriesFor("auto.changed")).toEqual([["auto-profiles"]]);
+    expect(queriesFor("bench.done")).toEqual([["bench"]]);
     expect(queriesFor("something.else")).toEqual([]);
   });
 });
@@ -55,6 +60,23 @@ describe("connectStream", () => {
     stop();
     expect(es.closed).toBe(true);
     expect(seen).toEqual(["connecting", "live", "reconnecting"]);
+  });
+
+  it("hands request.logged rows to live-tail subscribers and ignores malformed payloads", () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const qc = new QueryClient();
+    const seen: string[] = [];
+    const stop = subscribeRequests((row) => seen.push(row.id));
+    connectStream(qc, () => {});
+    const es = FakeEventSource.last as FakeEventSource;
+    es.emit({ kind: "request.logged", ts_ms: 1, level: "info", message: "x", data: { id: "req_1" } });
+    es.emit({ kind: "request.logged", ts_ms: 2, level: "info", message: "x", data: {} });
+    es.emit({ kind: "request.logged", ts_ms: 3, level: "info", message: "x" });
+    expect(seen).toEqual(["req_1"]);
+    stop();
+    es.emit({ kind: "request.logged", ts_ms: 4, level: "info", message: "x", data: { id: "req_2" } });
+    expect(seen).toEqual(["req_1"]);
+    expect(queriesFor("request.logged")).toEqual([["overview"], ["usage"]]);
   });
 
   it("checks the session when the browser gives up on the stream", () => {

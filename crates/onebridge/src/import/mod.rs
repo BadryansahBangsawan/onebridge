@@ -1,0 +1,726 @@
+//! `onebridge import`: reads the old bridges' state and writes their accounts into the
+//! store (PRD §9 step 1).
+//!
+//! Every source is read-only: the old files are never edited, moved or deleted. The import
+//! is idempotent because accounts upsert on their store identity (or provider + name), and
+//! a dry run classifies the same way but writes nothing.
+
+mod agy;
+mod commandcode;
+mod freecode;
+mod freepi;
+mod gsb;
+mod util;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use ob_core::AccountStatus;
+use ob_store::{AccountPatch, AccountRow, NewAccount, Store};
+
+use crate::cli::Cli;
+use crate::config::Config;
+
+pub use util::{Options, Source};
+
+/// One account the import would write, plus the owner-facing flags the store keeps outside
+/// `NewAccount`.
+pub struct PlannedAccount {
+    pub source: Source,
+    pub new: NewAccount,
+    pub disabled: bool,
+    pub priority: Option<i32>,
+    pub quarantine: Option<String>,
+}
+
+pub enum Planned {
+    Account(Box<PlannedAccount>),
+    Skip {
+        source: Source,
+        name: String,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Added,
+    Updated,
+    Skipped,
+}
+
+pub struct Entry {
+    pub source: Source,
+    pub provider: String,
+    pub name: String,
+    pub outcome: Outcome,
+    pub reason: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Report {
+    pub entries: Vec<Entry>,
+}
+
+impl Report {
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let mut added = 0;
+        let mut updated = 0;
+        let mut skipped = 0;
+        for entry in &self.entries {
+            match entry.outcome {
+                Outcome::Added => added += 1,
+                Outcome::Updated => updated += 1,
+                Outcome::Skipped => skipped += 1,
+            }
+        }
+        (added, updated, skipped)
+    }
+
+    /// Every line names a source, an account and a result. Secrets never enter this text:
+    /// sources only put file paths and identities into `reason`.
+    pub fn render(&self, dry_run: bool) -> String {
+        let mut out = String::new();
+        for entry in &self.entries {
+            let state = match (entry.outcome, dry_run) {
+                (Outcome::Added, false) => "added",
+                (Outcome::Added, true) => "would add",
+                (Outcome::Updated, false) => "updated",
+                (Outcome::Updated, true) => "would update",
+                (Outcome::Skipped, _) => "skipped",
+            };
+            let name = if entry.name.is_empty() {
+                "-"
+            } else {
+                entry.name.as_str()
+            };
+            let reason = entry.reason.as_deref().unwrap_or("");
+            if reason.is_empty() {
+                out.push_str(&format!(
+                    "{:<12} {:<14} {:<26} {state}\n",
+                    entry.source.id(),
+                    entry.provider,
+                    name
+                ));
+            } else {
+                out.push_str(&format!(
+                    "{:<12} {:<14} {:<26} {state} ({reason})\n",
+                    entry.source.id(),
+                    entry.provider,
+                    name
+                ));
+            }
+        }
+        let (added, updated, skipped) = self.counts();
+        if dry_run {
+            out.push_str(&format!(
+                "dry run: {added} would be added, {updated} would be updated, {skipped} skipped; nothing written\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "import: {added} added, {updated} updated, {skipped} skipped\n"
+            ));
+        }
+        out
+    }
+}
+
+/// Runs the import. `store` is `None` only for a dry run in a home that has no database yet;
+/// in that case every planned account is reported as a would-be addition.
+pub fn run(store: Option<&Store>, options: &Options) -> Result<Report> {
+    if !options.dry_run && store.is_none() {
+        anyhow::bail!("import needs an open store unless it is a dry run");
+    }
+    let existing = match store {
+        Some(store) => store.list_accounts().context("reading existing accounts")?,
+        None => Vec::new(),
+    };
+    let sources = match options.only {
+        Some(source) => vec![source],
+        None => Source::ALL.to_vec(),
+    };
+    let mut report = Report::default();
+    for source in sources {
+        for planned in plan_source(source, options) {
+            apply(store, options, &existing, planned, &mut report)?;
+        }
+    }
+    Ok(report)
+}
+
+fn plan_source(source: Source, options: &Options) -> Vec<Planned> {
+    match source {
+        Source::Gsb => gsb::plan(options),
+        Source::Freecode => freecode::plan(options),
+        Source::Freepi => freepi::plan(options),
+        Source::Commandcode => commandcode::plan(options),
+        Source::Agy => agy::plan(options),
+    }
+}
+
+fn apply(
+    store: Option<&Store>,
+    options: &Options,
+    existing: &[AccountRow],
+    planned: Planned,
+    report: &mut Report,
+) -> Result<()> {
+    match planned {
+        Planned::Skip {
+            source,
+            name,
+            reason,
+        } => {
+            report.entries.push(Entry {
+                source,
+                provider: "-".into(),
+                name,
+                outcome: Outcome::Skipped,
+                reason: Some(reason),
+            });
+        }
+        Planned::Account(account) => {
+            let outcome = classify(existing, &account.new);
+            report.entries.push(Entry {
+                source: account.source,
+                provider: account.new.provider.clone(),
+                name: account.new.name.clone(),
+                outcome,
+                reason: None,
+            });
+            if options.dry_run {
+                return Ok(());
+            }
+            let Some(store) = store else {
+                return Ok(());
+            };
+            let name = account.new.name.clone();
+            let id = store
+                .upsert_account(account.new)
+                .with_context(|| format!("saving {name}"))?;
+            let mut patch = AccountPatch::default();
+            let mut has_flags = false;
+            if account.disabled {
+                patch.disabled = Some(true);
+                has_flags = true;
+            }
+            if let Some(reason) = account.quarantine {
+                patch.status = Some((AccountStatus::Quarantined, Some(reason)));
+                has_flags = true;
+            }
+            if let Some(priority) = account.priority {
+                patch.priority = Some(priority);
+                has_flags = true;
+            }
+            if has_flags {
+                store
+                    .update_account(&id, patch)
+                    .with_context(|| format!("applying flags to {name}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A re-import updates the row it created before. Matching by name covers rows the user
+/// renamed in the dashboard only if the name still matches; identity (stored in `meta`)
+/// catches the rest, including a second FreePi config for the same `user_id`.
+fn classify(existing: &[AccountRow], new: &NewAccount) -> Outcome {
+    let hit = existing.iter().any(|row| {
+        row.provider == new.provider
+            && (row.name == new.name || identity_matches(row, new.identity.as_deref()))
+    });
+    if hit {
+        Outcome::Updated
+    } else {
+        Outcome::Added
+    }
+}
+
+fn identity_matches(row: &AccountRow, identity: Option<&str>) -> bool {
+    let Some(identity) = identity else {
+        return false;
+    };
+    ["identity", "user_id", "email", "fingerprint"]
+        .iter()
+        .any(|key| row.meta.get(*key).and_then(|value| value.as_str()) == Some(identity))
+}
+
+/// The CLI entry point: resolves config, opens the store, prints the report.
+pub fn run_cli(cli: &Cli, from: &str, dry_run: bool, path: Option<PathBuf>) -> Result<()> {
+    let only = if from.eq_ignore_ascii_case("all") {
+        None
+    } else {
+        Some(from.parse::<Source>().map_err(anyhow::Error::msg)?)
+    };
+    let config = Config::load(cli, None).context("import: config")?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let options = Options {
+        only,
+        dry_run,
+        path,
+        home,
+        env: std::env::vars().collect::<BTreeMap<_, _>>(),
+    };
+
+    // A dry run in a home that has no database yet must not create one.
+    let db = config.home.value.join("onebridge.db");
+    let store = if dry_run && !db.exists() {
+        None
+    } else {
+        Some(crate::serve::open_store(&config)?)
+    };
+    let report = run(store.as_ref(), &options)?;
+    print!("{}", report.render(dry_run));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ob_core::AccountStatus;
+    use ob_store::{MasterKey, MasterKeySource, Store};
+
+    use super::*;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+        store: Store,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let key =
+                MasterKey::load_or_create(MasterKeySource::File(&dir.path().join("master.key")))
+                    .unwrap();
+            let store = Store::open(&dir.path().join("onebridge.db"), key).unwrap();
+            Self {
+                _dir: dir,
+                home,
+                store,
+            }
+        }
+
+        fn options(&self, only: Option<Source>) -> Options {
+            Options {
+                only,
+                dry_run: false,
+                path: None,
+                home: self.home.clone(),
+                env: BTreeMap::new(),
+            }
+        }
+
+        fn write(&self, relative: &str, content: &str) -> PathBuf {
+            write_file(&self.home, relative, content)
+        }
+
+        fn accounts(&self) -> Vec<ob_store::AccountRow> {
+            self.store.list_accounts().unwrap()
+        }
+    }
+
+    fn write_file(root: &Path, relative: &str, content: &str) -> PathBuf {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn jwt(claims: serde_json::Value) -> String {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        format!("{header}.{payload}.signature")
+    }
+
+    fn name(row: &ob_store::AccountRow) -> &str {
+        &row.name
+    }
+
+    #[test]
+    fn gsb_accounts_and_web_credentials_become_gemini_rows() {
+        let fixture = Fixture::new();
+        fixture.write(
+            ".gemini-stealth-bridge/accounts/alpha.json",
+            r#"{
+                "kind": "gsb-account",
+                "name": "Alpha",
+                "email": "alpha@example.com",
+                "cookies": "SID=super-secret-alpha",
+                "at": "at-value",
+                "bl": "bl-value",
+                "fSid": "fsid-value",
+                "authUser": 2,
+                "capturedAt": "2026-12-01T00:00:00Z",
+                "accountGroup": "team",
+                "proxyUrl": "socks5://127.0.0.1:1080"
+            }"#,
+        );
+        fixture.write(
+            ".gemini-stealth-bridge/accounts/older.json",
+            r#"{
+                "email": "alpha@example.com",
+                "cookies": "SID=older-copy",
+                "capturedAt": "2026-11-01T00:00:00Z"
+            }"#,
+        );
+        fixture.write(
+            ".gemini-stealth-bridge/web-credentials.json",
+            r#"{
+                "email": "default@example.com",
+                "cookies": "SID=super-secret-default",
+                "capturedAt": "2026-12-02T00:00:00Z"
+            }"#,
+        );
+
+        let report = run(Some(&fixture.store), &fixture.options(Some(Source::Gsb))).unwrap();
+        let rows = fixture.accounts();
+        let names: Vec<&str> = rows.iter().map(name).collect();
+        assert!(names.contains(&"alpha"));
+        assert!(names.contains(&"default"));
+        assert_eq!(names.len(), 2, "older duplicate is skipped, not added");
+        assert_eq!(report.counts(), (2, 0, 1));
+
+        let alpha = rows.iter().find(|row| row.name == "alpha").unwrap();
+        assert_eq!(alpha.provider, "gemini");
+        assert_eq!(alpha.label.as_deref(), Some("Alpha"));
+        assert_eq!(alpha.group.as_deref(), Some("team"));
+        assert_eq!(alpha.meta["email"], "alpha@example.com");
+        assert_eq!(alpha.meta["auth_user"], 2);
+        let secret = fixture
+            .store
+            .load_accounts()
+            .unwrap()
+            .into_iter()
+            .find(|account| account.name == "alpha")
+            .unwrap()
+            .secret;
+        assert!(secret.expose_str().unwrap().contains("super-secret-alpha"));
+        // The Gemini provider parses this document as-is; the import must not rewrite it.
+        let document: serde_json::Value = serde_json::from_slice(secret.expose()).unwrap();
+        assert_eq!(document["at"], "at-value");
+        assert_eq!(document["fSid"], "fsid-value");
+        assert_eq!(document["email"], "alpha@example.com");
+    }
+
+    #[test]
+    fn gsb_keeps_disabled_and_quarantined_state() {
+        let fixture = Fixture::new();
+        fixture.write(
+            ".gemini-stealth-bridge/accounts/blocked.json",
+            r#"{
+                "email": "blocked@example.com",
+                "cookies": "SID=blocked-cookie",
+                "disabled": true,
+                "quarantined": true,
+                "quarantineReason": "TOS_VIOLATION"
+            }"#,
+        );
+        run(Some(&fixture.store), &fixture.options(Some(Source::Gsb))).unwrap();
+        let row = fixture.accounts().pop().unwrap();
+        assert!(row.disabled);
+        assert_eq!(row.status, AccountStatus::Quarantined);
+        assert_eq!(row.status_reason.as_deref(), Some("TOS_VIOLATION"));
+    }
+
+    #[test]
+    fn re_import_updates_without_duplicating() {
+        let fixture = Fixture::new();
+        fixture.write(
+            ".gemini-stealth-bridge/accounts/alpha.json",
+            r#"{"email":"alpha@example.com","cookies":"SID=one"}"#,
+        );
+        fixture.write(
+            ".gemini-stealth-bridge/web-credentials.json",
+            r#"{"email":"default@example.com","cookies":"SID=two"}"#,
+        );
+        let options = fixture.options(Some(Source::Gsb));
+        let first = run(Some(&fixture.store), &options).unwrap();
+        assert_eq!(first.counts(), (2, 0, 0));
+        let second = run(Some(&fixture.store), &options).unwrap();
+        assert_eq!(second.counts(), (0, 2, 0));
+        assert_eq!(fixture.accounts().len(), 2);
+    }
+
+    #[test]
+    fn dry_run_writes_nothing() {
+        let fixture = Fixture::new();
+        fixture.write(
+            ".gemini-stealth-bridge/accounts/alpha.json",
+            r#"{"email":"alpha@example.com","cookies":"SID=dry-secret"}"#,
+        );
+        let mut options = fixture.options(Some(Source::Gsb));
+        options.dry_run = true;
+        let report = run(Some(&fixture.store), &options).unwrap();
+        assert!(fixture.accounts().is_empty());
+        assert_eq!(report.counts(), (1, 0, 0));
+        let text = report.render(true);
+        assert!(text.contains("would add"));
+        assert!(text.contains("nothing written"));
+    }
+
+    #[test]
+    fn dry_run_without_a_store_still_reports() {
+        let fixture = Fixture::new();
+        fixture.write(
+            ".gemini-stealth-bridge/accounts/alpha.json",
+            r#"{"email":"alpha@example.com","cookies":"SID=x"}"#,
+        );
+        let mut options = fixture.options(Some(Source::Gsb));
+        options.dry_run = true;
+        let report = run(None, &options).unwrap();
+        assert_eq!(report.counts(), (1, 0, 0));
+    }
+
+    #[test]
+    fn secrets_never_reach_the_report() {
+        let fixture = Fixture::new();
+        fixture.write(
+            ".gemini-stealth-bridge/accounts/alpha.json",
+            r#"{"email":"alpha@example.com","cookies":"SID=COOKIE_MARKER_7731"}"#,
+        );
+        let token = jwt(serde_json::json!({"sub":"user_marker_9911"}));
+        fixture.write(
+            ".free-pi/agent/credentials.json",
+            &format!(r#"{{"token":"{token}","issuer":"freepi"}}"#),
+        );
+        let report = run(Some(&fixture.store), &fixture.options(None)).unwrap();
+        let text = report.render(false);
+        assert!(!text.contains("COOKIE_MARKER_7731"));
+        assert!(!text.contains(&token));
+    }
+
+    #[test]
+    fn freepi_configs_dedupe_on_user_id() {
+        let fixture = Fixture::new();
+        let first = jwt(serde_json::json!({"sub":"user_1","exp":1767225600}));
+        let second = jwt(serde_json::json!({"sub":"user_2","exp":1767225600}));
+        fixture.write(
+            ".freepi-bridge/config.env",
+            &format!("# old unit\nFREEPI_TOKEN={first}\n"),
+        );
+        fixture.write(
+            ".freepi-bridge/config2.env",
+            &format!("FREEPI_TOKEN={first}\n"),
+        );
+        fixture.write(
+            ".free-pi/agent/credentials.json",
+            &format!(r#"{{"token":"{second}","issuer":"https://api.freepi.ai"}}"#),
+        );
+
+        let report = run(Some(&fixture.store), &fixture.options(Some(Source::Freepi))).unwrap();
+        let mut rows = fixture.accounts();
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(rows.len(), 2, "same user_id in two configs is one account");
+        assert_eq!(rows[0].name, "config");
+        assert_eq!(rows[0].meta["user_id"], "user_1");
+        assert_eq!(rows[1].name, "default");
+        assert_eq!(rows[1].meta["user_id"], "user_2");
+        assert_eq!(report.counts(), (2, 0, 1));
+        let secrets: Vec<String> = fixture
+            .store
+            .load_accounts()
+            .unwrap()
+            .into_iter()
+            .filter_map(|account| account.secret.expose_str().map(str::to_string))
+            .collect();
+        assert!(secrets.contains(&first));
+    }
+
+    #[test]
+    fn freecode_credentials_and_installation_are_imported() {
+        let fixture = Fixture::new();
+        fixture.write(
+            ".freecode-bridge/credentials.json",
+            r#"{
+                "clientID": "freecode-cli",
+                "dpopPrivJWK": "{\"kty\":\"EC\",\"crv\":\"P-256\"}",
+                "accessToken": "access",
+                "refreshToken": "refresh-marker",
+                "expiresAt": "2027-01-01T00:00:00Z"
+            }"#,
+        );
+        let installation = format!("h1_{}", "a".repeat(64));
+        fixture.write(
+            ".freecode-bridge/installation.json",
+            &format!(r#"{{"id":"{installation}"}}"#),
+        );
+
+        run(
+            Some(&fixture.store),
+            &fixture.options(Some(Source::Freecode)),
+        )
+        .unwrap();
+        let accounts = fixture.store.load_accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].provider, "freecode");
+        assert_eq!(accounts[0].name, "default");
+        let credential = ob_freecode::FreecodeCredential::parse(&accounts[0].secret).unwrap();
+        assert_eq!(credential.refresh_token, "refresh-marker");
+        let row = fixture.accounts().pop().unwrap();
+        assert_eq!(row.meta["installation"], installation);
+    }
+
+    #[test]
+    fn commandcode_imports_auth_and_cpa_files_once() {
+        let fixture = Fixture::new();
+        let key = "user_key_ONE";
+        fixture.write(
+            ".commandcode/auth.json",
+            &format!(r#"{{"COMMANDCODE_API_KEY":"{key}"}}"#),
+        );
+        fixture.write(
+            ".cli-proxy-api/commandcode-bridge-0123456789ab.json",
+            &format!(r#"{{"type":"commandcode-bridge","api_key":"{key}"}}"#),
+        );
+        fixture.write(
+            ".cli-proxy-api/commandcode-bridge-aaaaaaaaaaaa.json",
+            r#"{"type":"commandcode-bridge","api_key":"user_key_TWO","label":"Second","plan":"pro"}"#,
+        );
+        fixture.write(
+            ".cli-proxy-api/commandcode-bridge-bbbbbbbbbbbb.json",
+            r#"{"type":"commandcode-bridge","api_key":"not-a-commandcode-key"}"#,
+        );
+
+        let report = run(
+            Some(&fixture.store),
+            &fixture.options(Some(Source::Commandcode)),
+        )
+        .unwrap();
+        let mut rows = fixture.accounts();
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(rows.len(), 2, "the same key in two files is one account");
+        assert_eq!(rows[0].name, "commandcode-bridge-aaaaaaaaaaaa");
+        assert_eq!(rows[0].plan.as_deref(), Some("pro"));
+        assert_eq!(rows[0].priority, 5);
+        assert_eq!(rows[1].name, "default");
+        assert_eq!(report.counts(), (2, 0, 2));
+
+        let account = fixture
+            .store
+            .load_accounts()
+            .unwrap()
+            .into_iter()
+            .find(|account| account.name == "default")
+            .unwrap();
+        let credential =
+            ob_commandcode::Credential::parse(account.secret.expose(), None, 0, None).unwrap();
+        assert_eq!(credential.api_key(), key.as_bytes());
+    }
+
+    #[test]
+    fn agy_profiles_become_secretless_linked_accounts() {
+        let fixture = Fixture::new();
+        fixture.write(
+            ".agy-profiler/profiles.json",
+            r#"{
+                "version": 1,
+                "active": "one@example.com",
+                "profiles": [
+                    {
+                        "email": "one@example.com",
+                        "label": "Backup",
+                        "fingerprint": "0123456789abcdef",
+                        "addedAt": "2026-12-01T00:00:00Z",
+                        "lastUsed": "2026-12-05T00:00:00Z"
+                    },
+                    {
+                        "email": "two@example.com",
+                        "disabled": true,
+                        "fingerprint": "fedcba9876543210",
+                        "addedAt": "2026-12-02T00:00:00Z"
+                    }
+                ]
+            }"#,
+        );
+        run(Some(&fixture.store), &fixture.options(Some(Source::Agy))).unwrap();
+        let rows = fixture.accounts();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.provider, "agy");
+            assert_eq!(row.meta["linked_to_agy"], true);
+        }
+        let enabled = fixture.store.load_accounts().unwrap();
+        assert_eq!(enabled.len(), 1);
+        assert!(enabled[0].secret.expose().is_empty());
+        let disabled = rows
+            .iter()
+            .find(|row| row.name == "two@example.com")
+            .unwrap();
+        assert!(disabled.disabled);
+        let active = rows
+            .iter()
+            .find(|row| row.name == "one@example.com")
+            .unwrap();
+        assert_eq!(active.label.as_deref(), Some("Backup"));
+        assert_eq!(active.meta["active"], true);
+    }
+
+    #[test]
+    fn from_selection_reads_only_the_named_source() {
+        let fixture = Fixture::new();
+        fixture.write(
+            ".gemini-stealth-bridge/accounts/alpha.json",
+            r#"{"email":"alpha@example.com","cookies":"SID=one"}"#,
+        );
+        fixture.write(
+            ".freecode-bridge/credentials.json",
+            r#"{"dpopPrivJWK":"jwk","refreshToken":"refresh"}"#,
+        );
+        run(
+            Some(&fixture.store),
+            &fixture.options(Some(Source::Freecode)),
+        )
+        .unwrap();
+        let rows = fixture.accounts();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider, "freecode");
+    }
+
+    #[test]
+    fn a_missing_source_is_reported_not_an_error() {
+        let fixture = Fixture::new();
+        let report = run(Some(&fixture.store), &fixture.options(Some(Source::Agy))).unwrap();
+        assert_eq!(report.counts(), (0, 0, 1));
+        assert!(report.render(false).contains("no agy profiles"));
+    }
+
+    #[test]
+    fn old_files_are_never_changed() {
+        let fixture = Fixture::new();
+        let path = fixture.write(
+            ".gemini-stealth-bridge/accounts/alpha.json",
+            r#"{"email":"alpha@example.com","cookies":"SID=one"}"#,
+        );
+        let before = std::fs::read(&path).unwrap();
+        run(Some(&fixture.store), &fixture.options(Some(Source::Gsb))).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn path_overrides_the_single_source_root() {
+        let fixture = Fixture::new();
+        let root = fixture.home.join("copied-state");
+        write_file(
+            &root,
+            "accounts/alpha.json",
+            r#"{"email":"alpha@example.com","cookies":"SID=one"}"#,
+        );
+        let mut options = fixture.options(Some(Source::Gsb));
+        options.path = Some(root);
+        run(Some(&fixture.store), &options).unwrap();
+        assert_eq!(fixture.accounts().len(), 1);
+    }
+}

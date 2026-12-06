@@ -1,0 +1,1 @@
+{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"weekly","displayName":"Gemini Weekly Limit","window":"weekly","remainingFraction":0.75,"resetTime":"2099-01-01T00:00:00Z"},{"bucketId":"5h","displayName":"Gemini Five Hour Limit","window":"5h","remainingFraction":0.4}]}]}

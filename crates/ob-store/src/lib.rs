@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ob_core::{Account, AccountId, AccountStatus, Event, Secret};
+use ob_core::{Account, AccountId, AccountStatus, Caps, Event, Model, Quota, QuotaBucket, Secret};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,7 @@ pub struct AccountRow {
     pub proxy_url: Option<String>,
     pub meta: serde_json::Value,
     pub last_used_at_ms: Option<i64>,
+    pub created_at_ms: i64,
     /// Last four characters of the secret, for display.
     pub secret_last4: String,
 }
@@ -83,6 +84,7 @@ pub struct AccountPatch {
     pub disabled: Option<bool>,
     pub status: Option<(AccountStatus, Option<String>)>,
     pub proxy_url: Option<Option<String>>,
+    pub plan: Option<Option<String>>,
     /// Merged into `meta` (JSON merge patch).
     pub meta_patch: Option<serde_json::Value>,
 }
@@ -116,6 +118,8 @@ pub struct RequestLog {
     pub key_id: Option<String>,
     pub model: String,
     pub served_model: Option<String>,
+    /// The catalog model id the router chose; `None` when nothing was routed.
+    pub routed_model: Option<String>,
     pub provider: Option<String>,
     pub account_id: Option<AccountId>,
     pub prompt_id: Option<String>,
@@ -134,13 +138,218 @@ pub struct RequestLog {
 #[derive(Clone, Debug, Default)]
 pub struct RequestFilter {
     pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
     pub provider: Option<String>,
     pub model: Option<String>,
+    pub account_id: Option<String>,
+    /// `ok`, `error`, or an error code.
+    pub status_text: Option<String>,
+    /// Free text over the model and served model.
+    pub q: Option<String>,
     pub status: Option<u16>,
     pub key_id: Option<String>,
     /// Keyset pagination: rows older than this id's timestamp.
     pub before_ts_ms: Option<i64>,
+    /// Keyset tie-break inside one millisecond.
+    pub before_id: Option<String>,
     pub limit: u32,
+}
+
+/// One catalog row, with the sync state the dashboard shows (PRD §5.6.2).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelRow {
+    pub provider: String,
+    pub id: String,
+    pub display: Option<String>,
+    pub context: Option<u32>,
+    pub caps: Caps,
+    /// `new`, `active` or `gone`.
+    pub state: String,
+    pub first_seen_at_ms: i64,
+    pub last_seen_at_ms: i64,
+    pub missed_syncs: u32,
+}
+
+/// Result of one catalog sync: models inserted and models that just became `gone`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncOutcome {
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// One alias row (PRD §6.1): a model alias or an old client prefix.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AliasRow {
+    /// SQLite rowid, the stable id the admin API deletes by.
+    pub id: i64,
+    /// `model` or `prefix`.
+    pub kind: String,
+    pub provider: Option<String>,
+    pub from: String,
+    pub to: String,
+    /// `seed` or `user`.
+    pub source: String,
+}
+
+/// One custom system prompt (PRD §5.16).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SystemPromptRow {
+    pub id: String,
+    /// `model`, `combo`, `auto` or `provider`.
+    pub target_kind: String,
+    pub target: String,
+    /// `prepend`, `append` or `replace`.
+    pub mode: String,
+    pub text: String,
+    pub enabled: bool,
+    pub version: i64,
+    pub updated_at_ms: i64,
+}
+
+/// One peer instance (PRD §5.11): secrets stay sealed, only a hint leaves the store.
+#[derive(Clone, Debug)]
+pub struct PeerRow {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub admin_key: Option<Secret>,
+    pub admin_key_hint: String,
+    pub cf_client_id: Option<Secret>,
+    pub cf_client_secret: Option<Secret>,
+    pub status: String,
+    pub last_seen_ms: Option<i64>,
+}
+
+/// One `auto/*` profile (PRD §5.16). Capabilities and weights are JSON so a new field does
+/// not need a migration; the server validates them before saving.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutoProfileRow {
+    /// `auto/<short>`, the name the dashboard and the router share.
+    pub name: String,
+    pub required: serde_json::Value,
+    pub allow_providers: Vec<String>,
+    pub deny_providers: Vec<String>,
+    pub weights: serde_json::Value,
+    /// Shipped profiles cannot be deleted.
+    pub seed: bool,
+    pub updated_at_ms: Option<i64>,
+}
+
+/// One benchmark run against one model (PRD §5.16).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BenchRunRow {
+    pub id: String,
+    /// The upstream model id, bare (the dashboard joins it with `provider`).
+    pub model: String,
+    pub provider: String,
+    pub started_ms: i64,
+    pub score_total: i64,
+    /// `{tools, json, code, math, format}`, each 0–100.
+    pub scores: serde_json::Value,
+    pub ttft_ms: Option<i64>,
+    pub tokens_per_s: f64,
+    pub tokens_used: i64,
+}
+
+/// One `requests` row reduced to what auto scoring and the bench scheduler need.
+#[derive(Clone, Debug)]
+pub struct RequestStatRow {
+    pub provider: String,
+    pub model: String,
+    pub ok: bool,
+    pub ttft_ms: Option<u32>,
+}
+
+/// Aggregated request counters for the usage and overview pages.
+#[derive(Clone, Debug, Default)]
+pub struct UsageAggRow {
+    pub provider: String,
+    pub model: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub tokens_cached: i64,
+    pub tokens_reasoning: i64,
+    pub duration_ms: i64,
+}
+
+/// One day of the usage heatmap; every day in range is present, zeros included.
+#[derive(Clone, Debug, Default)]
+pub struct UsageDayRow {
+    pub day: String,
+    pub requests: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    pub tokens_cached: i64,
+    pub tokens_reasoning: i64,
+}
+
+/// One combo chain (PRD §5.9): the stored form the router and the dashboard share.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ComboRow {
+    pub name: String,
+    /// `fallback` or `round-robin`.
+    pub mode: String,
+    pub stickiness: u32,
+    /// Client-facing model ids in chain order.
+    pub steps: Vec<String>,
+    pub updated_at_ms: Option<i64>,
+}
+
+/// One free-lane availability probe result (PRD §5.6.1): `available`, `unavailable` or
+/// `unknown`, kept so a restart and the dashboard can see why a model was hidden.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProbeReportRow {
+    pub provider: String,
+    pub model: String,
+    pub state: String,
+    pub detail: Option<String>,
+    pub checked_at_ms: i64,
+}
+
+/// One registered OpenAI-compatible upstream, as the admin API and the assembly see it.
+#[derive(Clone, Debug)]
+pub struct ProviderInstanceRow {
+    pub id: String,
+    pub kind: String,
+    pub base_url: String,
+    /// `bearer`, `header` or `none`.
+    pub auth_kind: String,
+    pub auth_header: Option<String>,
+    pub secret: Option<Secret>,
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// `fetch` or `static`.
+    pub model_source: String,
+    /// Upstream ids for `model_source = static`.
+    pub models: Vec<String>,
+    /// `passthrough` or `strict`.
+    pub mode: String,
+    pub egress: Option<String>,
+    pub rpm: Option<u32>,
+    pub concurrency: Option<usize>,
+    pub disabled: bool,
+    pub display: Option<String>,
+}
+
+/// Input to [`Store::upsert_provider_instance`]. `secret` is sealed on write.
+#[derive(Clone, Debug)]
+pub struct NewProviderInstance {
+    pub id: String,
+    pub kind: String,
+    pub base_url: String,
+    pub auth_kind: String,
+    pub auth_header: Option<String>,
+    pub secret: Option<Secret>,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub model_source: String,
+    pub models: Vec<String>,
+    pub mode: String,
+    pub egress: Option<String>,
+    pub rpm: Option<u32>,
+    pub concurrency: Option<usize>,
+    pub disabled: bool,
+    pub display: Option<String>,
 }
 
 /// Cloneable handle. Cheap to clone; all clones share one writer and one reader pool.
@@ -151,9 +360,12 @@ pub struct Store {
 
 struct Inner {
     sealer: Arc<Sealer>,
+    /// Kept only so the binary can derive a signing key (media URLs) from the master key.
+    master: Secret,
     writer: Mutex<Option<WriterHandle>>,
     readers: db::ReaderPool,
     dropped: AtomicU64,
+    path: PathBuf,
 }
 
 struct WriterHandle {
@@ -177,6 +389,7 @@ impl Store {
         db::migrate(&mut conn)?;
         db::restrict_db(path)?;
 
+        let master = key.0.clone();
         let sealer = Arc::new(Sealer::new(&key.0)?);
         let (sender, receiver) = std::sync::mpsc::sync_channel(writer::QUEUE_CAPACITY);
         let join = std::thread::Builder::new()
@@ -187,11 +400,23 @@ impl Store {
         Ok(Self {
             inner: Arc::new(Inner {
                 sealer,
+                master,
                 writer: Mutex::new(Some(writer)),
                 readers,
                 dropped: AtomicU64::new(0),
+                path: path.to_path_buf(),
             }),
         })
+    }
+
+    /// A 32-byte key derived from the master key for one named purpose (media URL signatures).
+    /// The input never leaves the process and nothing derived is written to disk.
+    pub fn derive_key(&self, context: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(self.inner.master.expose());
+        hasher.update([0u8]);
+        hasher.update(context);
+        hasher.finalize().into()
     }
 
     // --- accounts ---------------------------------------------------------------------
@@ -322,6 +547,10 @@ impl Store {
             if let Some(proxy_url) = patch.proxy_url {
                 sets.push("proxy_url = ?");
                 values.push(optional_text(proxy_url));
+            }
+            if let Some(plan) = patch.plan {
+                sets.push("plan = ?");
+                values.push(optional_text(plan));
             }
             if let Some(meta_patch) = patch.meta_patch {
                 let current: Option<String> = conn
@@ -562,7 +791,1195 @@ impl Store {
         })
     }
 
+    /// Dedupe for a notification: `true` only when this event key may send now, and the call
+    /// records the time. One message per key per hour (PRD §5.10), decided in one statement so
+    /// two workers cannot both win the same key.
+    pub fn notification_claim(&self, event_key: &str, now_ms: i64) -> Result<bool> {
+        const WINDOW_MS: i64 = 60 * 60 * 1_000;
+        let key = event_key.to_string();
+        let cutoff = now_ms.saturating_sub(WINDOW_MS);
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "INSERT INTO notification_state (event_key, last_sent_at) VALUES (?1, ?2)
+                 ON CONFLICT(event_key) DO UPDATE SET last_sent_at = excluded.last_sent_at
+                 WHERE notification_state.last_sent_at <= ?3",
+                params![key, now_ms, cutoff],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     // --- logs and events (written by the writer thread) ----------------------------------
+
+    // --- M1 admin: accounts, quota, catalog, aliases, instances ------------------------
+
+    /// One account with its unsealed secret, including a disabled (paused) one. Admin actions
+    /// need the secret even when the router would not route to it.
+    pub fn load_account(&self, id: &AccountId) -> Result<Account> {
+        let id = id.0.clone();
+        self.inner.readers.with(|conn| {
+            let raw = conn
+                .query_row(
+                    "SELECT id, provider, name, label, group_name, plan, priority, disabled,
+                            status, status_reason, proxy_url, meta, last_used_at, secret, created_at
+                     FROM accounts WHERE id = ?1",
+                    [&id],
+                    RawAccount::from_row,
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound(id.clone()))?;
+            raw.into_account(&self.inner.sealer)
+        })
+    }
+
+    /// Replace an account's quota buckets (PRD §5.11). One transaction, so the dashboard
+    /// never sees a half-replaced set.
+    pub fn save_quota(&self, id: &AccountId, quota: &Quota) -> Result<()> {
+        let id = id.0.clone();
+        let buckets = quota.buckets.clone();
+        let now = db::now_ms();
+        self.write(move |conn| {
+            conn.execute("DELETE FROM quota_buckets WHERE account_id = ?1", [&id])?;
+            for bucket in &buckets {
+                conn.execute(
+                    "INSERT INTO quota_buckets
+                        (account_id, bucket, \"group\", remaining, total, reset_at, synthetic,
+                         fetched_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        id,
+                        bucket.bucket,
+                        bucket.group.as_deref().unwrap_or(""),
+                        bucket.remaining,
+                        bucket.total,
+                        bucket.reset_at_ms,
+                        i64::from(bucket.synthetic),
+                        now,
+                    ],
+                )?;
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Every stored quota bucket, for the router snapshot after a restart or rebuild.
+    pub fn quotas(&self) -> Result<Vec<(AccountId, Quota)>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT account_id, bucket, \"group\", remaining, total, reset_at, synthetic
+                 FROM quota_buckets",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    AccountId(row.get::<_, String>(0)?),
+                    QuotaBucket {
+                        bucket: row.get(1)?,
+                        group: {
+                            let group: String = row.get(2)?;
+                            (!group.is_empty()).then_some(group)
+                        },
+                        remaining: row.get(3)?,
+                        total: row.get(4)?,
+                        reset_at_ms: row.get(5)?,
+                        synthetic: row.get::<_, i64>(6)? != 0,
+                    },
+                ))
+            })?;
+            let mut out: Vec<(AccountId, Quota)> = Vec::new();
+            for row in rows {
+                let (account, bucket) = row?;
+                match out.iter_mut().find(|(id, _)| id == &account) {
+                    Some((_, quota)) => quota.buckets.push(bucket),
+                    None => out.push((
+                        account,
+                        Quota {
+                            buckets: vec![bucket],
+                        },
+                    )),
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Upsert one provider's catalog and advance sync state (PRD §5.6.2): a model seen for
+    /// the first time is `new`, one present on a later sync becomes `active`, and a model
+    /// missing from two syncs in a row becomes `gone` without being deleted.
+    pub fn sync_models(&self, provider: &str, models: &[Model]) -> Result<SyncOutcome> {
+        let provider = provider.to_string();
+        let models = models.to_vec();
+        let now = db::now_ms();
+        self.write(move |conn| {
+            let mut existing: std::collections::HashMap<String, (String, u32)> =
+                std::collections::HashMap::new();
+            {
+                let mut stmt =
+                    conn.prepare("SELECT id, state, missed_syncs FROM models WHERE provider = ?1")?;
+                let rows = stmt.query_map([&provider], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? as u32,
+                    ))
+                })?;
+                for row in rows {
+                    let (id, state, missed) = row?;
+                    existing.insert(id, (state, missed));
+                }
+            }
+            let mut outcome = SyncOutcome::default();
+            for model in &models {
+                let caps = serde_json::to_string(&model.caps)?;
+                match existing.get(&model.id) {
+                    None => {
+                        conn.execute(
+                            "INSERT INTO models
+                                (provider, id, display, context, caps, state, first_seen_at,
+                                 last_seen_at, missed_syncs)
+                             VALUES (?1, ?2, ?3, ?4, ?5, 'new', ?6, ?6, 0)",
+                            params![provider, model.id, model.display, model.context, caps, now],
+                        )?;
+                        outcome.added += 1;
+                    }
+                    Some((state, _)) => {
+                        // `gone` that came back is active again; `new` graduates on the next
+                        // sync so the dashboard keeps the badge for one interval.
+                        let next = if state == "new" || state == "gone" {
+                            "active"
+                        } else {
+                            state.as_str()
+                        };
+                        conn.execute(
+                            "UPDATE models SET display = ?3, context = ?4, caps = ?5, state = ?6,
+                                 last_seen_at = ?7, missed_syncs = 0
+                             WHERE provider = ?1 AND id = ?2",
+                            params![
+                                provider,
+                                model.id,
+                                model.display,
+                                model.context,
+                                caps,
+                                next,
+                                now
+                            ],
+                        )?;
+                    }
+                }
+            }
+            for (id, (state, missed)) in existing {
+                if models.iter().any(|model| model.id == id) {
+                    continue;
+                }
+                let missed = missed.saturating_add(1);
+                let mut next = state.as_str();
+                if missed >= 2 && state != "gone" {
+                    next = "gone";
+                    outcome.removed += 1;
+                }
+                conn.execute(
+                    "UPDATE models SET missed_syncs = ?3, state = ?4
+                     WHERE provider = ?1 AND id = ?2",
+                    params![provider, id, missed as i64, next],
+                )?;
+            }
+
+            Ok(outcome)
+        })
+    }
+
+    pub fn list_models(&self, provider: Option<&str>) -> Result<Vec<ModelRow>> {
+        let provider = provider.map(str::to_string);
+        self.inner.readers.with(|conn| {
+            let sql = if provider.is_some() {
+                "SELECT provider, id, display, context, caps, state, first_seen_at, last_seen_at,
+                        missed_syncs
+                 FROM models WHERE provider = ?1 ORDER BY provider, id"
+            } else {
+                "SELECT provider, id, display, context, caps, state, first_seen_at, last_seen_at,
+                        missed_syncs
+                 FROM models ORDER BY provider, id"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let map = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ModelRow> {
+                let caps: String = row.get(4)?;
+                Ok(ModelRow {
+                    provider: row.get(0)?,
+                    id: row.get(1)?,
+                    display: row.get(2)?,
+                    context: row.get::<_, Option<i64>>(3)?.map(|value| value as u32),
+                    caps: serde_json::from_str(&caps).unwrap_or_default(),
+                    state: row.get(5)?,
+                    first_seen_at_ms: row.get(6)?,
+                    last_seen_at_ms: row.get(7)?,
+                    missed_syncs: row.get::<_, i64>(8)? as u32,
+                })
+            };
+            let mut out = Vec::new();
+            if let Some(provider) = provider {
+                let rows = stmt.query_map([provider], map)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            } else {
+                let rows = stmt.query_map([], map)?;
+                for row in rows {
+                    out.push(row?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Catalog as the router publishes it: models that are not `gone`.
+    pub fn router_models(&self, provider: &str) -> Result<Vec<Model>> {
+        Ok(self
+            .list_models(Some(provider))?
+            .into_iter()
+            .filter(|row| row.state != "gone")
+            .map(|row| Model {
+                id: row.id,
+                display: row.display,
+                context: row.context,
+                caps: row.caps,
+            })
+            .collect())
+    }
+
+    pub fn aliases(&self) -> Result<Vec<AliasRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, kind, provider, \"from\", \"to\", source FROM aliases
+                 ORDER BY kind, COALESCE(provider, ''), \"from\"",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(AliasRow {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    provider: row.get(2)?,
+                    from: row.get(3)?,
+                    to: row.get(4)?,
+                    source: row.get(5)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn combos(&self) -> Result<Vec<ComboRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT name, mode, stickiness, steps, updated_at FROM combos ORDER BY name",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let steps: String = row.get(3)?;
+                Ok(ComboRow {
+                    name: row.get(0)?,
+                    mode: row.get(1)?,
+                    stickiness: row.get::<_, i64>(2)?.max(1) as u32,
+                    steps: serde_json::from_str(&steps).unwrap_or_default(),
+                    updated_at_ms: row.get(4)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_combo(
+        &self,
+        name: &str,
+        mode: &str,
+        stickiness: u32,
+        steps: &[String],
+    ) -> Result<()> {
+        let name = name.to_string();
+        let mode = mode.to_string();
+        let stickiness = i64::from(stickiness.max(1));
+        let steps = serde_json::to_string(steps)?;
+        let now = db::now_ms();
+        self.write(move |conn| {
+            conn.execute(
+                "INSERT INTO combos (name, mode, stickiness, steps, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(name) DO UPDATE SET
+                     mode = excluded.mode,
+                     stickiness = excluded.stickiness,
+                     steps = excluded.steps,
+                     updated_at = excluded.updated_at",
+                params![name, mode, stickiness, steps, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_combo(&self, name: &str) -> Result<bool> {
+        let name = name.to_string();
+        self.write(move |conn| {
+            let changed = conn.execute("DELETE FROM combos WHERE name = ?1", [&name])?;
+            Ok(changed > 0)
+        })
+    }
+
+    // --- M3 admin: aliases, system prompts, peers -------------------------------------
+
+    pub fn add_alias(
+        &self,
+        kind: &str,
+        provider: Option<&str>,
+        from: &str,
+        to: &str,
+    ) -> Result<i64> {
+        let kind = kind.to_string();
+        let provider = provider.map(str::to_string);
+        let from = from.to_string();
+        let to = to.to_string();
+        self.write(move |conn| {
+            let result = conn.execute(
+                "INSERT INTO aliases (kind, provider, \"from\", \"to\", source)
+                 VALUES (?1, ?2, ?3, ?4, 'user')",
+                params![kind, provider, from, to],
+            );
+            match result {
+                Ok(_) => Ok(conn.last_insert_rowid()),
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    Err(StoreError::Conflict(from))
+                }
+                Err(error) => Err(error.into()),
+            }
+        })
+    }
+
+    pub fn alias_by_id(&self, id: i64) -> Result<Option<AliasRow>> {
+        self.inner.readers.with(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT rowid, kind, provider, \"from\", \"to\", source
+                     FROM aliases WHERE rowid = ?1",
+                    [id],
+                    |row| {
+                        Ok(AliasRow {
+                            id: row.get(0)?,
+                            kind: row.get(1)?,
+                            provider: row.get(2)?,
+                            from: row.get(3)?,
+                            to: row.get(4)?,
+                            source: row.get(5)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn delete_alias(&self, id: i64) -> Result<bool> {
+        self.write(move |conn| {
+            let changed = conn.execute("DELETE FROM aliases WHERE rowid = ?1", [id])?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn list_system_prompts(
+        &self,
+        target_kind: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<Vec<SystemPromptRow>> {
+        let mut clauses: Vec<&str> = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
+        if let Some(kind) = target_kind {
+            clauses.push("target_kind = ?");
+            values.push(Value::Text(kind.to_string()));
+        }
+        if let Some(target) = target {
+            clauses.push("target = ?");
+            values.push(Value::Text(target.to_string()));
+        }
+        let mut sql = String::from(
+            "SELECT id, target_kind, target, mode, text, enabled, version, updated_at
+             FROM system_prompts",
+        );
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(" ORDER BY target_kind, target");
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(values.iter()), system_prompt_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn system_prompt(&self, id: &str) -> Result<Option<SystemPromptRow>> {
+        self.inner.readers.with(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, target_kind, target, mode, text, enabled, version, updated_at
+                     FROM system_prompts WHERE id = ?1",
+                    [id],
+                    system_prompt_row,
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn insert_system_prompt(&self, row: &SystemPromptRow) -> Result<()> {
+        let row = row.clone();
+        let now = db::now_ms();
+        self.write(move |conn| {
+            conn.execute(
+                "INSERT INTO system_prompts
+                     (id, target_kind, target, mode, text, enabled, version, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+                params![
+                    row.id,
+                    row.target_kind,
+                    row.target,
+                    row.mode,
+                    row.text,
+                    i64::from(row.enabled),
+                    now
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Bumps `version` and returns the stored version and update time.
+    pub fn update_system_prompt(&self, row: &SystemPromptRow) -> Result<(i64, i64)> {
+        let row = row.clone();
+        let now = db::now_ms();
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE system_prompts
+                 SET target_kind = ?2, target = ?3, mode = ?4, text = ?5, enabled = ?6,
+                     version = version + 1, updated_at = ?7
+                 WHERE id = ?1",
+                params![
+                    row.id,
+                    row.target_kind,
+                    row.target,
+                    row.mode,
+                    row.text,
+                    i64::from(row.enabled),
+                    now
+                ],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(row.id));
+            }
+            let version: i64 = conn.query_row(
+                "SELECT version FROM system_prompts WHERE id = ?1",
+                [&row.id],
+                |row| row.get(0),
+            )?;
+            Ok((version, now))
+        })
+    }
+
+    pub fn delete_system_prompt(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        self.write(move |conn| {
+            let changed = conn.execute("DELETE FROM system_prompts WHERE id = ?1", [&id])?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn peers(&self) -> Result<Vec<PeerRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, url, admin_key_enc, cf_client_id_enc, cf_client_secret_enc,
+                        last_seen_at, status
+                 FROM peers ORDER BY name",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                    row.get::<_, Option<Vec<u8>>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, name, url, admin, client, secret, last_seen, status) = row?;
+                let open = |field: &str, sealed: Option<Vec<u8>>| -> Result<Option<Secret>> {
+                    match sealed {
+                        Some(sealed) => Ok(Some(
+                            self.inner
+                                .sealer
+                                .open(&format!("peer:{id}:{field}"), &sealed)?,
+                        )),
+                        None => Ok(None),
+                    }
+                };
+                let admin_key = open("admin_key", admin)?;
+                out.push(PeerRow {
+                    admin_key_hint: hint(&admin_key),
+                    admin_key,
+                    cf_client_id: open("cf_client_id", client)?,
+                    cf_client_secret: open("cf_client_secret", secret)?,
+                    id,
+                    name,
+                    url,
+                    status,
+                    last_seen_ms: last_seen,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn peer(&self, id: &str) -> Result<Option<PeerRow>> {
+        Ok(self.peers()?.into_iter().find(|peer| peer.id == id))
+    }
+
+    pub fn upsert_peer(
+        &self,
+        id: &str,
+        name: &str,
+        url: &str,
+        admin_key: Option<&Secret>,
+        cf_client_id: Option<&Secret>,
+        cf_client_secret: Option<&Secret>,
+    ) -> Result<()> {
+        let seal = |field: &str, value: Option<&Secret>| -> Result<Option<Vec<u8>>> {
+            match value {
+                Some(value) => Ok(Some(
+                    self.inner
+                        .sealer
+                        .seal(&format!("peer:{id}:{field}"), value.expose())?,
+                )),
+                None => Ok(None),
+            }
+        };
+        let admin = seal("admin_key", admin_key)?;
+        let client = seal("cf_client_id", cf_client_id)?;
+        let secret = seal("cf_client_secret", cf_client_secret)?;
+        let id = id.to_string();
+        let name = name.to_string();
+        let url = url.to_string();
+        self.write(move |conn| {
+            conn.execute(
+                "INSERT INTO peers (id, name, url, admin_key_enc, cf_client_id_enc,
+                                    cf_client_secret_enc, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'unknown')
+                 ON CONFLICT (id) DO UPDATE SET
+                     name = excluded.name,
+                     url = excluded.url,
+                     admin_key_enc = COALESCE(excluded.admin_key_enc, peers.admin_key_enc),
+                     cf_client_id_enc =
+                         COALESCE(excluded.cf_client_id_enc, peers.cf_client_id_enc),
+                     cf_client_secret_enc =
+                         COALESCE(excluded.cf_client_secret_enc, peers.cf_client_secret_enc)",
+                params![id, name, url, admin, client, secret],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_peer(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        self.write(move |conn| {
+            let changed = conn.execute("DELETE FROM peers WHERE id = ?1", [&id])?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn set_peer_status(&self, id: &str, status: &str, last_seen_ms: Option<i64>) -> Result<()> {
+        let id = id.to_string();
+        let status = status.to_string();
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE peers SET status = ?2, last_seen_at = COALESCE(?3, last_seen_at)
+                 WHERE id = ?1",
+                params![id, status, last_seen_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    // --- M6 admin: auto profiles and benchmark runs (PRD §5.16) -----------------------
+
+    pub fn auto_profiles(&self) -> Result<Vec<AutoProfileRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT name, caps_required, min_context, providers_allow, providers_deny,
+                        weights, seed
+                 FROM auto_profiles ORDER BY name",
+            )?;
+            let rows = stmt.query_map([], auto_profile_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn auto_profile(&self, name: &str) -> Result<Option<AutoProfileRow>> {
+        self.inner.readers.with(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT name, caps_required, min_context, providers_allow, providers_deny,
+                            weights, seed
+                     FROM auto_profiles WHERE name = ?1",
+                    [name],
+                    auto_profile_row,
+                )
+                .optional()?)
+        })
+    }
+
+    /// Inserts or replaces an owner profile. Seed rows keep their flag and `updated_at` is
+    /// bumped on every save.
+    pub fn put_auto_profile(&self, row: AutoProfileRow) -> Result<()> {
+        let mut required = row.required;
+        let min_context = required
+            .get("min_context")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|value| *value > 0);
+        if let serde_json::Value::Object(map) = &mut required {
+            map.remove("min_context");
+        }
+        let required = required.to_string();
+        let allow = serde_json::to_string(&row.allow_providers)?;
+        let deny = serde_json::to_string(&row.deny_providers)?;
+        let weights = row.weights.to_string();
+        self.write(move |conn| {
+            conn.execute(
+                "INSERT INTO auto_profiles
+                    (name, caps_required, min_context, providers_allow, providers_deny, weights,
+                     enabled, seed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0)
+                 ON CONFLICT (name) DO UPDATE SET
+                     caps_required = excluded.caps_required,
+                     min_context = excluded.min_context,
+                     providers_allow = excluded.providers_allow,
+                     providers_deny = excluded.providers_deny,
+                     weights = excluded.weights",
+                params![row.name, required, min_context, allow, deny, weights],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Deletes a profile. `Some(true)` means it exists but is a seed and was kept.
+    pub fn delete_auto_profile(&self, name: &str) -> Result<Option<bool>> {
+        let name = name.to_string();
+        self.write(move |conn| {
+            let seed: Option<bool> = conn
+                .query_row(
+                    "SELECT seed FROM auto_profiles WHERE name = ?1",
+                    [&name],
+                    |row| row.get::<_, i64>(0).map(|value| value != 0),
+                )
+                .optional()?;
+            let Some(seed) = seed else {
+                return Ok(None);
+            };
+            if seed {
+                return Ok(Some(true));
+            }
+            conn.execute("DELETE FROM auto_profiles WHERE name = ?1", [&name])?;
+            Ok(Some(false))
+        })
+    }
+
+    pub fn bench_runs(&self, model: Option<&str>) -> Result<Vec<BenchRunRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, model, provider, ts, total, scores, ttft_ms, tok_s, tokens
+                 FROM bench_runs
+                 WHERE (?1 IS NULL OR model = ?1 OR provider || '/' || model = ?1)
+                 ORDER BY ts DESC LIMIT 500",
+            )?;
+            let rows = stmt.query_map([model], bench_run_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn insert_bench_run(&self, row: BenchRunRow) -> Result<()> {
+        let scores = row.scores.to_string();
+        self.write(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO bench_runs
+                    (id, model, provider, ts, total, scores, ttft_ms, tok_s, tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    row.id,
+                    row.model,
+                    row.provider,
+                    row.started_ms,
+                    row.score_total,
+                    scores,
+                    row.ttft_ms,
+                    row.tokens_per_s,
+                    row.tokens_used
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The latest score per provider+model, for `ModelStats.bench_score`.
+    pub fn latest_bench_scores(&self) -> Result<Vec<(String, String, f64)>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT b.provider, b.model, b.total
+                 FROM bench_runs b
+                 WHERE b.ts = (
+                     SELECT MAX(ts) FROM bench_runs
+                     WHERE provider = b.provider AND model = b.model
+                 )",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, f64>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// When a model was last benchmarked, for the seven-day nightly rule.
+    pub fn last_bench_ms(&self, provider: &str, model: &str) -> Result<Option<i64>> {
+        self.inner.readers.with(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT MAX(ts) FROM bench_runs WHERE provider = ?1 AND model = ?2",
+                    params![provider, model],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    /// Rows for the 24-hour auto score: success flag and TTFT only.
+    pub fn request_stats_since(&self, since_ms: i64) -> Result<Vec<RequestStatRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT provider, COALESCE(routed_model, model), status, ttft_ms
+                 FROM requests
+                 WHERE ts >= ?1 AND provider IS NOT NULL AND provider <> ''",
+            )?;
+            let rows = stmt.query_map([since_ms], |row| {
+                let provider: String = row.get(0)?;
+                let model: String = row.get(1)?;
+                // Rows from before `routed_model` hold the client id, often `<provider>/<id>`.
+                let model = model
+                    .strip_prefix(&format!("{provider}/"))
+                    .map(str::to_string)
+                    .unwrap_or(model);
+                Ok(RequestStatRow {
+                    provider,
+                    model,
+                    ok: row.get::<_, i64>(2)? == 200,
+                    ttft_ms: row.get(3)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    // --- M3 admin: request log, events, usage -----------------------------------------
+
+    pub fn request_by_id(&self, id: &str) -> Result<Option<RequestLog>> {
+        self.inner.readers.with(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, ts, key_id, model, served_model, provider, account_id, prompt_id,
+                            prompt_version, status, error_code, ttft_ms, duration_ms, tokens_in,
+                            tokens_out, tokens_cached, tokens_reasoning, failovers
+                     FROM requests WHERE id = ?1",
+                    [id],
+                    raw_request,
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn events_for_request(&self, request_id: &str) -> Result<Vec<Event>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT ts, level, kind, provider, account_id, request_id, message, data
+                 FROM events WHERE request_id = ?1 ORDER BY ts, id",
+            )?;
+            let rows = stmt.query_map([request_id], |row| {
+                let level: String = row.get(1)?;
+                let data: String = row.get(7)?;
+                Ok(Event {
+                    ts_ms: row.get(0)?,
+                    level: writer::level_from_str(&level),
+                    kind: row.get(2)?,
+                    provider: row.get(3)?,
+                    account_id: row.get::<_, Option<String>>(4)?.map(AccountId),
+                    request_id: row.get(5)?,
+                    message: row.get(6)?,
+                    data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Per model counters over a range, from the retained `requests` rows.
+    pub fn usage_models(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        provider: Option<&str>,
+    ) -> Result<Vec<UsageAggRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(provider, ''), model,
+                        COUNT(*), SUM(CASE WHEN status = 200 THEN 0 ELSE 1 END),
+                        COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0),
+                        COALESCE(SUM(tokens_cached), 0), COALESCE(SUM(tokens_reasoning), 0),
+                        COALESCE(SUM(duration_ms), 0)
+                 FROM requests
+                 WHERE ts >= ?1 AND ts <= ?2 AND (?3 IS NULL OR provider = ?3)
+                 GROUP BY provider, model ORDER BY provider, model",
+            )?;
+            let rows = stmt.query_map(params![since_ms, until_ms, provider], |row| {
+                Ok(UsageAggRow {
+                    provider: row.get(0)?,
+                    model: row.get(1)?,
+                    requests: row.get(2)?,
+                    errors: row.get(3)?,
+                    tokens_in: row.get(4)?,
+                    tokens_out: row.get(5)?,
+                    tokens_cached: row.get(6)?,
+                    tokens_reasoning: row.get(7)?,
+                    duration_ms: row.get(8)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Non-null TTFT samples in a range, for the p50 the dashboard shows.
+    pub fn usage_ttft(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        provider: Option<&str>,
+    ) -> Result<Vec<(String, String, u32)>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT COALESCE(provider, ''), model, ttft_ms FROM requests
+                 WHERE ts >= ?1 AND ts <= ?2 AND ttft_ms IS NOT NULL
+                   AND (?3 IS NULL OR provider = ?3)",
+            )?;
+            let rows = stmt.query_map(params![since_ms, until_ms, provider], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Every day from `days` ago to today (UTC), zeros filled from a recursive CTE. Today and
+    /// anything newer than a sealed day come from the live `requests` rows.
+    pub fn usage_days(&self, days: u32, provider: Option<&str>) -> Result<Vec<UsageDayRow>> {
+        let offset = format!("-{} days", days.max(1) - 1);
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "WITH RECURSIVE days(d) AS (
+                     SELECT date('now', ?1)
+                     UNION ALL
+                     SELECT date(d, '+1 day') FROM days WHERE d < date('now')
+                 ),
+                 live AS (
+                     SELECT day, requests,
+                            tokens_in, tokens_out, tokens_cached, tokens_reasoning
+                     FROM (
+                         SELECT date(ts / 1000, 'unixepoch') AS day, COUNT(*) AS requests,
+                                SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out,
+                                SUM(tokens_cached) AS tokens_cached,
+                                SUM(tokens_reasoning) AS tokens_reasoning
+                         FROM requests
+                         WHERE date(ts / 1000, 'unixepoch') >= date('now')
+                           AND (?2 IS NULL OR provider = ?2)
+                         GROUP BY day
+                     )
+                     UNION ALL
+                     SELECT day, requests, tokens_in, tokens_out, tokens_cached,
+                            tokens_reasoning
+                     FROM usage_daily
+                     WHERE day < date('now') AND (?2 IS NULL OR provider = ?2)
+                 )
+                 SELECT days.d, COALESCE(SUM(live.requests), 0),
+                        COALESCE(SUM(live.tokens_in), 0), COALESCE(SUM(live.tokens_out), 0),
+                        COALESCE(SUM(live.tokens_cached), 0),
+                        COALESCE(SUM(live.tokens_reasoning), 0)
+                 FROM days LEFT JOIN live ON live.day = days.d
+                 GROUP BY days.d ORDER BY days.d",
+            )?;
+            let rows = stmt.query_map(params![offset, provider], |row| {
+                Ok(UsageDayRow {
+                    day: row.get(0)?,
+                    requests: row.get(1)?,
+                    tokens_in: row.get(2)?,
+                    tokens_out: row.get(3)?,
+                    tokens_cached: row.get(4)?,
+                    tokens_reasoning: row.get(5)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Requests and errors per minute since `since_ms`, for the overview sparkline.
+    pub fn requests_per_minute(&self, since_ms: i64) -> Result<Vec<(i64, i64, i64)>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT (ts / 60000) * 60000 AS minute, COUNT(*),
+                        SUM(CASE WHEN status = 200 THEN 0 ELSE 1 END)
+                 FROM requests WHERE ts >= ?1 GROUP BY minute ORDER BY minute",
+            )?;
+            let rows = stmt.query_map([since_ms], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn db_path(&self) -> std::path::PathBuf {
+        self.inner.path.clone()
+    }
+
+    pub fn db_size_bytes(&self) -> u64 {
+        std::fs::metadata(&self.inner.path)
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+    }
+
+    pub fn probe_reports(&self, provider: &str) -> Result<Vec<ProbeReportRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT provider, model, state, detail, checked_at
+                 FROM probe_reports WHERE provider = ?1 ORDER BY model",
+            )?;
+            let rows = stmt.query_map([provider], |row| {
+                Ok(ProbeReportRow {
+                    provider: row.get(0)?,
+                    model: row.get(1)?,
+                    state: row.get(2)?,
+                    detail: row.get(3)?,
+                    checked_at_ms: row.get(4)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Replaces the reports of one provider with a fresh probe round.
+    pub fn save_probe_reports(&self, provider: &str, reports: &[ProbeReportRow]) -> Result<()> {
+        let provider = provider.to_string();
+        let reports = reports.to_vec();
+        self.write(move |conn| {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let result = (|| -> Result<()> {
+                conn.execute("DELETE FROM probe_reports WHERE provider = ?1", [&provider])?;
+                let mut stmt = conn.prepare(
+                    "INSERT INTO probe_reports (provider, model, state, detail, checked_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for report in &reports {
+                    stmt.execute(params![
+                        report.provider,
+                        report.model,
+                        report.state,
+                        report.detail,
+                        report.checked_at_ms,
+                    ])?;
+                }
+                Ok(())
+            })();
+            match result {
+                Ok(()) => {
+                    conn.execute_batch("COMMIT")?;
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    pub fn provider_instances(&self) -> Result<Vec<ProviderInstanceRow>> {
+        let sealer = &self.inner.sealer;
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, kind, base_url, auth_kind, auth_header, secret, headers, model_source,
+                        models, mode, egress, rpm, concurrency, disabled, display
+                 FROM provider_instances ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let id: String = row.get(0)?;
+                let secret: Option<Vec<u8>> = row.get(5)?;
+                let headers: String = row.get(6)?;
+                let models: String = row.get(8)?;
+                Ok(ProviderInstanceRow {
+                    id: id.clone(),
+                    kind: row.get(1)?,
+                    base_url: row.get(2)?,
+                    auth_kind: row.get(3)?,
+                    auth_header: row.get(4)?,
+                    // Unsealing is done below, outside the rusqlite closure.
+                    secret: secret.map(|_| Secret::new(Vec::new())),
+                    headers: serde_json::from_str(&headers).unwrap_or_default(),
+                    model_source: row.get(7)?,
+                    models: serde_json::from_str(&models).unwrap_or_default(),
+                    mode: row.get(9)?,
+                    egress: row.get(10)?,
+                    rpm: row.get::<_, Option<i64>>(11)?.map(|value| value as u32),
+                    concurrency: row.get::<_, Option<i64>>(12)?.map(|value| value as usize),
+                    disabled: row.get::<_, i64>(13)? != 0,
+                    display: row.get(14)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let mut instance = row?;
+                if instance.secret.is_some() {
+                    let sealed: Vec<u8> = conn.query_row(
+                        "SELECT secret FROM provider_instances WHERE id = ?1",
+                        [&instance.id],
+                        |row| row.get(0),
+                    )?;
+                    instance.secret =
+                        Some(sealer.open(&format!("instance:{}", instance.id), &sealed)?);
+                }
+                out.push(instance);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_provider_instance(&self, instance: NewProviderInstance) -> Result<()> {
+        let sealer = Arc::clone(&self.inner.sealer);
+        self.write(move |conn| {
+            let sealed = match &instance.secret {
+                Some(secret) => Some(
+                    sealer
+                        .seal(&format!("instance:{}", instance.id), secret.expose())?
+                        .to_vec(),
+                ),
+                None => None,
+            };
+            let headers = serde_json::to_string(&instance.headers)?;
+            let models = serde_json::to_string(&instance.models)?;
+            conn.execute(
+                "INSERT INTO provider_instances
+                    (id, kind, base_url, auth_kind, auth_header, secret, headers, model_source,
+                     models, mode, egress, rpm, concurrency, disabled, display)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(id) DO UPDATE SET
+                    kind = excluded.kind,
+                    base_url = excluded.base_url,
+                    auth_kind = excluded.auth_kind,
+                    auth_header = excluded.auth_header,
+                    secret = COALESCE(excluded.secret, provider_instances.secret),
+                    headers = excluded.headers,
+                    model_source = excluded.model_source,
+                    models = excluded.models,
+                    mode = excluded.mode,
+                    egress = excluded.egress,
+                    rpm = excluded.rpm,
+                    concurrency = excluded.concurrency,
+                    disabled = excluded.disabled,
+                    display = excluded.display",
+                params![
+                    instance.id,
+                    instance.kind,
+                    instance.base_url,
+                    instance.auth_kind,
+                    instance.auth_header,
+                    sealed,
+                    headers,
+                    instance.model_source,
+                    models,
+                    instance.mode,
+                    instance.egress,
+                    instance.rpm.map(i64::from),
+                    instance.concurrency.map(|value| value as i64),
+                    i64::from(instance.disabled),
+                    instance.display,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_provider_instance(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        self.write(move |conn| {
+            let changed = conn.execute("DELETE FROM provider_instances WHERE id = ?1", [&id])?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(id));
+            }
+            Ok(())
+        })
+    }
 
     /// Never blocks. Returns `false` and counts a drop when the channel is full.
     pub fn log_request(&self, row: RequestLog) -> bool {
@@ -581,6 +1998,10 @@ impl Store {
             clauses.push("ts >= ?");
             values.push(Value::Integer(since));
         }
+        if let Some(until) = filter.until_ms {
+            clauses.push("ts <= ?");
+            values.push(Value::Integer(until));
+        }
         if let Some(provider) = &filter.provider {
             clauses.push("provider = ?");
             values.push(Value::Text(provider.clone()));
@@ -588,6 +2009,29 @@ impl Store {
         if let Some(model) = &filter.model {
             clauses.push("model = ?");
             values.push(Value::Text(model.clone()));
+        }
+        if let Some(account) = &filter.account_id {
+            clauses.push("account_id = ?");
+            values.push(Value::Text(account.clone()));
+        }
+        if let Some(text) = &filter.status_text {
+            match text.as_str() {
+                "ok" => clauses.push("status = 200"),
+                "error" => clauses.push("status <> 200"),
+                code => {
+                    clauses.push("(error_code = ? OR CAST(status AS TEXT) = ?)");
+                    values.push(Value::Text(code.to_string()));
+                    values.push(Value::Text(code.to_string()));
+                }
+            }
+        }
+        if let Some(q) = &filter.q
+            && !q.trim().is_empty()
+        {
+            clauses.push("(model LIKE ? OR served_model LIKE ?)");
+            let needle = format!("%{}%", q.trim());
+            values.push(Value::Text(needle.clone()));
+            values.push(Value::Text(needle));
         }
         if let Some(status) = filter.status {
             clauses.push("status = ?");
@@ -598,8 +2042,12 @@ impl Store {
             values.push(Value::Text(key_id.clone()));
         }
         if let Some(before) = filter.before_ts_ms {
-            clauses.push("ts < ?");
+            clauses.push("(ts < ? OR (ts = ? AND id < ?))");
             values.push(Value::Integer(before));
+            values.push(Value::Integer(before));
+            values.push(Value::Text(
+                filter.before_id.clone().unwrap_or_else(|| "~".to_string()),
+            ));
         }
         let mut sql = String::from(
             "SELECT id, ts, key_id, model, served_model, provider, account_id, prompt_id,
@@ -849,7 +2297,7 @@ impl Store {
     fn query_accounts(&self, where_clause: &str) -> Result<Vec<RawAccount>> {
         let sql = format!(
             "SELECT id, provider, name, label, group_name, plan, priority, disabled, status,
-                    status_reason, proxy_url, meta, last_used_at, secret
+                    status_reason, proxy_url, meta, last_used_at, secret, created_at
              FROM accounts {where_clause} ORDER BY priority DESC, provider, name"
         );
         self.inner.readers.with(|conn| {
@@ -959,6 +2407,7 @@ struct RawAccount {
     meta: String,
     last_used_at: Option<i64>,
     secret: Vec<u8>,
+    created_at: i64,
 }
 
 impl RawAccount {
@@ -978,6 +2427,7 @@ impl RawAccount {
             meta: row.get(11)?,
             last_used_at: row.get(12)?,
             secret: row.get(13)?,
+            created_at: row.get(14)?,
         })
     }
 
@@ -1006,6 +2456,7 @@ impl RawAccount {
             proxy_url: self.proxy_url,
             meta,
             last_used_at_ms: self.last_used_at,
+            created_at_ms: self.created_at,
             secret_last4: secret.last4(),
         })
     }
@@ -1059,6 +2510,7 @@ fn raw_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLog> {
         key_id: row.get(2)?,
         model: row.get(3)?,
         served_model: row.get(4)?,
+        routed_model: None,
         provider: row.get(5)?,
         account_id: row.get::<_, Option<String>>(6)?.map(AccountId),
         prompt_id: row.get(7)?,
@@ -1073,4 +2525,63 @@ fn raw_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLog> {
         tokens_reasoning: row.get::<_, i64>(16)? as u64,
         failovers: row.get::<_, i64>(17)? as u8,
     })
+}
+
+fn auto_profile_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutoProfileRow> {
+    let allow: String = row.get(3)?;
+    let deny: String = row.get(4)?;
+    let mut required: serde_json::Value =
+        serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or_default();
+    if let serde_json::Value::Object(map) = &mut required {
+        map.insert(
+            "min_context".to_string(),
+            serde_json::json!(row.get::<_, Option<i64>>(2)?),
+        );
+    }
+    Ok(AutoProfileRow {
+        name: row.get(0)?,
+        required,
+        allow_providers: serde_json::from_str(&allow).unwrap_or_default(),
+        deny_providers: serde_json::from_str(&deny).unwrap_or_default(),
+        weights: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or_default(),
+        seed: row.get::<_, i64>(6)? != 0,
+        updated_at_ms: None,
+    })
+}
+
+fn bench_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BenchRunRow> {
+    Ok(BenchRunRow {
+        id: row.get(0)?,
+        model: row.get(1)?,
+        provider: row.get(2)?,
+        started_ms: row.get(3)?,
+        score_total: row.get::<_, f64>(4)? as i64,
+        scores: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or_default(),
+        ttft_ms: row.get(6)?,
+        tokens_per_s: row.get(7)?,
+        tokens_used: row.get(8)?,
+    })
+}
+
+fn system_prompt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SystemPromptRow> {
+    Ok(SystemPromptRow {
+        id: row.get(0)?,
+        target_kind: row.get(1)?,
+        target: row.get(2)?,
+        mode: row.get(3)?,
+        text: row.get(4)?,
+        enabled: row.get::<_, i64>(5)? != 0,
+        version: row.get(6)?,
+        updated_at_ms: row.get(7)?,
+    })
+}
+
+/// Last four characters for a masked secret display.
+fn hint(secret: &Option<Secret>) -> String {
+    let Some(secret) = secret else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(secret.expose());
+    let chars: Vec<char> = text.chars().collect();
+    chars[chars.len().saturating_sub(4)..].iter().collect()
 }

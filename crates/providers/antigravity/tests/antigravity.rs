@@ -1,0 +1,776 @@
+#![allow(clippy::unwrap_used)]
+mod common;
+
+use std::sync::Arc;
+
+use common::{account as make_account, credential, provider as make_provider, shared_sink};
+use futures::StreamExt;
+use ob_core::{
+    AccountId, AccountLease, ChatEvent, ChatRequest, EventStream, Kind, Message, Provider, Role,
+    testkit::{ContractCase, ContractSuite, Fixture, contract_with},
+};
+use serde_json::{Value, json};
+
+const STREAM: &str = "/v1internal:streamGenerateContent?alt=sse";
+const GENERATE: &str = "/v1internal:generateContent";
+
+fn sse(body: &str) -> String {
+    body.to_string()
+}
+
+fn chat_request(model: &str) -> ChatRequest {
+    ChatRequest {
+        model: model.to_string(),
+        messages: vec![Message {
+            role: Role::User,
+            content: json!("hi"),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }],
+        tools: None,
+        tool_choice: None,
+        max_tokens: Some(64),
+        temperature: None,
+        top_p: None,
+        stop: None,
+        response_format: None,
+        reasoning_effort: None,
+        extra: Default::default(),
+        allow_model_fallback: false,
+        conversation_key: Some("conv-1".to_string()),
+    }
+}
+
+async fn collect(mut stream: EventStream) -> Vec<ChatEvent> {
+    let mut events = Vec::new();
+    while let Some(item) = stream.next().await {
+        events.push(item.expect("event"));
+    }
+    events
+}
+
+fn stream_fixture() -> Fixture {
+    Fixture::new("POST", STREAM, 200)
+        .header("content-type", "text/event-stream")
+        .chunk(
+            sse("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello\"}]}}]}\n\n"),
+            0,
+        )
+        .chunk(
+            sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" world\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":2}}\n\n"),
+            0,
+        )
+}
+
+#[tokio::test]
+async fn contract_stream_error_and_cancel() {
+    let upstream = std::sync::Arc::new(ob_core::testkit::FakeUpstream::start(vec![
+        stream_fixture(),
+        Fixture::new("POST", STREAM, 403).chunk(
+            sse("{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"details\":[{\"reason\":\"TOS_VIOLATION\"}]}}"),
+            0,
+        ),
+        Fixture::new("POST", STREAM, 200)
+            .chunk(
+                sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"stay\"}]}}]}\n\n"),
+                0,
+            )
+            .stall(),
+    ])
+    .await
+    .unwrap());
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("token-1", 3_600_000));
+    let suite = ContractSuite::new()
+        .with_case(ContractCase::stream(
+            "normal",
+            chat_request("gemini-4-hydrogen"),
+        ))
+        .with_case(ContractCase::error(
+            "tos ban",
+            chat_request("gemini-4-hydrogen"),
+            Kind::Banned,
+        ))
+        .with_case(ContractCase::drop_closes_upstream(
+            "cancel",
+            chat_request("gemini-4-hydrogen"),
+        ))
+        .with_cancel_probe(upstream.clone())
+        .with_cancel_timeout(std::time::Duration::from_millis(500));
+    contract_with(&provider, &account, &suite).await;
+}
+
+#[tokio::test]
+async fn identity_headers_and_envelope() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![stream_fixture()])
+        .await
+        .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut request = chat_request("gemini-4-hydrogen");
+    request.max_tokens = Some(1_000_000);
+    request.conversation_key = Some("12".to_string());
+    let events = collect(
+        provider
+            .chat(&make_account(&credential("tok", 3_600_000)), request)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(matches!(events.first(), Some(ChatEvent::Start { .. })));
+
+    let recorded = &upstream.requests()[0];
+    assert_eq!(recorded.path, STREAM);
+    assert_eq!(recorded.headers.get("authorization").unwrap(), "Bearer tok");
+    assert_eq!(
+        recorded.headers.get("x-client-name").unwrap(),
+        "antigravity"
+    );
+    assert_eq!(recorded.headers.get("x-client-version").unwrap(), "1.5.9");
+    assert!(
+        recorded
+            .headers
+            .get("user-agent")
+            .unwrap()
+            .contains("os_type=linux")
+    );
+    assert!(
+        recorded
+            .headers
+            .get("user-agent")
+            .unwrap()
+            .contains("arch=amd64")
+    );
+
+    let body: Value = serde_json::from_slice(&recorded.body).unwrap();
+    assert_eq!(body["project"], "proj-test");
+    assert_eq!(body["model"], "gemini-4-hydrogen-high");
+    assert_eq!(body["userAgent"], "antigravity");
+    assert!(body.get("requestType").is_none());
+    assert!(body["requestId"].as_str().unwrap().starts_with("agent/"));
+    assert_eq!(body["request"]["sessionId"], "12");
+    assert!(
+        body["request"]["systemInstruction"]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("You are Antigravity Agent")
+    );
+    assert_eq!(
+        body["request"]["generationConfig"]["maxOutputTokens"],
+        256_000
+    );
+}
+
+#[tokio::test]
+async fn tool_names_are_cloaked_and_restored() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 200).chunk(
+            sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"get_weather_ide\",\"args\":{\"city\":\"Bandung\"},\"id\":\"c1\"}}]},\"finishReason\":\"STOP\"}]}\n\n"),
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut request = chat_request("gemini-4-hydrogen");
+    request.tools = Some(vec![json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string", "nullable": true}}, "additionalProperties": false}
+        }
+    })]);
+    request.tool_choice = Some(json!("auto"));
+    let events = collect(
+        provider
+            .chat(&make_account(&credential("tok", 3_600_000)), request)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ChatEvent::ToolCall { name: Some(name), .. } if name == "get_weather"
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Done(ob_core::FinishReason::ToolCalls)))
+    );
+
+    let body: Value = serde_json::from_slice(&upstream.requests()[0].body).unwrap();
+    let decl = &body["request"]["tools"][0]["functionDeclarations"][0];
+    assert_eq!(decl["name"], "get_weather_ide");
+    assert!(decl["parameters"].get("additionalProperties").is_none());
+    assert_eq!(
+        body["request"]["toolConfig"]["functionCallingConfig"]["mode"],
+        "VALIDATED"
+    );
+}
+
+#[tokio::test]
+async fn reasoning_usage_and_finish_reason() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 200)
+            .chunk(sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"think\",\"thought\":true}]}}]}\n\n"), 0)
+            .chunk(sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"answer\"}]},\"finishReason\":\"MAX_TOKENS\"}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":3,\"cachedContentTokenCount\":1,\"thoughtsTokenCount\":2}}\n\n"), 0),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let events = collect(
+        provider
+            .chat(
+                &make_account(&credential("tok", 3_600_000)),
+                chat_request("m"),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(matches!(events[1], ChatEvent::Reasoning(ref text) if text == "think"));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Delta(text) if text == "answer"))
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ChatEvent::Usage(ob_core::Usage {
+            input: 4,
+            output: 3,
+            cached: 1,
+            reasoning: 2
+        })
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(ChatEvent::Done(ob_core::FinishReason::Length))
+    ));
+}
+
+#[tokio::test]
+async fn non_stream_generate_content() {
+    let upstream =
+        ob_core::testkit::FakeUpstream::start(vec![Fixture::new("POST", GENERATE, 200).chunk(
+            std::fs::read_to_string("tests/fixtures/generate.json").unwrap(),
+            0,
+        )])
+        .await
+        .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut request = chat_request("gemini-4-hydrogen");
+    request.extra.insert("stream".into(), json!(false));
+    let events = collect(
+        provider
+            .chat(&make_account(&credential("tok", 3_600_000)), request)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(matches!(events[0], ChatEvent::Start { .. }));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Delta(text) if text == "Non-stream answer"))
+    );
+    assert!(matches!(events.last(), Some(ChatEvent::Done(_))));
+    assert_eq!(upstream.requests()[0].path, GENERATE);
+}
+
+#[tokio::test]
+async fn quota_error_carries_reset_and_validation_requires_login() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 429)
+            .header("retry-after", "42")
+            .chunk("{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"QUOTA_EXHAUSTED\"}}", 0),
+        Fixture::new("POST", STREAM, 403)
+            .chunk("{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"details\":[{\"reason\":\"VALIDATION_REQUIRED\"}]}}", 0),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("tok", 3_600_000));
+    let error = provider
+        .chat(&account, chat_request("m"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, Kind::Quota);
+    assert_eq!(error.retry_after, Some(std::time::Duration::from_secs(42)));
+    let error = provider
+        .chat(&account, chat_request("m"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, Kind::Auth);
+    assert_eq!(error.code.as_deref(), Some("VALIDATION_REQUIRED"));
+}
+
+#[tokio::test]
+async fn bare_429_retries_with_system_instruction_folded() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 429)
+            .chunk("{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource exhausted\"}}", 0),
+        Fixture::new("POST", STREAM, 200).chunk(
+            sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n"),
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let events = collect(
+        provider
+            .chat(
+                &make_account(&credential("tok", 3_600_000)),
+                chat_request("m"),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Delta(text) if text == "ok"))
+    );
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 2);
+    let retry: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert!(retry["request"].get("systemInstruction").is_none());
+    assert_eq!(
+        retry["request"]["contents"][0]["parts"][0]["text"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+        "You are Antigravity Agent, a powerful agentic AI coding assistant designed by the Google engineering team."
+    );
+}
+
+#[tokio::test]
+async fn thought_signature_retry_replaces_then_succeeds() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 400).chunk(
+            "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"Corrupted thought signature\"}}",
+            0,
+        ),
+        Fixture::new("POST", STREAM, 200).chunk(
+            sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"fixed\"}]},\"finishReason\":\"STOP\"}]}\n\n"),
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut request = chat_request("m");
+    request.messages.push(Message {
+        role: Role::Assistant,
+        content: json!(""),
+        name: None,
+        tool_calls: Some(vec![
+            json!({"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}),
+        ]),
+        tool_call_id: None,
+        reasoning_content: None,
+    });
+    let events = collect(
+        provider
+            .chat(&make_account(&credential("tok", 3_600_000)), request)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Delta(text) if text == "fixed"))
+    );
+    let retry: Value = serde_json::from_slice(&upstream.requests()[1].body).unwrap();
+    assert_eq!(
+        retry["request"]["contents"][1]["parts"][0]["thoughtSignature"],
+        ob_antigravity::DEFAULT_THINKING_SIGNATURE
+    );
+}
+
+#[tokio::test]
+async fn expired_token_refreshes_and_is_saved() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}"#,
+            0,
+        ),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let sink = shared_sink();
+    let provider = make_provider(&upstream)
+        .await
+        .with_credential_sink(sink.clone());
+    let mut secret: Value = serde_json::from_str(&credential("old", -60_000)).unwrap();
+    secret["project_id"] = json!("proj-test");
+    let account = make_account(&secret.to_string());
+    collect(provider.chat(&account, chat_request("m")).await.unwrap()).await;
+    assert_eq!(upstream.requests().len(), 2);
+    assert_eq!(upstream.requests()[0].path, "/token");
+    assert_eq!(
+        upstream.requests()[1].headers.get("authorization").unwrap(),
+        "Bearer fresh"
+    );
+    let saved = sink.saved.lock().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].1.contains("\"refresh_token\":\"rotated\""));
+}
+
+#[tokio::test]
+async fn project_uses_the_refreshed_access_token() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}"#,
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200).chunk(
+            r#"{"allowedTiers":[{"id":"free-tier","isDefault":true}]}"#,
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:onboardUser", 200).chunk(
+            r#"{"done":true,"response":{"cloudaicompanionProject":{"id":"proj-new"}}}"#,
+            0,
+        ),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut secret: Value = serde_json::from_str(&credential("old", -60_000)).unwrap();
+    secret.as_object_mut().unwrap().remove("project_id");
+    let mut account = make_account(&secret.to_string());
+    account.meta = json!({});
+    collect(provider.chat(&account, chat_request("m")).await.unwrap()).await;
+    let onboarding = upstream
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/v1internal:loadCodeAssist")
+        .expect("onboarding ran");
+    assert_eq!(
+        onboarding.headers.get("authorization").unwrap(),
+        "Bearer fresh",
+        "project lookup used the expired access token"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_requests_share_one_refresh() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh-1","refresh_token":"rotated-1","expires_in":3600}"#,
+            0,
+        ),
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh-2","refresh_token":"rotated-2","expires_in":3600}"#,
+            0,
+        ),
+        stream_fixture(),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("old", -60_000));
+    let (first, second) = tokio::join!(
+        provider.chat(&account, chat_request("m")),
+        provider.chat(&account, chat_request("m")),
+    );
+    collect(first.unwrap()).await;
+    collect(second.unwrap()).await;
+    let refreshes = upstream
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/token")
+        .count();
+    assert_eq!(
+        refreshes, 1,
+        "two requests holding the same stale snapshot each refreshed the account"
+    );
+}
+
+#[tokio::test]
+async fn in_stream_error_fails_before_trailing_frames() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 200)
+            .header("content-type", "text/event-stream")
+            .chunk(
+                sse("data: {\"error\":{\"code\":500,\"message\":\"boom\"}}\n\n"),
+                0,
+            )
+            .chunk(
+                sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"after error\"}]}}]}\n\n"),
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("token-1", 3_600_000));
+    let mut stream = provider.chat(&account, chat_request("m")).await.unwrap();
+    let mut events = Vec::new();
+    while let Some(item) = stream.next().await {
+        events.push(item);
+        if events.last().is_some_and(Result::is_err) {
+            break;
+        }
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Ok(ChatEvent::Delta(_)))),
+        "a frame after the upstream error was processed: {events:?}"
+    );
+    assert_eq!(events.len(), 2, "error after Start only: {events:?}");
+    assert_eq!(events[1].as_ref().unwrap_err().kind, Kind::Upstream);
+}
+
+#[tokio::test]
+async fn invalid_account_proxy_is_an_upstream_failure() {
+    let upstream = ob_core::testkit::FakeUpstream::start(Vec::new())
+        .await
+        .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut account = make_account(&credential("token-1", 3_600_000));
+    account.proxy_url = Some("http://[::1".to_string());
+    let error = provider
+        .chat(&account, chat_request("m"))
+        .await
+        .err()
+        .expect("invalid proxy rejected");
+    assert_eq!(
+        error.kind,
+        Kind::Upstream,
+        "an account egress failure must fail over, not stop the request"
+    );
+    assert_eq!(error.code.as_deref(), Some("egress_invalid"));
+}
+
+#[tokio::test]
+async fn onboarding_provisions_project_and_caches_an_empty_answer() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .chunk(r#"{"allowedTiers":[{"id":"free-tier","isDefault":true}]}"#, 0),
+        Fixture::new("POST", "/v1internal:onboardUser", 200).chunk(
+            r#"{"done":true,"response":{"cloudaicompanionProject":{"id":"proj-new"}}}"#,
+            0,
+        ),
+        Fixture::new("POST", STREAM, 200).chunk(
+            sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n"),
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let secret = json!({"access_token":"tok","expires_at_ms":9999999999999i64}).to_string();
+    let mut account = make_account(&secret);
+    account.meta = json!({});
+    collect(provider.chat(&account, chat_request("m")).await.unwrap()).await;
+    let last = upstream.requests().last().unwrap().clone();
+    let body: Value = serde_json::from_slice(&last.body).unwrap();
+    assert_eq!(body["project"], "proj-new");
+    let onboarding: Value = serde_json::from_slice(&upstream.requests()[0].body).unwrap();
+    assert_eq!(onboarding["metadata"]["platform"], 3);
+    assert_eq!(onboarding["metadata"]["ideType"], 9);
+
+    let empty = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200).chunk("{}", 0),
+        Fixture::new("POST", "/v1internal:onboardUser", 200)
+            .chunk(r#"{"done":true,"response":{}}"#, 0),
+        Fixture::new("POST", "/v1internal:onboardUser", 200)
+            .chunk(r#"{"done":true,"response":{}}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let empty_provider = make_provider(&empty).await;
+    let mut empty_account = make_account(&secret);
+    empty_account.meta = json!({});
+    let error = empty_provider
+        .chat(&empty_account, chat_request("m"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, Kind::Auth);
+    assert_eq!(error.code.as_deref(), Some("project_missing"));
+    let before = empty.requests().len();
+    let error = empty_provider
+        .chat(&empty_account, chat_request("m"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, Kind::Auth);
+    assert_eq!(
+        empty.requests().len(),
+        before,
+        "empty answer is cached for 10 minutes"
+    );
+}
+
+#[tokio::test]
+async fn catalog_filters_non_chat_models() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            std::fs::read_to_string("tests/fixtures/available-models.json").unwrap(),
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let models = provider
+        .models(&make_account(&credential("tok", 3_600_000)))
+        .await
+        .unwrap();
+    assert_eq!(
+        models.len(),
+        2,
+        "image and internal slots are not chat models"
+    );
+    assert!(
+        models
+            .iter()
+            .all(|model| model.id != "gemini-3.1-flash-image")
+    );
+    assert_eq!(upstream.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn quota_uses_model_fractions_then_weekly_fallback() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            std::fs::read_to_string("tests/fixtures/available-models.json").unwrap(),
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let quota = provider
+        .quota(&make_account(&credential("tok", 3_600_000)))
+        .await
+        .unwrap();
+    assert_eq!(quota.buckets.len(), 2);
+    let zero = quota
+        .buckets
+        .iter()
+        .find(|bucket| bucket.bucket == "gemini-3.8-flash")
+        .unwrap();
+    assert_eq!(
+        zero.remaining, 0.0,
+        "missing fraction with a future reset means exhausted"
+    );
+    let partial = quota
+        .buckets
+        .iter()
+        .find(|bucket| bucket.bucket == "gemini-4-hydrogen")
+        .unwrap();
+    assert_eq!(partial.remaining, 0.4);
+
+    let second = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(r#"{"models":{}}"#, 0),
+        Fixture::new("POST", "/v1internal:retrieveUserQuotaSummary", 200).chunk(
+            std::fs::read_to_string("tests/fixtures/quota-weekly.json").unwrap(),
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let second_provider = make_provider(&second).await;
+    let quota = second_provider
+        .quota(&make_account(&credential("tok", 3_600_000)))
+        .await
+        .unwrap();
+    assert_eq!(quota.buckets.len(), 2);
+    assert!(
+        quota
+            .buckets
+            .iter()
+            .any(|bucket| bucket.bucket == "week" && bucket.remaining == 0.75)
+    );
+    assert!(
+        quota
+            .buckets
+            .iter()
+            .any(|bucket| bucket.bucket == "5h" && bucket.remaining == 0.4)
+    );
+}
+
+struct Lease(AccountId);
+impl AccountLease for Lease {
+    fn is_leased(&self, account: &AccountId) -> bool {
+        account == &self.0
+    }
+}
+
+#[tokio::test]
+async fn leased_account_is_not_used() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![stream_fixture()])
+        .await
+        .unwrap();
+    let provider = make_provider(&upstream)
+        .await
+        .with_lease(Arc::new(Lease(AccountId("acc-1".to_string()))));
+    let error = provider
+        .chat(
+            &make_account(&credential("tok", 3_600_000)),
+            chat_request("m"),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, Kind::Capacity);
+    assert!(upstream.requests().is_empty());
+}
+
+#[test]
+fn egress_is_mandatory() {
+    let error =
+        ob_antigravity::AntigravityProvider::new(ob_antigravity::AntigravityConfig::default())
+            .err()
+            .expect("empty egress must not start");
+    assert_eq!(error.code.as_deref(), Some("egress_required"));
+    let mut direct = ob_antigravity::AntigravityConfig {
+        egress: Some("direct".to_string()),
+        ..ob_antigravity::AntigravityConfig::default()
+    };
+    assert!(ob_antigravity::AntigravityProvider::new(direct.clone()).is_err());
+    direct.allow_direct = true;
+    assert!(ob_antigravity::AntigravityProvider::new(direct).is_ok());
+}
+
+#[tokio::test]
+async fn login_exchanges_code_and_reads_email() {
+    let upstream =
+        ob_core::testkit::FakeUpstream::start(vec![Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"a","refresh_token":"r","expires_in":3600,"id_token":"header.eyJlbWFpbCI6Im93bmVyQGV4YW1wbGUuY29tIn0.sig"}"#, // gitleaks:allow (synthetic id_token, email owner@example.com)
+            0,
+        )])
+        .await
+        .unwrap();
+    let provider = make_provider(&upstream).await;
+    let credential = ob_antigravity::exchange_code(
+        &reqwest::Client::new(),
+        provider.config(),
+        "code-1",
+        "http://127.0.0.1:1234/callback",
+    )
+    .await
+    .unwrap();
+    assert_eq!(credential.access_token, "a");
+    assert_eq!(credential.email.as_deref(), Some("owner@example.com"));
+    let body = String::from_utf8(upstream.requests()[0].body.clone()).unwrap();
+    assert!(body.contains("grant_type=authorization_code"));
+    assert!(body.contains("code=code-1"));
+    assert!(body.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A1234%2Fcallback"));
+}

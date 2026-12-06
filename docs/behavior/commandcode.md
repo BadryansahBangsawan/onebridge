@@ -1,0 +1,34 @@
+# Command Code provider behaviour
+
+Copied from `CommandCode-Bridge` (Go) into `crates/providers/commandcode`. Each row names the old bridge source and the test that pins it.
+
+
+| Quirk implemented | Source (old bridge) | Test that pins it |
+|---|---|---|
+| `POST /alpha/generate`, headers `Authorization: Bearer`, `Content-Type`, `X-Cli-Environment: production`, `X-Command-Code-Version: 1.26.0`, fresh `X-Session-Id` UUID per request | `commandcode.go:20-21, 74-90` | `request_carries_the_old_bridge_headers_and_envelope` |
+| Envelope `{config{workingDir,date,environment,structure,isGitRepo,currentBranch,mainBranch,gitStatus,recentCommits}, memory, taste, skills, permissionMode:"standard", threadId, params{model,messages,stream,system,max_tokens,temperature,top_p,reasoning_effort,tools}}`; `threadId` new UUID per request; UTC date | `openai_request.go:57-190` | `request_carries_the_old_bridge_headers_and_envelope`, `request::tests::*` |
+| Message translation: system/developer joined with `\n\n` into `params.system`; user text blocks; assistant `tool-call` blocks (`toolCallId`, `toolName`, input object); tool → `tool-result` with `output{type:"text",value}`; only function tools; `input_schema` defaults to `{"type":"object"}` | `openai_request.go:63-170` | `system_messages_join_into_one_system_prompt`, `assistant_tool_calls_become_tool_call_blocks`, `tools_are_function_schemas` |
+| `max_completion_tokens` wins over `max_tokens` | `openai_request.go:128-132` | `request::tests::max_completion_tokens_wins_over_max_tokens` |
+| Per-account model allowlist: exact name first, then alias, alias rewritten to upstream name; unselected/empty set → 400 `invalid_request` “model is not enabled for this account”, no upstream call, no model names leaked | `commandcode.go:245-280` | `alias_is_rewritten_to_the_upstream_model`, `unselected_or_missing_models_never_reach_upstream` |
+| Model/alias charset: old regex is relaxed; `:` allowed (PRD §5.6.1 decision), whitespace/control still rejected | `auth.go:36-37` (old restriction removed) | `credential::tests::model_set_validation_and_alias_resolution` |
+| Plan presets go 7, goat 6, pro 5, team 4, max-10x 3, max-20x 2, provider 1, unspecified 0; `priority_override` 1–10 wins; legacy `priority` only when no `plan`; unknown plan/priority → 400 `invalid_routing`; account `priority` used when no plan/override | `auth.go:31-35, 53-150` | `credential::tests::plan_presets_match_the_old_bridge`, `override_beats_plan_and_legacy_priority_only_without_plan`, `invalid_plan_or_priority_is_a_routing_error` |
+| Key must start `user_` and be longer; wrong `type` is another provider | `auth.go:103-118` | `key_must_look_like_a_command_code_key`, `unrelated_credential_type_is_rejected_without_leaking_the_key` |
+| NDJSON events: `text-delta` (text or delta), `reasoning-delta`, `tool-input-start/delta/end`, `tool-call` (dedupes an incremental call and normalises input to compact JSON), `finish-step` (records finish reason/usage), `finish` (usage from `totalUsage` else `usage`), `error` (never content), unknown types ignored, `data:` prefix and `[DONE]` tolerated | `openai_response.go:232-360` | `stream::tests::*`, `text_fixture_streams_start_deltas_usage_done`, `reasoning_fixture_keeps_reasoning_separate_from_content`, `tool_fixture_deduplicates_the_final_tool_call`, `upstream_error_event_never_becomes_content` |
+| Usage mapping: inputTokens→input, outputTokens→output, inputTokenDetails.cacheReadTokens→cached, outputTokenDetails.reasoningTokens→reasoning; `Usage` event only when `stream_options.include_usage` | `openai_response.go:351-390` | `usage_is_absent_unless_requested`, `stream::tests::text_stream_maps_deltas_usage_and_done` |
+| Finish reason: `tool-calls|tool_calls`→ToolCalls, `length|max_tokens|max-tokens|max_output_tokens`→Length, else Stop | `openai_response.go:392-403` | `stream::tests::reasoning_usage_and_length_finish_are_mapped` |
+| Protocol errors: malformed line, >8 MiB event, EOF before terminal → `Kind::Upstream` code `protocol_error` | `openai_response.go:10, 105-160` | `malformed_and_premature_streams_are_protocol_errors`, `stream::tests::malformed_oversized_and_premature_streams_are_protocol_errors` |
+| Failures before the first byte: 401 → Auth `invalid_credentials`, 403 → Upstream `upstream_forbidden`, 429 → RateLimit `upstream_rate_limited`, other → Upstream `upstream_error`, original status kept; credential never in message | `commandcode.go:287-300` | `upstream_status_maps_to_router_kinds` |
+| Catalog `GET /provider/v1/models`: trims/dedupes/sorts ids, invalid or empty catalog is an error; `models()` returns only selected models (alias as id), uses live context length, keeps selected models when live lookup fails | `models.go:15, 40-110` | `catalog_enriches_selected_models_and_keeps_them_on_failure`, `account_without_models_exposes_none_and_calls_nothing`, `catalog::tests::*` |
+| Drop of the client stream closes the upstream request | PRD §5.5 / old bridge closes host stream | `provider_contract_passes` (`drop_closes_upstream`) |
+| Contract: Start → Delta/Reasoning/ToolCall* → Usage? → Done | `ob_core::testkit::contract` | `provider_contract_passes` |
+
+OneBridge differences from the old bridge (PRD §6): `n != 1`, `response_format`, and `stop` are rejected before any request with `Kind::Unsupported` / code `unsupported_input` (the old bridge silently ignored them). Test: `unsupported_features_are_rejected_before_upstream`.
+
+
+Also different: model and alias ids may contain `:`. `quota()` is empty for now (the old bridge has no quota endpoint); accounts are added by API key or import, not a login flow.
+
+## Review fixes (2026-12-07)
+
+- Upstream 400 and 422 map to `Kind::BadRequest` (`invalid_request`), so a bad client payload does not fail over or cool the account (`tests/commandcode.rs::upstream_status_maps_to_router_kinds`).
+- `account.proxy_url` is honoured per account for chat and catalog; an invalid URL is `Kind::Upstream` + `bad_proxy` and never falls back to direct (`an_invalid_account_proxy_never_falls_back_to_direct`).
+- A `role: tool` message without `name` takes `toolName` from the earlier assistant `tool_calls` entry with the same `tool_call_id` (`request::tests::tool_result_names_resolve_through_the_tool_call_id`).

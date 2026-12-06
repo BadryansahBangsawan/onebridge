@@ -32,6 +32,548 @@ export interface CreatedKey {
   token: string;
 }
 
+// ---- Providers, accounts, models (M1 admin contract) ----
+
+export type Health = "healthy" | "limited" | "down" | "idle";
+export type Strategy = "rotate" | "lru" | "priority" | "fill-first" | "sticky";
+
+export interface Gates {
+  rpm: number;
+  concurrency: number;
+  queue_wait_ms: number;
+  min_interval_ms: number;
+  /** Sticky only: keep an account while its lowest quota bucket is above this percent. */
+  reserve_percent?: number;
+}
+
+export interface Provider {
+  id: string;
+  kind: string;
+  display: string;
+  enabled: boolean;
+  health: Health;
+  accounts_ready: number;
+  accounts_total: number;
+  models: number;
+  endpoint: string;
+  strategy: Strategy;
+  gates: Gates;
+  settings: Record<string, unknown>;
+  removable: boolean;
+}
+
+export interface NewProvider {
+  id: string;
+  display?: string;
+  base_url: string;
+  auth: "bearer" | "header" | "none";
+  auth_header?: string;
+  secret?: string;
+  headers?: Record<string, string>;
+  model_source: "fetch" | "static";
+  models?: string[];
+}
+
+export interface ProviderPatch {
+  enabled?: boolean;
+  strategy?: Strategy;
+  gates?: Partial<Gates>;
+  settings?: Record<string, unknown>;
+  display?: string;
+}
+
+export type AccountStatus =
+  | "active"
+  | "cooling"
+  | "expired"
+  | "exhausted"
+  | "degraded"
+  | "quarantined"
+  | "paused"
+  | "unknown";
+
+export interface QuotaBucket {
+  bucket: string;
+  group?: string;
+  remaining: number;
+  total?: number;
+  reset_at_ms?: number;
+  /** Projected time this bucket runs out, from the last 60 minutes of use (PRD §5.16). */
+  eta_exhausted_ms?: number;
+  synthetic: boolean;
+}
+
+export interface Account {
+  id: string;
+  provider: string;
+  name: string;
+  label: string;
+  group: string;
+  plan: string;
+  priority: number;
+  status: AccountStatus;
+  status_reason: string;
+  cooldown_until_ms?: number;
+  quota: QuotaBucket[];
+  details: Record<string, unknown>;
+  proxy_url_set: boolean;
+  secret_hint: string;
+  /** Mac only: the provider leaves this account alone while the agy CLI uses it. */
+  linked_to_agy?: boolean;
+  last_used_ms?: number;
+  created_at_ms: number;
+}
+
+export interface AccountFilters {
+  provider?: string;
+  status?: string;
+  q?: string;
+}
+
+export interface NewAccount {
+  provider: string;
+  name: string;
+  label?: string;
+  group?: string;
+  secret: string;
+  plan?: string;
+  priority?: number;
+  proxy_url?: string;
+}
+
+export interface AccountPatch {
+  label?: string;
+  group?: string;
+  priority?: number;
+  plan?: string;
+  proxy_url?: string;
+  status?: "paused" | "active";
+}
+
+export interface ModelCaps {
+  tools: boolean;
+  vision: boolean;
+  reasoning: boolean;
+}
+
+export interface Model {
+  id: string;
+  provider: string;
+  upstream_id: string;
+  display?: string;
+  context?: number;
+  caps: ModelCaps | null;
+  status: "ok" | "limited" | "down" | "unknown";
+  new: boolean;
+  gone: boolean;
+  last_seen_ms: number;
+}
+
+export interface TestResult {
+  ok: boolean;
+  model: string;
+  account_id?: string;
+  ttft_ms?: number;
+  latency_ms: number;
+  sample?: string;
+  error?: { code: string; message: string };
+}
+
+export type LoginFlow = "device_code" | "connect_url" | "popup";
+export type LoginState = "pending" | "done" | "failed" | "expired" | "cancelled";
+
+export interface LoginStart {
+  id: string;
+  provider: string;
+  flow: LoginFlow;
+  /** Popup only: what the server is doing while the Chrome window is open. */
+  message?: string;
+  user_code?: string;
+  verification_url?: string;
+  confirm_code?: string;
+  connect_url?: string;
+  expires_at_ms: number;
+  interval_ms: number;
+}
+
+export interface LoginPoll {
+  id: string;
+  state: LoginState;
+  account_id?: string;
+  error?: { code: string; message: string };
+}
+
+// ---- Overview, logs and usage (M3 admin contract) ----
+
+export interface TokenCounts {
+  in: number;
+  out: number;
+  cached: number;
+  reasoning: number;
+}
+
+export interface RequestRow {
+  id: string;
+  ts_ms: number;
+  key_id?: string | null;
+  key_name?: string | null;
+  model: string;
+  served_model?: string | null;
+  provider?: string | null;
+  account_id?: string | null;
+  account_name?: string | null;
+  status: string;
+  error_code?: string | null;
+  ttft_ms?: number | null;
+  duration_ms: number;
+  tokens: TokenCounts;
+  failovers: number;
+}
+
+export type TimelineKind = "attempt" | "failover" | "commit" | "error" | "done";
+
+export interface TimelineEntry {
+  ts_ms: number;
+  kind: TimelineKind;
+  provider?: string | null;
+  account_id?: string | null;
+  account_name?: string | null;
+  message: string;
+  code?: string | null;
+}
+
+export interface RequestDetail extends RequestRow {
+  timeline: TimelineEntry[];
+}
+
+export interface RequestFilters {
+  since_ms?: number;
+  until_ms?: number;
+  provider?: string;
+  model?: string;
+  account_id?: string;
+  key_id?: string;
+  status?: string;
+  q?: string;
+  cursor?: string;
+  limit?: number;
+}
+
+export interface RequestPage {
+  items: RequestRow[];
+  next_cursor: string | null;
+}
+
+export interface UsageTotals {
+  requests: number;
+  tokens_in: number;
+  tokens_out: number;
+  tokens_cached: number;
+  tokens_reasoning: number;
+  error_rate: number;
+  ttft_p50_ms?: number | null;
+}
+
+export interface UsageDay {
+  day: string;
+  requests: number;
+  tokens_in: number;
+  tokens_out: number;
+  tokens_cached: number;
+  tokens_reasoning: number;
+}
+
+export interface UsageProvider {
+  provider: string;
+  requests: number;
+  tokens: number;
+}
+
+export interface UsageModel {
+  model: string;
+  provider: string;
+  requests: number;
+  tokens: number;
+  success_rate: number;
+  ttft_p50_ms?: number | null;
+  tokens_per_s?: number | null;
+}
+
+export interface UsageReport {
+  totals: UsageTotals;
+  daily: UsageDay[];
+  by_provider: UsageProvider[];
+  by_model: UsageModel[];
+}
+
+export interface MinuteBucket {
+  minute_ms: number;
+  requests: number;
+  errors: number;
+}
+
+export interface OverviewProvider {
+  id: string;
+  display: string;
+  health: Health;
+  accounts_ready: number;
+  accounts_total: number;
+}
+
+export type AttentionKind =
+  | "account_expired"
+  | "quota_low"
+  | "provider_down"
+  | "backup_failed"
+  | "cookie_rotate_failed";
+
+export interface Attention {
+  kind: AttentionKind;
+  provider?: string | null;
+  account_id?: string | null;
+  account_name?: string | null;
+  message: string;
+  ts_ms: number;
+}
+
+export interface ActivityEntry {
+  ts_ms: number;
+  level: "debug" | "info" | "warn" | "error";
+  kind: string;
+  provider?: string | null;
+  message: string;
+}
+
+export interface Overview {
+  today: { requests: number; tokens: number; error_rate: number; ttft_p50_ms?: number | null };
+  per_minute: MinuteBucket[];
+  providers: OverviewProvider[];
+  attention: Attention[];
+  activity: ActivityEntry[];
+}
+
+// ---- Combos, aliases, system prompts (M3 manage contract) ----
+
+export type ComboMode = "fallback" | "round-robin";
+
+export interface ComboStep {
+  model: string;
+  gone: boolean;
+}
+
+export interface Combo {
+  name: string;
+  mode: ComboMode;
+  stickiness: number;
+  steps: ComboStep[];
+  updated_at_ms: number;
+}
+
+export interface NewCombo {
+  mode: ComboMode;
+  stickiness?: number;
+  steps: string[];
+  force?: boolean;
+}
+
+export type AliasKind = "model" | "prefix";
+
+export interface Alias {
+  id: string;
+  kind: AliasKind;
+  provider: string | null;
+  from: string;
+  to: string;
+  source: "seed" | "user";
+}
+
+export interface NewAlias {
+  kind: AliasKind;
+  provider?: string;
+  from: string;
+  to: string;
+}
+
+export type PromptTargetKind = "model" | "combo" | "auto" | "provider";
+export type PromptMode = "prepend" | "append" | "replace";
+
+export interface SystemPrompt {
+  id: string;
+  target_kind: PromptTargetKind;
+  target: string;
+  mode: PromptMode;
+  text: string;
+  enabled: boolean;
+  version: number;
+  updated_at_ms: number;
+}
+
+export interface SystemPromptBody {
+  target_kind: PromptTargetKind;
+  target: string;
+  mode: PromptMode;
+  text: string;
+  enabled: boolean;
+}
+
+// ---- Auto profiles and benchmark (M4 contract) ----
+
+export interface AutoProfileRequired {
+  tools: boolean;
+  vision: boolean;
+  reasoning: boolean;
+  min_context: number;
+}
+
+export interface AutoProfileWeights {
+  success: number;
+  ttft: number;
+  bench: number;
+}
+
+export interface AutoCandidate {
+  model: string;
+  score: number;
+}
+
+export interface AutoProfile {
+  name: string;
+  required: AutoProfileRequired;
+  allow_providers: string[];
+  deny_providers: string[];
+  weights: AutoProfileWeights;
+  /** Current top 3, computed from the last 60-minute snapshot. */
+  candidates: AutoCandidate[];
+  /** Seed profiles ship with OneBridge; they cannot be deleted. */
+  seed: boolean;
+}
+
+/** PUT body: the profile without the computed candidates or the seed flag. */
+export type AutoProfileBody = Omit<AutoProfile, "candidates" | "seed">;
+
+export interface BenchScores {
+  tools: number;
+  json: number;
+  code: number;
+  math: number;
+  format: number;
+}
+
+export interface BenchRun {
+  id: string;
+  model: string;
+  provider: string;
+  started_ms: number;
+  score_total: number;
+  scores: BenchScores;
+  ttft_ms: number;
+  tokens_per_s: number;
+  tokens_used: number;
+}
+
+export interface BenchSettings {
+  nightly_budget: Record<string, number>;
+  /** Local 24-hour time the nightly bench starts, "HH:MM". */
+  hour: string;
+}
+
+// ---- Settings sections and system (M3 manage contract) ----
+
+export interface RetentionSettings {
+  request_days: number;
+  events_days: number;
+  backup_keep: number;
+}
+
+export interface EgressEntry {
+  proxy_url_set: boolean;
+  proxy_url_hint?: string;
+}
+
+export type EgressSettings = Record<string, EgressEntry>;
+export type EgressWrite = Record<string, { proxy_url: string | null }>;
+
+export interface TelegramSettings {
+  enabled: boolean;
+  chat_id: string;
+  bot_token_set: boolean;
+  bot_token_hint?: string;
+}
+
+export interface R2Settings {
+  enabled: boolean;
+  account_id: string;
+  bucket: string;
+  access_key_id: string;
+  secret_set: boolean;
+  secret_hint?: string;
+  prefix: string;
+  keep_days: number;
+}
+
+export interface AgySettings {
+  reserve_percent: number;
+}
+
+export interface DoctorCheck {
+  check: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface SystemInfo {
+  version: string;
+  uptime_s: number;
+  home: string;
+  db_size_bytes: number;
+  last_backup_ms?: number | null;
+  doctor: DoctorCheck[];
+}
+
+export interface SettingsMap {
+  retention: RetentionSettings;
+  egress: EgressSettings;
+  telegram: TelegramSettings;
+  r2: R2Settings;
+  agy: AgySettings;
+  bench: BenchSettings;
+}
+
+export type SettingsKey = keyof SettingsMap;
+
+export type PeerStatus = "ok" | "down" | "unknown";
+
+export interface Peer {
+  id: string;
+  name: string;
+  url: string;
+  admin_key_hint: string;
+  cf_client_id_set: boolean;
+  status: PeerStatus;
+  last_seen_ms?: number | null;
+}
+
+export interface NewPeer {
+  name: string;
+  url: string;
+  admin_key: string;
+  cf_client_id?: string;
+  cf_client_secret?: string;
+}
+
+export interface PeerTest {
+  ok: boolean;
+  latency_ms?: number;
+  error?: string;
+}
+
+function query(params: Record<string, string | undefined>): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v) q.set(k, v);
+  const s = q.toString();
+  return s ? `?${s}` : "";
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -91,5 +633,110 @@ export const api = {
     create: (name: string, scopes: Scope[]) =>
       request<CreatedKey>("POST", "/api/admin/keys", { name, scopes }),
     revoke: (id: string) => request<void>("DELETE", `/api/admin/keys/${enc(id)}`),
+  },
+  providers: {
+    list: () => request<Provider[]>("GET", "/api/admin/providers"),
+    create: (body: NewProvider) => request<Provider>("POST", "/api/admin/providers", body),
+    update: (id: string, patch: ProviderPatch) =>
+      request<Provider>("PATCH", `/api/admin/providers/${enc(id)}`, patch),
+    remove: (id: string) => request<void>("DELETE", `/api/admin/providers/${enc(id)}`),
+    test: (id: string, model?: string) =>
+      request<TestResult>("POST", `/api/admin/providers/${enc(id)}/test`, model ? { model } : {}),
+  },
+  accounts: {
+    list: (filters: AccountFilters = {}) =>
+      request<Account[]>(
+        "GET",
+        `/api/admin/accounts${query({ provider: filters.provider, status: filters.status, q: filters.q })}`,
+      ),
+    create: (body: NewAccount) => request<Account>("POST", "/api/admin/accounts", body),
+    update: (id: string, patch: AccountPatch) =>
+      request<Account>("PATCH", `/api/admin/accounts/${enc(id)}`, patch),
+    remove: (id: string) => request<void>("DELETE", `/api/admin/accounts/${enc(id)}`),
+    probe: (id: string) => request<Account>("POST", `/api/admin/accounts/${enc(id)}/probe`),
+    resetSession: (id: string) => request<void>("POST", `/api/admin/accounts/${enc(id)}/reset-session`),
+  },
+  loginFlows: {
+    start: (body: { provider: string; label?: string; group?: string; proxy_url?: string }) =>
+      request<LoginStart>("POST", "/api/admin/login/start", body),
+    poll: (id: string) => request<LoginPoll>("GET", `/api/admin/login/${enc(id)}`),
+    cancel: (id: string) => request<void>("DELETE", `/api/admin/login/${enc(id)}`),
+  },
+  models: {
+    list: (provider?: string) => request<Model[]>("GET", `/api/admin/models${query({ provider })}`),
+    sync: (provider?: string) =>
+      request<{ added: number; removed: number; total: number }>(
+        "POST",
+        "/api/admin/models/sync",
+        provider ? { provider } : {},
+      ),
+    test: (model: string) => request<TestResult>("POST", "/api/admin/models/test", { model }),
+  },
+  overview: () => request<Overview>("GET", "/api/admin/overview"),
+  requests: {
+    list: (filters: RequestFilters = {}) =>
+      request<RequestPage>(
+        "GET",
+        `/api/admin/requests${query({
+          since_ms: filters.since_ms?.toString(),
+          until_ms: filters.until_ms?.toString(),
+          provider: filters.provider,
+          model: filters.model,
+          account_id: filters.account_id,
+          key_id: filters.key_id,
+          status: filters.status,
+          q: filters.q,
+          cursor: filters.cursor,
+          limit: filters.limit?.toString(),
+        })}`,
+      ),
+    get: (id: string) => request<RequestDetail>("GET", `/api/admin/requests/${enc(id)}`),
+  },
+  usage: (days: 7 | 30 | 112, provider?: string) =>
+    request<UsageReport>("GET", `/api/admin/usage${query({ days: String(days), provider })}`),
+  combos: {
+    list: () => request<Combo[]>("GET", "/api/admin/combos"),
+    put: (name: string, body: NewCombo) => request<Combo>("PUT", `/api/admin/combos/${enc(name)}`, body),
+    remove: (name: string) => request<void>("DELETE", `/api/admin/combos/${enc(name)}`),
+  },
+  aliases: {
+    list: () => request<Alias[]>("GET", "/api/admin/aliases"),
+    create: (body: NewAlias) => request<Alias>("POST", "/api/admin/aliases", body),
+    remove: (id: string) => request<void>("DELETE", `/api/admin/aliases/${enc(id)}`),
+  },
+  systemPrompts: {
+    list: (filters: { target_kind?: PromptTargetKind; target?: string } = {}) =>
+      request<SystemPrompt[]>(
+        "GET",
+        `/api/admin/system-prompts${query({ target_kind: filters.target_kind, target: filters.target })}`,
+      ),
+    create: (body: SystemPromptBody) => request<SystemPrompt>("POST", "/api/admin/system-prompts", body),
+    update: (id: string, body: SystemPromptBody) =>
+      request<SystemPrompt>("PUT", `/api/admin/system-prompts/${enc(id)}`, body),
+    remove: (id: string) => request<void>("DELETE", `/api/admin/system-prompts/${enc(id)}`),
+  },
+  autoProfiles: {
+    list: () => request<AutoProfile[]>("GET", "/api/admin/auto-profiles"),
+    put: (name: string, body: AutoProfileBody) =>
+      request<AutoProfile>("PUT", `/api/admin/auto-profiles/${enc(name)}`, body),
+    remove: (name: string) => request<void>("DELETE", `/api/admin/auto-profiles/${enc(name)}`),
+  },
+  bench: {
+    list: (model?: string) => request<BenchRun[]>("GET", `/api/admin/bench${query({ model })}`),
+    run: (body: { model?: string; provider?: string } = {}) =>
+      request<{ queued: number }>("POST", "/api/admin/bench/run", body),
+  },
+  settings: {
+    get: (key: SettingsKey) => request<SettingsMap[SettingsKey]>("GET", `/api/admin/settings/${enc(key)}`),
+    put: (key: SettingsKey, value: unknown) =>
+      request<SettingsMap[SettingsKey]>("PUT", `/api/admin/settings/${enc(key)}`, value),
+    telegramTest: () => request<{ ok: boolean; error?: string }>("POST", "/api/admin/telegram/test"),
+  },
+  system: () => request<SystemInfo>("GET", "/api/admin/system"),
+  peers: {
+    list: () => request<Peer[]>("GET", "/api/admin/peers"),
+    create: (body: NewPeer) => request<Peer>("POST", "/api/admin/peers", body),
+    remove: (id: string) => request<void>("DELETE", `/api/admin/peers/${enc(id)}`),
+    test: (id: string) => request<PeerTest>("POST", `/api/admin/peers/${enc(id)}/test`),
   },
 };

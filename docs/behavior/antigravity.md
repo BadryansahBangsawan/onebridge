@@ -1,0 +1,45 @@
+# Antigravity provider behaviour (`ob-antigravity`)
+
+Direct Cloud Code path copied from 9router-go into `crates/providers/antigravity`, with the agyp safety rules (PRD §5.6.1, §13 decision 15). Each row names the 9router-go source and the test that pins it.
+
+| Quirk implemented | Source (9router-go) | Test |
+|---|---|---|
+| Envelope `{project,model,userAgent:"antigravity",requestId,request}`, `requestType` omitted; chat on `daily-cloudcode-pa/v1internal:streamGenerateContent?alt=sse` and `:generateContent` for non-stream | `internal/translator/antigravity.go:94-107`, `internal/proxy/gemini.go:96-127` | `identity_headers_and_envelope`, `non_stream_generate_content` |
+| `requestId` = `agent/<conversation uuid>/<ms>/<trajectory uuid>/<step>`; step = `max(contents*2-1,1)`; UUIDs sha256-seeded | `antigravity_request.go:72-80,18-28` | `identity_headers_and_envelope` |
+| Deterministic numeric `sessionId`: integral id unchanged, else `-<sha256[0..8]&0x7fff…>`, blank omitted | `antigravity_request.go:50-70` | `identity_headers_and_envelope` |
+| Antigravity identity prepended to `systemInstruction` unless already present | `antigravity_request.go:…ensureAntigravityIdentity` | `identity_headers_and_envelope`, `bare_429_retries_with_system_instruction_folded` |
+| `maxOutputTokens` capped 65 536 (Hydrogen 256 000); thinking budget gets +8 192 headroom; blacklisted root thinking fields removed | `antigravity.go:10-18,145-200` | `identity_headers_and_envelope` |
+| Client tool names suffixed `_ide` (21 native names untouched) and restored in the answer; `tool_choice` none/required/auto → NONE/ANY/VALIDATED; schema drops `$schema`/`additionalProperties`/`strict`/`nullable` | `antigravity.go:120-190`, `gemini_request.go` tools block | `tool_names_are_cloaked_and_restored` |
+| Thought parts → `Reasoning`, text → `Delta`, `functionCall` → `ToolCall`, `usageMetadata` once, `finishReason` mapping | `translator/gemini_response.go:143-260` | `reasoning_usage_and_finish_reason` |
+| Bare `429 RESOURCE_EXHAUSTED` (no quota marker) retried once with `systemInstruction` folded into `contents[0]` | `proxy/gemini.go:178-205` | `bare_429_retries_with_system_instruction_folded` |
+| `400` thought-signature error retried once with the known-valid default signature, then stripped | `proxy/gemini.go:214-300` | `thought_signature_retry_replaces_then_succeeds` |
+| Reactive `401` refresh once (single-flight per account), proactive 10 min before expiry; rotated pair saved via `CredentialSink`; `invalid_grant`/`refresh_token_reused` → `Kind::Auth` | PRD §5.10, §5.7 | `expired_token_refreshes_and_is_saved` |
+| Onboarding `loadCodeAssist` → `onboardUser` (max 2), prod host, `lcaMetadata {ideType:9, platform, pluginType:2}`; empty answer cached 10 min | `handlers/chat/antigravity_project.go:180-330` | `onboarding_provisions_project_and_caches_an_empty_answer` |
+| Catalog from `fetchAvailableModels`, blocklist of non-chat/retired ids, 404 blocks that model on that account for 6 h; quota from `remainingFraction`/`resetTime` (missing fraction + future reset = 0), weekly `retrieveUserQuotaSummary` fallback | `providers/antigravity_models.go`, `antigravity_quota_refresh.go:60-130`, `antigravity_quota_weekly.go:144-345` | `catalog_filters_non_chat_models`, `quota_uses_model_fractions_then_weekly_fallback` |
+| Headers: `Authorization: Bearer`, CLI UA `antigravity/cli/<v> (aidev_client; os_type=X; arch=Y; cl=…; auth_method=consumer)`, `X-Client-Name: antigravity`, `X-Client-Version`; UA OS and `lcaMetadata.platform` derive from one pair | `providers/client_identity.go:40-50`, `proxy/gemini.go:135-150` | `identity_headers_and_envelope` |
+| Errors: `TOS_VIOLATION` (or ban sentence, or `cloudcode-pa` + `PERMISSION_DENIED`) → `Kind::Banned` permanent; appeal URL allowlisted (`forms.gle`, `accounts.google.com`, `docs.google.com/forms`) and never put in the error/log; `VALIDATION_REQUIRED` → `Kind::Auth`; quota 429 with `Retry-After`/`retryDelay` reset; bare 429 → `RateLimit`; transport → `Kind::Upstream` 502, no fallback to direct | `providers/antigravity_ban.go`, `antigravity_quota.go` | `quota_error_carries_reset_and_validation_requires_login`, `contract_stream_error_and_cancel`, `error::tests` |
+| Egress mandatory: provider egress or account `proxy_url`; `direct` only with `allow_direct`; an invalid proxy fails the request, never falls back | PRD §5.6.1 safeguard 5 | `egress_is_mandatory` |
+| Login with Google: consent URL (`access_type=offline`, `prompt=consent`, CLI scopes), Chrome `--guest`, loopback `/callback`, state check, code exchange, email from `id_token`; `verify` runs onboarding + catalog from the target egress | `handlers/oauth/antigravity.go:31-46,80-120`, PRD §5.6.3 | `login_exchanges_code_and_reads_email` |
+| Leased account (`linked_to_agy`) is never used or refreshed | PRD §5.7 | `leased_account_is_not_used` |
+| Stream drop cancels the upstream request | PRD §5.5 | `contract_stream_error_and_cancel` |
+
+## Configuration
+
+- `ONEBRIDGE_EGRESS_ANTIGRAVITY`: provider egress (residential proxy); an account's `proxy_url` wins. `direct` only with `allow_direct` on the Mac.
+- `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`: the Antigravity CLI's OAuth client secret. It is not in the repository (secret scanners and push protection flag it); without it login and refresh fail with `oauth_client_secret_missing` before any network call. The client id defaults to the public CLI id (`ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID` overrides it).
+- `ONEBRIDGE_ANTIGRAVITY_VERSION` and the `cl`/platform values are configuration, not code.
+
+## Not in this crate
+
+- Gates (1 parallel, queue 4, 60 s wait, 1.5 s min interval, 20 RPM) and the quota refresh cadence are the router's.
+- Competitive-prompt rewriting, decoy tools, image models and media lanes from 9router-go were not ported.
+- The login loopback listener and browser launch are not integration-tested; no live Antigravity call was made (needs a spare account over residential egress, M4 live check).
+
+## Review fixes (2026-12-07)
+
+- Errors row: `TOS_VIOLATION` keeps `Kind::Banned`; when Google ships an allowlisted appeal link the code is `TOS_VIOLATION::[verification-url]` and the message carries the same marker, so the persisted status reason, dashboard and Telegram notice show that an appeal exists. The single-use URL/token is never in `code`, `message` or a log line. `extract_appeal_url` remains the allowlisted extractor for an owner-only channel.
+- Refresh row: the refreshed credential is cached per account in memory under the single-flight lock; concurrent requests holding the same stale snapshot share one POST. Forced refresh on 401 skips the cache. `chat/models/quota` refresh before `project()` so `loadCodeAssist`/`onboardUser` use the new token.
+- Egress row: invalid provider/account proxy URL → `Kind::Upstream`, code `egress_invalid` (failover-eligible), never a 400.
+- Stream row: an in-stream `{"error":…}` frame terminates the stream immediately; later frames in the same chunk and trailing keepalives are not processed.
+
+Open: the raw appeal link has no owner-only channel yet (`ChatError` has no field for it); the owner sees the redacted marker.

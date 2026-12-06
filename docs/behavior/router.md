@@ -1,0 +1,97 @@
+# Router behaviour (`ob-router`)
+
+The router resolves a model id to a provider, picks an account, admits the request through the per-account gates, and fails over until the commit point. Each row names where the behaviour came from and the test that pins it.
+
+## Contract for `ob-server`
+
+- `chat` returns only after the **commit point**: the first **content** event (a delta, reasoning or tool call). `Usage` or `Done` before any content is an empty answer (`upstream_empty_stream`) and fails over. All failover happens inside `chat`; errors before commit are `Err(ChatError)` and map to the JSON status via `ChatError::http_status()`. Send HTTP headers only after `chat` returns.
+- `Routed.stream` replays `Start` then the commit event, then forwards the rest. A post-commit upstream error is forwarded as the last item and ends the stream; no account switch.
+- Dropping `Routed.stream` drops the provider stream (cancels the upstream) and releases the account's concurrency permit.
+- Local gate rejections are `Kind::RateLimit`, codes `rpm_limit` / `account_busy`, with `retry_after`; they never change account health.
+- No candidate: `Kind::Auth` + `no_active_account` (all expired/quarantined/paused/leased); quota → `Kind::Quota` + `quota_exhausted` with retry-after; internal cooldown → `Kind::RateLimit` + `account_cooling` with retry-after; filter mismatch → `Kind::BadRequest` + `scope_denied`; provider not registered → `Kind::Unsupported` + `provider_not_available`.
+- Strict mode (`ProviderPolicy::passthrough = false`) rejects with code `model_not_found`; M1 has no store setting, so the default is passthrough and the server must map that code to 404 when it wires strict mode.
+- `ob-server` should fill `ChatRequest.conversation_key` for session affinity; without it every request follows the strategy.
+
+## Behaviour
+
+| Quirk implemented | Origin | Test |
+|---|---|---|
+| `/v1` accepts `<provider>/<model>`, splits at the first `/` (model may contain `/` and `:`), and maps legacy prefixes `gsb/→gemini`, `fpi/`+`fp/→freepi`, `ofm/→free`, `cmc/→commandcode`; prefix table is configurable | PRD §5.9, §6.1; 9router-go `resolveModelEntry`/`wireModelForNode` behaviour described in PRD | `resolve.rs::canonical_ids_and_legacy_prefixes_resolve`, `prefixes_can_be_configured` |
+| `/p/<provider>` keeps the bare upstream id (9router strips the node prefix); gsb aliases at `/p/gemini` remain raw for M2 | PRD §5.9 last paragraph | `resolve.rs::compatibility_route_keeps_the_bare_upstream_id` |
+| Malformed ids: `model_required`, `model_prefix_required`, `unknown_provider` | PRD §6 error envelope; new routing input | `resolve.rs::malformed_and_unknown_ids_fail_loudly` |
+| `rotate` default, round-robin cursor per provider; admission advances the cursor | gsb `internal/server/accounts.go:1402` (`rotate`), `:1408` (`rotateIndex`) | `selection.rs::rotate_is_the_default_and_alternates` |
+| `lru` orders by last served time | gsb `config.go:278` (`BRIDGE_ACCOUNT_STRATEGY` accepts `lru`) | `selection.rs::lru_picks_the_account_used_longest_ago` |
+| `fill-first`: configured account order, recent failure demoted, idle account ahead of a busy one (borrow); a success clears the demotion and the cooldown ladder step | gsb `accounts.go:1048` (`isAccountBusy`), `:1126` (`rankedReadyAccount`), `:1363` (`fillFirstFailCooldown`), `:1381` (`accountRanks`) | `selection.rs::fill_first_sticks_to_the_primary_while_it_is_idle`, `fill_first_borrows_an_idle_account_when_the_primary_is_busy`; `failover.rs::a_success_clears_the_fill_first_demotion` |
+| FreePi default `fill-first` with borrow | PRD §5.9 owner decision 2026-12-07; `ProviderPolicy::for_provider("freepi")` | same fill-first tests (policy flow pinned by `gates`/`selection` helpers) |
+| `priority`: highest `Account.priority` first, round-robin inside the tier (`Go 7 … Provider 1` is store data) | CommandCode `auth.go:31` (`planPriorities`), `:58`; PRD §5.9 | `selection.rs::priority_serves_the_highest_priority_tier_and_round_robins_inside_it` |
+| Session affinity: conversation sticks to the account that served it, 30m TTL | gsb `accounts.go:1058` (`hasSessionCacheHit`), `cache.go:20` (`sessionCacheTTL`) | `selection.rs::a_conversation_sticks_to_the_account_that_served_it` |
+| RPM token bucket per account, consumed atomically with the concurrency permit | PRD §5.9 gate row; gsb account rate limit | `gates.rs::rpm_bucket_limits_per_account_and_refills`, `concurrent_admissions_never_overspend_the_rpm_bucket` |
+| Concurrency semaphore with bounded queue (max waiters, one shared deadline); 429 + retry-after on timeout/full queue | PRD §5.9; FreePi `freepi-bridge/src/bridge.rs:645` (`timeout(state.queue_wait, gate.acquire_owned())`), `:852` (`FREEPI_MAX_INFLIGHT`) | `gates.rs::a_queued_request_runs_when_the_slot_frees`, `queue_wait_timeout_is_a_429_with_retry_after`; `selection.rs::retry_after_of_a_full_queue_is_reported` |
+| `min_interval` between request starts per account; request waits inside the queue budget, then 429 | PRD §5.9 antigravity 1.5s; gsb pacing equivalents | `gates.rs::min_interval_blocks_a_second_start_until_it_elapses` |
+| Concurrency-1 providers try idle accounts before queueing | PRD §5.9 | `selection.rs::fill_first_borrows_an_idle_account_when_the_primary_is_busy` |
+| Commit point = first content event (delta, reasoning, tool call); pre-commit failure fails over, post-commit failure is forwarded once | PRD §5.8 step 8 | `failover.rs::reasoning_or_tool_calls_count_as_the_commit_point`, `post_commit_failures_are_forwarded_without_switching_accounts`, `usage_after_the_commit_point_still_reaches_the_client` |
+| Cooldown per account+model: ladder 1m→5m→15m→1h→6h→24h; upstream `retry_after` wins; RateLimit clamped 30m; quota reset not clamped; success resets the step | PRD §5.9 cooldown row; gsb `accounts.go:851` (`quotaExhaustionBackoff`), `:1189` (`quotaResetHeaders`) | `failover.rs::a_failure_before_the_first_delta_moves_to_the_next_account`, `the_cooldown_ladder_escalates_per_account_and_model`, `a_success_resets_the_ladder_step`, `rate_limit_resets_are_clamped_to_thirty_minutes`, `quota_resets_are_not_clamped` |
+| Auth → account `expired` (account-wide); Banned → `quarantined`; both emitted as `account.status` events, no automatic clear | PRD §5.5 Kind table, §5.9 status row | `failover.rs::auth_and_banned_change_account_status_and_emit_events` |
+| Capacity/BadRequest/Unsupported stop immediately; max 3 attempts total; never leaves the filter | PRD §5.5 Kind table, §5.9 failover row | `failover.rs::client_and_capacity_errors_do_not_switch_accounts`, `max_three_attempts_total`; `selection.rs::filter_limits_to_group_or_account_and_denies_scope` |
+| Stall tracker: two distinct accounts failing with `Kind::Upstream` in one request → roll back their cooldowns and `last_fail`, return the failure, do not try a third | gsb `accounts.go:1297` (`requestStallTracker`), `:1303` (`recordError`) | `failover.rs::the_stall_tracker_stops_after_two_accounts_and_rolls_back_cooldowns` |
+| Dropping the client stream cancels the upstream and frees the slot | PRD §5.5, §5.8 step 8 | `failover.rs::dropping_the_stream_cancels_the_upstream_and_frees_the_slot` |
+| Empty upstream stream, including one that sends only `Usage`/`Done`, is `Kind::Upstream` (`upstream_empty_stream`) and fails over | new: provider contract says the stream must answer; review fix 2026-12-07 | `failover.rs::an_empty_stream_is_an_upstream_failure_and_fails_over`, `failover.rs::an_answer_with_only_usage_and_done_is_empty_and_fails_over` |
+| Adaptive first-byte timeout: after `Start`, the first content event must arrive within 2 × `ModelStats.ttft_p95_ms`, clamped 10–60 s (30 s without a measurement), else the attempt fails over | PRD §5.9 timeout row | `failover.rs::a_stalled_first_byte_times_out_and_fails_over`, unit `the_first_byte_budget_is_twice_p95_clamped` |
+| A depleted bucket without `reset_at` is `Kind::Quota` + `quota_exhausted` (429, no `Retry-After`), not `no_active_account` | PRD §5.5 | `selection.rs::a_depleted_bucket_without_a_reset_is_quota_not_auth` |
+| FreePi credits: regular traffic prefers accounts without positive credits in `meta` (`credit_credits`, `remaining_credits_today`, `credits`); `requires_credits` models only reach accounts with credits, none → `Kind::Quota` + `quota_exhausted`; auto candidates use the same rule | PRD §5.9 FreePi rows | `credits.rs` (3 tests) |
+| Quota: `sub:<model>` blocks only that model; account-wide empty bucket blocks unless the catalog model has `caps.flags.free_unlimited = true` | PRD §5.6.1 FreePi `daily_cap` rule (free models keep working) | `selection.rs::quota_buckets_block_only_what_they_cover` |
+| Provider `shared_account()` is routable without account rows (free lane) | PRD §5.5 `shared_account` | `selection.rs::a_provider_without_account_rows_uses_its_shared_account` |
+| Catalog public ids are `<provider>/<model>`; unknown models route in passthrough (default), strict rejects | PRD §5.6.2, §6 | `selection.rs::catalog_publishes_canonical_ids_and_passthrough_routes_unknown_models` |
+| Runtime gates survive an account snapshot refresh (status/fields come from the store) | PRD §5.9 snapshot row | `failover.rs::account_cooldowns_survive_an_account_snapshot_refresh` |
+| Local rejections are not upstream failures: no cooldown, no status event, token spent only when admitted | PRD §5.8 steps 6–8 | structurally separated in `Router::chat`/`admission`; concurrency test proves no over-admission |
+
+## Combos, aliases and sticky (M3/M4)
+
+Combo targets resolve to `Target { provider: "combo", model: "<name>" }` and `chat` expands them; `Routed` names the step that served. New API: `set_combos`, `set_aliases`, `set_gone_models`; `Strategy::Sticky` with `ProviderPolicy::reserve` (default 0.05).
+
+| Quirk implemented | Origin | Test |
+|---|---|---|
+| `combo:<name>` resolves to a chain; unknown/empty combo is `Unsupported` + `combo_not_available`; combos are published in `catalog()` as `combo:<name>` exactly once | PRD §5.9 naming row, §5.6.2 | `combos.rs::a_combo_resolves_and_reports_the_step_that_served`, `an_unknown_combo_is_unsupported`, `combos_are_listed_in_the_catalog_once` |
+| `fallback` always starts at the head; `round-robin` starts at the stored cursor and holds it for `stickiness` turns (cursor is in memory) | OFM `src/combos.js:180-260` (`comboChain`, rotation map) | `combos.rs::fallback_always_starts_at_the_head`, `round_robin_keeps_a_step_for_its_stickiness_then_rotates` |
+| Nested combos flatten in order with a depth cap of 8 and cycle protection | OFM `src/combos.js:120-175` (`buildComboCatalog` recursion) | `combos.rs::a_nested_combo_is_flattened_in_order` |
+| A step failing before the commit point moves on only for Quota/RateLimit/Capacity/Upstream/Auth/Banned (via `ChatError::fails_over_step`); BadRequest/Unsupported stop the chain | PRD §5.5 Kind table, `ob-core/src/error.rs:70` | `combos.rs::a_failed_step_moves_to_the_next_before_the_commit_point`, `capacity_moves_to_the_next_step_and_bad_request_stops_the_chain` |
+| An abandoned (pre-commit failed) step is cancelled and drained before the next step starts, bounded at 1 s | PRD §5.9 timeout row | `combos.rs::an_abandoned_step_is_cancelled_before_the_next_one_starts` |
+| A step whose `(provider, model)` the catalog marks `gone` is skipped and emitted as `combo.step_skipped` (`reason: gone`); an unresolvable stored step is skipped with `reason: unresolved` | PRD §5.6.2 combo row | `combos.rs::a_gone_step_is_skipped_and_logged` |
+| Attempt budget (`max_attempts`, default 3) is shared by the whole chain; `attempts` counts every account try | PRD §5.9 failover row | `a_failed_step_moves_to_the_next_before_the_commit_point` (`attempts == 2`) |
+| Model aliases are accepted as a whole id (`gemini-auto`) and after a provider prefix (`gemini/gemini-auto` → `gemini/gemini-adapts-to-your-needs`); a model alias is not added to the catalog | PRD §5.6.2 aliases row | `aliases.rs::a_model_alias_is_accepted_on_requests`, `aliases_are_not_published_as_extra_catalog_entries` |
+| Prefix aliases come from `set_aliases`; `ag`/`agcpy` → `antigravity` are in the default table | PRD §5.6.2, §6.1 | `aliases.rs::a_prefix_alias_resolves_to_its_provider`, `the_ag_prefix_works_without_a_pushed_alias` |
+| Sticky: one active account per `group_name` (provider+group key; accounts without a group form a group of one), continues until quota is at or below `reserve` (default 5%), exhausted, `expired`, `quarantined`, or the account is leased | PRD §5.9 strategy row; agyp `stickyLimit` equivalent | `sticky.rs::one_account_serves_until_it_reaches_the_reserve`, `an_expired_active_account_switches`, `a_leased_active_account_is_skipped`, `groups_stick_independently` |
+| A RateLimit/Upstream blip never switches accounts: the request fails (429 `account_cooling`) and the next request still targets the same account | PRD §5.9 strategy row, §5.5 Kind table | `sticky.rs::a_rate_limit_blip_fails_the_request_without_switching` |
+| At most two automatic switches per group per rolling hour; the third returns `RateLimit` + `switch_budget` and `Retry-After` up to the oldest switch + 1 h. The first assignment of a group is not a switch | PRD §5.9 strategy row | `sticky.rs::at_most_two_automatic_switches_per_hour` |
+| Sticky is the antigravity default; switching emits an `account.switch` event | PRD §5.9 | `sticky.rs::antigravity_defaults_to_sticky` |
+
+The switch budget is a rolling hour from the oldest switch. When several groups are in scope, sticky uses the group of the first account in snapshot order.
+
+## Auto profiles, TTFT tie-break and quota forecast (M6)
+
+New API: `set_auto_profiles`, `set_model_stats`, `refresh_auto_candidates` (60 s tick), `forecast::eta_exhausted`. `auto/<name>` resolves to `Target { provider: "auto", model: "<name>" }` and reuses the combo walker; skips emit `auto.step_skipped` (combo skips carry both `chain` and `combo` keys).
+
+| Quirk implemented | Origin | Test |
+|---|---|---|
+| `auto/<name>` resolves to a virtual target; unknown profile is `Unsupported` + `auto_not_available`; profile listed once in `catalog()` | PRD §5.16 | `auto.rs::auto_profiles_are_listed_and_resolve`, `unknown_auto_profile_is_unsupported` |
+| Candidate score = `success_rate × w.success + 1/(1 + ttft_p50 s) × w.ttft + bench_score/100 × w.bench` (every term 0–1, exported as `ob_router::auto_score`); a missing metric contributes zero to its term, so an unmeasured model never outranks a measured healthy one (`auto.rs::a_measured_healthy_model_outranks_an_unmeasured_one`); ties by lower `ttft_p50_ms`, then public id; top three form the chain | PRD §5.16 | `auto_serves_the_best_scoring_model_and_reports_it` |
+| Eligibility: not `gone`, required caps `Yes` (unknown never guessed), `min_context` met, provider allowed and not denied, at least one account ready now (active, not leased, not cooling for the model, not out of quota) | PRD §5.6.2, §5.16 | `auto_respects_required_capabilities_and_provider_scope`, `a_model_needs_a_ready_account_to_be_a_candidate`, `auto_without_an_eligible_model_is_unsupported` |
+| Chain is cached and rebuilt from the snapshots at most once per 60 s (a profile change invalidates it immediately); the serving step is reported in `Routed.provider`/`Routed.model` | PRD §5.16 | `auto_chains_rebuild_only_after_a_minute` |
+| Auto chains reuse the combo walker: same attempt budget, same pre-commit failover by `fails_over_step`, skip events under `auto.step_skipped` | PRD §5.9, §5.16 | `the_auto_chain_falls_over_to_the_next_model_before_commit` |
+| Commit-point TTFT is folded into a per-account EWMA with a 1 h time constant (`ewma = ewma·e^(−Δt/3600s) + ttft·(1−e^(−Δt/3600s))`) | PRD §5.9.1, LiteLLM latency-based routing | `latency.rs::fill_first_breaks_equal_ranks_by_the_lowest_ttft_ewma` |
+| Exact tie-break rule: EWMA is compared only when both accounts have a measurement and the strategy ranks them equal; otherwise the strategy's own order (round-robin distance, priority tier, fill-first order) decides. `rotate` and `priority` therefore still round-robin inside a tier regardless of TTFT | chosen reading of PRD §5.9.1 ("must not break round-robin inside a priority tier") | `latency.rs::priority_still_round_robins_inside_a_tier_despite_ttft`, `fill_first_breaks_equal_ranks_by_the_lowest_ttft_ewma` |
+| Quota ETA: readings from the last 60 min only, sorted; time-decayed EWMA (tau 60 min) of the per-interval burn rates; `Some(now)` for an already empty bucket; `None` with fewer than two readings, a flat/refilling bucket, or a non-positive rate | PRD §5.16 "Ramalan kuota" | `forecast::tests::*` (4 unit tests), `tests/forecast.rs` |
+
+The router has no model `state`, so the server pushes only active models (or `new` ones with a bench score) as auto candidates.
+
+## Not in the router yet
+
+- Internal cooldowns live in memory only; the dashboard does not show them until the store exposes them.
+- Session affinity map: at most 4096 entries, TTL-cleaned, not persisted.
+
+## Review fixes (2026-12-07)
+
+- Sticky switch compares the observed active account inside the lock, so a stale or duplicate observation does not spend a second switch slot or emit a second `account.switch` (unit `a_repeated_switch_to_the_same_account_does_not_spend_a_second_slot`).
+- Smooth drain: the runtime keeps one hour of quota readings per bucket; an account forecast (via `forecast::eta_exhausted`) to run out within 15 minutes and before its reset is demoted in `sort_candidates` (`rotate`, `lru`, `fill-first`, `priority`; sticky is unchanged). Tests: `forecast.rs::an_account_forecast_to_exhaust_before_its_reset_is_demoted`, `an_account_that_resets_before_the_forecast_is_not_demoted`.
+- `ModelStats` gained `ttft_p95_ms`, which the server's 60 s stats tick fills from the request log; a model with no measurement uses the 30 s fallback.
+- The FreePi credit keys are duplicated from `crates/providers/freepi/src/meta.rs::has_credits`; keep them in step.

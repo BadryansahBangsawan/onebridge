@@ -1,0 +1,67 @@
+import { describe, expect, it } from "vitest";
+import type { AutoProfile } from "../../lib/api";
+import {
+  type AutoProfileForm,
+  emptyAutoForm,
+  formFromProfile,
+  toAutoProfileBody,
+  validateAutoForm,
+} from "./auto";
+
+const PROFILE: AutoProfile = {
+  name: "auto/coding",
+  required: { tools: true, vision: false, reasoning: false, min_context: 200000 },
+  allow_providers: ["freepi", "gemini"],
+  deny_providers: ["freecode"],
+  weights: { success: 0.5, ttft: 0.3, bench: 0.2 },
+  candidates: [{ model: "freepi/deepseek-v4.1-flash", score: 87.5 }],
+  seed: true,
+};
+
+describe("auto profile form", () => {
+  it("round-trips a profile through the form and back into the PUT body", () => {
+    const form = formFromProfile(PROFILE);
+    expect(validateAutoForm(form, [PROFILE.name], PROFILE.name)).toEqual({});
+    expect(toAutoProfileBody(form)).toEqual({
+      name: "auto/coding",
+      required: { tools: true, vision: false, reasoning: false, min_context: 200000 },
+      allow_providers: ["freepi", "gemini"],
+      deny_providers: ["freecode"],
+      weights: { success: 0.5, ttft: 0.3, bench: 0.2 },
+    });
+  });
+
+  it("splits provider lists on commas and drops repeats", () => {
+    const form: AutoProfileForm = {
+      ...emptyAutoForm(),
+      name: "auto/fast",
+      allow: " freepi, gemini, freepi ,, ",
+      deny: "freecode, gemini",
+      wSuccess: "1",
+    };
+    const body = toAutoProfileBody(form);
+    expect(body.allow_providers).toEqual(["freepi", "gemini"]);
+    expect(body.deny_providers).toEqual(["freecode", "gemini"]);
+  });
+
+  it("rejects a duplicate name when creating but allows keeping its own name", () => {
+    const form = { ...emptyAutoForm(), name: "auto/fast", wSuccess: "1" };
+    expect(validateAutoForm(form, ["auto/fast"])).toMatchObject({ name: expect.stringMatching(/exists/i) });
+    expect(validateAutoForm(form, ["auto/fast"], "auto/fast")).toEqual({});
+  });
+
+  it("requires a usable name, a whole context size and at least one weight", () => {
+    const bad = {
+      ...emptyAutoForm(),
+      name: "Auto Fast",
+      min_context: "1.5",
+      wSuccess: "0",
+      wTtft: "-1",
+      wBench: "0",
+    };
+    const errors = validateAutoForm(bad, []);
+    expect(errors.name).toMatch(/lowercase/i);
+    expect(errors.min_context).toMatch(/whole number/i);
+    expect(errors.wSuccess).toMatch(/above zero/i);
+  });
+});

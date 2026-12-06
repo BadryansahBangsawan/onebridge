@@ -54,6 +54,24 @@ pub enum Command {
         #[command(subcommand)]
         cmd: AccountsCommand,
     },
+    /// Import accounts from the old bridges (PRD §9 step 1).
+    Import {
+        /// Source to read: gsb, freecode, freepi, commandcode, agy or all.
+        #[arg(long, default_value = "all")]
+        from: String,
+        /// Report what would change without writing to the database.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        /// Scan this directory instead of the default state directories.
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// The agy profile manager (macOS only), same arguments as `agyp`.
+    Agy {
+        /// Passed to `ob_agy::run_cli` as written.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Print the version.
     Version,
 }
@@ -135,6 +153,40 @@ mod tests {
                 assert_eq!(name, "laptop");
                 assert_eq!(scopes, ["pool", "mcp"]);
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn import_takes_source_dry_run_and_path() {
+        let cli = Cli::parse_from([
+            "onebridge",
+            "import",
+            "--from",
+            "freepi",
+            "--dry-run",
+            "--path",
+            "/tmp/old",
+        ]);
+        match cli.command_or_serve() {
+            Command::Import {
+                from,
+                dry_run,
+                path,
+            } => {
+                assert_eq!(from, "freepi");
+                assert!(dry_run);
+                assert_eq!(path.as_deref(), Some(std::path::Path::new("/tmp/old")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agy_takes_its_arguments_verbatim() {
+        let cli = Cli::parse_from(["onebridge", "agy", "use", "--all", "--force"]);
+        match cli.command_or_serve() {
+            Command::Agy { args } => assert_eq!(args, ["use", "--all", "--force"]),
             other => panic!("unexpected command: {other:?}"),
         }
     }

@@ -1,0 +1,1 @@
+{"models":{"gemini-4-hydrogen":{"displayName":"Gemini 4 Hydrogen","quotaInfo":{"remainingFraction":0.4,"resetTime":"2099-01-01T00:00:00Z"}},"gemini-3.8-flash":{"displayName":"Gemini 3.8 Flash","quotaInfo":{"resetTime":"2099-01-01T00:00:00Z"}},"gemini-3.1-flash-image":{"displayName":"Image","quotaInfo":{"remainingFraction":1.0}},"chat_20706":{"displayName":"internal"}}}

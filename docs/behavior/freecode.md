@@ -1,0 +1,40 @@
+# freecode provider behaviour
+
+Copied from `freecode-bridge` (Go, `remake-to-one-bridge/freecode-bridge`) into `crates/providers/freecode`. Each row names the old bridge source and the test that pins it.
+
+| Quirk implemented | Source | Test that pins it |
+|---|---|---|
+| Identity headers on every request: `user-agent: FreeCode/<version>`, `x-freecode-version/-platform/-architecture/-device-label/-installation`; platform/arch pinned `darwin`/`arm64` on any host | `config.go:22-33`, `identity.go:120-155` | `tests/parity.rs::stream_matches_the_old_bridge_translation`, `tests/login.rs::device_code_login_finishes_and_verifies`, `identity::tests::headers_pin_the_client_identity` |
+| Installation id `h1_` + 64 lowercase hex; stored in account `meta.installation`; deterministic `h1_<sha256(account id)>` fallback when absent | `identity.go:42-100` | `identity::tests::installation_ids_have_the_expected_shape`, `..._derived_stably_from_the_account` |
+| Machine identity payload: base64url `{v,f,q,c}` with canonical JSON, component hashes (`freecode:machine-component:v1:` prefix), fingerprint tag, quality strong/medium/weak; only stored after a successful probe | `identity.go:160-235` | `identity::tests::machine_payload_is_base64_json_with_quality_and_components`, `identity::tests::canonical_json_sorts_object_keys_at_every_depth` |
+| DPoP ES256 proof: `typ=dpop+jwt`, public JWK in the header, `htm/htu/iat/jti`, `ath=SHA-256(token)` when a token is presented, `nonce` when known; nonce learned only from `dpop-nonce` and retried once on `400 use_dpop_nonce` | `dpop.go:100-175`, `auth.go:380-430` | `dpop::tests::proof_carries_the_jwk_and_a_verifiable_es256_signature`, `dpop::tests::nonce_is_included_only_when_known` |
+| Access token refreshed lazily 60s before expiry, single-flight per account; rotated refresh token replaces the old one and is persisted through `CredentialSink`; reactive 401 refresh keyed on the rejected access token | `auth.go:43,130-200,445-470` | `tests/parity.rs::a_401_refreshes_once_and_retries_with_the_new_token`, `::an_expired_token_is_refreshed_before_the_request`, `cred::tests::a_token_within_the_skew_is_stale` |
+| Device-code login: `POST /api/auth/device/code` (JSON `client_id`, `scope`, `resource=api_url`), poll `/api/auth/oauth2/token` form with `urn:ietf:params:oauth:grant-type:device_code`; `authorization_pending` continues, `slow_down` adds 5s, denial/expiry fail, DPoP-signed | `auth.go:250-360` | `tests/login.rs::device_code_login_finishes_and_verifies`, `::cancel_stops_the_login` |
+| OpenAI → Anthropic translation: system/developer → `system` blocks, adjacent same-role merge, tool calls → `tool_use`, tool results → `tool_result` in a following user turn, tools/tool_choice (`auto`/`any`/`tool`/`none`), `parallel_tool_calls=false` → `disable_parallel_tool_use`, default `max_tokens` 4096, `max_completion_tokens` precedence, stop string/array | `translate.go:130-460` | `translate::tests::converts_a_tool_conversation_the_way_the_api_expects`, `::tool_choice_none_drops_the_tools_entirely`, `::parallel_tool_calls_false_becomes_auto_without_parallel_use`, `::max_completion_tokens_wins_over_max_tokens` |
+| `n != 1` rejected; image/audio/file input rejected as `unsupported_input`; unsupported `response_format` rejected; both reject before any upstream call | `translate.go:130-160,330-440` | `translate::tests::rejects_counts_it_cannot_honour`, `::image_audio_and_file_input_are_unsupported_not_dropped`, `::unsupported_response_format_is_rejected`, `tests/parity.rs::unsupported_input_fails_before_any_upstream_call` |
+| Anthropic stream → `ChatEvent`: `text_delta` → Delta, `thinking_delta`/`redacted_thinking` → Reasoning (changed from the old bridge, which dropped them), tool calls renumbered contiguously, usage input+cache-write, `cached=cache_read_input_tokens`, stop reasons mapped, `error` events mapped to `Kind` | `translate.go:590-720` | `translate::tests::stream_maps_thinking_text_and_renumbered_tools`, `::redacted_thinking_surfaces_as_reasoning`, `::upstream_stream_errors_map_to_kinds`, `tests/parity.rs::stream_matches_the_old_bridge_translation` |
+| Model catalogue: `GET /api/workspace/funded-models`, 5-minute cache, single-flight; accepts `{models:[]}`, `{data:[]}` and bare arrays, fields `id/model/slug`, `name/label`; failed refresh keeps the last good list (builtin `free` before any fetch) | `catalogue.go:18-235` | `catalog::tests::parses_every_envelope_shape`, `::failed_refresh_keeps_the_last_good_list`, `tests/parity.rs::models_are_fetched_once_and_keep_their_display_name`, `::a_failed_catalogue_refresh_keeps_the_builtin_model` |
+| Builtin alias `deepseek-4.1-flash-10-17` → upstream `free`; unknown ids pass through (passthrough) | PRD §5.6.1, §6.1 (alias data; provider keeps it standalone) | `catalog::tests::the_legacy_id_reaches_the_real_model`, `tests/parity.rs::the_legacy_id_reaches_the_free_model` |
+| Error mapping: OAuth (`error/error_description`) and Anthropic (`error.type/message`) bodies; 401/403 → `Kind::Auth`, 402 → Quota, 429 → RateLimit, 5xx → Upstream, other 4xx → BadRequest; `overloaded_error` → Capacity; original code/type and upstream status kept; integer `Retry-After` kept | `errors.go:20-115` | `tests/parity.rs::errors_keep_the_upstream_status_code_and_retry_after`, `::contract_suite_passes_for_stream_and_errors` |
+| `x-freecode-conversation` (32 hex) and `x-freecode-conversation-created-at` on every Messages request | `upstream.go:30-45` | `tests/parity.rs::stream_matches_the_old_bridge_translation` |
+| Per-account egress (SOCKS via `acc.proxy_url`, else `cfg.http.proxy`), one pooled client per proxy, never a silent direct fallback | PRD §13 decision 1; `transport.go:8-16` (old bridge used env proxy) | covered by `ob_core::http::tests::configured_proxy_never_falls_back_to_direct`; no live proxy test here |
+
+## Differences from the old bridge
+
+- Upstream 401/403 map to `Kind::Auth`, which ob-server answers as HTTP 502 (PRD §5.5: a 401 would tell the client its own key is wrong). The original status stays in `ChatError.upstream_status`, the original `code`/`type` is kept, and 429 stays 429.
+- `x-freecode-request-id` is not forwarded as a response header: the `Provider` trait has no response-header channel. On errors the id is appended to the error message (`... (upstream request <id>)`); on 2xx it is a `tracing::debug!` field.
+- `thinking_delta` and `redacted_thinking` become `ChatEvent::Reasoning` (the old bridge dropped them). `redacted_thinking` has no plaintext, so its opaque `data` string is the reasoning text.
+- The installation id lives in the account's `meta.installation` (set at login), with a stable fallback `h1_<sha256(account id)>`. There is no `installation.json`.
+- `quota()` is empty (unknown): the upstream has no quota endpoint.
+- The provider always emits one `Usage` event; ob-server decides whether the client sees a usage chunk (`stream_options.include_usage`).
+- Only the streaming path is ported: `Provider::chat` is always a stream and ob-server collects it for non-stream clients.
+- Machine identity reads DMI/sysfs/procfs and never spawns a subprocess on the login path. On a macOS host without `/etc/machine-id` the payload reports `weak`/`medium` quality instead of `strong` (known fidelity gap).
+- The model catalogue cache is per provider (shared by its accounts); tokens, refresh locks and proxies are per account.
+
+Not tested against the live upstream; every test is fixture-driven on a loopback `FakeUpstream`.
+
+## Review fixes (2026-12-07)
+
+- A gate remembers up to 8 rotated-out refresh tokens, so an account snapshot that arrives before the router swap does not reseed the gate with a revoked token (`tests/parity.rs::a_stale_account_snapshot_keeps_the_rotated_gate`).
+- `n != 1` is `Kind::Unsupported` + `unsupported_input` (PRD §6).
+- Login attempts that are finished or expired are evicted, so their credentials do not stay in memory (`login::tests::finished_attempts_do_not_accumulate_forever`).

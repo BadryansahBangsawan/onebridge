@@ -1,0 +1,425 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+//! Parity with freecode-bridge: the recorded Messages stream, the error
+//! mapping, the 401 refresh, the catalogue cache and the DPoP identity headers.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{EXPIRED, FRESH, RecordingSink, account, body_of, fixture, provider};
+use futures::StreamExt;
+use ob_core::{
+    ChatError, ChatEvent, ChatRequest, FinishReason, Kind, Message, Provider, Role, Usage,
+    testkit::{ContractCase, ContractSuite, FakeUpstream, contract_request, contract_with},
+};
+use serde_json::json;
+
+/// The upstream stream in `fixtures/stream.json`, as the old bridge's
+/// TestStreamTranslatorEmitsOpenAIChunks exercises it.
+#[tokio::test]
+async fn stream_matches_the_old_bridge_translation() {
+    let upstream = FakeUpstream::start(vec![fixture("stream.json")])
+        .await
+        .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    let events = provider
+        .chat(&acc, contract_request("contract"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+    assert_eq!(
+        events,
+        vec![
+            ChatEvent::Start {
+                served_model: "contract".into()
+            },
+            ChatEvent::Delta("Hel".into()),
+            ChatEvent::Delta("lo".into()),
+            ChatEvent::ToolCall {
+                index: 0,
+                id: Some("toolu_9".into()),
+                name: Some("lookup".into()),
+                arguments: String::new(),
+            },
+            ChatEvent::ToolCall {
+                index: 0,
+                id: None,
+                name: None,
+                arguments: "{\"q\":\"x\"}".into(),
+            },
+            ChatEvent::Usage(Usage {
+                input: 5,
+                output: 9,
+                cached: 3,
+                reasoning: 0,
+            }),
+            ChatEvent::Done(FinishReason::ToolCalls),
+        ]
+    );
+
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/api/workspace/inference/v1/messages");
+    // Identity headers every request must carry (PRD §5.6.1).
+    assert_eq!(request.headers["user-agent"], "FreeCode/0.1.0-rc.1944");
+    assert_eq!(request.headers["x-freecode-version"], "0.1.0-rc.1944");
+    assert_eq!(request.headers["x-freecode-platform"], "darwin");
+    assert_eq!(request.headers["x-freecode-architecture"], "arm64");
+    assert_eq!(
+        request.headers["x-freecode-device-label"],
+        "Freecode terminal"
+    );
+    assert_eq!(
+        request.headers["x-freecode-installation"],
+        common::INSTALLATION
+    );
+    assert_eq!(request.headers["x-freecode-machine-identity"], "payload-1");
+    assert_eq!(request.headers["authorization"], "DPoP old-token");
+    assert!(request.headers["dpop"].split('.').count() == 3);
+    assert_eq!(
+        request.headers["x-freecode-conversation"].len(),
+        32,
+        "conversation id is 32 hex characters"
+    );
+
+    let body = body_of(request);
+    assert_eq!(body["model"], "contract");
+    assert_eq!(body["max_tokens"], 32);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(body["messages"][0]["content"][0]["text"], "contract check");
+}
+
+#[tokio::test]
+async fn contract_suite_passes_for_stream_and_errors() {
+    let upstream = FakeUpstream::start(vec![
+        fixture("stream.json"),
+        fixture("rate_limit.json"),
+        fixture("server_error.json"),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    // The default contract case uses model "contract"; the error cases use their
+    // own model names, which the fixture bodies do not constrain.
+    let suite = ContractSuite::new()
+        .with_case(ContractCase::stream(
+            "normal answer",
+            contract_request("contract"),
+        ))
+        .with_case(ContractCase::error(
+            "rate limit",
+            contract_request("limited"),
+            Kind::RateLimit,
+        ))
+        .with_case(ContractCase::error(
+            "upstream 5xx",
+            contract_request("broken"),
+            Kind::Upstream,
+        ));
+    contract_with(&provider, &acc, &suite).await;
+}
+
+#[tokio::test]
+async fn dropping_the_stream_closes_the_upstream_request() {
+    let upstream = FakeUpstream::start(vec![fixture("stall.json")])
+        .await
+        .unwrap();
+    let probe = std::sync::Arc::new(upstream);
+    let provider = provider(probe.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+    let cancel: std::sync::Arc<dyn ob_core::testkit::CancelProbe> = probe;
+    let suite = ContractSuite::new()
+        .with_case(ContractCase::drop_closes_upstream(
+            "client disconnect",
+            contract_request("drop"),
+        ))
+        .with_cancel_probe(cancel)
+        .with_cancel_timeout(Duration::from_secs(2));
+    contract_with(&provider, &acc, &suite).await;
+}
+
+#[tokio::test]
+async fn a_401_refreshes_once_and_retries_with_the_new_token() {
+    let upstream = FakeUpstream::start(vec![
+        fixture("unauthorized.json"),
+        fixture("token_refresh.json"),
+        fixture("stream.json"),
+    ])
+    .await
+    .unwrap();
+    let sink = RecordingSink::new();
+    let provider = provider(upstream.base_url(), sink.clone());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    let events = provider
+        .chat(&acc, contract_request("contract"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(events.first(), Some(Ok(ChatEvent::Start { .. }))));
+
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 3, "401, refresh, retry");
+    assert_eq!(requests[0].path, "/api/workspace/inference/v1/messages");
+    assert_eq!(requests[1].path, "/api/auth/oauth2/token");
+    assert_eq!(
+        requests[2].headers["authorization"], "DPoP new-token",
+        "the retry uses the refreshed access token"
+    );
+    let form = String::from_utf8_lossy(&requests[1].body);
+    assert!(form.contains("grant_type=refresh_token"));
+    assert!(form.contains("refresh_token=refresh-1"));
+    assert_eq!(sink.saved_refresh_tokens(), vec!["rotated-refresh"]);
+}
+
+#[tokio::test]
+async fn an_expired_token_is_refreshed_before_the_request() {
+    let upstream = FakeUpstream::start(vec![fixture("token_refresh.json"), fixture("stream.json")])
+        .await
+        .unwrap();
+    let sink = RecordingSink::new();
+    let provider = provider(upstream.base_url(), sink.clone());
+    let acc = account("a1", "old-token", "refresh-1", EXPIRED);
+
+    let events = provider
+        .chat(&acc, contract_request("contract"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(events.last(), Some(Ok(ChatEvent::Done(_)))));
+
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/api/auth/oauth2/token");
+    assert_eq!(requests[1].headers["authorization"], "DPoP new-token");
+    assert_eq!(sink.saved_refresh_tokens(), vec!["rotated-refresh"]);
+}
+
+#[tokio::test]
+async fn errors_keep_the_upstream_status_code_and_retry_after() {
+    let upstream = FakeUpstream::start(vec![fixture("rate_limit.json")])
+        .await
+        .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    let error = provider
+        .chat(&acc, contract_request("contract"))
+        .await
+        .err()
+        .expect("rate limit is an error");
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert_eq!(error.code.as_deref(), Some("rate_limit_error"));
+    assert_eq!(error.upstream_status, Some(429));
+    assert_eq!(error.retry_after, Some(Duration::from_secs(30)));
+    assert_eq!(error.http_status(), 429);
+    assert!(
+        error.message.contains("up-req-1"),
+        "the upstream request id rides in the error message: {}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn the_legacy_id_reaches_the_free_model() {
+    let upstream = FakeUpstream::start(vec![fixture("alias_stream.json")])
+        .await
+        .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    let mut request = contract_request("deepseek-4.1-flash-10-17");
+    request.max_tokens = Some(32);
+    let _ = provider
+        .chat(&acc, request)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(body_of(&upstream.requests()[0])["model"], "free");
+}
+
+#[tokio::test]
+async fn models_are_fetched_once_and_keep_their_display_name() {
+    let upstream = FakeUpstream::start(vec![fixture("models.json")])
+        .await
+        .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    let first = provider.models(&acc).await.unwrap();
+    let second = provider.models(&acc).await.unwrap();
+    assert_eq!(
+        first
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["free", "other-model"]
+    );
+    assert_eq!(second.len(), 2);
+    assert_eq!(first[0].display.as_deref(), Some("Free"));
+    assert_eq!(first[1].display.as_deref(), Some("Other"));
+    assert_eq!(
+        upstream.requests().len(),
+        1,
+        "the 5 minute cache serves the second call"
+    );
+
+    let request = &upstream.requests()[0];
+    assert_eq!(request.method, "GET");
+    assert_eq!(request.path, "/api/workspace/funded-models");
+    assert_eq!(
+        request.headers["x-freecode-installation"],
+        common::INSTALLATION
+    );
+}
+
+#[tokio::test]
+async fn a_failed_catalogue_refresh_keeps_the_builtin_model() {
+    let upstream = FakeUpstream::start(vec![
+        serde_json::from_value::<ob_core::testkit::Fixture>(json!({
+            "method": "GET",
+            "path": "/api/workspace/funded-models",
+            "status": 500,
+            "body": {"type": "error", "error": {"type": "api_error", "message": "boom"}}
+        }))
+        .unwrap(),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+    let models = provider.models(&acc).await.unwrap();
+    assert_eq!(models[0].id, "free");
+}
+
+#[tokio::test]
+async fn unsupported_input_fails_before_any_upstream_call() {
+    let upstream = FakeUpstream::start(vec![]).await.unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    let request = ChatRequest {
+        model: "free".into(),
+        messages: vec![Message {
+            role: Role::User,
+            content: json!([{"type": "image_url", "image_url": {"url": "https://x.test/a.png"}}]),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }],
+        tools: None,
+        tool_choice: None,
+        max_tokens: None,
+        temperature: None,
+        top_p: None,
+        stop: None,
+        response_format: None,
+        reasoning_effort: None,
+        extra: Default::default(),
+        allow_model_fallback: false,
+        conversation_key: None,
+    };
+    let error = provider.chat(&acc, request).await.err().expect("rejected");
+    assert_eq!(error.kind, Kind::Unsupported);
+    assert!(upstream.requests().is_empty());
+}
+
+#[tokio::test]
+async fn quota_is_reported_as_unknown() {
+    let upstream = FakeUpstream::start(vec![]).await.unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+    assert!(provider.quota(&acc).await.unwrap().buckets.is_empty());
+}
+
+/// A malformed credential is an auth failure, not a panic or an upstream call.
+#[tokio::test]
+async fn a_broken_credential_is_an_auth_error() {
+    let upstream = FakeUpstream::start(vec![]).await.unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let mut acc = account("a1", "old-token", "refresh-1", FRESH);
+    acc.secret = ob_core::Secret::new(b"not json".to_vec());
+    let error: ChatError = provider
+        .chat(&acc, contract_request("contract"))
+        .await
+        .err()
+        .expect("rejected");
+    assert_eq!(error.kind, Kind::Auth);
+}
+
+#[tokio::test]
+async fn model_list_requires_no_credential_parse_after_cache() {
+    let upstream = FakeUpstream::start(vec![fixture("models.json")])
+        .await
+        .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+    provider.models(&acc).await.unwrap();
+    let mut broken = acc.clone();
+    broken.secret = ob_core::Secret::new(b"not json".to_vec());
+    // The cached catalogue answers even when the account's secret is unreadable.
+    assert_eq!(provider.models(&broken).await.unwrap().len(), 2);
+}
+
+/// The router swaps account snapshots asynchronously after a refresh is persisted. A
+/// request holding the pre-rotation snapshot must not replace the gate with the token
+/// the upstream just rotated away from, or the next refresh spends a dead token.
+#[tokio::test]
+async fn a_stale_account_snapshot_keeps_the_rotated_gate() {
+    let upstream = FakeUpstream::start(vec![
+        fixture("token_refresh.json"),
+        fixture("stream.json"),
+        fixture("stream.json"),
+    ])
+    .await
+    .unwrap();
+    let sink = RecordingSink::new();
+    let provider = provider(upstream.base_url(), sink.clone());
+    let stale = account("a1", "old-token", "refresh-1", EXPIRED);
+
+    let first = provider
+        .chat(&stale, contract_request("contract"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(first.last(), Some(Ok(ChatEvent::Done(_)))));
+    assert_eq!(sink.saved_refresh_tokens(), vec!["rotated-refresh"]);
+
+    // Same account row, old secret: the router has not swapped its snapshot yet.
+    let second = provider
+        .chat(&stale, contract_request("contract"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(second.last(), Some(Ok(ChatEvent::Done(_)))));
+
+    let requests = upstream.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path == "/api/auth/oauth2/token")
+            .count(),
+        1,
+        "the rotated refresh token is never spent again"
+    );
+    assert_eq!(
+        requests.last().unwrap().headers["authorization"],
+        "DPoP new-token"
+    );
+}

@@ -1,8 +1,9 @@
-; OneBridge on bbserver. Install by hand until `make deploy-bbserver` lands (M5):
-;   sudo install -m 0644 deploy/onebridge.service /etc/systemd/system/
-;   sudo systemctl daemon-reload && sudo systemctl enable --now onebridge
-; The master key is a root-owned 0400 file at /etc/onebridge/master.key; systemd exposes
-; it to the service through LoadCredential instead of the environment.
+; OneBridge on bbserver. First install is manual (deploy/deploy.sh only swaps a
+; release binary); the header of deploy/deploy.sh lists every step.
+;
+; The master key is a 0600 file in the app folder, handed to the service by
+; systemd through LoadCredential so it never appears in the environment.
+; The env file holds host/runtime settings and stays in the app folder, 0600.
 [Unit]
 Description=OneBridge - one binary for every AI bridge
 After=network-online.target
@@ -15,8 +16,9 @@ Group=admin
 WorkingDirectory=/home/admin/apps/onebridge
 Environment=ONEBRIDGE_HOME=/home/admin/.onebridge
 Environment=ONEBRIDGE_MASTER_KEY_FILE=%d/onebridge-master-key
+EnvironmentFile=-/home/admin/apps/onebridge/onebridge.env
 ExecStart=/home/admin/apps/onebridge/onebridge serve --host 127.0.0.1 --port 20140
-LoadCredential=onebridge-master-key:/etc/onebridge/master.key
+LoadCredential=onebridge-master-key:/home/admin/apps/onebridge/master.key
 
 Restart=on-failure
 RestartSec=2

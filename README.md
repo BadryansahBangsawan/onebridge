@@ -2,7 +2,7 @@
 
 One Rust binary and one embedded dashboard that replace the separate AI bridges (freecode, FreePi, Gemini web, Command Code, the free lane and `agyp`) behind a single OpenAI-compatible API, plus a direct Antigravity provider and an MCP server.
 
-Status: M0 (skeleton) built: config, SQLite store with sealed secrets, admin auth, event bus, server, provider testkit, baseline benchmark and the dashboard shell. No provider and no `/v1` route yet (M1). The three M0 live spikes (PRD §10) are still open.
+Status: M1–M6 built: providers freecode, FreePi, Command Code, Gemini (web), the free lane, Antigravity and OpenAI-compatible instances; the router (failover, cooldowns, sticky, combos, aliases, `auto/*`); `/v1` chat, Responses and media; the MCP server; Telegram alerts; the bench job; peers; the full dashboard; import from the old bridges; release and deploy scripts. Not yet deployed (M5 cut-over pending). Per-area behaviour, with the test that pins each rule: [`docs/behavior/`](docs/behavior/).
 
 - Product requirements: [`docs/specs/onebridge-prd.md`](docs/specs/onebridge-prd.md)
 - Architecture decisions: [`docs/adr/`](docs/adr/)
@@ -14,14 +14,17 @@ Status: M0 (skeleton) built: config, SQLite store with sealed secrets, admin aut
 |---|---|
 | `crates/ob-core` | Provider trait, phase-aware HTTP client, SSE reader, error model, `testkit` (fake upstream + contract suite) |
 | `crates/ob-store` | SQLite store: migrations, single writer, AES-256-GCM sealing, API keys |
-| `crates/ob-server` | axum server: admin API, auth and rate limit, event bus, embedded dashboard at `/ui` |
-| `crates/onebridge` | The binary: config, `serve`, `doctor`, key commands, scheduled jobs |
+| `crates/ob-router` | Model resolution, account selection and gates, failover to the commit point, cooldowns, sticky, combos, aliases, `auto/*` scoring, quota forecast |
+| `crates/ob-server` | axum server: `/v1`, `/p/<provider>/v1`, `/mcp`, admin API, auth and rate limit, event bus, media store, peer proxy, embedded dashboard at `/ui` |
+| `crates/ob-agy` | The agy profile manager (`onebridge agy`, macOS) and the account lease Antigravity uses |
+| `crates/providers/*` | `freecode`, `freepi`, `commandcode`, `gemini`, `freelane` (id `free`), `antigravity`, `openai-compat` |
+| `crates/onebridge` | The binary: config, `serve`, `doctor`, key/account commands, `import`, `agy`, scheduled jobs, Telegram worker, MCP hooks |
 | `web/` | Dashboard (Vite, React, TanStack Router/Query, Tailwind v4, Biome, Vitest; bun) |
-| `deploy/` | systemd unit (bbserver) and launchd plist (Mac) |
+| `deploy/` | systemd unit (bbserver), launchd plist (Mac), `deploy.sh` |
 
 ## Quick start
 
-Needs the Rust toolchain from `rust-toolchain.toml` and bun.
+Needs the Rust toolchain from `rust-toolchain.toml`, bun, and `cmake` plus a C toolchain (the Gemini provider builds BoringSSL through `wreq`; GitHub's `ubuntu-latest` image already has both).
 
 ```sh
 make build                       # web build + release binary with the dashboard embedded
@@ -29,7 +32,25 @@ make build                       # web build + release binary with the dashboard
 ./target/release/onebridge serve # http://127.0.0.1:20140/ui
 ```
 
-Configuration comes from flags, then the environment, then `$ONEBRIDGE_HOME/config.env` (default `~/.onebridge`), then the `settings` table. Main keys: `ONEBRIDGE_HOST`, `ONEBRIDGE_PORT` (20140), `ONEBRIDGE_HOME`, `ONEBRIDGE_ADMIN_KEY`, `ONEBRIDGE_MASTER_KEY_FILE` (on macOS the master key otherwise lives in the Keychain), `ONEBRIDGE_CF_ACCESS_TEAM` and `ONEBRIDGE_CF_ACCESS_AUD` for tunnel traffic. `onebridge --help` lists the commands (`serve`, `doctor`, `key export`, `keys list|create|revoke`, `accounts list`).
+Configuration comes from flags, then the environment, then `$ONEBRIDGE_HOME/config.env` (default `~/.onebridge`), then the `settings` table. Keys:
+
+| Key | What |
+|---|---|
+| `ONEBRIDGE_HOST`, `ONEBRIDGE_PORT` | Bind address (default `127.0.0.1:20140`) |
+| `ONEBRIDGE_HOME` | Data folder (database, media, logs, backups) |
+| `ONEBRIDGE_ADMIN_KEY` | Admin key for non-loopback dashboard access |
+| `ONEBRIDGE_MASTER_KEY_FILE` | 32-byte master key file (0600); on macOS the key otherwise lives in the Keychain |
+| `ONEBRIDGE_PROVIDERS` | Comma-separated built-in providers to start; `antigravity` only runs when listed |
+| `ONEBRIDGE_EGRESS_<PROVIDER>` | Proxy URL per provider (for example `ONEBRIDGE_EGRESS_ANTIGRAVITY`, `ONEBRIDGE_EGRESS_FREE`); Antigravity refuses to start without one except on the Mac (`direct`) |
+| `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID`, `_SECRET` | Antigravity OAuth client (public client values, kept out of the code) |
+| `ONEBRIDGE_BROWSER_LOGIN` | `true` on a host with a display: Gemini/Antigravity Login with Google opens Chrome |
+| `ONEBRIDGE_TZ` | Time zone for the scheduler |
+| `ONEBRIDGE_CF_ACCESS_TEAM`, `ONEBRIDGE_CF_ACCESS_AUD` | Validate Cloudflare Access JWTs on tunnel traffic |
+| `ONEBRIDGE_R2_ACCOUNT_ID`, `_BUCKET`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` | Off-site backups to R2 |
+
+`onebridge --help` lists the commands: `serve`, `doctor`, `key export`, `keys list|create|revoke`, `accounts list`, `import --from <source> [--dry-run]`, `agy …` (macOS).
+
+API surface (PRD §6): `/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/images/generations`, `/v1/videos/generations`, `/v1/media/<id>`, `/p/<provider>/v1/*` (drop-in base URL for the old bridges), `/mcp` (Streamable HTTP), `/api/admin/*`. `/v1`, `/p` and `/mcp` answer only on loopback; through the tunnel they are 404.
 
 Requests from the same machine (loopback, no proxy headers) need no admin key. Everyone else signs in with the admin key, or comes through Cloudflare Access.
 
@@ -42,6 +63,10 @@ Requests from the same machine (loopback, no proxy headers) need no admin key. E
 | `make web` | Dashboard build only (into `crates/ob-server/webui/dist`) |
 | `cd web && ONEBRIDGE_URL=http://127.0.0.1:20140 bunx vite` | Dashboard dev server against a running instance |
 | `cargo bench -p ob-server --features ob-core/testkit` | Baseline latency benchmarks (`stack`, `upstream`, `sse`) |
+| `make release` | Tags `v<workspace version>` (clean tree, new tag only) and pushes it; `.github/workflows/release.yml` builds `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` on native runners and attaches the archives with `SHA256SUMS` |
+| `make deploy-bbserver [TAG=vX]` / `make deploy-mac [TAG=vX]` | `deploy/deploy.sh`: download + checksum on the Mac, DB snapshot (`sqlite3 VACUUM INTO`), keep `onebridge.prev`, atomic `mv -f`, restart, poll `/readyz` for 30 s, automatic rollback with the last 50 log lines on failure |
+
+Service files: `deploy/onebridge.service` (bbserver, `~/apps/onebridge/`, env file `onebridge.env` and `master.key` 0600 in the app folder via `LoadCredential`, loopback `:20140`) and `deploy/dev.onebridge.plist` (Mac LaunchAgent `dev.onebridge`, master key in the Keychain, logs in `~/.onebridge/logs`). First-install steps are in the comments at the top of `deploy/deploy.sh`.
 
 CI (`.github/workflows/ci.yml`) runs `make check` on every pull request and on pushes to `main`.
 

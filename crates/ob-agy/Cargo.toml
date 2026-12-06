@@ -1,0 +1,22 @@
+[package]
+name = "ob-agy"
+description = "Port of agyp: agy profile vault, keyring, usage, best/auto switching, isolated login (PRD §5.7)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64.workspace = true
+fd-lock.workspace = true
+keyring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

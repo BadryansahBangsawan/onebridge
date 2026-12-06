@@ -47,7 +47,13 @@ fn open_store() -> (TempDir, Store) {
 
 fn ctx(config: ServerConfig) -> (TempDir, Ctx) {
     let (dir, store) = open_store();
-    (dir, Ctx::for_test(config, store))
+    let events = std::sync::Arc::new(crate::EventBus::new(store.clone(), 64));
+    let surface = crate::surface::Surface::for_test(
+        store.clone(),
+        events,
+        ob_router::RouterConfig::default(),
+    );
+    (dir, Ctx::for_test(config, store, surface))
 }
 
 fn default_ctx() -> (TempDir, Ctx) {
@@ -680,13 +686,21 @@ async fn panics_become_a_500_envelope() {
 }
 
 #[tokio::test]
-async fn unknown_api_paths_answer_404_in_the_envelope() {
+async fn openai_routes_require_a_key_and_unknown_ones_are_404() {
     let (router, _dir, _) = router();
     for (method, path) in [
         (Method::GET, "/v1/models"),
         (Method::POST, "/v1/chat/completions"),
         (Method::GET, "/p/gemini/v1/models"),
         (Method::POST, "/mcp"),
+    ] {
+        let (status, _, body) = call(&router, request(method.clone(), path, LOOPBACK)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(error_code(&body), "invalid_api_key");
+    }
+    for (method, path) in [
+        (Method::GET, "/v1/nope"),
+        (Method::GET, "/p/gemini/v1/nope"),
     ] {
         let (status, _, body) = call(&router, request(method.clone(), path, LOOPBACK)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
@@ -1204,4 +1218,27 @@ async fn spoofed_cf_connecting_ip_cannot_dodge_the_rate_limit_off_tunnel() {
     );
     let (status, _, _) = call(&router, req).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[test]
+fn account_status_events_publish_the_contract_payload() {
+    let event = Event {
+        ts_ms: 0,
+        level: Level::Warn,
+        kind: "account.status".to_string(),
+        provider: Some("freepi".to_string()),
+        account_id: Some(ob_core::AccountId("acc_1".to_string())),
+        request_id: None,
+        message: "account -> Expired".to_string(),
+        data: json!({"from": "active", "to": "expired", "reason": "expired"}),
+    };
+    let payload = crate::surface::account_status_payload(&event);
+    assert_eq!(payload["account_id"], "acc_1");
+    assert_eq!(payload["provider"], "freepi");
+    assert_eq!(payload["status"], "expired");
+    assert_eq!(payload["status_reason"], "expired");
+    assert_eq!(
+        crate::surface::emitted_status(&event).expect("status").0,
+        ob_core::AccountStatus::Expired
+    );
 }

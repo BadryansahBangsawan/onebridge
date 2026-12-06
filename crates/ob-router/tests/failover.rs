@@ -1,0 +1,687 @@
+#![allow(clippy::unwrap_used)]
+
+mod support;
+
+use std::{sync::Arc, time::Duration};
+
+use ob_core::testkit::contract_request;
+use ob_core::{ChatError, ChatEvent, ChatRequest, FinishReason, Kind, Provider, Usage};
+use ob_router::{
+    AccountFilter, ModelStats, ProviderPolicy, Router, RouterConfig, Strategy, Target,
+};
+use support::{Counting, RecordingSink, Scripted};
+
+fn target() -> Target {
+    Target {
+        provider: "fake".to_string(),
+        model: "m".to_string(),
+    }
+}
+
+fn request() -> ChatRequest {
+    contract_request("m")
+}
+
+fn start() -> Result<ChatEvent, ChatError> {
+    Ok(ChatEvent::Start {
+        served_model: "m".to_string(),
+    })
+}
+
+fn delta() -> Result<ChatEvent, ChatError> {
+    Ok(ChatEvent::Delta("hi".to_string()))
+}
+
+fn done() -> Result<ChatEvent, ChatError> {
+    Ok(ChatEvent::Done(FinishReason::Stop))
+}
+
+fn upstream(code: &str) -> ChatError {
+    ChatError::new(Kind::Upstream, "upstream failed").with_code(code)
+}
+
+fn event(item: Result<ChatEvent, ChatError>) -> ChatEvent {
+    item.unwrap()
+}
+
+fn events(items: Vec<Result<ChatEvent, ChatError>>) -> Vec<ChatEvent> {
+    items.into_iter().map(event).collect()
+}
+
+fn ids(accounts: &[ob_core::AccountId]) -> Vec<&str> {
+    accounts.iter().map(|account| account.0.as_str()).collect()
+}
+
+fn router_for(
+    config: RouterConfig,
+    provider: Arc<Scripted>,
+    accounts: &[&str],
+) -> (Arc<Router>, Arc<RecordingSink>) {
+    support::router_with(
+        config,
+        vec![provider as Arc<dyn Provider>],
+        accounts
+            .iter()
+            .map(|id| support::account(id, "fake"))
+            .collect(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_before_the_first_delta_moves_to_the_next_account() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start(), Err(upstream("upstream_stalled"))]);
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 2);
+    let items = support::collect(routed.stream).await;
+    assert_eq!(
+        events(items),
+        vec![event(start()), event(delta()), event(done())]
+    );
+    assert_eq!(ids(&provider.called_accounts()), vec!["a", "b"]);
+
+    // `a` is cooling for this model, so the next request skips it without trying.
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 1);
+
+    // The first ladder step is one minute.
+    provider.ok("a");
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    assert_eq!(routed.attempts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_cooldown_ladder_escalates_per_account_and_model() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start(), Err(upstream("upstream_stalled"))]);
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+
+    router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    // Second failure on the same account+model: 5 minutes, not 1.
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.attempts, 2);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 1, "the second ladder step is five minutes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_success_resets_the_ladder_step() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start(), Err(upstream("upstream_stalled"))]);
+    provider.ok("b");
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            strategy: Strategy::FillFirst,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = router_for(config, Arc::clone(&provider), &["a", "b"]);
+
+    router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    provider.ok("a");
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+
+    provider.script("a", vec![start(), Err(upstream("upstream_stalled"))]);
+    router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    provider.ok("a");
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    assert_eq!(
+        routed.attempts, 1,
+        "a success resets the ladder to one minute"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rate_limit_resets_are_clamped_to_thirty_minutes() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script(
+        "a",
+        vec![
+            start(),
+            Err(ChatError::new(Kind::RateLimit, "slow down")
+                .with_retry_after(Duration::from_secs(2 * 3600))),
+        ],
+    );
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+
+    router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    provider.ok("a");
+    tokio::time::advance(Duration::from_secs(29 * 60)).await;
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.attempts, 1, "still cooling before the clamp");
+    tokio::time::advance(Duration::from_secs(2 * 60)).await;
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    assert_eq!(routed.attempts, 1, "the 30 minute clamp ended the cooldown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn quota_resets_are_not_clamped() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script(
+        "a",
+        vec![
+            start(),
+            Err(ChatError::new(Kind::Quota, "quota")
+                .with_retry_after(Duration::from_secs(2 * 3600))),
+        ],
+    );
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+
+    router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    provider.ok("a");
+    tokio::time::advance(Duration::from_secs(31 * 60)).await;
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.attempts, 1, "a quota reset is not a rate limit");
+    tokio::time::advance(Duration::from_secs(90 * 60)).await;
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn auth_and_banned_change_account_status_and_emit_events() {
+    for (kind, expected) in [(Kind::Auth, "expired"), (Kind::Banned, "quarantined")] {
+        let provider = Arc::new(Scripted::new("fake"));
+        provider.script(
+            "a",
+            vec![
+                start(),
+                Err(ChatError::new(kind, "upstream refused").with_code("refused")),
+            ],
+        );
+        provider.ok("b");
+        let (router, sink) =
+            router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+
+        let routed = router
+            .chat(&target(), &AccountFilter::Any, request())
+            .await
+            .unwrap();
+        assert_eq!(routed.account.0, "b");
+        assert_eq!(routed.attempts, 2, "{kind:?} fails over");
+
+        let events = sink.status_events();
+        assert_eq!(events.len(), 1, "{kind:?} emits one status event");
+        assert_eq!(events[0].account_id.as_ref().unwrap().0, "a");
+        assert_eq!(events[0].data["to"], expected);
+        assert_eq!(events[0].provider.as_deref(), Some("fake"));
+
+        // The in-memory status already blocks the account without waiting for a store push.
+        let routed = router
+            .chat(&target(), &AccountFilter::Any, request())
+            .await
+            .unwrap();
+        assert_eq!(routed.attempts, 1);
+        assert_eq!(ids(&provider.called_accounts()), vec!["a", "b", "b"]);
+
+        // Only the store (owner action) clears it.
+        router.set_accounts(vec![
+            support::account("a", "fake"),
+            support::account("b", "fake"),
+        ]);
+        provider.ok("a");
+        let routed = router
+            .chat(&target(), &AccountFilter::Any, request())
+            .await
+            .unwrap();
+        assert_eq!(
+            routed.account.0, "a",
+            "manual status reset allows the account again"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn post_commit_failures_are_forwarded_without_switching_accounts() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script(
+        "a",
+        vec![start(), delta(), Err(upstream("upstream_dropped"))],
+    );
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    assert_eq!(routed.attempts, 1);
+    let items = support::collect(routed.stream).await;
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[2].as_ref().unwrap_err().kind, Kind::Upstream);
+    assert_eq!(ids(&provider.called_accounts()), vec!["a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reasoning_or_tool_calls_count_as_the_commit_point() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script(
+        "a",
+        vec![
+            start(),
+            Ok(ChatEvent::Reasoning("thinking".to_string())),
+            Err(upstream("upstream_dropped")),
+        ],
+    );
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    let items = support::collect(routed.stream).await;
+    assert_eq!(
+        event(items[1].clone()),
+        ChatEvent::Reasoning("thinking".to_string())
+    );
+    assert_eq!(items[2].as_ref().unwrap_err().kind, Kind::Upstream);
+
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script(
+        "a",
+        vec![
+            start(),
+            Ok(ChatEvent::ToolCall {
+                index: 0,
+                id: Some("call_1".to_string()),
+                name: Some("read".to_string()),
+                arguments: "{}".to_string(),
+            }),
+            Err(upstream("upstream_dropped")),
+        ],
+    );
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    assert_eq!(ids(&provider.called_accounts()), vec!["a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_stall_tracker_stops_after_two_accounts_and_rolls_back_cooldowns() {
+    let provider = Arc::new(Scripted::new("fake"));
+    for id in ["a", "b", "c"] {
+        provider.script(id, vec![start(), Err(upstream("upstream_stalled"))]);
+    }
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            strategy: Strategy::FillFirst,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = router_for(config, Arc::clone(&provider), &["a", "b", "c"]);
+
+    let error = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Upstream);
+    assert_eq!(
+        ids(&provider.called_accounts()),
+        vec!["a", "b"],
+        "a third healthy account is not punished for a conversation-level stall"
+    );
+
+    // Both cooldowns and fail marks were rolled back: fill-first starts at `a` again.
+    provider.ok("a");
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    assert_eq!(routed.attempts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_stream_is_an_upstream_failure_and_fails_over() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", Vec::new());
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 2);
+}
+
+#[tokio::test]
+async fn an_answer_with_only_usage_and_done_is_empty_and_fails_over() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script(
+        "a",
+        vec![
+            start(),
+            Ok(ChatEvent::Usage(Usage {
+                input: 3,
+                output: 0,
+                cached: 0,
+                reasoning: 0,
+            })),
+            done(),
+        ],
+    );
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_first_byte_times_out_and_fails_over() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start()]);
+    provider.hold("a");
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+    // 2 × 6 s = 12 s, inside the 10–60 s clamp (PRD §5.9).
+    router.set_model_stats(vec![ModelStats {
+        provider: "fake".to_string(),
+        model: "m".to_string(),
+        success_rate: None,
+        ttft_p50_ms: None,
+        ttft_p95_ms: Some(6_000.0),
+        bench_score: None,
+    }]);
+
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_and_capacity_errors_do_not_switch_accounts() {
+    for kind in [Kind::Capacity, Kind::BadRequest, Kind::Unsupported] {
+        let provider = Arc::new(Scripted::new("fake"));
+        provider.script("a", vec![start(), Err(ChatError::new(kind, "stop"))]);
+        provider.ok("b");
+        let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+        let error = router
+            .chat(&target(), &AccountFilter::Any, request())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert_eq!(
+            ids(&provider.called_accounts()),
+            vec!["a"],
+            "{kind:?} must not fail over"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn max_three_attempts_total() {
+    let provider = Arc::new(Scripted::new("fake"));
+    for id in ["a", "b", "c", "d"] {
+        provider.script(
+            id,
+            vec![
+                start(),
+                Err(ChatError::new(Kind::RateLimit, "slow").with_code("hourly_ceiling")),
+            ],
+        );
+    }
+    let (router, _) = router_for(
+        RouterConfig::default(),
+        Arc::clone(&provider),
+        &["a", "b", "c", "d"],
+    );
+    let error = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert_eq!(
+        ids(&provider.called_accounts()),
+        vec!["a", "b", "c"],
+        "the fourth account is never tried"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn account_cooldowns_survive_an_account_snapshot_refresh() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start(), Err(upstream("upstream_stalled"))]);
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+    router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+
+    provider.ok("a");
+    router.set_accounts(vec![
+        support::account("a", "fake"),
+        support::account("b", "fake"),
+    ]);
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.attempts, 1,
+        "refreshing accounts must not clear a cooldown"
+    );
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+}
+
+#[tokio::test]
+async fn dropping_the_stream_cancels_the_upstream_and_frees_the_slot() {
+    let provider = Arc::new(Counting::new("fake"));
+    provider.fake().default_script(vec![
+        ob_core::testkit::ScriptStep::Event(ChatEvent::Start {
+            served_model: "m".to_string(),
+        }),
+        ob_core::testkit::ScriptStep::Event(ChatEvent::Delta("hi".to_string())),
+        ob_core::testkit::ScriptStep::Stall,
+    ]);
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            concurrency: 1,
+            max_queue: 0,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = support::router_with(
+        config,
+        vec![provider.clone() as Arc<dyn Provider>],
+        vec![support::account("a", "fake")],
+    );
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    drop(routed);
+    assert!(
+        provider.fake().cancelled(),
+        "dropping the stream drops the upstream stream"
+    );
+
+    provider.fake().default_script(vec![
+        ob_core::testkit::ScriptStep::Event(ChatEvent::Start {
+            served_model: "m".to_string(),
+        }),
+        ob_core::testkit::ScriptStep::Event(ChatEvent::Delta("hi".to_string())),
+        ob_core::testkit::ScriptStep::Event(ChatEvent::Done(FinishReason::Stop)),
+    ]);
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.attempts, 1, "the slot was released");
+    let items = support::collect(routed.stream).await;
+    assert_eq!(
+        events(items),
+        vec![event(start()), event(delta()), event(done())]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_success_clears_the_fill_first_demotion() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start(), Err(upstream("upstream_stalled"))]);
+    provider.ok("b");
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            strategy: Strategy::FillFirst,
+            concurrency: 1,
+            max_queue: 4,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = router_for(config, Arc::clone(&provider), &["a", "b"]);
+
+    // `a` fails model m and carries a recent fail mark; `b` serves it.
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    support::collect(routed.stream).await;
+
+    // `a` is cooling for m, so `b` takes m again and keeps its only slot open.
+    provider.script("b", vec![start(), delta()]);
+    provider.hold("b");
+    let held = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(held.account.0, "b");
+
+    // Another model: `a` is idle, `b` is busy, so fill-first borrows `a` and its success
+    // clears the fail mark.
+    provider.ok("a");
+    let other = Target {
+        provider: "fake".to_string(),
+        model: "n".to_string(),
+    };
+    let routed = router
+        .chat(&other, &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    support::collect(routed.stream).await;
+
+    // With `b` free again the healthy primary still wins; a stale fail mark would pick `b`.
+    drop(held);
+    let routed = router
+        .chat(&other, &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+}
+
+#[tokio::test(start_paused = true)]
+async fn usage_after_the_commit_point_still_reaches_the_client() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script(
+        "a",
+        vec![
+            start(),
+            delta(),
+            Ok(ChatEvent::Usage(Usage {
+                input: 3,
+                output: 5,
+                cached: 0,
+                reasoning: 0,
+            })),
+            done(),
+        ],
+    );
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a"]);
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    let items = support::collect(routed.stream).await;
+    assert!(matches!(items[2], Ok(ChatEvent::Usage(_))));
+    assert_eq!(event(items[3].clone()), event(done()));
+}

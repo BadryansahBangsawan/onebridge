@@ -1,0 +1,168 @@
+import { describe, expect, it } from "vitest";
+import type { R2Settings, RetentionSettings, TelegramSettings } from "../../lib/api";
+import {
+  egressProviders,
+  egressWrite,
+  formatBytes,
+  formatUptime,
+  intError,
+  peerUrlError,
+  proxyUrlError,
+  r2Body,
+  r2Errors,
+  retentionErrors,
+  secretWrite,
+  telegramBody,
+} from "./form";
+
+const retention: RetentionSettings = { request_days: 14, events_days: 14, backup_keep: 7 };
+
+describe("secretWrite", () => {
+  it("omits a blank field so the stored secret survives", () => {
+    expect(secretWrite("")).toBeUndefined();
+    expect(secretWrite("   ")).toBeUndefined();
+  });
+
+  it("trims a typed secret", () => {
+    expect(secretWrite(" sk-live ")).toBe("sk-live");
+  });
+});
+
+describe("intError", () => {
+  it("holds a value to whole numbers in range", () => {
+    expect(intError(5, 1, 10)).toBeNull();
+    expect(intError(0, 1, 10)).not.toBeNull();
+    expect(intError(11, 1, 10)).not.toBeNull();
+    expect(intError(2.5, 0, 10)).not.toBeNull();
+  });
+});
+
+describe("retentionErrors", () => {
+  it("accepts the contract defaults and names each bad field", () => {
+    expect(retentionErrors(retention)).toEqual({});
+    expect(retentionErrors({ ...retention, request_days: 0, events_days: 366, backup_keep: 61 })).toEqual({
+      request_days: "Between 1 and 365.",
+      events_days: "Between 1 and 365.",
+      backup_keep: "Between 1 and 60.",
+    });
+  });
+});
+
+describe("egress", () => {
+  it("only sends touched providers, with null for a removed proxy", () => {
+    expect(
+      egressWrite({
+        gemini: { value: " http://10.0.0.2:8888 ", clear: false },
+        freepi: { value: "", clear: true },
+        free: { value: "", clear: false },
+      }),
+    ).toEqual({
+      gemini: { proxy_url: "http://10.0.0.2:8888" },
+      freepi: { proxy_url: null },
+    });
+  });
+
+  it("validates a proxy URL but lets an empty field mean no proxy", () => {
+    expect(proxyUrlError("")).toBeNull();
+    expect(proxyUrlError("socks5h://127.0.0.1:1080")).toBeNull();
+    expect(proxyUrlError("not a url")).not.toBeNull();
+    expect(proxyUrlError("ftp://x")).not.toBeNull();
+    expect(proxyUrlError("http://")).not.toBeNull();
+  });
+
+  it("lists configured providers and any that already have a proxy", () => {
+    expect(egressProviders(["freepi", "gemini"], { old: { proxy_url_set: true } })).toEqual([
+      "freepi",
+      "gemini",
+      "old",
+    ]);
+  });
+});
+
+describe("telegramBody", () => {
+  const settings: TelegramSettings = {
+    enabled: true,
+    chat_id: " 42 ",
+    bot_token_set: true,
+    bot_token_hint: "abcd",
+  };
+
+  it("leaves the token out when the field is blank", () => {
+    expect(telegramBody(settings, "")).toEqual({ enabled: true, chat_id: "42" });
+  });
+
+  it("sends a typed token", () => {
+    expect(telegramBody(settings, "123:abc")).toMatchObject({ bot_token: "123:abc" });
+  });
+});
+
+describe("r2", () => {
+  const r2: R2Settings = {
+    enabled: true,
+    account_id: "acc",
+    bucket: "onebridge",
+    access_key_id: "AKIA",
+    secret_set: true,
+    prefix: "backups/",
+    keep_days: 7,
+  };
+
+  it("requires account and bucket only while backups are on", () => {
+    expect(r2Errors(r2)).toEqual({});
+    expect(r2Errors({ ...r2, bucket: " ", account_id: "" })).toEqual({
+      bucket: "A bucket is required when backups are on.",
+      account_id: "An account id is required when backups are on.",
+    });
+    expect(r2Errors({ ...r2, enabled: false, bucket: "", account_id: "" })).toEqual({});
+  });
+
+  it("omits a blank secret and trims identifiers", () => {
+    expect(r2Body({ ...r2, account_id: " acc " }, "")).toMatchObject({
+      account_id: "acc",
+      bucket: "onebridge",
+      keep_days: 7,
+    });
+    expect(r2Body(r2, "")).not.toHaveProperty("secret_access_key");
+    expect(r2Body(r2, "sec")).toMatchObject({ secret_access_key: "sec" });
+  });
+});
+
+describe("peerUrlError", () => {
+  it("requires https off loopback", () => {
+    expect(peerUrlError("https://bbserver.badry.engineer")).toBeNull();
+    expect(peerUrlError("http://bbserver.badry.engineer")).toBe("Plain http:// is only allowed on loopback.");
+  });
+
+  it("allows plain http on loopback", () => {
+    expect(peerUrlError("http://127.0.0.1:20140")).toBeNull();
+    expect(peerUrlError("http://localhost:20140")).toBeNull();
+    expect(peerUrlError("http://[::1]:20140")).toBeNull();
+  });
+
+  it("refuses link-local targets", () => {
+    expect(peerUrlError("https://169.254.169.254")).toBe("Link-local addresses are not allowed.");
+    expect(peerUrlError("http://[fe80::1]:20140")).toBe("Link-local addresses are not allowed.");
+  });
+
+  it("rejects junk and empty input", () => {
+    expect(peerUrlError("")).toBe("Enter the peer's dashboard URL.");
+    expect(peerUrlError("bbserver")).toBe("Not a valid URL.");
+    expect(peerUrlError("ftp://bbserver")).toBe("Use an https:// URL.");
+  });
+});
+
+describe("system formatting", () => {
+  it("prints bytes with a unit", () => {
+    expect(formatBytes(512)).toBe("512 B");
+    expect(formatBytes(1536)).toBe("1.5 KB");
+    expect(formatBytes(42 * 1024 * 1024)).toBe("42 MB");
+    expect(formatBytes(-1)).toBe("—");
+  });
+
+  it("prints uptime in the two largest units", () => {
+    expect(formatUptime(40)).toBe("40s");
+    expect(formatUptime(12 * 60 + 5)).toBe("12m");
+    expect(formatUptime(2 * 3600 + 15 * 60)).toBe("2h 15m");
+    expect(formatUptime(3 * 86_400 + 4 * 3600 + 30)).toBe("3d 4h");
+  });
+});

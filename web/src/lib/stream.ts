@@ -1,5 +1,6 @@
 // Subscribes to GET /api/admin/stream (SSE) and turns server events into TanStack Query invalidations.
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
+import type { RequestRow } from "./api";
 
 export type StreamStatus = "connecting" | "live" | "reconnecting" | "down";
 
@@ -19,8 +20,23 @@ const STALE: Record<string, QueryKey[]> = {
   account: [["accounts"], ["providers"]],
   provider: [["providers"]],
   model: [["models"]],
+  catalog: [["models"]],
+  login: [["login"]],
   setting: [["settings"]],
+  auto: [["auto-profiles"]],
+  bench: [["bench"]],
+  request: [["overview"], ["usage"]],
 };
+
+// Live tail: request.logged carries the row itself, so the Logs page can prepend it without a refetch.
+type RequestListener = (row: RequestRow) => void;
+const requestListeners = new Set<RequestListener>();
+
+/** Subscribes to request.logged rows; returns an unsubscribe function. */
+export function subscribeRequests(fn: RequestListener): () => void {
+  requestListeners.add(fn);
+  return () => requestListeners.delete(fn);
+}
 
 export function queriesFor(kind: string): QueryKey[] {
   return STALE[kind.split(".")[0] ?? ""] ?? [];
@@ -48,6 +64,10 @@ export function connectStream(qc: QueryClient, onStatus: (s: StreamStatus) => vo
       return;
     }
     if (typeof ev?.kind !== "string") return;
+    if (ev.kind === "request.logged") {
+      const row = ev.data as RequestRow | undefined;
+      if (row && typeof row.id === "string") for (const fn of requestListeners) fn(row);
+    }
     for (const queryKey of queriesFor(ev.kind)) void qc.invalidateQueries({ queryKey });
   });
   return () => es.close();

@@ -87,9 +87,12 @@ pub(crate) async fn readyz(State(ctx): State<Ctx>) -> Response {
 pub(crate) async fn capabilities(
     State(ctx): State<Ctx>,
     Extension(method): Extension<AuthMethod>,
+    headers: HeaderMap,
 ) -> Response {
+    // A window can only be opened on the host itself; a request through the Cloudflare
+    // tunnel is remote even when it reaches the Mac (PRD §5.6.3).
     Json(json!({
-        "browser_login": ctx.config.browser_login,
+        "browser_login": ctx.config.browser_login && !auth::has_tunnel_header(&headers),
         "version": env!("CARGO_PKG_VERSION"),
         "auth": method.as_str(),
         "api_base": format!("http://{}/v1", ctx.config.bind),
@@ -209,6 +212,10 @@ pub(crate) async fn get_setting(
     Path(key): Path<String>,
 ) -> Result<Response, Response> {
     check_setting_key(&key)?;
+    if let Some(section) = ctx.surface.settings_section(&key) {
+        let value = section.map_err(api_error_response)?;
+        return Ok(Json(value).into_response());
+    }
     match ctx.store.setting(&key) {
         Ok(Some(value)) => Ok(Json(value).into_response()),
         Ok(None) => Err(not_found_response()),
@@ -222,8 +229,17 @@ pub(crate) async fn put_setting(
     AdminJson(value): AdminJson<Value>,
 ) -> Result<Response, Response> {
     check_setting_key(&key)?;
+    if let Some(section) = ctx.surface.put_settings_section(&key, value.clone()) {
+        section.map_err(api_error_response)?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     ctx.store.set_setting(&key, &value).map_err(store_error)?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+fn api_error_response(error: crate::surface::ApiError) -> Response {
+    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    envelope(status, &error.message, "invalid_request_error", &error.code)
 }
 
 // --- API keys -----------------------------------------------------------------------------
@@ -298,21 +314,39 @@ pub(crate) async fn revoke_key(
 pub(crate) async fn stream(
     State(ctx): State<Ctx>,
 ) -> Sse<impl futures::Stream<Item = Result<SseEvent, Infallible>>> {
-    let stream = BroadcastStream::new(ctx.events.subscribe()).filter_map(|item| async move {
-        match item {
-            Ok(event) => {
-                let data = serde_json::to_string(&event).ok()?;
-                Some(Ok(SseEvent::default().event("event").data(data)))
+    let stream = BroadcastStream::new(ctx.events.subscribe())
+        .filter_map(|item| async move {
+            match item {
+                Ok(event) => Some(sse_events(&event)),
+                // A lagging subscriber loses old events, never the server (PRD §7).
+                Err(_) => None,
             }
-            // A lagging subscriber loses old events, never the server (PRD §7).
-            Err(_) => None,
-        }
-    });
+        })
+        .flat_map(futures::stream::iter)
+        .map(Ok);
     Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
             .text("ping"),
     )
+}
+
+/// Every event is published twice: the M0 `event` envelope the existing dashboard reads, and
+/// the named event (`account.status`, `catalog.changed`, …) the M1 dashboard listens for.
+fn sse_events(event: &ob_core::Event) -> Vec<SseEvent> {
+    let mut out = Vec::with_capacity(2);
+    if let Ok(data) = serde_json::to_string(event) {
+        out.push(SseEvent::default().event("event").data(data));
+    }
+    let payload = if event.kind == "account.status" {
+        crate::surface::account_status_payload(event)
+    } else {
+        event.data.clone()
+    };
+    if let Ok(data) = serde_json::to_string(&payload) {
+        out.push(SseEvent::default().event(event.kind.clone()).data(data));
+    }
+    out
 }
 
 // --- helpers ------------------------------------------------------------------------------

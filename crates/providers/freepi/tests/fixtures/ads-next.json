@@ -1,0 +1,13 @@
+{
+  "_source": "9router-go internal/providers/testdata/freepi/ads.json (hungkevin/free-pi-cli-proxy server.mjs)",
+  "ad_id": "ad_01J9Q2M4X8",
+  "click_token": "ct_01J9Q2M4X8Z7Y6",
+  "imp_url": "https://track.trygravity.ai/imp/01J9Q2M4X8.gif",
+  "creative": {
+    "title": "Ship faster with Acme",
+    "body": "The observability platform for teams that deploy daily.",
+    "cta": "Start free"
+  },
+  "click_url": "https://track.trygravity.ai/click/01J9Q2M4X8",
+  "source": "gravity"
+}

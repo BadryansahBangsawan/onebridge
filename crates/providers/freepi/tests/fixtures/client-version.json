@@ -1,0 +1,12 @@
+{
+  "_source": "9router-go internal/providers/testdata/freepi/client-version.json (observed 2026-11-28); per-model flags are the PRD §5.6.2 catalog flags, inferred on the wire",
+  "min": "0.6.28",
+  "latest": "0.6.28",
+  "model": "deepseek/deepseek-v4-flash",
+  "models": [
+    { "id": "deepseek/deepseek-v4-flash", "name": "DeepSeek V4 Flash", "context_window": 128000, "free_unlimited": true },
+    { "id": "deepseek/deepseek-v4-pro", "name": "DeepSeek V4 Pro", "context_window": 128000, "requires_credits": true },
+    { "id": "qwen3.7-flash", "name": "Qwen 3.7 Flash" }
+  ],
+  "notice": null
+}
