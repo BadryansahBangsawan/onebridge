@@ -18,9 +18,9 @@ use std::{
 };
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::State,
-    http::{HeaderMap, HeaderValue, Request, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
     response::Response,
 };
 use futures::future::BoxFuture;
@@ -53,6 +53,9 @@ const MAX_LINES: usize = 100;
 /// Request-log rows scanned for read tools. More than the dashboard ever shows, small enough
 /// to stay inside the response timeout.
 const LOG_SCAN_LIMIT: u32 = 5_000;
+/// A `bench_run` with `wait` never holds the MCP call longer than this; the run itself keeps
+/// going in the background.
+const BENCH_WAIT: Duration = Duration::from_secs(120);
 const HOUR_MS: i64 = 60 * 60 * 1_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
@@ -82,8 +85,8 @@ pub trait AgyAdmin: Send + Sync {
     ) -> BoxFuture<'static, Result<Value, String>>;
 }
 
-/// Peer instances (Mac ↔ bbserver, PRD §7). The status tool lists what is known; forwarding a
-/// read tool to a peer is a later slice, so this seam only reports.
+/// Peer instances (Mac ↔ bbserver, PRD §7). Feeds the `peers` array of the `status` tool; the
+/// `peer` argument of the read tools calls the peer's admin API through `peers::call`.
 pub trait PeerStatus: Send + Sync {
     fn peers(&self) -> Vec<Value>;
 }
@@ -442,55 +445,64 @@ impl McpServer {
             tool(
                 "status",
                 "Summarise providers, account states, 24-hour errors and peers. Optional \
-                 `provider` filter.",
-                json!({"provider": {"type": "string", "description": "Provider id, e.g. freepi"}}),
+                 `provider` filter; set `peer` to read that instance instead.",
+                json!({
+                    "provider": {"type": "string", "description": "Provider id, e.g. freepi"},
+                    "peer": {"type": "string", "description": "Peer id to read through; omitted reads this instance"}
+                }),
                 read_annotations(false),
             ),
             tool(
                 "quota",
                 "List quota buckets per account with the next reset and accounts under the \
-                 reserve. Filters: `provider`, `label`, `account`.",
+                 reserve. Filters: `provider`, `label`, `account`; set `peer` to read that \
+                 instance instead.",
                 json!({
                     "provider": {"type": "string"},
                     "label": {"type": "string"},
-                    "account": {"type": "string", "description": "Account id"}
+                    "account": {"type": "string", "description": "Account id"},
+                    "peer": {"type": "string", "description": "Peer id to read through; omitted reads this instance"}
                 }),
                 read_annotations(false),
             ),
             tool(
                 "models",
                 "Search the dynamic catalog. Filters: `query`, `provider`, `capability`, `state` \
-                 (new, active, gone). Includes TTFT p50 and 24-hour success rate.",
+                 (new, active, gone). Includes TTFT p50 and 24-hour success rate; set `peer` to \
+                 read that instance instead.",
                 json!({
                     "query": {"type": "string"},
                     "provider": {"type": "string"},
                     "capability": {"type": "string", "description": "tools, vision, reasoning, or a flag"},
-                    "state": {"type": "string", "enum": ["new", "active", "gone"]}
+                    "state": {"type": "string", "enum": ["new", "active", "gone"]},
+                    "peer": {"type": "string", "description": "Peer id to read through; omitted reads this instance"}
                 }),
                 read_annotations(false),
             ),
             tool(
                 "logs",
                 "Request metadata, never prompt text. Filters: `model`, `provider`, `status`, \
-                 `key`, `since` (30m, 24h, 7d, 30d).",
+                 `key`, `since` (30m, 24h, 7d, 30d); set `peer` to read that instance instead.",
                 json!({
                     "model": {"type": "string"},
                     "provider": {"type": "string"},
                     "status": {"type": "integer"},
                     "key": {"type": "string", "description": "API key id"},
-                    "since": {"type": "string", "description": "30m, 24h, 7d or 30d; default 24h"}
+                    "since": {"type": "string", "description": "30m, 24h, 7d or 30d; default 24h"},
+                    "peer": {"type": "string", "description": "Peer id to read through; omitted reads this instance"}
                 }),
                 read_annotations(false),
             ),
             tool(
                 "usage",
                 "Tokens and requests per provider, model and key for `period` (24h, 7d or 30d; \
-                 default 24h).",
+                 default 24h); set `peer` to read that instance instead.",
                 json!({
                     "period": {"type": "string", "enum": ["24h", "7d", "30d"]},
                     "provider": {"type": "string"},
                     "model": {"type": "string"},
-                    "key": {"type": "string"}
+                    "key": {"type": "string"},
+                    "peer": {"type": "string", "description": "Peer id to read through; omitted reads this instance"}
                 }),
                 read_annotations(false),
             ),
@@ -539,6 +551,18 @@ impl McpServer {
                     json!({"provider": {"type": "string"}}),
                     write_annotations(true),
                 ),
+                tool(
+                    "bench_run",
+                    "Run the benchmark suite for one model (`provider/model` or a bare id) or \
+                     one provider. Returns how many runs were queued; `wait: true` waits up to \
+                     120 s for the scores. A manual run does not spend the nightly budget.",
+                    json!({
+                        "model": {"type": "string"},
+                        "provider": {"type": "string"},
+                        "wait": {"type": "boolean", "description": "Wait up to 120 s for finished scores"}
+                    }),
+                    mutating_open_annotations(),
+                ),
             ]);
             if self.combos.is_some() {
                 tools.push(tool(
@@ -573,14 +597,15 @@ impl McpServer {
 
     async fn dispatch(&self, name: &str, args: &JsonObject) -> Result<CallToolResult, String> {
         match name {
-            "status" => self.status(args),
-            "quota" => self.quota(args),
-            "models" => self.models(args),
-            "logs" => self.logs(args),
-            "usage" => self.usage(args),
+            "status" => self.status(args).await,
+            "quota" => self.quota(args).await,
+            "models" => self.models(args).await,
+            "logs" => self.logs(args).await,
+            "usage" => self.usage(args).await,
             "test_model" => self.test_model(args).await,
             "account_action" if self.key.admin => self.account_action(args).await,
             "catalog_sync" if self.key.admin => self.catalog_sync(args).await,
+            "bench_run" if self.key.admin => self.bench_run(args).await,
             "combo_upsert" if self.key.admin => self.combo_upsert(args).await,
             "agy_status" if self.agy.is_some() => self.agy_status().await,
             "agy_use" if self.key.admin && self.agy.is_some() => self.agy_use(args).await,
@@ -599,7 +624,10 @@ impl McpServer {
 
     // --- read tools ---------------------------------------------------------------------
 
-    fn status(&self, args: &JsonObject) -> Result<CallToolResult, String> {
+    async fn status(&self, args: &JsonObject) -> Result<CallToolResult, String> {
+        if let Some(peer) = str_arg(args, "peer") {
+            return self.status_peer(&peer, args).await;
+        }
         let provider_filter = str_arg(args, "provider");
         let accounts = self.store.list_accounts().map_err(db_error)?;
         let mut providers: BTreeMap<String, BTreeMap<&'static str, usize>> = BTreeMap::new();
@@ -731,7 +759,10 @@ impl McpServer {
         Ok(result(structured, lines))
     }
 
-    fn quota(&self, args: &JsonObject) -> Result<CallToolResult, String> {
+    async fn quota(&self, args: &JsonObject) -> Result<CallToolResult, String> {
+        if let Some(peer) = str_arg(args, "peer") {
+            return self.quota_peer(&peer, args).await;
+        }
         let provider = str_arg(args, "provider");
         let label = str_arg(args, "label");
         let account = str_arg(args, "account");
@@ -808,7 +839,10 @@ impl McpServer {
         Ok(result(json!({"accounts": rows}), lines))
     }
 
-    fn models(&self, args: &JsonObject) -> Result<CallToolResult, String> {
+    async fn models(&self, args: &JsonObject) -> Result<CallToolResult, String> {
+        if let Some(peer) = str_arg(args, "peer") {
+            return self.models_peer(&peer, args).await;
+        }
         let provider = str_arg(args, "provider");
         let query = str_arg(args, "query").map(|query| query.to_lowercase());
         let capability = str_arg(args, "capability");
@@ -903,7 +937,10 @@ impl McpServer {
         Ok(result(json!({"models": out}), lines))
     }
 
-    fn logs(&self, args: &JsonObject) -> Result<CallToolResult, String> {
+    async fn logs(&self, args: &JsonObject) -> Result<CallToolResult, String> {
+        if let Some(peer) = str_arg(args, "peer") {
+            return self.logs_peer(&peer, args).await;
+        }
         let since = str_arg(args, "since").unwrap_or_else(|| "24h".to_string());
         let filter = RequestFilter {
             since_ms: Some(crate::surface::now_ms() - parse_since(&since)?),
@@ -940,7 +977,10 @@ impl McpServer {
         Ok(result(json!({"requests": out}), lines))
     }
 
-    fn usage(&self, args: &JsonObject) -> Result<CallToolResult, String> {
+    async fn usage(&self, args: &JsonObject) -> Result<CallToolResult, String> {
+        if let Some(peer) = str_arg(args, "peer") {
+            return self.usage_peer(&peer, args).await;
+        }
         let period = str_arg(args, "period").unwrap_or_else(|| "24h".to_string());
         let since = match period.as_str() {
             "24h" => DAY_MS,
@@ -1004,6 +1044,551 @@ impl McpServer {
                 "tokens_out": total.tokens_out,
                 "tokens_cached": total.tokens_cached,
                 "tokens_reasoning": total.tokens_reasoning,
+                "groups": groups_out,
+            }),
+            lines,
+        ))
+    }
+
+    // --- peer forwarding (PRD §6.2, §7) ------------------------------------------------
+
+    /// Calls the peer's admin API and returns its JSON plus a source record the result
+    /// carries: which peer and which admin endpoint answered. The call itself goes through
+    /// [`crate::peers::call`], so the sealed key, Cloudflare Access headers, timeouts,
+    /// breaker and SSRF guard are the dashboard proxy's.
+    async fn peer_get(
+        &self,
+        peer: &str,
+        rest: &str,
+        query: Option<&str>,
+    ) -> Result<(Value, Value), String> {
+        let Some(before) = self.store.peer(peer).map_err(db_error)? else {
+            return Err("unknown peer".to_string());
+        };
+        match crate::peers::call(&self.store, peer, Method::GET, rest, query, Bytes::new()).await {
+            Ok(answer) if (200..300).contains(&answer.status) => {
+                let value: Value = serde_json::from_slice(&answer.body)
+                    .map_err(|error| format!("peer `{peer}` answered non-JSON: {error}"))?;
+                let endpoint = format!(
+                    "GET /api/admin/{rest}{}",
+                    query.map(|query| format!("?{query}")).unwrap_or_default()
+                );
+                let after = self.store.peer(peer).ok().flatten();
+                let source = json!({
+                    "id": peer,
+                    "name": before.name,
+                    "endpoint": endpoint,
+                    "status": after.as_ref().map(|row| row.status.clone()).unwrap_or(before.status),
+                    "last_seen_ms": after
+                        .as_ref()
+                        .and_then(|row| row.last_seen_ms)
+                        .or(before.last_seen_ms),
+                });
+                Ok((value, source))
+            }
+            Ok(answer) => {
+                let body = String::from_utf8_lossy(&answer.body);
+                let excerpt: String = body.chars().take(300).collect();
+                Err(format!(
+                    "peer `{peer}` answered HTTP {}: {excerpt}",
+                    answer.status
+                ))
+            }
+            Err(crate::peers::PeerCallError::Unknown) => Err("unknown peer".to_string()),
+            Err(error) => {
+                let last_seen = self
+                    .store
+                    .peer(peer)
+                    .ok()
+                    .flatten()
+                    .and_then(|row| row.last_seen_ms)
+                    .or(before.last_seen_ms);
+                Err(peer_error(peer, error, last_seen))
+            }
+        }
+    }
+
+    async fn status_peer(&self, peer: &str, args: &JsonObject) -> Result<CallToolResult, String> {
+        let provider_filter = str_arg(args, "provider");
+        let (overview, source) = self.peer_get(peer, "overview", None).await?;
+        let mut providers = Vec::new();
+        let mut errors: BTreeMap<String, usize> = BTreeMap::new();
+        for provider in overview["providers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+        {
+            if provider_filter
+                .as_deref()
+                .is_some_and(|want| provider["id"].as_str() != Some(want))
+            {
+                continue;
+            }
+            providers.push(json!({
+                "provider": provider["id"],
+                "display": provider["display"],
+                "health": provider["health"],
+                "accounts_ready": provider["accounts_ready"],
+                "accounts_total": provider["accounts_total"],
+            }));
+        }
+        for item in overview["attention"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+        {
+            if provider_filter
+                .as_deref()
+                .is_some_and(|want| item["provider"].as_str() != Some(want))
+            {
+                continue;
+            }
+            if let Some(kind) = item["kind"].as_str() {
+                *errors.entry(kind.to_string()).or_default() += 1;
+            }
+        }
+        let error_rows: Vec<Value> = errors
+            .iter()
+            .map(|(kind, count)| json!({"kind": kind, "count": count}))
+            .collect();
+        let mut lines = vec![format!(
+            "via {} on peer {}",
+            source["endpoint"].as_str().unwrap_or("?"),
+            peer
+        )];
+        for provider in &providers {
+            lines.push(format!(
+                "{}: {} ({} of {} accounts ready)",
+                provider["provider"].as_str().unwrap_or("?"),
+                provider["health"].as_str().unwrap_or("?"),
+                provider["accounts_ready"].as_u64().unwrap_or(0),
+                provider["accounts_total"].as_u64().unwrap_or(0)
+            ));
+        }
+        if !error_rows.is_empty() {
+            lines.push("errors 24h:".to_string());
+            for row in &error_rows {
+                lines.push(format!(
+                    "  {} × {}",
+                    row["count"].as_u64().unwrap_or(0),
+                    row["kind"].as_str().unwrap_or("?")
+                ));
+            }
+        }
+        if lines.len() == 1 {
+            lines.push("no providers match on the peer".to_string());
+        }
+        Ok(result(
+            json!({
+                "peer": source,
+                "providers": providers,
+                "errors_24h": error_rows,
+                "peers": [],
+                "today": overview["today"],
+            }),
+            lines,
+        ))
+    }
+
+    async fn quota_peer(&self, peer: &str, args: &JsonObject) -> Result<CallToolResult, String> {
+        let provider = str_arg(args, "provider");
+        let label = str_arg(args, "label");
+        let account = str_arg(args, "account");
+        let query = provider
+            .as_ref()
+            .map(|provider| format!("provider={}", query_value(provider)));
+        let (accounts, source) = self.peer_get(peer, "accounts", query.as_deref()).await?;
+        let reserve = self
+            .store
+            .setting("quota.reserve_percent")
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_f64())
+            .unwrap_or(10.0)
+            / 100.0;
+        let mut rows = Vec::new();
+        let mut lines = vec![format!(
+            "via {} on peer {}",
+            source["endpoint"].as_str().unwrap_or("?"),
+            peer
+        )];
+        for row in accounts.as_array().cloned().unwrap_or_default() {
+            if label
+                .as_deref()
+                .is_some_and(|want| row["label"].as_str() != Some(want))
+                || account
+                    .as_deref()
+                    .is_some_and(|want| row["id"].as_str() != Some(want))
+            {
+                continue;
+            }
+            let buckets: Vec<Value> = row["quota"]
+                .as_array()
+                .map(|buckets| {
+                    buckets
+                        .iter()
+                        .map(|bucket| {
+                            json!({
+                                "bucket": bucket["bucket"],
+                                "group": bucket["group"],
+                                "remaining": bucket["remaining"],
+                                "total": bucket["total"],
+                                "reset_at_ms": bucket["reset_at_ms"],
+                                "synthetic": bucket["synthetic"],
+                                "below_reserve": bucket["remaining"].as_f64().unwrap_or(0.0)
+                                    <= reserve,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for bucket in &buckets {
+                lines.push(format!(
+                    "{} ({}) {}: {:.0}% left{}",
+                    row["name"].as_str().unwrap_or("?"),
+                    row["provider"].as_str().unwrap_or("?"),
+                    bucket["bucket"].as_str().unwrap_or("?"),
+                    bucket["remaining"].as_f64().unwrap_or(0.0) * 100.0,
+                    bucket["reset_at_ms"]
+                        .as_i64()
+                        .map(|reset| format!(", resets in {}", until(reset)))
+                        .unwrap_or_default()
+                ));
+            }
+            rows.push(json!({
+                "id": row["id"],
+                "name": row["name"],
+                "provider": row["provider"],
+                "label": row["label"],
+                "status": row["status"],
+                "buckets": buckets,
+            }));
+        }
+        if lines.len() == 1 {
+            lines.push("no quota buckets match on the peer".to_string());
+        }
+        Ok(result(json!({"peer": source, "accounts": rows}), lines))
+    }
+
+    async fn models_peer(&self, peer: &str, args: &JsonObject) -> Result<CallToolResult, String> {
+        let provider = str_arg(args, "provider");
+        let query = str_arg(args, "query").map(|query| query.to_lowercase());
+        let capability = str_arg(args, "capability");
+        let state = str_arg(args, "state");
+        if let Some(state) = &state
+            && !matches!(state.as_str(), "new" | "active" | "gone")
+        {
+            return Err("state must be `new`, `active` or `gone`".to_string());
+        }
+        let admin_query = provider
+            .as_ref()
+            .map(|provider| format!("provider={}", query_value(provider)));
+        let (rows, source) = self
+            .peer_get(peer, "models", admin_query.as_deref())
+            .await?;
+        let mut out = Vec::new();
+        let mut lines = vec![format!(
+            "via {} on peer {}",
+            source["endpoint"].as_str().unwrap_or("?"),
+            peer
+        )];
+        for row in rows.as_array().cloned().unwrap_or_default() {
+            let id = row["id"].as_str().unwrap_or_default();
+            let upstream = row["upstream_id"].as_str().unwrap_or_default();
+            let model_state = if row["gone"].as_bool().unwrap_or(false) {
+                "gone"
+            } else if row["new"].as_bool().unwrap_or(false) {
+                "new"
+            } else {
+                "active"
+            };
+            if state.as_deref().is_some_and(|want| want != model_state) {
+                continue;
+            }
+            if let Some(query) = &query
+                && !id.to_lowercase().contains(query)
+                && !upstream.to_lowercase().contains(query)
+                && !row["display"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(query)
+            {
+                continue;
+            }
+            if let Some(capability) = &capability {
+                let caps = &row["caps"][capability];
+                if caps.is_null()
+                    || caps.as_bool() == Some(false)
+                    || caps.as_str().is_some_and(|value| {
+                        matches!(value.to_ascii_lowercase().as_str(), "no" | "unknown")
+                    })
+                {
+                    continue;
+                }
+            }
+            lines.push(format!("{id} [{model_state}]"));
+            out.push(json!({
+                "id": id,
+                "provider": row["provider"],
+                "upstream_id": upstream,
+                "display": row["display"],
+                "context": row["context"],
+                "caps": row["caps"],
+                "state": model_state,
+                // The admin catalog carries no request stats; the local tool reads them
+                // from `requests`, which a peer does not expose in that shape.
+                "ttft_p50_ms": Value::Null,
+                "success_rate_24h": Value::Null,
+                "requests_24h": 0,
+            }));
+            if out.len() >= MAX_LINES {
+                break;
+            }
+        }
+        if lines.len() == 1 {
+            lines.push("no catalog models match on the peer".to_string());
+        }
+        Ok(result(json!({"peer": source, "models": out}), lines))
+    }
+
+    async fn logs_peer(&self, peer: &str, args: &JsonObject) -> Result<CallToolResult, String> {
+        let since = str_arg(args, "since").unwrap_or_else(|| "24h".to_string());
+        let since_ms = crate::surface::now_ms() - parse_since(&since)?;
+        let mut query = vec![format!("since_ms={since_ms}"), format!("limit={MAX_LINES}")];
+        if let Some(provider) = str_arg(args, "provider") {
+            query.push(format!("provider={}", query_value(&provider)));
+        }
+        if let Some(model) = str_arg(args, "model") {
+            query.push(format!("model={}", query_value(&model)));
+        }
+        if let Some(key) = str_arg(args, "key") {
+            query.push(format!("key_id={}", query_value(&key)));
+        }
+        if let Some(status) = int_arg(args, "status") {
+            // The admin contract filters by `ok`, `error` or a status/error-code string.
+            let text = if status == 200 {
+                "ok".to_string()
+            } else {
+                status.to_string()
+            };
+            query.push(format!("status={}", query_value(&text)));
+        }
+        let query = query.join("&");
+        let (answer, source) = self.peer_get(peer, "requests", Some(&query)).await?;
+        let mut out = Vec::new();
+        let mut lines = vec![format!(
+            "via {} on peer {}",
+            source["endpoint"].as_str().unwrap_or("?"),
+            peer
+        )];
+        for row in answer["items"].as_array().cloned().unwrap_or_default() {
+            lines.push(format!(
+                "{} {} {} → {}{}{}",
+                row["ts_ms"]
+                    .as_i64()
+                    .map(until_back)
+                    .unwrap_or_else(|| "?".to_string()),
+                row["provider"].as_str().unwrap_or("?"),
+                row["model"].as_str().unwrap_or("?"),
+                row["status"].as_str().unwrap_or("?"),
+                row["error_code"]
+                    .as_str()
+                    .map(|code| format!("({code}) "))
+                    .unwrap_or_default(),
+                row["ttft_ms"]
+                    .as_u64()
+                    .map(|ttft| format!("ttft {ttft}ms"))
+                    .unwrap_or_default()
+            ));
+            out.push(json!({
+                "id": row["id"],
+                "ts_ms": row["ts_ms"],
+                "key_id": row["key_id"],
+                "model": row["model"],
+                "served_model": row["served_model"],
+                "provider": row["provider"],
+                "account_id": row["account_id"],
+                // The admin contract reports ok/error, not the numeric status.
+                "status": row["status"],
+                "error_code": row["error_code"],
+                "ttft_ms": row["ttft_ms"],
+                "duration_ms": row["duration_ms"],
+                "tokens_in": row["tokens"]["in"],
+                "tokens_out": row["tokens"]["out"],
+                "failovers": row["failovers"],
+            }));
+        }
+        if lines.len() == 1 {
+            lines.push("no requests match on the peer".to_string());
+        }
+        Ok(result(json!({"peer": source, "requests": out}), lines))
+    }
+
+    async fn usage_peer(&self, peer: &str, args: &JsonObject) -> Result<CallToolResult, String> {
+        let period = str_arg(args, "period").unwrap_or_else(|| "24h".to_string());
+        let provider = str_arg(args, "provider");
+        let model = str_arg(args, "model");
+        let key = str_arg(args, "key");
+        let since = match period.as_str() {
+            "24h" => DAY_MS,
+            "7d" => 7 * DAY_MS,
+            "30d" => 30 * DAY_MS,
+            other => return Err(format!("period must be 24h, 7d or 30d, not `{other}`")),
+        };
+        if period == "24h" {
+            // The admin usage endpoint starts at 7 days, so the day window is read from the
+            // peer's request rows instead (newest 500, the admin cap).
+            let since_ms = crate::surface::now_ms() - since;
+            let mut query = vec![format!("since_ms={since_ms}"), "limit=500".to_string()];
+            if let Some(provider) = &provider {
+                query.push(format!("provider={}", query_value(provider)));
+            }
+            if let Some(model) = &model {
+                query.push(format!("model={}", query_value(model)));
+            }
+            if let Some(key) = &key {
+                query.push(format!("key_id={}", query_value(key)));
+            }
+            let query = query.join("&");
+            let (answer, source) = self.peer_get(peer, "requests", Some(&query)).await?;
+            let items = answer["items"].as_array().cloned().unwrap_or_default();
+            let truncated = items.len() >= 500;
+            let mut groups: BTreeMap<(String, String, String), Use> = BTreeMap::new();
+            let mut total = Use::default();
+            for row in &items {
+                let row_provider = row["provider"].as_str().unwrap_or("unknown").to_string();
+                let row_model = row["model"].as_str().unwrap_or("unknown").to_string();
+                let row_key = row["key_id"].as_str().unwrap_or("unknown").to_string();
+                let tokens_in = row["tokens"]["in"].as_u64().unwrap_or(0);
+                let tokens_out = row["tokens"]["out"].as_u64().unwrap_or(0);
+                let tokens_cached = row["tokens"]["cached"].as_u64().unwrap_or(0);
+                let tokens_reasoning = row["tokens"]["reasoning"].as_u64().unwrap_or(0);
+                total.requests += 1;
+                total.tokens_in += tokens_in;
+                total.tokens_out += tokens_out;
+                total.tokens_cached += tokens_cached;
+                total.tokens_reasoning += tokens_reasoning;
+                let group = groups
+                    .entry((row_provider, row_model, row_key))
+                    .or_default();
+                group.requests += 1;
+                group.tokens_in += tokens_in;
+                group.tokens_out += tokens_out;
+                group.tokens_cached += tokens_cached;
+                group.tokens_reasoning += tokens_reasoning;
+            }
+            let mut groups_out = Vec::new();
+            let mut lines = vec![
+                format!(
+                    "via {} on peer {}",
+                    source["endpoint"].as_str().unwrap_or("?"),
+                    peer
+                ),
+                format!(
+                    "{period}: {} requests, {} in / {} out tokens{}",
+                    total.requests,
+                    total.tokens_in,
+                    total.tokens_out,
+                    if truncated { " (newest 500 only)" } else { "" }
+                ),
+            ];
+            for ((row_provider, row_model, row_key), use_row) in groups {
+                lines.push(format!(
+                    "{row_provider}/{row_model} key={row_key}: {} req, {} in / {} out",
+                    use_row.requests, use_row.tokens_in, use_row.tokens_out
+                ));
+                groups_out.push(json!({
+                    "provider": row_provider,
+                    "model": row_model,
+                    "key_id": row_key,
+                    "requests": use_row.requests,
+                    "tokens_in": use_row.tokens_in,
+                    "tokens_out": use_row.tokens_out,
+                    "tokens_cached": use_row.tokens_cached,
+                    "tokens_reasoning": use_row.tokens_reasoning,
+                }));
+            }
+            return Ok(result(
+                json!({
+                    "peer": source,
+                    "period": period,
+                    "truncated": truncated,
+                    "requests": total.requests,
+                    "tokens_in": total.tokens_in,
+                    "tokens_out": total.tokens_out,
+                    "tokens_cached": total.tokens_cached,
+                    "tokens_reasoning": total.tokens_reasoning,
+                    "groups": groups_out,
+                }),
+                lines,
+            ));
+        }
+
+        if key.is_some() {
+            return Err(
+                "the peer usage endpoint has no per-key breakdown; use period 24h with `key`"
+                    .to_string(),
+            );
+        }
+        let days = if period == "7d" { 7 } else { 30 };
+        let mut query = vec![format!("days={days}")];
+        if let Some(provider) = &provider {
+            query.push(format!("provider={}", query_value(provider)));
+        }
+        let query = query.join("&");
+        let (answer, source) = self.peer_get(peer, "usage", Some(&query)).await?;
+        let totals = &answer["totals"];
+        let mut groups_out = Vec::new();
+        let mut lines = vec![
+            format!(
+                "via {} on peer {}",
+                source["endpoint"].as_str().unwrap_or("?"),
+                peer
+            ),
+            format!(
+                "{period}: {} requests, {} in / {} out tokens",
+                totals["requests"].as_u64().unwrap_or(0),
+                totals["tokens_in"].as_u64().unwrap_or(0),
+                totals["tokens_out"].as_u64().unwrap_or(0)
+            ),
+        ];
+        for row in answer["by_model"].as_array().cloned().unwrap_or_default() {
+            if model
+                .as_deref()
+                .is_some_and(|want| row["model"].as_str() != Some(want))
+            {
+                continue;
+            }
+            lines.push(format!(
+                "{}/{}: {} req, {} tokens",
+                row["provider"].as_str().unwrap_or("?"),
+                row["model"].as_str().unwrap_or("?"),
+                row["requests"].as_u64().unwrap_or(0),
+                row["tokens"].as_u64().unwrap_or(0)
+            ));
+            groups_out.push(json!({
+                "provider": row["provider"],
+                "model": row["model"],
+                // The admin usage endpoint aggregates every key; the split is unavailable.
+                "key_id": Value::Null,
+                "requests": row["requests"],
+                "tokens": row["tokens"],
+                "tokens_in": Value::Null,
+                "tokens_out": Value::Null,
+                "tokens_cached": Value::Null,
+                "tokens_reasoning": Value::Null,
+            }));
+        }
+        Ok(result(
+            json!({
+                "peer": source,
+                "period": period,
+                "requests": totals["requests"],
+                "tokens_in": totals["tokens_in"],
+                "tokens_out": totals["tokens_out"],
+                "tokens_cached": totals["tokens_cached"],
+                "tokens_reasoning": totals["tokens_reasoning"],
                 "groups": groups_out,
             }),
             lines,
@@ -1150,6 +1735,58 @@ impl McpServer {
                     .map(|provider| format!(" ({provider})"))
                     .unwrap_or_default()
             )],
+        ))
+    }
+
+    async fn bench_run(&self, args: &JsonObject) -> Result<CallToolResult, String> {
+        let model = str_arg(args, "model");
+        let provider = str_arg(args, "provider");
+        let wait = bool_arg(args, "wait");
+        // Same path as `POST /api/admin/bench/run`: same selection, same one-run-per-provider
+        // lock, and a manual run never spends the nightly budget.
+        let (queued, handle) =
+            crate::bench::queue(&self.surface, model.as_deref(), provider.as_deref())
+                .map_err(|error| error.message)?;
+        self.audit("bench_run", args);
+        let mut runs = Vec::new();
+        let mut finished = false;
+        if wait
+            && queued > 0
+            && let Some(handle) = handle
+            && let Ok(Ok(rows)) = tokio::time::timeout(BENCH_WAIT, handle).await
+        {
+            finished = true;
+            runs = rows.into_iter().map(crate::bench::run_json).collect();
+        }
+        // On timeout the runs keep going; the caller can read them from the bench list.
+        let mut lines = Vec::new();
+        if queued == 0 {
+            lines.push("nothing to benchmark: no model matches".to_string());
+        } else if wait && finished {
+            lines.push(format!("bench finished: {queued} run(s)"));
+            for run in &runs {
+                lines.push(format!(
+                    "{}/{}: {}/100{}",
+                    run["provider"].as_str().unwrap_or("?"),
+                    run["model"].as_str().unwrap_or("?"),
+                    run["score_total"].as_i64().unwrap_or(0),
+                    run["ttft_ms"]
+                        .as_i64()
+                        .map(|ttft| format!(" ttft {ttft}ms"))
+                        .unwrap_or_default()
+                ));
+            }
+        } else if wait {
+            lines.push(format!(
+                "bench queued: {queued} run(s); still running after {}s",
+                BENCH_WAIT.as_secs()
+            ));
+        } else {
+            lines.push(format!("bench queued: {queued} run(s)"));
+        }
+        Ok(result(
+            json!({"queued": queued, "finished": finished, "runs": runs}),
+            lines,
         ))
     }
 
@@ -1428,6 +2065,11 @@ fn write_annotations(idempotent: bool) -> ToolAnnotations {
     )
 }
 
+/// A mutating tool that reaches the outside world: `bench_run` spends upstream quota.
+fn mutating_open_annotations() -> ToolAnnotations {
+    ToolAnnotations::from_raw(None, Some(false), Some(false), Some(false), Some(true))
+}
+
 fn result(structured: Value, lines: Vec<String>) -> CallToolResult {
     let truncated = lines.len() > MAX_LINES;
     let mut out: Vec<String> = lines.into_iter().take(MAX_LINES).collect();
@@ -1561,6 +2203,44 @@ fn redact(args: &JsonObject) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// Percent-encodes one query value. Model ids carry `/` and `:`; the peer's admin routes take
+/// plain strings.
+fn query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// A peer failure as a tool error: the peer id and its last healthy time, so the caller can
+/// tell a wrong id from an unreachable instance.
+fn peer_error(peer: &str, error: crate::peers::PeerCallError, last_seen_ms: Option<i64>) -> String {
+    use crate::peers::PeerCallError;
+    let last_seen = last_seen_ms
+        .map(until_back)
+        .unwrap_or_else(|| "never".to_string());
+    match error {
+        PeerCallError::Unknown => "unknown peer".to_string(),
+        PeerCallError::NoKey => format!("peer `{peer}` has no admin key"),
+        PeerCallError::UrlRefused => {
+            format!("peer `{peer}` URL is not allowed by the SSRF guard")
+        }
+        PeerCallError::CircuitOpen => {
+            format!("peer `{peer}` is unreachable (circuit open); last seen {last_seen}")
+        }
+        PeerCallError::Unreachable => {
+            format!("peer `{peer}` is unreachable; last seen {last_seen}")
+        }
+        PeerCallError::Internal => format!("peer `{peer}` could not be read from the store"),
+    }
 }
 
 #[cfg(test)]

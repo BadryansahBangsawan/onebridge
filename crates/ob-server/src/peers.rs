@@ -17,6 +17,7 @@ use axum::{
     response::Response,
 };
 use futures::StreamExt;
+use ob_store::{PeerRow, Store};
 
 use crate::{Ctx, http_error::envelope, surface::peer_url_allowed};
 
@@ -27,6 +28,23 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// After this many consecutive failures the breaker stays open for 30 s.
 const FAILURE_LIMIT: u32 = 3;
 const OPEN_FOR: Duration = Duration::from_secs(30);
+
+/// Why a peer admin call did not produce an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerCallError {
+    Unknown,
+    NoKey,
+    UrlRefused,
+    CircuitOpen,
+    Unreachable,
+    Internal,
+}
+
+/// A non-streaming peer answer; the status is passed through so the caller can shape it.
+pub(crate) struct PeerAnswer {
+    pub(crate) status: u16,
+    pub(crate) body: Bytes,
+}
 
 #[derive(Default)]
 struct Breaker {
@@ -86,6 +104,117 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Loads a peer and its sealed admin key and applies the URL guard. Shared with the MCP read
+/// tools, so a forwarded call cannot bypass a rule the dashboard proxy enforces.
+fn peer_target(store: &Store, id: &str) -> Result<(PeerRow, String), PeerCallError> {
+    let peer = match store.peer(id) {
+        Ok(Some(peer)) => peer,
+        Ok(None) => return Err(PeerCallError::Unknown),
+        Err(_) => return Err(PeerCallError::Internal),
+    };
+    let Some(admin_key) = &peer.admin_key else {
+        return Err(PeerCallError::NoKey);
+    };
+    if !peer_url_allowed(&peer.url) {
+        return Err(PeerCallError::UrlRefused);
+    }
+    let key = String::from_utf8_lossy(admin_key.expose())
+        .trim()
+        .to_string();
+    Ok((peer, key))
+}
+
+/// The streaming path must allow a long answer; every other call is capped.
+fn client(streaming: bool) -> Result<reqwest::Client, PeerCallError> {
+    let builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
+    if streaming {
+        builder.build()
+    } else {
+        builder.timeout(REQUEST_TIMEOUT).build()
+    }
+    .map_err(|_| PeerCallError::Internal)
+}
+
+/// The only credential that leaves this process is the peer's sealed admin key; Cloudflare
+/// Access service headers are added when the peer has them.
+fn attach(
+    request: reqwest::RequestBuilder,
+    peer: &PeerRow,
+    admin_key: &str,
+) -> reqwest::RequestBuilder {
+    let mut request = request.bearer_auth(admin_key);
+    if let Some(client_id) = &peer.cf_client_id {
+        request = request.header(
+            "CF-Access-Client-Id",
+            String::from_utf8_lossy(client_id.expose())
+                .trim()
+                .to_string(),
+        );
+    }
+    if let Some(secret) = &peer.cf_client_secret {
+        request = request.header(
+            "CF-Access-Client-Secret",
+            String::from_utf8_lossy(secret.expose()).trim().to_string(),
+        );
+    }
+    request
+}
+
+/// One non-streaming admin call, used by the MCP read tools when `peer` is set. It reuses the
+/// dashboard proxy's sealed key, Cloudflare Access headers, connect/request timeouts, circuit
+/// breaker and SSRF guard, so both paths age together.
+pub(crate) async fn call(
+    store: &Store,
+    id: &str,
+    method: Method,
+    rest: &str,
+    query: Option<&str>,
+    body: Bytes,
+) -> Result<PeerAnswer, PeerCallError> {
+    let (peer, key) = peer_target(store, id)?;
+    if allow(id).is_err() {
+        return Err(PeerCallError::CircuitOpen);
+    }
+    let client = client(false)?;
+    let mut target = format!("{}/api/admin/{}", peer.url.trim_end_matches('/'), rest);
+    if let Some(query) = query.filter(|query| !query.is_empty()) {
+        target.push('?');
+        target.push_str(query);
+    }
+    let verb =
+        reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
+    let mut request = attach(client.request(verb, &target), &peer, &key);
+    if !body.is_empty() {
+        request = request.body(body);
+    }
+    let upstream = match request.send().await {
+        Ok(response) => response,
+        Err(_) => {
+            record_failure(id);
+            let _ = store.set_peer_status(id, "down", None);
+            return Err(PeerCallError::Unreachable);
+        }
+    };
+    let status = upstream.status();
+    if status.is_server_error() {
+        record_failure(id);
+        let _ = store.set_peer_status(id, "down", None);
+    } else {
+        record_success(id);
+        let _ = store.set_peer_status(id, "healthy", Some(now_ms()));
+    }
+    match upstream.bytes().await {
+        Ok(body) => Ok(PeerAnswer {
+            status: status.as_u16(),
+            body,
+        }),
+        Err(_) => {
+            record_failure(id);
+            Err(PeerCallError::Unreachable)
+        }
+    }
+}
+
 pub(crate) async fn proxy(
     State(ctx): State<Ctx>,
     Path((id, rest)): Path<(String, String)>,
@@ -94,14 +223,30 @@ pub(crate) async fn proxy(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    let peer = match ctx.store.peer(&id) {
-        Ok(Some(peer)) => peer,
-        Ok(None) => {
+    let (peer, key) = match peer_target(&ctx.store, &id) {
+        Ok(target) => target,
+        Err(PeerCallError::Unknown) => {
             return envelope(
                 StatusCode::NOT_FOUND,
                 "unknown peer",
                 "invalid_request_error",
                 "not_found",
+            );
+        }
+        Err(PeerCallError::NoKey) => {
+            return envelope(
+                StatusCode::BAD_REQUEST,
+                "the peer has no admin key",
+                "invalid_request_error",
+                "peer_no_key",
+            );
+        }
+        Err(PeerCallError::UrlRefused) => {
+            return envelope(
+                StatusCode::BAD_REQUEST,
+                "the peer URL is not allowed",
+                "invalid_request_error",
+                "peer_url_refused",
             );
         }
         Err(_) => {
@@ -113,22 +258,6 @@ pub(crate) async fn proxy(
             );
         }
     };
-    let Some(admin_key) = &peer.admin_key else {
-        return envelope(
-            StatusCode::BAD_REQUEST,
-            "the peer has no admin key",
-            "invalid_request_error",
-            "peer_no_key",
-        );
-    };
-    if !peer_url_allowed(&peer.url) {
-        return envelope(
-            StatusCode::BAD_REQUEST,
-            "the peer URL is not allowed",
-            "invalid_request_error",
-            "peer_url_refused",
-        );
-    }
     if allow(&id).is_err() {
         return envelope(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -145,12 +274,7 @@ pub(crate) async fn proxy(
     }
     let streaming = method == Method::GET && rest == "stream";
 
-    let builder = reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT);
-    let client = match if streaming {
-        builder.build()
-    } else {
-        builder.timeout(REQUEST_TIMEOUT).build()
-    } {
+    let client = match client(streaming) {
         Ok(client) => client,
         Err(_) => {
             return envelope(
@@ -164,7 +288,7 @@ pub(crate) async fn proxy(
 
     let verb =
         reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut request = client.request(verb, &target);
+    let mut request = attach(client.request(verb, &target), &peer, &key);
     // A small whitelist: the peer must not receive the dashboard's cookie, and the key is
     // the only credential that goes out.
     for name in [
@@ -176,24 +300,6 @@ pub(crate) async fn proxy(
         if let Some(value) = headers.get(&name) {
             request = request.header(name, value);
         }
-    }
-    let key = String::from_utf8_lossy(admin_key.expose())
-        .trim()
-        .to_string();
-    request = request.bearer_auth(key);
-    if let Some(client_id) = &peer.cf_client_id {
-        request = request.header(
-            "CF-Access-Client-Id",
-            String::from_utf8_lossy(client_id.expose())
-                .trim()
-                .to_string(),
-        );
-    }
-    if let Some(secret) = &peer.cf_client_secret {
-        request = request.header(
-            "CF-Access-Client-Secret",
-            String::from_utf8_lossy(secret.expose()).trim().to_string(),
-        );
     }
     if !body.is_empty() {
         request = request.body(body);
