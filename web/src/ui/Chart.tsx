@@ -208,50 +208,54 @@ export function AreaChart({
 export function Heatmap({
   days,
   format,
+  showLegend = true,
 }: {
   days: { day: string; value: number }[];
   format: (n: number) => string;
+  showLegend?: boolean;
 }) {
   const max = Math.max(0, ...days.map((d) => d.value));
   const columns: (typeof days)[] = [];
   for (let i = 0; i < days.length; i += 7) columns.push(days.slice(i, i + 7));
   const monthLabels: { index: number; label: string }[] = [];
   let lastMonth = "";
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   columns.forEach((col, i) => {
     const first = col[0];
     if (!first) return;
     const month = first.day.slice(0, 7);
     if (month !== lastMonth) {
-      monthLabels.push({ index: i, label: first.day.slice(5, 7) });
+      const mIdx = Number(first.day.slice(5, 7)) - 1;
+      monthLabels.push({ index: i, label: months[mIdx] ?? first.day.slice(5, 7) });
       lastMonth = month;
     }
   });
   return (
     <div className="overflow-x-auto pb-1">
-      <div className="flex min-w-[540px] gap-[3px]">
-        <div className="flex flex-col gap-[3px] pr-1.5 pt-[15px] text-[9px] leading-[11px] text-fg-3">
+      <div className="flex min-w-fit gap-1.5">
+        <div className="hidden flex-col gap-[5px] pr-1.5 pt-[20px] text-[10.5px] leading-[15px] text-fg-3 sm:flex">
           {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => (
-            <span key={d} className="h-[11px]">
-              {d.charAt(0)}
+            <span key={d} className="h-[15px]">
+              {d === "Mon" || d === "Wed" || d === "Fri" ? d : ""}
             </span>
           ))}
         </div>
         <div>
-          <div className="mb-1 flex gap-[3px] text-[9px] text-fg-3">
+          <div className="mb-1.5 flex gap-[5px] text-[10.5px] text-fg-3">
             {columns.map((col, i) => (
-              <span key={col[0]?.day ?? `m${i}`} className="w-[11px] text-center">
+              <span key={col[0]?.day ?? `m${i}`} className="w-[15px] whitespace-nowrap">
                 {monthLabels.find((m) => m.index === i)?.label ?? ""}
               </span>
             ))}
           </div>
-          <div className="flex gap-[3px]">
+          <div className="flex gap-[5px]">
             {columns.map((col) => (
-              <div key={col[0]?.day ?? "week"} className="flex flex-col gap-[3px]">
+              <div key={col[0]?.day ?? "week"} className="flex flex-col gap-[5px]">
                 {col.map((d) => (
                   <span
                     key={d.day}
                     title={`${d.day}: ${format(d.value)}`}
-                    className={`size-[11px] rounded-[2px] ${HEAT_CLASS[heatLevel(d.value, max)]}`}
+                    className={`size-[15px] rounded-[4px] ${HEAT_CLASS[heatLevel(d.value, max)]}`}
                   />
                 ))}
               </div>
@@ -259,13 +263,15 @@ export function Heatmap({
           </div>
         </div>
       </div>
-      <div className="mt-2 flex items-center justify-end gap-1.5 text-[10px] text-fg-3">
-        <span>Less</span>
-        {[0, 1, 2, 3, 4].map((l) => (
-          <span key={l} className={`size-[10px] rounded-[2px] ${HEAT_CLASS[l as 0 | 1 | 2 | 3 | 4]}`} />
-        ))}
-        <span>More</span>
-      </div>
+      {showLegend && (
+        <div className="mt-2.5 flex items-center justify-end gap-1.5 text-[11px] text-fg-3">
+          <span>Less</span>
+          {[0, 1, 2, 3, 4].map((l) => (
+            <span key={l} className={`size-[12px] rounded-[3px] ${HEAT_CLASS[l as 0 | 1 | 2 | 3 | 4]}`} />
+          ))}
+          <span>More</span>
+        </div>
+      )}
     </div>
   );
 }
