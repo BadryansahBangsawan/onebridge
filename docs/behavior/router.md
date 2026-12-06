@@ -64,8 +64,24 @@ Combo targets resolve to `Target { provider: "combo", model: "<name>" }` and `ch
 
 The switch budget is a rolling hour from the oldest switch. When several groups are in scope, sticky uses the group of the first account in snapshot order.
 
+## Auto profiles, TTFT tie-break and quota forecast (M6)
+
+New API: `set_auto_profiles`, `set_model_stats`, `refresh_auto_candidates` (60 s tick), `forecast::eta_exhausted`. `auto/<name>` resolves to `Target { provider: "auto", model: "<name>" }` and reuses the combo walker; skips emit `auto.step_skipped` (combo skips carry both `chain` and `combo` keys).
+
+| Quirk implemented | Origin | Test |
+|---|---|---|
+| `auto/<name>` resolves to a virtual target; unknown profile is `Unsupported` + `auto_not_available`; profile listed once in `catalog()` | PRD §5.16 | `auto.rs::auto_profiles_are_listed_and_resolve`, `unknown_auto_profile_is_unsupported` |
+| Candidate score = `success_rate × w.success − ttft_p50_ms × w.ttft + bench_score × w.bench`; a missing metric contributes zero to its term; ties by lower `ttft_p50_ms`, then public id; top three form the chain | PRD §5.16 | `auto_serves_the_best_scoring_model_and_reports_it` |
+| Eligibility: not `gone`, required caps `Yes` (unknown never guessed), `min_context` met, provider allowed and not denied, at least one account ready now (active, not leased, not cooling for the model, not out of quota) | PRD §5.6.2, §5.16 | `auto_respects_required_capabilities_and_provider_scope`, `a_model_needs_a_ready_account_to_be_a_candidate`, `auto_without_an_eligible_model_is_unsupported` |
+| Chain is cached and rebuilt from the snapshots at most once per 60 s (a profile change invalidates it immediately); the serving step is reported in `Routed.provider`/`Routed.model` | PRD §5.16 | `auto_chains_rebuild_only_after_a_minute` |
+| Auto chains reuse the combo walker: same attempt budget, same pre-commit failover by `fails_over_step`, skip events under `auto.step_skipped` | PRD §5.9, §5.16 | `the_auto_chain_falls_over_to_the_next_model_before_commit` |
+| Commit-point TTFT is folded into a per-account EWMA with a 1 h time constant (`ewma = ewma·e^(−Δt/3600s) + ttft·(1−e^(−Δt/3600s))`) | PRD §5.9.1, LiteLLM latency-based routing | `latency.rs::fill_first_breaks_equal_ranks_by_the_lowest_ttft_ewma` |
+| Exact tie-break rule: EWMA is compared only when both accounts have a measurement and the strategy ranks them equal; otherwise the strategy's own order (round-robin distance, priority tier, fill-first order) decides. `rotate` and `priority` therefore still round-robin inside a tier regardless of TTFT | chosen reading of PRD §5.9.1 ("must not break round-robin inside a priority tier") | `latency.rs::priority_still_round_robins_inside_a_tier_despite_ttft`, `fill_first_breaks_equal_ranks_by_the_lowest_ttft_ewma` |
+| Quota ETA: readings from the last 60 min only, sorted; time-decayed EWMA (tau 60 min) of the per-interval burn rates; `Some(now)` for an already empty bucket; `None` with fewer than two readings, a flat/refilling bucket, or a non-positive rate | PRD §5.16 "Ramalan kuota" | `forecast::tests::*` (4 unit tests), `tests/forecast.rs` |
+
+The router has no model `state`, so the server pushes only active models (or `new` ones with a bench score) as auto candidates.
+
 ## Not in the router yet
 
-- TTFT-EWMA tie-break (PRD §5.9.1): deferred to M6; it conflicts with round-robin inside a priority tier.
 - Internal cooldowns live in memory only; the dashboard does not show them until the store exposes them.
 - Session affinity map: at most 4096 entries, TTL-cleaned, not persisted.
