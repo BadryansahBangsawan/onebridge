@@ -132,7 +132,10 @@ impl AntigravityProvider {
             ..self.config.http.clone()
         };
         let client = http::client(&opts).map_err(|_| {
-            ChatError::new(Kind::BadRequest, "Antigravity egress proxy URL is invalid")
+            // A bad egress URL belongs to one account (or the provider's proxy): it is a
+            // transport failure for that route, so the router may try a healthy sibling
+            // account instead of answering the client with 400.
+            ChatError::new(Kind::Upstream, "Antigravity egress proxy URL is invalid")
                 .with_code("egress_invalid")
         })?;
         self.clients

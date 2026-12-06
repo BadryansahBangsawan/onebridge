@@ -534,6 +534,25 @@ async fn in_stream_error_fails_before_trailing_frames() {
 }
 
 #[tokio::test]
+async fn invalid_account_proxy_is_an_upstream_failure() {
+    let upstream = ob_core::testkit::FakeUpstream::start(Vec::new()).await.unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut account = make_account(&credential("token-1", 3_600_000));
+    account.proxy_url = Some("http://[::1".to_string());
+    let error = provider
+        .chat(&account, chat_request("m"))
+        .await
+        .err()
+        .expect("invalid proxy rejected");
+    assert_eq!(
+        error.kind,
+        Kind::Upstream,
+        "an account egress failure must fail over, not stop the request"
+    );
+    assert_eq!(error.code.as_deref(), Some("egress_invalid"));
+}
+
+#[tokio::test]
 async fn onboarding_provisions_project_and_caches_an_empty_answer() {
     let upstream = ob_core::testkit::FakeUpstream::start(vec![
         Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
