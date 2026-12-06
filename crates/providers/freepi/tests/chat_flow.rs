@@ -482,3 +482,22 @@ async fn concurrent_requests_share_one_client_version_fetch() {
         "single-flight refresh"
     );
 }
+
+/// PRD §13 decision 1: a per-account egress that cannot be built is an account/upstream
+/// failure the router may fail over, not a client 400.
+#[tokio::test]
+async fn an_invalid_account_proxy_is_an_upstream_error() {
+    let upstream = FakeUpstream::start(vec![]).await.unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let mut acc = account("acc-proxy", "token", json!({"auto_ad": false}));
+    acc.proxy_url = Some("://not a proxy".into());
+
+    let error = freepi
+        .chat(&acc, request("model-a", true, false))
+        .await
+        .err()
+        .expect("the invalid proxy is an error");
+    assert_eq!(error.kind, Kind::Upstream);
+    assert_eq!(error.code.as_deref(), Some("bad_proxy"));
+    assert!(upstream.requests().is_empty());
+}
