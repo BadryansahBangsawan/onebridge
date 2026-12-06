@@ -23,9 +23,10 @@ ob-store = { path = "crates/ob-store" }
 ob-server = { path = "crates/ob-server" }
 ob-router = { path = "crates/ob-router" }
 ob-agy = { path = "crates/ob-agy" }
+ob-commandcode = { path = "crates/providers/commandcode" }
 ob-freecode = { path = "crates/providers/freecode" }
 ob-freepi = { path = "crates/providers/freepi" }
-ob-commandcode = { path = "crates/providers/commandcode" }
+ob-gemini = { path = "crates/providers/gemini" }
 ob-openai-compat = { path = "crates/providers/openai-compat" }
 ob-freelane = { path = "crates/providers/freelane" }
 ob-antigravity = { path = "crates/providers/antigravity" }
@@ -49,6 +50,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 rust-embed = "8.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
+sha1 = "0.11"
 sha2 = "0.11"
 subtle = "2.6"
 thiserror = "2.0.21"
@@ -59,6 +61,7 @@ tower-http = { version = "0.7", features = ["limit", "catch-panic", "trace", "re
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
 uuid = { version = "1.29", features = ["v4"] }
+wreq = { version = "0.16", features = ["stream", "socks", "gzip", "brotli", "deflate", "zstd"] }
 
 # test-only
 tempfile = "3"

@@ -1,0 +1,581 @@
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use ob_core::testkit::{FakeUpstream, Fixture, contract};
+use ob_core::{
+    Account, AccountId, AccountStatus, ChatEvent, ChatRequest, CredentialSink, Kind, Message,
+    Provider, Role, Secret,
+};
+use ob_gemini::{GeminiConfig, GeminiDeps, GeminiProvider};
+use serde_json::{Value, json};
+
+const APP_HTML: &str = include_str!("fixtures/app.html");
+const STREAM_PATH: &str = "/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate";
+const BATCH_PATH: &str = "/_/BardChatUi/data/batchexecute";
+
+fn cookie() -> String {
+    ob_gemini::cookies::ESSENTIAL_NAMES
+        .iter()
+        .map(|name| format!("{name}=v-{}", name.to_ascii_lowercase()))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn account(secret: String) -> Account {
+    Account {
+        id: AccountId("acct-1".to_string()),
+        provider: "gemini".to_string(),
+        name: "main".to_string(),
+        label: None,
+        group: None,
+        plan: None,
+        priority: 0,
+        status: AccountStatus::Active,
+        proxy_url: None,
+        secret: Secret::new(secret.into_bytes()),
+        meta: json!({}),
+    }
+}
+
+fn provider(base_url: &str, deps: GeminiDeps) -> GeminiProvider {
+    let config = GeminiConfig {
+        base_url: base_url.to_string(),
+        rotate_post_url: format!("{base_url}/RotateCookies"),
+        rotate_page_url: format!("{base_url}/RotateCookiesPage"),
+        header_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(5),
+        no_frame_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    GeminiProvider::new(config, deps).unwrap()
+}
+
+fn batch_path(rpc: &str) -> String {
+    format!(
+        "{BATCH_PATH}?rpcids={rpc}&source-path=%2Fapp&bl=build&f.sid=fs&hl=en&_reqid=100000&rt=c"
+    )
+}
+
+fn stream_path(req_id: i64) -> String {
+    format!("{STREAM_PATH}?hl=en&_reqid={req_id}&bl=build&f.sid=fs")
+}
+
+fn batch_body(rpc: &str, payload: &Value) -> String {
+    let inner = payload.to_string();
+    let line = json!([["wrb.fr", rpc, inner, null, null, null, "generic"]]).to_string();
+    let mut out = String::from(")]}'\n\n");
+    out.push_str(&line.len().to_string());
+    out.push('\n');
+    out.push_str(&line);
+    out.push('\n');
+    out
+}
+
+fn models_payload() -> Value {
+    serde_json::from_str(include_str!("fixtures/catalog_otAQ7b.json")).unwrap()
+}
+
+fn answer_inner(text: &str, thoughts: &str, done: bool, model_id: &str, label: &str) -> Value {
+    json!([
+        null,
+        ["c_123", "r_456"],
+        null,
+        null,
+        [["rc_789", [text], null, null, null, null, null, null, if done { json!([2]) } else { json!([]) }, {"38": [[thoughts]]}]],
+        {"26": "ctx", "40": model_id, "43": label}
+    ])
+}
+
+fn stream_body(inner: &Value) -> String {
+    let quoted = serde_json::to_string(&inner.to_string()).unwrap();
+    let mut out = String::from(")]}'\n\n1\n[[\"wrb.fr\",null,");
+    out.push_str(&quoted);
+    out.push_str("]]\n");
+    out
+}
+
+fn app_fixture() -> Fixture {
+    Fixture::new("GET", "/app", 200).chunk(APP_HTML, 0)
+}
+
+fn models_fixture() -> Fixture {
+    Fixture::new("POST", batch_path("otAQ7b"), 200)
+        .chunk(batch_body("otAQ7b", &models_payload()), 0)
+}
+
+fn stream_fixture(req_id: i64, inner: &Value) -> Fixture {
+    Fixture::new("POST", stream_path(req_id), 200).chunk(stream_body(inner), 0)
+}
+
+fn normal_request(model: &str) -> ChatRequest {
+    ChatRequest {
+        model: model.to_string(),
+        messages: vec![Message {
+            role: Role::User,
+            content: Value::String("contract check".to_string()),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }],
+        tools: None,
+        tool_choice: None,
+        max_tokens: Some(32),
+        temperature: None,
+        top_p: None,
+        stop: None,
+        response_format: None,
+        reasoning_effort: None,
+        extra: Default::default(),
+        allow_model_fallback: false,
+        conversation_key: None,
+    }
+}
+
+async fn collect(mut stream: ob_core::EventStream) -> Vec<Result<ChatEvent, ob_core::ChatError>> {
+    let mut out = Vec::new();
+    while let Some(item) = stream.next().await {
+        out.push(item);
+    }
+    out
+}
+
+#[tokio::test]
+async fn provider_contract_passes() {
+    let answer: Value =
+        serde_json::from_str(include_str!("fixtures/stream_answer_inner.json")).unwrap();
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(100_001, &answer),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    contract(&provider, &account).await;
+}
+
+#[tokio::test]
+async fn chat_sends_the_gsb_envelope_and_streams_events() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            100_001,
+            &answer_inner("Hello", "thinking", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let events = collect(
+        provider
+            .chat(&account, normal_request("gsb/gemini-4-hydrogen"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+    assert_eq!(
+        events,
+        vec![
+            ChatEvent::Start {
+                served_model: "gemini-4-hydrogen".into()
+            },
+            ChatEvent::Reasoning("thinking".into()),
+            ChatEvent::Delta("Hello".into()),
+            ChatEvent::Done(ob_core::FinishReason::Stop),
+        ]
+    );
+
+    let requests = upstream.requests();
+    let app = &requests[0];
+    assert_eq!(app.method, "GET");
+    assert_eq!(app.path, "/app");
+    assert_eq!(
+        app.headers.get("user-agent").unwrap(),
+        ob_gemini::client::USER_AGENT
+    );
+    assert!(app.headers.get("cookie").unwrap().contains("SID=v-sid"));
+
+    let stream = &requests[2];
+    assert_eq!(stream.method, "POST");
+    assert_eq!(
+        stream.headers.get("content-type").unwrap(),
+        "application/x-www-form-urlencoded;charset=utf-8"
+    );
+    assert_eq!(stream.headers.get("x-same-domain").unwrap(), "1");
+    assert!(stream.headers.contains_key("x-goog-ext-525001261-jspb"));
+    assert!(
+        stream
+            .headers
+            .get("x-goog-ext-525005358-jspb")
+            .unwrap()
+            .contains('"')
+    );
+    assert!(
+        !stream.headers.contains_key("authorization"),
+        "StreamGenerate carries the XSRF token in the form, not SAPISIDHASH"
+    );
+    let body = String::from_utf8(stream.body.clone()).unwrap();
+    assert!(body.starts_with("at=tok_at&f.req="));
+    assert!(
+        body.contains("contract+check"),
+        "prompt reaches f.req: {body}"
+    );
+    assert!(
+        !body.contains(cookie().as_str()),
+        "cookies are a header, never a form field"
+    );
+}
+
+#[tokio::test]
+async fn downgrade_is_rejected_before_the_first_delta() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            100_001,
+            &answer_inner("Hi", "", true, "aaaabbbbccccdddd", "Lite"),
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let events = collect(
+        provider
+            .chat(&account, normal_request("gemini-4-hydrogen"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    match events.into_iter().next().unwrap() {
+        Err(error) => {
+            assert_eq!(error.kind, Kind::Quota);
+            assert_eq!(error.code.as_deref(), Some("model_substitution"));
+            assert_eq!(error.upstream_status, Some(429));
+        }
+        other => panic!("expected downgrade error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn stream_1016_is_an_expired_account() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", stream_path(100_001), 200).chunk(r#"[["er",1016,null,null]]"#, 0),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let events = collect(
+        provider
+            .chat(&account, normal_request("gemini-4-hydrogen"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    match events.into_iter().next().unwrap() {
+        Err(error) => {
+            assert_eq!(error.kind, Kind::Auth);
+            assert_eq!(
+                error.code.as_deref(),
+                Some("1016"),
+                "the Google code is kept verbatim"
+            );
+        }
+        other => panic!("expected auth error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn stream_401_is_reported_before_the_stream() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", stream_path(100_001), 401).chunk("nope", 0),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let Err(error) = provider
+        .chat(&account, normal_request("gemini-4-hydrogen"))
+        .await
+    else {
+        panic!("expected a pre-stream auth error");
+    };
+    assert_eq!(error.kind, Kind::Auth);
+    assert_eq!(error.upstream_status, Some(401));
+}
+
+#[tokio::test]
+async fn catalog_lists_registry_names_and_caches_them() {
+    let upstream = FakeUpstream::start(vec![app_fixture(), models_fixture()])
+        .await
+        .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    let models = provider.models(&account).await.unwrap();
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[0].id, "gemini-4-hydrogen");
+    assert_eq!(models[0].display.as_deref(), Some("4 Hydrogen"));
+    assert_eq!(models[0].caps.reasoning, ob_core::Cap::Yes);
+    assert_eq!(models[1].id, "gemini-lite");
+    // models() is a catalog sync and refreshes; the chat hot path is what reads the cache.
+    provider.models(&account).await.unwrap();
+    assert_eq!(
+        upstream.requests().len(),
+        3,
+        "only the catalog RPC runs again"
+    );
+}
+
+#[tokio::test]
+async fn quota_falls_back_to_the_qpebw_windows() {
+    let quota_payload: Value =
+        serde_json::from_str(include_str!("fixtures/quota_qpEbW.json")).unwrap();
+    let quota_body = batch_body("qpEbW", &quota_payload);
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        Fixture::new("POST", batch_path("qpEbW"), 200).chunk(quota_body.clone(), 0),
+        Fixture::new("POST", batch_path("qpEbW"), 200).chunk(quota_body, 0),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    let quota = provider.quota(&account).await.unwrap();
+    assert_eq!(quota.buckets.len(), 2);
+    let five = &quota.buckets[0];
+    assert_eq!(five.bucket, "5h");
+    assert_eq!(five.total, Some(2400.0));
+    assert!((five.remaining - 500.0 / 2400.0).abs() < 1e-9);
+    let week = &quota.buckets[1];
+    assert_eq!(week.bucket, "week");
+    assert_eq!(week.total, Some(48384.0));
+    assert_eq!(week.reset_at_ms, Some(1_796_644_800_000));
+}
+
+#[tokio::test]
+async fn rotation_job_saves_rotated_cookies_through_the_sink() {
+    #[derive(Default)]
+    struct Sink {
+        saves: tokio::sync::Mutex<Vec<(AccountId, Vec<u8>)>>,
+    }
+
+    #[async_trait]
+    impl CredentialSink for Sink {
+        async fn save(
+            &self,
+            account: &AccountId,
+            secret: Secret,
+            _meta_patch: Option<Value>,
+        ) -> Result<(), ob_core::ChatError> {
+            self.saves
+                .lock()
+                .await
+                .push((account.clone(), secret.expose().to_vec()));
+            Ok(())
+        }
+    }
+
+    let sink = Arc::new(Sink::default());
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", "/RotateCookies", 200)
+            .header("set-cookie", "__Secure-1PSIDTS=rotated-new"),
+    ])
+    .await
+    .unwrap();
+    let deps = GeminiDeps {
+        sink: Some(sink.clone()),
+        events: None,
+    };
+    let provider = provider(upstream.base_url(), deps);
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let jobs = provider.jobs();
+    assert_eq!(jobs.len(), 1);
+    jobs[0].job.run().await.unwrap();
+    let saves = sink.saves.lock().await;
+    assert_eq!(saves.len(), 1);
+    let saved = String::from_utf8(saves[0].1.clone()).unwrap();
+    assert!(saved.contains("__Secure-1PSIDTS=rotated-new"));
+    assert!(saved.contains("SID=v-sid"));
+}
+
+#[tokio::test]
+async fn dropping_the_stream_closes_the_upstream_request() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            100_001,
+            &answer_inner("Hello", "", false, "954c0abcba24364", "4 Hydrogen"),
+        )
+        .stall(),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let mut stream = provider
+        .chat(&account, normal_request("gemini-4-hydrogen"))
+        .await
+        .unwrap();
+    let _ = stream.next().await;
+    drop(stream);
+    upstream
+        .wait_closed(Duration::from_secs(3))
+        .await
+        .expect("dropping the client stream must cancel the upstream request");
+}
+
+#[tokio::test]
+async fn unknown_model_is_rejected_without_sending_a_turn() {
+    let upstream = FakeUpstream::start(vec![app_fixture(), models_fixture()])
+        .await
+        .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    let Err(error) = provider
+        .chat(&account, normal_request("gemini-does-not-exist"))
+        .await
+    else {
+        panic!("expected model_not_found");
+    };
+    assert_eq!(error.kind, Kind::Unsupported);
+    assert_eq!(error.code.as_deref(), Some("model_not_found"));
+    assert_eq!(
+        upstream.requests().len(),
+        2,
+        "no StreamGenerate request was sent"
+    );
+}
+
+#[tokio::test]
+async fn tool_requests_are_rejected_before_any_upstream_call() {
+    let upstream = FakeUpstream::start(vec![]).await.unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    let mut request = normal_request("gemini-4-hydrogen");
+    request.tools = Some(vec![json!({
+        "type": "function",
+        "function": { "name": "run", "parameters": { "type": "object" } }
+    })]);
+    let Err(error) = provider.chat(&account, request).await else {
+        panic!("expected unsupported_input");
+    };
+    assert_eq!(error.kind, Kind::Unsupported);
+    assert_eq!(error.code.as_deref(), Some("unsupported_input"));
+    assert!(upstream.requests().is_empty());
+
+    let mut request = normal_request("gemini-4-hydrogen");
+    request.response_format = Some(json!({ "type": "json_object" }));
+    let Err(error) = provider.chat(&account, request).await else {
+        panic!("expected unsupported_input for response_format");
+    };
+    assert_eq!(error.kind, Kind::Unsupported);
+}
+
+#[tokio::test]
+async fn missing_core_cookies_are_auth_without_network() {
+    let upstream = FakeUpstream::start(vec![]).await.unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account("SID=only".to_string());
+    let Err(error) = provider
+        .chat(&account, normal_request("gemini-4-hydrogen"))
+        .await
+    else {
+        panic!("expected a pre-stream auth error");
+    };
+    assert_eq!(error.kind, Kind::Auth);
+    assert_eq!(error.code.as_deref(), Some("missing_core_cookies"));
+    assert!(upstream.requests().is_empty());
+}
+
+#[tokio::test]
+async fn stream_watchdog_fails_a_keepalive_only_turn() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", stream_path(100_001), 200)
+            .chunk(r#"[["wrb.fr",null,null,null,null,[3]]]"#, 0)
+            .stall(),
+    ])
+    .await
+    .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        no_frame_timeout: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let events = collect(
+        provider
+            .chat(&account, normal_request("gemini-4-hydrogen"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    match events.into_iter().next().unwrap() {
+        Err(error) => {
+            assert_eq!(error.kind, Kind::Upstream);
+            assert_eq!(error.code.as_deref(), Some("upstream_stalled"));
+        }
+        other => panic!("expected stalled error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_raw_cookie_header_is_accepted_and_sent_canonically() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            100_001,
+            &answer_inner("Hi", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let shuffled = "OSID=o; SAPISID=s; SID=si; __Secure-1PSID=p; unknown=x";
+    let account = account(shuffled.to_string());
+    provider.models(&account).await.unwrap();
+    let _ = collect(
+        provider
+            .chat(&account, normal_request("gemini-4-hydrogen"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let stream = upstream
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "POST" && r.path.starts_with(STREAM_PATH))
+        .unwrap();
+    assert_eq!(
+        stream.headers.get("cookie").unwrap(),
+        "SID=si; SAPISID=s; OSID=o; __Secure-1PSID=p"
+    );
+}
