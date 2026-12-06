@@ -11,6 +11,7 @@ import {
 import { formatCountdown } from "../../lib/useNow";
 import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
+import { forecastText, soonestEta } from "./forecast";
 
 const DETAIL_KEYS: [string, string][] = [
   ["handle", "Handle"],
@@ -43,6 +44,8 @@ export function AccountCard({
     return typeof v === "string" || typeof v === "number" ? ([label, String(v)] as const) : null;
   }).filter((x): x is readonly [string, string] => x !== null);
   const isFreepi = a.provider === "freepi";
+  const eta = soonestEta(a);
+  const etaText = eta ? forecastText(eta.eta, now) : null;
 
   return (
     <article
@@ -68,7 +71,17 @@ export function AccountCard({
           {kindLabel(a.provider)}
           {a.group ? ` · ${a.group}` : a.plan ? ` · ${a.plan}` : ""}
         </p>
-        <Pill tone={STATUS_TONE[a.status]}>{STATUS_LABEL[a.status]}</Pill>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {a.linked_to_agy && (
+            <span
+              title="Shared with the agy CLI on this Mac. The provider leaves it alone while agy runs."
+              className="rounded-[7px] bg-raise px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-fg-2"
+            >
+              agy
+            </span>
+          )}
+          <Pill tone={STATUS_TONE[a.status]}>{STATUS_LABEL[a.status]}</Pill>
+        </div>
       </div>
 
       {a.quota.length > 0 && (
@@ -103,6 +116,14 @@ export function AccountCard({
               </div>
             );
           })}
+          {eta && etaText && (
+            <p
+              className={`text-[11px] ${etaText === "any minute" ? "text-warn" : "text-fg-3"}`}
+              title={`Projected from the last hour of use on ${eta.bucket}.`}
+            >
+              Runs out ~{etaText}
+            </p>
+          )}
         </div>
       )}
 

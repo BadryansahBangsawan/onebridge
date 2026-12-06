@@ -35,13 +35,15 @@ export interface CreatedKey {
 // ---- Providers, accounts, models (M1 admin contract) ----
 
 export type Health = "healthy" | "limited" | "down" | "idle";
-export type Strategy = "rotate" | "lru" | "priority" | "fill-first";
+export type Strategy = "rotate" | "lru" | "priority" | "fill-first" | "sticky";
 
 export interface Gates {
   rpm: number;
   concurrency: number;
   queue_wait_ms: number;
   min_interval_ms: number;
+  /** Sticky only: keep an account while its lowest quota bucket is above this percent. */
+  reserve_percent?: number;
 }
 
 export interface Provider {
@@ -96,6 +98,8 @@ export interface QuotaBucket {
   remaining: number;
   total?: number;
   reset_at_ms?: number;
+  /** Projected time this bucket runs out, from the last 60 minutes of use (PRD §5.16). */
+  eta_exhausted_ms?: number;
   synthetic: boolean;
 }
 
@@ -114,6 +118,8 @@ export interface Account {
   details: Record<string, unknown>;
   proxy_url_set: boolean;
   secret_hint: string;
+  /** Mac only: the provider leaves this account alone while the agy CLI uses it. */
+  linked_to_agy?: boolean;
   last_used_ms?: number;
   created_at_ms: number;
 }
@@ -173,13 +179,15 @@ export interface TestResult {
   error?: { code: string; message: string };
 }
 
-export type LoginFlow = "device_code" | "connect_url";
+export type LoginFlow = "device_code" | "connect_url" | "popup";
 export type LoginState = "pending" | "done" | "failed" | "expired" | "cancelled";
 
 export interface LoginStart {
   id: string;
   provider: string;
   flow: LoginFlow;
+  /** Popup only: what the server is doing while the Chrome window is open. */
+  message?: string;
   user_code?: string;
   verification_url?: string;
   confirm_code?: string;
@@ -408,6 +416,67 @@ export interface SystemPromptBody {
   enabled: boolean;
 }
 
+// ---- Auto profiles and benchmark (M4 contract) ----
+
+export interface AutoProfileRequired {
+  tools: boolean;
+  vision: boolean;
+  reasoning: boolean;
+  min_context: number;
+}
+
+export interface AutoProfileWeights {
+  success: number;
+  ttft: number;
+  bench: number;
+}
+
+export interface AutoCandidate {
+  model: string;
+  score: number;
+}
+
+export interface AutoProfile {
+  name: string;
+  required: AutoProfileRequired;
+  allow_providers: string[];
+  deny_providers: string[];
+  weights: AutoProfileWeights;
+  /** Current top 3, computed from the last 60-minute snapshot. */
+  candidates: AutoCandidate[];
+  /** Seed profiles ship with OneBridge; they cannot be deleted. */
+  seed: boolean;
+}
+
+/** PUT body: the profile without the computed candidates or the seed flag. */
+export type AutoProfileBody = Omit<AutoProfile, "candidates" | "seed">;
+
+export interface BenchScores {
+  tools: number;
+  json: number;
+  code: number;
+  math: number;
+  format: number;
+}
+
+export interface BenchRun {
+  id: string;
+  model: string;
+  provider: string;
+  started_ms: number;
+  score_total: number;
+  scores: BenchScores;
+  ttft_ms: number;
+  tokens_per_s: number;
+  tokens_used: number;
+}
+
+export interface BenchSettings {
+  nightly_budget: Record<string, number>;
+  /** Local 24-hour time the nightly bench starts, "HH:MM". */
+  hour: string;
+}
+
 // ---- Settings sections and system (M3 manage contract) ----
 
 export interface RetentionSettings {
@@ -467,6 +536,7 @@ export interface SettingsMap {
   telegram: TelegramSettings;
   r2: R2Settings;
   agy: AgySettings;
+  bench: BenchSettings;
 }
 
 export type SettingsKey = keyof SettingsMap;
@@ -644,6 +714,17 @@ export const api = {
     update: (id: string, body: SystemPromptBody) =>
       request<SystemPrompt>("PUT", `/api/admin/system-prompts/${enc(id)}`, body),
     remove: (id: string) => request<void>("DELETE", `/api/admin/system-prompts/${enc(id)}`),
+  },
+  autoProfiles: {
+    list: () => request<AutoProfile[]>("GET", "/api/admin/auto-profiles"),
+    put: (name: string, body: AutoProfileBody) =>
+      request<AutoProfile>("PUT", `/api/admin/auto-profiles/${enc(name)}`, body),
+    remove: (name: string) => request<void>("DELETE", `/api/admin/auto-profiles/${enc(name)}`),
+  },
+  bench: {
+    list: (model?: string) => request<BenchRun[]>("GET", `/api/admin/bench${query({ model })}`),
+    run: (body: { model?: string; provider?: string } = {}) =>
+      request<{ queued: number }>("POST", "/api/admin/bench/run", body),
   },
   settings: {
     get: (key: SettingsKey) => request<SettingsMap[SettingsKey]>("GET", `/api/admin/settings/${enc(key)}`),

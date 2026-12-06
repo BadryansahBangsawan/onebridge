@@ -33,6 +33,8 @@ describe("queriesFor", () => {
     expect(queriesFor("provider.health")).toEqual([["providers"]]);
     expect(queriesFor("catalog.changed")).toEqual([["models"]]);
     expect(queriesFor("login.state")).toEqual([["login"]]);
+    expect(queriesFor("auto.changed")).toEqual([["auto-profiles"]]);
+    expect(queriesFor("bench.done")).toEqual([["bench"]]);
     expect(queriesFor("something.else")).toEqual([]);
   });
 });

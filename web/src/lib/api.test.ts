@@ -161,6 +161,39 @@ describe("api", () => {
     expect(fetchMock.mock.calls[6]?.[0]).toBe("/api/admin/system");
   });
 
+  it("drives auto profiles and bench on their contract paths", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => reply(200, {}));
+    vi.stubGlobal("fetch", fetchMock);
+    const body = {
+      name: "auto/fast",
+      required: { tools: false, vision: false, reasoning: false, min_context: 0 },
+      allow_providers: [],
+      deny_providers: [],
+      weights: { success: 0.5, ttft: 0.3, bench: 0.2 },
+    };
+    await api.autoProfiles.put("auto/fast", body);
+    expect(fetchMock.mock.calls[0]).toEqual([
+      "/api/admin/auto-profiles/auto%2Ffast",
+      expect.objectContaining({ method: "PUT", body: JSON.stringify(body) }),
+    ]);
+    await api.autoProfiles.remove("auto/fast");
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/auto-profiles/auto%2Ffast");
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe("DELETE");
+
+    await api.bench.list();
+    expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/admin/bench");
+    await api.bench.list("gemini/x y");
+    expect(fetchMock.mock.calls[3]?.[0]).toBe("/api/admin/bench?model=gemini%2Fx+y");
+    await api.bench.run();
+    expect(JSON.parse(String(fetchMock.mock.calls[4]?.[1]?.body))).toEqual({});
+    await api.bench.run({ model: "m", provider: "p" });
+    expect(JSON.parse(String(fetchMock.mock.calls[5]?.[1]?.body))).toEqual({ model: "m", provider: "p" });
+
+    await api.settings.put("bench", { nightly_budget: { freepi: 20 }, hour: "02:00" });
+    expect(fetchMock.mock.calls[6]?.[0]).toBe("/api/admin/settings/bench");
+    expect(fetchMock.mock.calls[6]?.[1]?.method).toBe("PUT");
+  });
+
   it("sends JSON with the right method and path, and handles 204", async () => {
     const fetchMock = vi.fn(async () => reply(204));
     vi.stubGlobal("fetch", fetchMock);
