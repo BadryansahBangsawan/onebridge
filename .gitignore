@@ -1,0 +1,23 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Web
+node_modules/
+dist/
+
+# Local state and secrets
+.env
+*.env
+*.db
+*.db-wal
+*.db-shm
+.onebridge/
+
+# Agent and tool scratch
+.work/
+.briefs/
+.worktrees/
+
+# OS
+.DS_Store
