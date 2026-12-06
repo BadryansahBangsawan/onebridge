@@ -66,7 +66,9 @@ fn file(path: &str, data: Cow<'static, [u8]>, mime: &'static str) -> Response {
 
 #[cfg(feature = "webui")]
 #[derive(rust_embed::RustEmbed)]
-#[folder = "$CARGO_MANIFEST_DIR/webui/dist/"]
+// Relative to this crate's manifest. `$CARGO_MANIFEST_DIR` is not expanded without rust-embed's
+// `interpolate-folder-path` feature, and `allow_missing` would hide the miss.
+#[folder = "webui/dist/"]
 #[allow_missing = true]
 struct Assets;
 

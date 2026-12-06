@@ -544,6 +544,25 @@ async fn ui_reports_an_unbuilt_dashboard() {
     assert_eq!(status, StatusCode::OK);
 }
 
+#[cfg(feature = "webui")]
+#[tokio::test]
+async fn ui_embeds_the_built_dashboard() {
+    // `make web` writes the build before `cargo test` runs; without a build there is nothing
+    // to embed and `ui_reports_an_unbuilt_dashboard` covers the note instead.
+    let built = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("webui/dist/index.html");
+    if !built.exists() {
+        return;
+    }
+    let (router, _dir, _) = router();
+    let (status, _, body) = call(&router, request(Method::GET, "/ui/settings", LOOPBACK)).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        body.contains("id=\"root\""),
+        "expected the built index.html, got: {body}"
+    );
+}
+
 #[tokio::test]
 async fn ui_root_with_trailing_slash_serves_the_dashboard() {
     // Vite builds with base `/ui/`, so `/ui/` is the dashboard's home URL; the `{*path}`
