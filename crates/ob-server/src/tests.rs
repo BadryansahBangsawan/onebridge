@@ -14,7 +14,9 @@ use axum::{
 use futures::StreamExt;
 use jsonwebtoken::{Algorithm, EncodingKey, Header as JwtHeader, encode, jwk::JwkSet};
 use ob_core::{Event, EventSink, Level, Secret};
+use ob_store::{MasterKey, MasterKeySource, Store};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tower::ServiceExt;
 
 use crate::{CfAccess, Ctx, ServerConfig, auth::RateLimiter, build};
@@ -33,9 +35,28 @@ fn config() -> ServerConfig {
     }
 }
 
-fn router() -> (Router, Ctx) {
-    let ctx = Ctx::for_test(config());
-    (build(ctx.clone()), ctx)
+/// Opens a throwaway database so every test exercises the real store. The `TempDir` must be
+/// kept alive for the whole test; the `Store` closes when the test's context is dropped.
+fn open_store() -> (TempDir, Store) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key = MasterKey::load_or_create(MasterKeySource::File(&dir.path().join("master.key")))
+        .expect("master key");
+    let store = Store::open(&dir.path().join("onebridge.db"), key).expect("store");
+    (dir, store)
+}
+
+fn ctx(config: ServerConfig) -> (TempDir, Ctx) {
+    let (dir, store) = open_store();
+    (dir, Ctx::for_test(config, store))
+}
+
+fn default_ctx() -> (TempDir, Ctx) {
+    ctx(config())
+}
+
+fn router() -> (Router, TempDir, Ctx) {
+    let (dir, ctx) = default_ctx();
+    (build(ctx.clone()), dir, ctx)
 }
 
 fn request(method: Method, path: &str, peer: &str) -> Request<Body> {
@@ -103,7 +124,7 @@ fn cookie_from(headers: &HeaderMap) -> String {
 
 #[tokio::test]
 async fn health_is_always_ok() {
-    let (router, _) = router();
+    let (router, _dir, _) = router();
     let (status, _, body) = call(&router, request(Method::GET, "/health", REMOTE)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["status"], "ok");
@@ -111,7 +132,7 @@ async fn health_is_always_ok() {
 
 #[tokio::test]
 async fn readyz_follows_the_flag() {
-    let (router, ctx) = router();
+    let (router, _dir, ctx) = router();
     let (status, _, _) = call(&router, request(Method::GET, "/readyz", LOOPBACK)).await;
     assert_eq!(status, StatusCode::OK);
 
@@ -123,7 +144,7 @@ async fn readyz_follows_the_flag() {
 
 #[tokio::test]
 async fn request_id_is_generated_and_echoed() {
-    let (router, _) = router();
+    let (router, _dir, _) = router();
     let (_, headers, _) = call(&router, request(Method::GET, "/health", LOOPBACK)).await;
     let generated = headers
         .get("x-onebridge-request-id")
@@ -148,7 +169,7 @@ async fn request_id_is_generated_and_echoed() {
 
 #[tokio::test]
 async fn loopback_is_trusted_only_for_local_host_and_peer() {
-    let (router, _) = router();
+    let (router, _dir, _) = router();
 
     let (status, _, body) = call(
         &router,
@@ -203,7 +224,7 @@ async fn loopback_is_trusted_only_for_local_host_and_peer() {
 
 #[tokio::test]
 async fn admin_key_and_session_authorise_remote_requests() {
-    let (router, _) = router();
+    let (router, _dir, _) = router();
 
     let req = with_header(
         request(Method::GET, "/api/admin/capabilities", REMOTE),
@@ -226,7 +247,7 @@ async fn admin_key_and_session_authorise_remote_requests() {
 
 #[tokio::test]
 async fn session_login_sets_a_strict_cookie_and_logout_kills_it() {
-    let (router, _) = router();
+    let (router, _dir, _) = router();
 
     let req = with_json(
         request(Method::POST, "/api/admin/session", REMOTE),
@@ -276,7 +297,7 @@ async fn session_login_sets_a_strict_cookie_and_logout_kills_it() {
 
 #[tokio::test]
 async fn loopback_login_cookie_has_no_secure_flag() {
-    let (router, _) = router();
+    let (router, _dir, _) = router();
     let req = with_json(
         request(Method::POST, "/api/admin/session", LOOPBACK),
         &format!("{{\"admin_key\":\"{ADMIN_KEY}\"}}"),
@@ -292,7 +313,7 @@ async fn loopback_login_cookie_has_no_secure_flag() {
 
 #[tokio::test]
 async fn wrong_key_gets_invalid_admin_key_on_login() {
-    let (router, _) = router();
+    let (router, _dir, _) = router();
     let req = with_json(
         request(Method::POST, "/api/admin/session", REMOTE),
         "{\"admin_key\":\"nope\"}",
@@ -304,7 +325,7 @@ async fn wrong_key_gets_invalid_admin_key_on_login() {
 
 #[tokio::test]
 async fn rate_limit_blocks_after_five_failures() {
-    let (router, _) = router();
+    let (router, _dir, _) = router();
     for _ in 0..5 {
         let req = with_header(
             request(Method::GET, "/api/admin/capabilities", REMOTE),
@@ -336,10 +357,8 @@ async fn rate_limit_blocks_after_five_failures() {
 #[tokio::test]
 async fn rate_limit_window_recovers() {
     let limiter = RateLimiter::with(Duration::from_millis(100), 5, 16);
-    let ctx = Ctx {
-        limiter,
-        ..Ctx::for_test(config())
-    };
+    let (_dir, base) = default_ctx();
+    let ctx = Ctx { limiter, ..base };
     let router = build(ctx);
 
     for _ in 0..5 {
@@ -370,7 +389,7 @@ async fn rate_limit_window_recovers() {
 
 #[tokio::test]
 async fn cross_site_and_non_json_writes_are_refused() {
-    let (router, _) = router();
+    let (router, _dir, _) = router();
 
     let req = with_header(
         request(Method::POST, "/api/admin/session", LOOPBACK),
@@ -396,7 +415,7 @@ async fn cross_site_and_non_json_writes_are_refused() {
 async fn body_limit_is_enforced() {
     let mut config = config();
     config.body_limit = 1024;
-    let ctx = Ctx::for_test(config);
+    let (_dir, ctx) = ctx(config);
     let router = build(ctx);
 
     let body = format!("{{\"admin_key\":\"{}\"}}", "x".repeat(2048));
@@ -407,7 +426,7 @@ async fn body_limit_is_enforced() {
 
 #[tokio::test]
 async fn panics_become_a_500_envelope() {
-    let ctx = Ctx::for_test(config());
+    let (_dir, ctx) = default_ctx();
     let router = crate::finish(
         Router::new()
             .route("/panic", get(|| async { panic!("boom") }))
@@ -422,7 +441,7 @@ async fn panics_become_a_500_envelope() {
 
 #[tokio::test]
 async fn unknown_api_paths_answer_404_in_the_envelope() {
-    let (router, _) = router();
+    let (router, _dir, _) = router();
     for (method, path) in [
         (Method::GET, "/v1/models"),
         (Method::POST, "/v1/chat/completions"),
@@ -437,14 +456,14 @@ async fn unknown_api_paths_answer_404_in_the_envelope() {
 
 #[tokio::test]
 async fn ui_reports_an_unbuilt_dashboard() {
-    let (router, _) = router();
+    let (router, _dir, _) = router();
     let (status, _, _) = call(&router, request(Method::GET, "/ui", LOOPBACK)).await;
     assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn stream_frames_events_with_the_event_name() {
-    let ctx = Ctx::for_test(config());
+    let (_dir, ctx) = default_ctx();
     let router = build(ctx.clone());
 
     let response = router
@@ -525,7 +544,7 @@ fn jwt_ctx() -> Ctx {
     };
     let mut config = config();
     config.cf_access = Some(cf.clone());
-    let mut ctx = Ctx::for_test(config);
+    let (_dir, mut ctx) = ctx(config);
     let set: JwkSet = serde_json::from_value(json!({"keys": [{
         "kty": "RSA",
         "kid": "test-kid",
@@ -610,4 +629,118 @@ async fn direct_loopback_stays_free_with_cf_access_configured() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_body(&body)["auth"], "loopback");
+}
+
+// --- store-backed routes ----------------------------------------------------------------
+
+#[tokio::test]
+async fn settings_roundtrip_through_the_store() {
+    let (router, _dir, _) = router();
+
+    let req = with_json(
+        request(Method::PUT, "/api/admin/settings/theme", LOOPBACK),
+        "{\"mode\":\"dark\"}",
+    );
+    let (status, _, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _, body) = call(
+        &router,
+        request(Method::GET, "/api/admin/settings/theme", LOOPBACK),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body), json!({"mode": "dark"}));
+
+    let (status, _, body) = call(
+        &router,
+        request(Method::GET, "/api/admin/settings/missing", LOOPBACK),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "not_found");
+}
+
+#[tokio::test]
+async fn api_keys_are_created_listed_and_revoked() {
+    let (router, _dir, _) = router();
+
+    let req = with_json(
+        request(Method::POST, "/api/admin/keys", LOOPBACK),
+        "{\"name\":\"ci\",\"scopes\":[{\"kind\":\"pool\"}]}",
+    );
+    let (status, _, body) = call(&router, req).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let body = json_body(&body);
+    let token = body["token"].as_str().expect("plaintext token");
+    assert!(token.starts_with("ob_"), "{token}");
+    let id = body["key"]["id"].as_str().expect("key id").to_owned();
+    assert_eq!(body["key"]["name"], "ci");
+    assert_eq!(body["key"]["scopes"], json!([{"kind": "pool"}]));
+
+    let (status, _, body) = call(&router, request(Method::GET, "/api/admin/keys", LOOPBACK)).await;
+    assert_eq!(status, StatusCode::OK);
+    let keys = json_body(&body);
+    assert_eq!(keys.as_array().expect("array").len(), 1);
+    assert_eq!(keys[0]["id"], id);
+
+    let (status, _, _) = call(
+        &router,
+        request(Method::DELETE, &format!("/api/admin/keys/{id}"), LOOPBACK),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _, body) = call(
+        &router,
+        request(Method::DELETE, &format!("/api/admin/keys/{id}"), LOOPBACK),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "not_found");
+}
+
+#[tokio::test]
+async fn api_key_creation_validates_name_and_scopes() {
+    let (router, _dir, _) = router();
+
+    for body in [
+        "{\"name\":\"\",\"scopes\":[{\"kind\":\"pool\"}]}",
+        "{\"name\":\"ci\",\"scopes\":[]}",
+    ] {
+        let req = with_json(request(Method::POST, "/api/admin/keys", LOOPBACK), body);
+        let (status, _, response) = call(&router, req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(error_code(&response), "invalid_request");
+    }
+}
+
+#[tokio::test]
+async fn events_are_persisted_by_the_bus() {
+    let (_dir, ctx) = default_ctx();
+    ctx.events.emit(Event {
+        ts_ms: 11,
+        level: Level::Warn,
+        kind: "persisted.event".to_owned(),
+        provider: Some("gemini".to_owned()),
+        account_id: None,
+        request_id: None,
+        message: "kept".to_owned(),
+        data: json!({}),
+    });
+
+    // `append_event` goes through the writer thread, so give it a moment.
+    for _ in 0..100 {
+        let found = ctx
+            .store
+            .recent_events(10)
+            .expect("events")
+            .iter()
+            .any(|event| event.kind == "persisted.event");
+        if found {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("event was not persisted");
 }

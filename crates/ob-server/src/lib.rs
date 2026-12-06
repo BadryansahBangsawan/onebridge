@@ -66,23 +66,14 @@ pub struct ServerConfig {
 /// `emit` never blocks; slow SSE subscribers lose old events, not the server.
 #[derive(Clone)]
 pub struct EventBus {
-    store: Option<Store>,
+    store: Store,
     tx: broadcast::Sender<Event>,
 }
 
 impl EventBus {
     pub fn new(store: Store, capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity.max(1));
-        Self {
-            store: Some(store),
-            tx,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(capacity: usize) -> Self {
-        let (tx, _) = broadcast::channel(capacity.max(1));
-        Self { store: None, tx }
+        Self { store, tx }
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
@@ -92,11 +83,9 @@ impl EventBus {
 
 impl EventSink for EventBus {
     fn emit(&self, event: Event) {
-        if let Some(store) = &self.store {
-            // `append_event` is fire-and-forget by contract; its result only says whether the
-            // row fit the writer queue, never whether the live subscribers got it.
-            let _ = store.append_event(event.clone());
-        }
+        // `append_event` is fire-and-forget by contract; its result only says whether the row
+        // fit the writer queue, never whether the live subscribers got it.
+        let _ = self.store.append_event(event.clone());
         // `Err` means nobody is subscribed right now, which is normal.
         let _ = self.tx.send(event);
     }
@@ -112,11 +101,10 @@ pub struct AppState {
     pub ready: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Internal router state. `store` is `None` only in unit tests, where the store crate is still
-/// a stub; every store-backed handler answers 503 in that case.
+/// Internal router state, assembled once from [`AppState`].
 #[derive(Clone)]
 pub(crate) struct Ctx {
-    pub(crate) store: Option<Store>,
+    pub(crate) store: Store,
     pub(crate) events: EventBus,
     pub(crate) config: Arc<ServerConfig>,
     pub(crate) ready: Arc<AtomicBool>,
@@ -127,11 +115,11 @@ pub(crate) struct Ctx {
 
 impl Ctx {
     #[cfg(test)]
-    pub(crate) fn for_test(config: ServerConfig) -> Self {
+    pub(crate) fn for_test(config: ServerConfig, store: Store) -> Self {
         let jwt = jwt::Validator::new(config.cf_access.as_ref());
         Self {
-            store: None,
-            events: EventBus::for_test(64),
+            events: EventBus::new(store.clone(), 64),
+            store,
             ready: Arc::new(AtomicBool::new(true)),
             config: Arc::new(config),
             sessions: auth::Sessions::new(),
@@ -145,7 +133,7 @@ impl Ctx {
 pub fn app(state: AppState) -> Router {
     let config = state.config;
     let ctx = Ctx {
-        store: Some(state.store),
+        store: state.store,
         events: state.events,
         ready: state.ready,
         jwt: jwt::Validator::new(config.cf_access.as_ref()),

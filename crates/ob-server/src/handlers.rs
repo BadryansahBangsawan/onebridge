@@ -13,7 +13,7 @@ use axum::{
     },
 };
 use futures::StreamExt;
-use ob_store::{ApiKey, Scope, Store, StoreError};
+use ob_store::{ApiKey, Scope, StoreError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_stream::wrappers::BroadcastStream;
@@ -131,7 +131,7 @@ pub(crate) async fn get_setting(
     State(ctx): State<Ctx>,
     Path(key): Path<String>,
 ) -> Result<Response, Response> {
-    match store(&ctx)?.setting(&key) {
+    match ctx.store.setting(&key) {
         Ok(Some(value)) => Ok(Json(value).into_response()),
         Ok(None) => Err(not_found_response()),
         Err(error) => Err(store_error(error)),
@@ -143,9 +143,7 @@ pub(crate) async fn put_setting(
     Path(key): Path<String>,
     Json(value): Json<Value>,
 ) -> Result<Response, Response> {
-    store(&ctx)?
-        .set_setting(&key, &value)
-        .map_err(store_error)?;
+    ctx.store.set_setting(&key, &value).map_err(store_error)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -159,7 +157,7 @@ pub(crate) struct KeyBody {
 }
 
 pub(crate) async fn list_keys(State(ctx): State<Ctx>) -> Result<Json<Vec<ApiKey>>, Response> {
-    store(&ctx)?.list_api_keys().map(Json).map_err(store_error)
+    ctx.store.list_api_keys().map(Json).map_err(store_error)
 }
 
 pub(crate) async fn create_key(
@@ -174,7 +172,8 @@ pub(crate) async fn create_key(
             "invalid_request",
         ));
     }
-    let (key, token) = store(&ctx)?
+    let (key, token) = &ctx
+        .store
         .create_api_key(body.name.trim(), body.scopes)
         .map_err(store_error)?;
     // The plaintext token leaves the process exactly once, in this response.
@@ -193,7 +192,7 @@ pub(crate) async fn revoke_key(
     State(ctx): State<Ctx>,
     Path(id): Path<String>,
 ) -> Result<Response, Response> {
-    store(&ctx)?.revoke_api_key(&id).map_err(store_error)?;
+    ctx.store.revoke_api_key(&id).map_err(store_error)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -220,17 +219,6 @@ pub(crate) async fn stream(
 }
 
 // --- helpers ------------------------------------------------------------------------------
-
-fn store(ctx: &Ctx) -> Result<&Store, Response> {
-    ctx.store.as_ref().ok_or_else(|| {
-        envelope(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "database is not available",
-            "server_error",
-            "store_unavailable",
-        )
-    })
-}
 
 fn store_error(error: StoreError) -> Response {
     match error {
