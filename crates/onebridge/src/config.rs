@@ -83,6 +83,9 @@ impl Layers<'_> {
         if let Some(v) = self.file.get(key) {
             return Some((v.clone(), Origin::File));
         }
+        if SETTINGS_NEVER.contains(&key) {
+            return None;
+        }
         if let Some(v) = self.settings.and_then(|s| s.get(key)) {
             return Some((v, Origin::Settings));
         }
@@ -101,6 +104,19 @@ impl Layers<'_> {
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 20140;
 pub const DEFAULT_TZ: &str = "Asia/Jayapura";
+/// Keys the `settings` table may never supply (PRD §5.11/§5.12): the server's identity,
+/// secrets and Access policy come from CLI, environment, `config.env` or defaults only, so a
+/// dashboard row cannot move the bind address or turn verification off.
+const SETTINGS_NEVER: &[&str] = &[
+    "ONEBRIDGE_ADMIN_KEY",
+    "ONEBRIDGE_MASTER_KEY_FILE",
+    "ONEBRIDGE_BROWSER_LOGIN",
+    "ONEBRIDGE_CF_ACCESS_AUD",
+    "ONEBRIDGE_CF_ACCESS_TEAM",
+    "ONEBRIDGE_HOST",
+    "ONEBRIDGE_PORT",
+    "ONEBRIDGE_HOME",
+];
 /// Every built-in provider except `antigravity`, which is opt-in (PRD §5.12).
 pub const DEFAULT_PROVIDERS: &[&str] = &["gemini", "freecode", "freepi", "free", "commandcode"];
 
@@ -510,10 +526,7 @@ mod tests {
         let mut settings = BTreeMap::new();
         settings.insert("ONEBRIDGE_PORT".to_string(), "4000".to_string());
         settings.insert("ONEBRIDGE_HOST".to_string(), "10.0.0.1".to_string());
-        settings.insert(
-            "ONEBRIDGE_ADMIN_KEY".to_string(),
-            "settings-key".to_string(),
-        );
+        settings.insert("ONEBRIDGE_TZ".to_string(), "Asia/Jakarta".to_string());
 
         let from_settings = Config::from_layers(
             &layers(
@@ -547,8 +560,12 @@ mod tests {
             PathBuf::from("/tmp/home"),
         )
         .unwrap();
-        assert_eq!(from_settings_only.port.value, 4000);
-        assert_eq!(from_settings_only.port.origin, Origin::Settings);
+        assert_eq!(from_settings_only.port.value, DEFAULT_PORT);
+        assert_eq!(from_settings_only.port.origin, Origin::Default);
+        assert_eq!(from_settings_only.host.value, DEFAULT_HOST);
+        assert!(from_settings_only.admin_key.value.is_none());
+        assert_eq!(from_settings_only.tz.value, "Asia/Jakarta");
+        assert_eq!(from_settings_only.tz.origin, Origin::Settings);
 
         let defaults = Config::from_layers(
             &layers(&[], &[], &[], &BTreeMap::new()),
@@ -687,6 +704,47 @@ NOT_A_SETTING
         .unwrap();
         assert_eq!(cfg.cf_access_aud.value.as_deref(), Some("aud-tag"));
         assert_eq!(cfg.cf_access_team.value.as_deref(), Some("team"));
+    }
+
+    #[test]
+    fn settings_cannot_supply_security_or_server_keys() {
+        let settings = BTreeMap::from([
+            (
+                "ONEBRIDGE_ADMIN_KEY".to_string(),
+                "from-dashboard".to_string(),
+            ),
+            (
+                "ONEBRIDGE_MASTER_KEY_FILE".to_string(),
+                "/tmp/elsewhere/key".to_string(),
+            ),
+            ("ONEBRIDGE_BROWSER_LOGIN".to_string(), "true".to_string()),
+            ("ONEBRIDGE_CF_ACCESS_AUD".to_string(), "aud".to_string()),
+            ("ONEBRIDGE_CF_ACCESS_TEAM".to_string(), "team".to_string()),
+            ("ONEBRIDGE_HOST".to_string(), "0.0.0.0".to_string()),
+            ("ONEBRIDGE_PORT".to_string(), "9999".to_string()),
+            ("ONEBRIDGE_HOME".to_string(), "/tmp/elsewhere".to_string()),
+            ("ONEBRIDGE_TZ".to_string(), "Asia/Jakarta".to_string()),
+        ]);
+        let cfg = Config::from_layers(
+            &layers(&[], &[], &[], &settings),
+            PathBuf::from("/tmp/home"),
+        )
+        .unwrap();
+
+        assert_eq!(cfg.host.value, DEFAULT_HOST);
+        assert_eq!(cfg.host.origin, Origin::Default);
+        assert_eq!(cfg.port.value, DEFAULT_PORT);
+        assert_eq!(cfg.port.origin, Origin::Default);
+        assert!(cfg.admin_key.value.is_none());
+        assert!(cfg.master_key_file.value.is_none());
+        assert!(!cfg.browser_login.value);
+        assert!(cfg.cf_access_aud.value.is_none());
+        assert!(cfg.cf_access_team.value.is_none());
+        assert_eq!(cfg.home.value, PathBuf::from("/tmp/home"));
+
+        // A dashboard-editable key still applies.
+        assert_eq!(cfg.tz.value, "Asia/Jakarta");
+        assert_eq!(cfg.tz.origin, Origin::Settings);
     }
 
     #[test]
