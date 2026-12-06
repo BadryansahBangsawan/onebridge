@@ -536,7 +536,10 @@ mod tests {
         let stale = now_ms() - RETAIN_AFTER_EXPIRY.as_millis() as i64 - 1;
         attempts.insert(attempt("stale", stale));
         attempts.insert(attempt("live", now_ms() + 60_000));
-        assert!(attempts.get("stale").is_none(), "expired attempts are evicted");
+        assert!(
+            attempts.get("stale").is_none(),
+            "expired attempts are evicted"
+        );
         assert!(attempts.get("live").is_some());
 
         let now = now_ms();

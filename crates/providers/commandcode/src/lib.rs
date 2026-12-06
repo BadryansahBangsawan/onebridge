@@ -91,7 +91,8 @@ impl CommandcodeProvider {
         };
         let client = http::client(&options).map_err(|_| {
             // The proxy URL can carry credentials; never put it in an error or a log line.
-            ChatError::new(Kind::Upstream, "CommandCode proxy URL is invalid").with_code("bad_proxy")
+            ChatError::new(Kind::Upstream, "CommandCode proxy URL is invalid")
+                .with_code("bad_proxy")
         })?;
         clients.insert(proxy.to_string(), client.clone());
         Ok(client)

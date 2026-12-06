@@ -418,5 +418,8 @@ async fn a_stale_account_snapshot_keeps_the_rotated_gate() {
         1,
         "the rotated refresh token is never spent again"
     );
-    assert_eq!(requests.last().unwrap().headers["authorization"], "DPoP new-token");
+    assert_eq!(
+        requests.last().unwrap().headers["authorization"],
+        "DPoP new-token"
+    );
 }
