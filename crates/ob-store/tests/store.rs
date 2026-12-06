@@ -160,11 +160,11 @@ fn migrations_apply_once_and_file_modes_are_0600() {
         })
         .expect("count")
     };
-    assert_eq!(count(&db), 6);
+    assert_eq!(count(&db), 7);
 
     let (store, _) = open_store(dir.path());
     store.close().expect("close");
-    assert_eq!(count(&db), 6, "reopen must not re-apply migrations");
+    assert_eq!(count(&db), 7, "reopen must not re-apply migrations");
 }
 
 #[test]
@@ -816,4 +816,35 @@ fn close_flushes_pending_logs_and_events() {
     assert_eq!(recent[0].message, "event 2", "newest first");
     assert_eq!(recent[0].level, Level::Warn);
     assert_eq!(recent[0].data["n"], 2);
+}
+
+#[test]
+fn request_stats_use_the_routed_catalog_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let now = now_ms();
+    // `auto/fast` routed to the free lane's `kilo-auto/free`.
+    assert!(store.log_request(RequestLog {
+        provider: Some("free".into()),
+        model: "auto/fast".into(),
+        routed_model: Some("kilo-auto/free".into()),
+        ttft_ms: Some(900),
+        ..request("r-auto", now, 1)
+    }));
+    // A row written before `routed_model` existed, asked for with the provider prefix.
+    assert!(store.log_request(RequestLog {
+        provider: Some("free".into()),
+        model: "free/kilo-auto/free".into(),
+        ..request("r-old", now, 1)
+    }));
+    flush(&store);
+    let stats = store.request_stats_since(now - 60_000).expect("stats");
+    let models: Vec<(&str, &str)> = stats
+        .iter()
+        .map(|row| (row.provider.as_str(), row.model.as_str()))
+        .collect();
+    assert_eq!(
+        models,
+        vec![("free", "kilo-auto/free"), ("free", "kilo-auto/free")]
+    );
 }

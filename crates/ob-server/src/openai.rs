@@ -566,6 +566,7 @@ pub(crate) async fn responses(
         prompt_id: prompt_meta.as_ref().map(|(id, _)| id.clone()),
         prompt_version: prompt_meta.as_ref().map(|(_, version)| *version),
         served_model: None,
+        routed_model: Some(routed.model.clone()),
     };
     if incoming.stream {
         let stream = ResponseSse::new(routed.stream, client_model, meta, ttft_ms);
@@ -1411,6 +1412,7 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
         prompt_id: prompt_meta.as_ref().map(|(id, _)| id.clone()),
         prompt_version: prompt_meta.as_ref().map(|(_, version)| *version),
         served_model: None,
+        routed_model: Some(routed.model.clone()),
     };
 
     if incoming.stream {
@@ -1669,6 +1671,8 @@ struct LogMeta {
     /// Set by the stream reader when a provider starts; `log` also accepts one for the
     /// non-stream path.
     served_model: Option<String>,
+    /// The catalog model id the router chose (`Routed.model`), the key for per-model stats.
+    routed_model: Option<String>,
 }
 
 impl LogMeta {
@@ -1704,6 +1708,7 @@ impl LogMeta {
             key_id: Some(self.key_id.clone()),
             model: self.model.clone(),
             served_model,
+            routed_model: self.routed_model.clone(),
             provider: Some(self.provider.clone()),
             account_id: Some(ob_core::AccountId(self.account.clone())),
             prompt_id: self.prompt_id.clone(),
@@ -2037,6 +2042,7 @@ fn log_failed(
         key_id: Some(principal.key_id.clone()),
         model: model.to_string(),
         served_model: None,
+        routed_model: None,
         provider: provider.map(str::to_string),
         account_id: account.map(|id| ob_core::AccountId(id.to_string())),
         prompt_id: None,

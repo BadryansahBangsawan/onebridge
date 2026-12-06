@@ -118,6 +118,8 @@ pub struct RequestLog {
     pub key_id: Option<String>,
     pub model: String,
     pub served_model: Option<String>,
+    /// The catalog model id the router chose; `None` when nothing was routed.
+    pub routed_model: Option<String>,
     pub provider: Option<String>,
     pub account_id: Option<AccountId>,
     pub prompt_id: Option<String>,
@@ -1585,14 +1587,21 @@ impl Store {
     pub fn request_stats_since(&self, since_ms: i64) -> Result<Vec<RequestStatRow>> {
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT provider, model, status, ttft_ms
+                "SELECT provider, COALESCE(routed_model, model), status, ttft_ms
                  FROM requests
                  WHERE ts >= ?1 AND provider IS NOT NULL AND provider <> ''",
             )?;
             let rows = stmt.query_map([since_ms], |row| {
+                let provider: String = row.get(0)?;
+                let model: String = row.get(1)?;
+                // Rows from before `routed_model` hold the client id, often `<provider>/<id>`.
+                let model = model
+                    .strip_prefix(&format!("{provider}/"))
+                    .map(str::to_string)
+                    .unwrap_or(model);
                 Ok(RequestStatRow {
-                    provider: row.get(0)?,
-                    model: row.get(1)?,
+                    provider,
+                    model,
                     ok: row.get::<_, i64>(2)? == 200,
                     ttft_ms: row.get(3)?,
                 })
@@ -2501,6 +2510,7 @@ fn raw_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLog> {
         key_id: row.get(2)?,
         model: row.get(3)?,
         served_model: row.get(4)?,
+        routed_model: None,
         provider: row.get(5)?,
         account_id: row.get::<_, Option<String>>(6)?.map(AccountId),
         prompt_id: row.get(7)?,

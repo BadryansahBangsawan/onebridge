@@ -164,6 +164,7 @@ fn request_log(id: &str, model: &str, status: u16, ttft_ms: u32) -> RequestLog {
         key_id: Some("key-1".to_string()),
         model: model.to_string(),
         served_model: Some(model.rsplit('/').next().unwrap_or(model).to_string()),
+        routed_model: None,
         provider: Some("freepi".to_string()),
         account_id: None,
         prompt_id: None,

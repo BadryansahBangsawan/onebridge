@@ -181,8 +181,8 @@ fn insert_request(conn: &Connection, row: &RequestLog) -> Result<()> {
         "INSERT INTO requests (
             id, ts, key_id, model, served_model, provider, account_id, prompt_id,
             prompt_version, status, error_code, ttft_ms, duration_ms, tokens_in, tokens_out,
-            tokens_cached, tokens_reasoning, failovers
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            tokens_cached, tokens_reasoning, failovers, routed_model
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             row.id,
             row.ts_ms,
@@ -202,6 +202,7 @@ fn insert_request(conn: &Connection, row: &RequestLog) -> Result<()> {
             row.tokens_cached as i64,
             row.tokens_reasoning as i64,
             i64::from(row.failovers),
+            row.routed_model,
         ],
     )?;
     Ok(())
