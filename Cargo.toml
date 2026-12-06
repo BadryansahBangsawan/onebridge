@@ -6,6 +6,7 @@ members = [
     "crates/ob-store",
     "crates/ob-server",
     "crates/ob-router",
+    "crates/ob-agy",
     "crates/providers/*",
 ]
 
@@ -21,10 +22,12 @@ ob-core = { path = "crates/ob-core" }
 ob-store = { path = "crates/ob-store" }
 ob-server = { path = "crates/ob-server" }
 ob-router = { path = "crates/ob-router" }
+ob-agy = { path = "crates/ob-agy" }
 ob-freecode = { path = "crates/providers/freecode" }
 ob-freepi = { path = "crates/providers/freepi" }
 ob-commandcode = { path = "crates/providers/commandcode" }
 ob-openai-compat = { path = "crates/providers/openai-compat" }
+ob-freelane = { path = "crates/providers/freelane" }
 
 anyhow = "1"
 async-trait = "0.1.92"

@@ -1773,6 +1773,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ob-agy"
+version = "0.1.0"
+dependencies = [
+ "ob-core",
+]
+
+[[package]]
 name = "ob-commandcode"
 version = "0.1.0"
 dependencies = [
@@ -1820,6 +1827,13 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ob-freelane"
+version = "0.1.0"
+dependencies = [
+ "ob-core",
 ]
 
 [[package]]
