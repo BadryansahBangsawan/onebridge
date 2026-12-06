@@ -354,7 +354,8 @@ mod tests {
         )
         .unwrap();
         config.master_key_file.value = Some(PathBuf::from("/run/cred/key"));
-        let home = Home::ensure(&std::env::temp_dir().join("onebridge-key-source")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::ensure(dir.path()).unwrap();
         match key_source(&config, &home) {
             KeySource::File(path) => assert_eq!(path, Path::new("/run/cred/key")),
             KeySource::Keychain => panic!("explicit file must win"),
@@ -373,7 +374,8 @@ mod tests {
             PathBuf::from("/tmp/home"),
         )
         .unwrap();
-        let home = Home::ensure(&std::env::temp_dir().join("onebridge-key-source-2")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::ensure(dir.path()).unwrap();
         let source = key_source(&config, &home);
         if cfg!(target_os = "macos") {
             assert!(matches!(source, KeySource::Keychain));

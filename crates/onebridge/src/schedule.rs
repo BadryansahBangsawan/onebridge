@@ -100,18 +100,11 @@ async fn run_job(
     mut stop: watch::Receiver<bool>,
 ) {
     loop {
-        let delay = match &entry.trigger {
-            Trigger::Every(period) => jitter(*period, period.mul_f64(1.1)),
-            Trigger::Daily { hour, minute } => {
-                let now = Timestamp::now().as_second();
-                let until = match next_daily_delay(now, &tz, *hour, *minute) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        emit_error(&events, entry.name, format!("schedule: {e}"));
-                        Duration::from_secs(24 * 60 * 60)
-                    }
-                };
-                jitter(until, until + DAILY_JITTER_MAX)
+        let delay = match next_delay(&entry.trigger, &tz, Timestamp::now().as_second()) {
+            Ok(d) => d,
+            Err(e) => {
+                emit_error(&events, entry.name, format!("schedule: {e}"));
+                Duration::from_secs(24 * 60 * 60)
             }
         };
         tokio::select! {
@@ -157,10 +150,26 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// ±10% around `period`, capped at `max` so a daily job stays on its hour.
+/// How long the next run of `trigger` waits, measured from `now_secs`.
+fn next_delay(trigger: &Trigger, tz: &TimeZone, now_secs: i64) -> anyhow::Result<Duration> {
+    match trigger {
+        Trigger::Every(period) => Ok(jitter(*period, period.mul_f64(1.1))),
+        Trigger::Daily { hour, minute } => Ok(daily_jitter(next_daily_delay(
+            now_secs, tz, *hour, *minute,
+        )?)),
+    }
+}
+
+/// ±10% around `period`, capped at `max` so an interval job never drifts far.
 fn jitter(period: Duration, max: Duration) -> Duration {
     let factor = 0.9 + rand::random::<f64>() * 0.2;
     period.mul_f64(factor).min(max)
+}
+
+/// A daily job waits until its wall-clock time plus up to `DAILY_JITTER_MAX`: late, never
+/// early, so it runs once on the right day instead of hours before its hour.
+fn daily_jitter(until: Duration) -> Duration {
+    until + DAILY_JITTER_MAX.mul_f64(rand::random::<f64>())
 }
 
 /// Seconds from `now_secs` to the next `hour:minute` wall-clock time in `tz`.
@@ -334,9 +343,25 @@ mod tests {
             assert!(d <= Duration::from_secs(660), "{d:?}");
         }
         let day = Duration::from_secs(24 * 60 * 60);
-        let d = jitter(day, day + DAILY_JITTER_MAX);
-        assert!(d >= Duration::from_secs(20 * 60 * 60));
-        assert!(d <= day + DAILY_JITTER_MAX);
+        for _ in 0..200 {
+            let d = daily_jitter(day);
+            assert!(d >= day, "daily jitter fired early: {d:?}");
+            assert!(d <= day + DAILY_JITTER_MAX, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn a_daily_trigger_never_fires_before_its_wall_clock() {
+        let tz = TimeZone::get("UTC").unwrap();
+        // 2026-12-06T17:00:00Z: the next 03:00 in UTC is ten hours away.
+        let now = Timestamp::from_second(1_796_576_400).unwrap().as_second();
+        let trigger = Trigger::Daily { hour: 3, minute: 0 };
+        let until = Duration::from_secs(10 * 60 * 60);
+        for _ in 0..200 {
+            let delay = next_delay(&trigger, &tz, now).unwrap();
+            assert!(delay >= until, "fired {until:?} early: {delay:?}");
+            assert!(delay <= until + DAILY_JITTER_MAX, "{delay:?}");
+        }
     }
 
     #[test]
