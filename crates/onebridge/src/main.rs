@@ -19,11 +19,17 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os();
     let argv0 = args.next().unwrap_or_default();
     if cli::is_agyp(&argv0) {
-        eprintln!("agy commands arrive in M4");
-        return ExitCode::from(2);
+        let args: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        return run_agy(args);
     }
 
     let cli = Cli::parse();
+    if let Some(Command::Agy { args }) = &cli.command {
+        return run_agy(args.clone());
+    }
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -31,6 +37,16 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `onebridge agy …` and an `agyp` symlink both land here. agyp is macOS-only because it
+/// drives the macOS Keychain and the Chrome guest profile (PRD §5.7).
+fn run_agy(args: Vec<String>) -> ExitCode {
+    if !cfg!(target_os = "macos") {
+        eprintln!("onebridge agy: the agy profile manager is macOS-only");
+        return ExitCode::from(2);
+    }
+    ExitCode::from(ob_agy::run_cli(args, ob_agy::CliEnv::from_process()) as u8)
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
@@ -52,6 +68,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         } => serve::export_key(&cli, &file),
         Command::Keys { cmd } => serve::keys(&cli, cmd),
         Command::Accounts { cmd } => serve::accounts(&cli, cmd),
+        // Dispatched in `main` before the runtime starts.
+        Command::Agy { .. } => Ok(()),
     }
 }
 

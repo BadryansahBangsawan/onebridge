@@ -54,6 +54,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: AccountsCommand,
     },
+    /// The agy profile manager (macOS only), same arguments as `agyp`.
+    Agy {
+        /// Passed to `ob_agy::run_cli` as written.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Print the version.
     Version,
 }
@@ -135,6 +141,15 @@ mod tests {
                 assert_eq!(name, "laptop");
                 assert_eq!(scopes, ["pool", "mcp"]);
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agy_takes_its_arguments_verbatim() {
+        let cli = Cli::parse_from(["onebridge", "agy", "use", "--all", "--force"]);
+        match cli.command_or_serve() {
+            Command::Agy { args } => assert_eq!(args, ["use", "--all", "--force"]),
             other => panic!("unexpected command: {other:?}"),
         }
     }
