@@ -24,6 +24,10 @@ use tokio::time::Instant;
 use crate::{
     admission::{self, Admission, AdmitError},
     alias::{Alias, AliasKind, Aliases},
+    auto::{
+        AUTO_CHAIN_LEN, AUTO_PROVIDER, AUTO_REFRESH, AutoChain, AutoProfile, ModelStats,
+        auto_error, compare_candidates, model_meets, provider_allowed, score,
+    },
     catalog::{Catalog, CatalogEntry},
     combo::{Combo, ComboChain, ComboSet, Rotations},
     config::{ProviderPolicy, RouterConfig, Strategy},
@@ -83,6 +87,18 @@ pub struct Router {
     cursors: Vec<AtomicUsize>,
     /// Conversation → account that served it last, so a conversation keeps its cache hit.
     affinity: Mutex<HashMap<String, Affinity>>,
+    auto_profiles: ArcSwap<Vec<AutoProfile>>,
+    model_stats: ArcSwap<HashMap<(String, String), ModelStats>>,
+    /// `auto/<name>` chains, rebuilt from the snapshots at most once a minute (PRD §5.16).
+    auto_chains: ArcSwap<AutoChains>,
+}
+
+/// `auto/*` candidate chains plus when they were computed. `computed_at` is `None` until the
+/// first build and after a profile change, so a new profile never waits for the refresh tick.
+#[derive(Default)]
+struct AutoChains {
+    computed_at: Option<Instant>,
+    chains: HashMap<String, AutoChain>,
 }
 
 impl Router {
@@ -120,6 +136,9 @@ impl Router {
             lease,
             cursors,
             affinity: Mutex::new(HashMap::new()),
+            auto_profiles: ArcSwap::from_pointee(Vec::new()),
+            model_stats: ArcSwap::from_pointee(HashMap::new()),
+            auto_chains: ArcSwap::from_pointee(AutoChains::default()),
         }
     }
 
@@ -228,6 +247,36 @@ impl Router {
         self.gone.store(Arc::new(models.into_iter().collect()));
     }
 
+    /// Replace the `auto/*` profiles (`auto_profiles`, PRD §5.16). Profiles without a name are
+    /// dropped; duplicate names keep the last row. The chains are rebuilt on the next request.
+    pub fn set_auto_profiles(&self, profiles: Vec<AutoProfile>) {
+        let mut next: Vec<AutoProfile> = Vec::with_capacity(profiles.len());
+        for profile in profiles {
+            if profile.name.is_empty() {
+                continue;
+            }
+            match next
+                .iter_mut()
+                .find(|existing| existing.name == profile.name)
+            {
+                Some(existing) => *existing = profile,
+                None => next.push(profile),
+            }
+        }
+        self.auto_profiles.store(Arc::new(next));
+        self.auto_chains.store(Arc::new(AutoChains::default()));
+    }
+
+    /// Replace the per provider+model statistics that score `auto/*` candidates (PRD §5.16).
+    /// `onebridge` pushes them from the request log; they belong to the next 60 s rebuild.
+    pub fn set_model_stats(&self, stats: Vec<ModelStats>) {
+        let mut next = HashMap::with_capacity(stats.len());
+        for stat in stats {
+            next.insert((stat.provider.clone(), stat.model.clone()), stat);
+        }
+        self.model_stats.store(Arc::new(next));
+    }
+
     /// Push the latest quota snapshot of one account.
     pub fn set_quota(&self, account: &AccountId, quota: Quota) {
         if let Some(runtime) = self.accounts.load().by_id.get(account) {
@@ -235,7 +284,8 @@ impl Router {
         }
     }
 
-    /// Public ids for `/v1/models`: `<provider>/<model>` plus every `combo:<name>`, sorted.
+    /// Public ids for `/v1/models`: `<provider>/<model>`, every `combo:<name>` and every
+    /// `auto/<name>`, sorted.
     pub fn catalog(&self) -> Vec<CatalogEntry> {
         let mut entries = self.catalog.load().entries();
         for combo in self.combos.load().iter() {
@@ -245,6 +295,19 @@ impl Router {
                 model: Model {
                     id: public_id.clone(),
                     display: Some(combo.name.clone()),
+                    context: None,
+                    caps: Default::default(),
+                },
+                public_id,
+            });
+        }
+        for profile in self.auto_profiles.load().iter() {
+            let public_id = profile.public_id();
+            entries.push(CatalogEntry {
+                provider: AUTO_PROVIDER.to_string(),
+                model: Model {
+                    id: public_id.clone(),
+                    display: Some(profile.name.clone()),
                     context: None,
                     caps: Default::default(),
                 },
@@ -263,6 +326,11 @@ impl Router {
     /// sends it to `/p/<provider>`. A combo target carries [`COMBO_PROVIDER`] as its
     /// provider; [`Router::chat`] expands it into the chain.
     pub fn resolve(&self, entry: Entry, model_id: &str) -> Result<Target, ChatError> {
+        if entry == Entry::V1
+            && let Some(name) = model_id.strip_prefix("auto/")
+        {
+            return self.resolve_auto(name);
+        }
         resolve::resolve(
             &entry,
             model_id,
@@ -270,6 +338,27 @@ impl Router {
             &self.combos.load(),
             &self.provider_ids,
         )
+    }
+
+    fn resolve_auto(&self, name: &str) -> Result<Target, ChatError> {
+        if name.is_empty() {
+            return Err(
+                ChatError::new(Kind::BadRequest, "auto profile name is required")
+                    .with_code("model_required"),
+            );
+        }
+        if self
+            .auto_profiles
+            .load()
+            .iter()
+            .any(|profile| profile.name == name)
+        {
+            return Ok(Target {
+                provider: AUTO_PROVIDER.to_string(),
+                model: name.to_string(),
+            });
+        }
+        Err(auto_error(name))
     }
 
     /// Admit an account and start the answer. Returns once the first delta arrived, so a
@@ -290,6 +379,11 @@ impl Router {
                 .chat_combo(&target.model, filter, request, &mut budget)
                 .await;
         }
+        if target.provider == AUTO_PROVIDER {
+            return self
+                .chat_auto(&target.model, filter, request, &mut budget)
+                .await;
+        }
         self.chat_target(target, filter, request, &mut budget).await
     }
 
@@ -300,7 +394,7 @@ impl Router {
         &self,
         name: &str,
         filter: &AccountFilter,
-        mut request: ChatRequest,
+        request: ChatRequest,
         budget: &mut usize,
     ) -> Result<Routed, ChatError> {
         let combos = self.combos.load_full();
@@ -319,23 +413,189 @@ impl Router {
             );
         }
         let order = self.rotations.order(combo, &chain);
+        self.chat_chain(
+            &format!("combo:{name}"),
+            "combo.step_skipped",
+            order,
+            filter,
+            request,
+            budget,
+        )
+        .await
+    }
+
+    /// Serve an `auto/<name>` request from its cached chain (PRD §5.16). The chain was computed
+    /// from the account, catalog and stats snapshots by [`Self::auto_chains`], so the request
+    /// path only reads it; a profile with no eligible model is `auto_not_available`.
+    async fn chat_auto(
+        &self,
+        name: &str,
+        filter: &AccountFilter,
+        request: ChatRequest,
+        budget: &mut usize,
+    ) -> Result<Routed, ChatError> {
+        if !self
+            .auto_profiles
+            .load()
+            .iter()
+            .any(|profile| profile.name == name)
+        {
+            return Err(auto_error(name));
+        }
+        let chains = self.auto_chains();
+        let Some(chain) = chains.chains.get(name) else {
+            return Err(auto_error(name));
+        };
+        if chain.steps.is_empty() {
+            return Err(ChatError::new(
+                Kind::Unsupported,
+                format!("auto profile `{name}` has no eligible model"),
+            )
+            .with_code("auto_not_available"));
+        }
+        self.chat_chain(
+            &format!("auto/{name}"),
+            "auto.step_skipped",
+            chain.steps.clone(),
+            filter,
+            request,
+            budget,
+        )
+        .await
+    }
+
+    /// The current `auto/*` chains, rebuilt from the snapshots when the last build is a minute
+    /// old or a profile was added since (PRD §5.16: never per request).
+    fn auto_chains(&self) -> Arc<AutoChains> {
+        let now = Instant::now();
+        let current = self.auto_chains.load_full();
+        let profiles = self.auto_profiles.load_full();
+        let fresh = current
+            .computed_at
+            .is_some_and(|at| now.duration_since(at) < AUTO_REFRESH);
+        if fresh
+            && profiles
+                .iter()
+                .all(|profile| current.chains.contains_key(&profile.name))
+        {
+            return current;
+        }
+        let next = Arc::new(self.compute_auto_chains(&profiles, now));
+        self.auto_chains.store(Arc::clone(&next));
+        next
+    }
+
+    fn compute_auto_chains(&self, profiles: &[AutoProfile], now: Instant) -> AutoChains {
+        let snapshot = self.accounts.load_full();
+        let catalog = self.catalog.load();
+        let gone = self.gone.load();
+        let stats = self.model_stats.load();
+        let mut chains = HashMap::with_capacity(profiles.len());
+        for profile in profiles {
+            let mut candidates: Vec<(String, f64, Option<f64>)> = Vec::new();
+            for entry in catalog.entries() {
+                if gone.contains(&(entry.provider.clone(), entry.model.id.clone())) {
+                    continue;
+                }
+                if !provider_allowed(&profile.providers, &entry.provider)
+                    || !model_meets(&entry.model, &profile.require)
+                {
+                    continue;
+                }
+                if !self.provider_ready(&snapshot, &entry, now) {
+                    continue;
+                }
+                let model_stats = stats.get(&(entry.provider.clone(), entry.model.id.clone()));
+                candidates.push((
+                    entry.public_id,
+                    score(model_stats, &profile.weights),
+                    model_stats.and_then(|stats| stats.ttft_p50_ms),
+                ));
+            }
+            candidates.sort_by(compare_candidates);
+            let steps = candidates
+                .into_iter()
+                .take(AUTO_CHAIN_LEN)
+                .map(|(step, _, _)| step)
+                .collect();
+            chains.insert(profile.name.clone(), AutoChain { steps });
+        }
+        AutoChains {
+            computed_at: Some(now),
+            chains,
+        }
+    }
+
+    /// Rebuild every `auto/*` chain now. `onebridge` calls this from its 60 s tick so the
+    /// request path only reads; a request still rebuilds a stale or missing chain itself as a
+    /// safety net, at most once a minute.
+    pub fn refresh_auto_candidates(&self) {
+        let profiles = self.auto_profiles.load_full();
+        let next = Arc::new(self.compute_auto_chains(&profiles, Instant::now()));
+        self.auto_chains.store(next);
+    }
+
+    /// A model is a candidate when at least one account of its provider could serve it now:
+    /// active, not leased, not cooling for that model and not out of quota (PRD §5.16).
+    fn provider_ready(&self, snapshot: &Snapshot, entry: &CatalogEntry, now: Instant) -> bool {
+        let policy = self.config.policy_for(&entry.provider);
+        let free_unlimited =
+            entry.model.caps.flags.get("free_unlimited") == Some(&serde_json::Value::Bool(true));
+        snapshot
+            .accounts
+            .iter()
+            .filter(|runtime| runtime.provider == entry.provider)
+            .any(|runtime| {
+                let account = runtime.account();
+                if self
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.is_leased(&account.id))
+                {
+                    return false;
+                }
+                let view = runtime.view(&entry.model.id, free_unlimited, policy.min_interval, now);
+                view.status == AccountStatus::Active
+                    && view.cooldown_until.is_none()
+                    && view.quota_reset_ms.is_none()
+            })
+    }
+
+    /// Walk ordered model ids until one commits. Combo and auto chains share this: the same
+    /// attempt budget, the same pre-commit failover rule and the same skip events.
+    async fn chat_chain(
+        &self,
+        label: &str,
+        event_kind: &str,
+        ordered: Vec<String>,
+        filter: &AccountFilter,
+        mut request: ChatRequest,
+        budget: &mut usize,
+    ) -> Result<Routed, ChatError> {
+        let combos = self.combos.load_full();
         let gone = self.gone.load();
         let aliases = self.aliases.load();
         let mut last_error: Option<ChatError> = None;
         let mut attempts = 0usize;
-        let total = order.len();
-        for (index, step) in order.iter().enumerate() {
+        let total = ordered.len();
+        for (index, step) in ordered.iter().enumerate() {
             let step_target =
                 match resolve::resolve(&Entry::V1, step, &aliases, &combos, &self.provider_ids) {
                     Ok(target) => target,
                     Err(error) => {
                         // A stored step that no longer resolves is as dead as a gone model.
-                        self.emit_step_skipped(name, step, "unresolved", &error.envelope_code());
+                        self.emit_step_skipped(
+                            event_kind,
+                            label,
+                            step,
+                            "unresolved",
+                            &error.envelope_code(),
+                        );
                         continue;
                     }
                 };
             if gone.contains(&(step_target.provider.clone(), step_target.model.clone())) {
-                self.emit_step_skipped(name, step, "gone", "model_gone");
+                self.emit_step_skipped(event_kind, label, step, "gone", "model_gone");
                 continue;
             }
             // The last step may let the provider pick its own fallback model; every step with
@@ -361,25 +621,24 @@ impl Router {
             }
         }
         Err(last_error.unwrap_or_else(|| {
-            ChatError::new(
-                Kind::Unsupported,
-                format!("combo `{name}` has no step to serve"),
-            )
-            .with_code("combo_not_available")
+            ChatError::new(Kind::Unsupported, format!("`{label}` has no step to serve"))
+                .with_code("chain_not_available")
         }))
     }
 
-    fn emit_step_skipped(&self, combo: &str, step: &str, reason: &str, detail: &str) {
+    fn emit_step_skipped(&self, kind: &str, chain: &str, step: &str, reason: &str, detail: &str) {
         self.events.emit(Event {
             ts_ms: now_ms(),
             level: Level::Warn,
-            kind: "combo.step_skipped".to_string(),
+            kind: kind.to_string(),
             provider: None,
             account_id: None,
             request_id: None,
-            message: format!("combo `{combo}` skips step `{step}` ({reason})"),
+            message: format!("chain `{chain}` skips step `{step}` ({reason})"),
             data: json!({
-                "combo": combo,
+                "chain": chain,
+                // Kept for the dashboard and logs that already read the combo field.
+                "combo": chain,
                 "step": step,
                 "reason": reason,
                 "detail": detail,
@@ -441,6 +700,7 @@ impl Router {
             *budget = budget.saturating_sub(1);
             self.advance_cursor(&target.provider, admission.runtime.order());
 
+            let started = Instant::now();
             let stream = match provider.chat(&account, request.clone()).await {
                 Ok(stream) => stream,
                 Err(error) => {
@@ -459,7 +719,11 @@ impl Router {
 
             match first_commit(stream).await {
                 Ok((prefix, rest)) => {
-                    admission.runtime.mark_served(&target.model, Instant::now());
+                    let now = Instant::now();
+                    admission
+                        .runtime
+                        .record_ttft(now.duration_since(started), now);
+                    admission.runtime.mark_served(&target.model, now);
                     self.remember_affinity(request.conversation_key.as_deref(), &account_id);
                     return Ok(Routed {
                         provider: target.provider.clone(),
@@ -811,18 +1075,23 @@ impl Router {
             Strategy::Lru => ready.sort_by(|a, b| {
                 a.1.last_used
                     .cmp(&b.1.last_used)
+                    .then_with(|| ttft_tie(&a.1, &b.1))
                     .then_with(|| distance(a.1.order).cmp(&distance(b.1.order)))
             }),
             Strategy::FillFirst => ready.sort_by(|a, b| {
-                let key = |view: &View| {
+                let rank = |view: &View| {
                     let failed = view.last_fail.is_some_and(|at| {
                         now.duration_since(at) < self.config.fill_first_fail_demotion
                     });
                     // Idle accounts first so a busy primary borrows a sibling; a recently
                     // failed account loses to an idle one but not to a busy one (gsb rank).
-                    (!view.startable, failed, view.order)
+                    (!view.startable, failed)
                 };
-                key(&a.1).cmp(&key(&b.1))
+                rank(&a.1)
+                    .cmp(&rank(&b.1))
+                    // Equal rank: the lower TTFT EWMA wins, then configured order.
+                    .then_with(|| ttft_tie(&a.1, &b.1))
+                    .then_with(|| a.1.order.cmp(&b.1.order))
             }),
             Strategy::Priority => ready.sort_by(|a, b| {
                 b.1.priority
@@ -963,6 +1232,17 @@ fn quota_ok(view: &View, policy: &ProviderPolicy) -> bool {
 /// The active account may serve this request now: healthy, above reserve, not cooling.
 fn is_servable(view: &View, policy: &ProviderPolicy) -> bool {
     view.status == AccountStatus::Active && quota_ok(view, policy) && view.cooldown_until.is_none()
+}
+
+/// TTFT tie-break (PRD §5.9.1): only two accounts that both committed an answer, and that the
+/// strategy ranks equal, are compared by their 1 h EWMA. An unmeasured account keeps the
+/// strategy's own order, so the tie-break never replaces fill-first's primary or round-robin
+/// inside a priority tier.
+fn ttft_tie(a: &View, b: &View) -> std::cmp::Ordering {
+    match (a.ttft_ewma, b.ttft_ewma) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        _ => std::cmp::Ordering::Equal,
+    }
 }
 
 fn matches_filter(filter: &AccountFilter, account: &Account) -> bool {
