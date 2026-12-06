@@ -344,6 +344,159 @@ export interface Overview {
   activity: ActivityEntry[];
 }
 
+// ---- Combos, aliases, system prompts (M3 manage contract) ----
+
+export type ComboMode = "fallback" | "round-robin";
+
+export interface ComboStep {
+  model: string;
+  gone: boolean;
+}
+
+export interface Combo {
+  name: string;
+  mode: ComboMode;
+  stickiness: number;
+  steps: ComboStep[];
+  updated_at_ms: number;
+}
+
+export interface NewCombo {
+  mode: ComboMode;
+  stickiness?: number;
+  steps: string[];
+  force?: boolean;
+}
+
+export type AliasKind = "model" | "prefix";
+
+export interface Alias {
+  id: string;
+  kind: AliasKind;
+  provider: string | null;
+  from: string;
+  to: string;
+  source: "seed" | "user";
+}
+
+export interface NewAlias {
+  kind: AliasKind;
+  provider?: string;
+  from: string;
+  to: string;
+}
+
+export type PromptTargetKind = "model" | "combo" | "auto" | "provider";
+export type PromptMode = "prepend" | "append" | "replace";
+
+export interface SystemPrompt {
+  id: string;
+  target_kind: PromptTargetKind;
+  target: string;
+  mode: PromptMode;
+  text: string;
+  enabled: boolean;
+  version: number;
+  updated_at_ms: number;
+}
+
+export interface SystemPromptBody {
+  target_kind: PromptTargetKind;
+  target: string;
+  mode: PromptMode;
+  text: string;
+  enabled: boolean;
+}
+
+// ---- Settings sections and system (M3 manage contract) ----
+
+export interface RetentionSettings {
+  request_days: number;
+  events_days: number;
+  backup_keep: number;
+}
+
+export interface EgressEntry {
+  proxy_url_set: boolean;
+  proxy_url_hint?: string;
+}
+
+export type EgressSettings = Record<string, EgressEntry>;
+export type EgressWrite = Record<string, { proxy_url: string | null }>;
+
+export interface TelegramSettings {
+  enabled: boolean;
+  chat_id: string;
+  bot_token_set: boolean;
+  bot_token_hint?: string;
+}
+
+export interface R2Settings {
+  enabled: boolean;
+  account_id: string;
+  bucket: string;
+  access_key_id: string;
+  secret_set: boolean;
+  secret_hint?: string;
+  prefix: string;
+  keep_days: number;
+}
+
+export interface AgySettings {
+  reserve_percent: number;
+}
+
+export interface DoctorCheck {
+  check: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface SystemInfo {
+  version: string;
+  uptime_s: number;
+  home: string;
+  db_size_bytes: number;
+  last_backup_ms?: number | null;
+  doctor: DoctorCheck[];
+}
+
+export interface SettingsMap {
+  retention: RetentionSettings;
+  egress: EgressSettings;
+  telegram: TelegramSettings;
+  r2: R2Settings;
+  agy: AgySettings;
+}
+
+export type SettingsKey = keyof SettingsMap;
+
+export type PeerStatus = "ok" | "down" | "unknown";
+
+export interface Peer {
+  id: string;
+  name: string;
+  url: string;
+  admin_key_hint: string;
+  cf_client_id_set: boolean;
+  status: PeerStatus;
+  last_seen_ms?: number | null;
+}
+
+export interface NewPeer {
+  name: string;
+  url: string;
+  admin_key: string;
+  cf_client_id?: string;
+  cf_client_secret?: string;
+}
+
+export interface PeerTest {
+  ok: boolean;
+  latency_ms?: number;
+  error?: string;
+}
+
 function query(params: Record<string, string | undefined>): string {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) if (v) q.set(k, v);
@@ -471,4 +624,38 @@ export const api = {
   },
   usage: (days: 7 | 30 | 112, provider?: string) =>
     request<UsageReport>("GET", `/api/admin/usage${query({ days: String(days), provider })}`),
+  combos: {
+    list: () => request<Combo[]>("GET", "/api/admin/combos"),
+    put: (name: string, body: NewCombo) => request<Combo>("PUT", `/api/admin/combos/${enc(name)}`, body),
+    remove: (name: string) => request<void>("DELETE", `/api/admin/combos/${enc(name)}`),
+  },
+  aliases: {
+    list: () => request<Alias[]>("GET", "/api/admin/aliases"),
+    create: (body: NewAlias) => request<Alias>("POST", "/api/admin/aliases", body),
+    remove: (id: string) => request<void>("DELETE", `/api/admin/aliases/${enc(id)}`),
+  },
+  systemPrompts: {
+    list: (filters: { target_kind?: PromptTargetKind; target?: string } = {}) =>
+      request<SystemPrompt[]>(
+        "GET",
+        `/api/admin/system-prompts${query({ target_kind: filters.target_kind, target: filters.target })}`,
+      ),
+    create: (body: SystemPromptBody) => request<SystemPrompt>("POST", "/api/admin/system-prompts", body),
+    update: (id: string, body: SystemPromptBody) =>
+      request<SystemPrompt>("PUT", `/api/admin/system-prompts/${enc(id)}`, body),
+    remove: (id: string) => request<void>("DELETE", `/api/admin/system-prompts/${enc(id)}`),
+  },
+  settings: {
+    get: (key: SettingsKey) => request<SettingsMap[SettingsKey]>("GET", `/api/admin/settings/${enc(key)}`),
+    put: (key: SettingsKey, value: unknown) =>
+      request<SettingsMap[SettingsKey]>("PUT", `/api/admin/settings/${enc(key)}`, value),
+    telegramTest: () => request<{ ok: boolean; error?: string }>("POST", "/api/admin/telegram/test"),
+  },
+  system: () => request<SystemInfo>("GET", "/api/admin/system"),
+  peers: {
+    list: () => request<Peer[]>("GET", "/api/admin/peers"),
+    create: (body: NewPeer) => request<Peer>("POST", "/api/admin/peers", body),
+    remove: (id: string) => request<void>("DELETE", `/api/admin/peers/${enc(id)}`),
+    test: (id: string) => request<PeerTest>("POST", `/api/admin/peers/${enc(id)}/test`),
+  },
 };

@@ -134,6 +134,33 @@ describe("api", () => {
     expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/usage?days=30&provider=freepi");
   });
 
+  it("drives combos, aliases, prompts, settings and peers on their contract paths", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => reply(200, {}));
+    vi.stubGlobal("fetch", fetchMock);
+    await api.combos.put("fast lane", { mode: "fallback", steps: ["a"], force: true });
+    expect(fetchMock.mock.calls[0]).toEqual([
+      "/api/admin/combos/fast%20lane",
+      expect.objectContaining({ method: "PUT" }),
+    ]);
+    await api.aliases.create({ kind: "prefix", provider: "gemini", from: "gsb/", to: "gemini" });
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/aliases");
+    await api.systemPrompts.list({ target_kind: "model", target: "gemini/x y" });
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(
+      "/api/admin/system-prompts?target_kind=model&target=gemini%2Fx+y",
+    );
+    await api.settings.put("retention", { request_days: 7, events_days: 7, backup_keep: 3 });
+    expect(fetchMock.mock.calls[3]).toEqual([
+      "/api/admin/settings/retention",
+      expect.objectContaining({ method: "PUT" }),
+    ]);
+    await api.settings.telegramTest();
+    expect(fetchMock.mock.calls[4]?.[0]).toBe("/api/admin/telegram/test");
+    await api.peers.test("p1");
+    expect(fetchMock.mock.calls[5]?.[0]).toBe("/api/admin/peers/p1/test");
+    await api.system();
+    expect(fetchMock.mock.calls[6]?.[0]).toBe("/api/admin/system");
+  });
+
   it("sends JSON with the right method and path, and handles 204", async () => {
     const fetchMock = vi.fn(async () => reply(204));
     vi.stubGlobal("fetch", fetchMock);
