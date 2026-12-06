@@ -5,7 +5,9 @@
 //! through `ob_server::mcp::install_hooks`. A hook that is `None` removes its tools from the
 //! list instead of failing at call time.
 
-use std::{process::Stdio, sync::Arc, time::Duration};
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::{process::Stdio, time::Duration};
 
 use futures::future::BoxFuture;
 use ob_core::{
@@ -21,6 +23,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotation
 use serde_json::{Value, json};
 
 /// Below this, a subprocess call is not an `agy` command but a hung one.
+#[cfg(target_os = "macos")]
 const AGY_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub fn install(

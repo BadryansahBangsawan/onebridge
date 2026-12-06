@@ -83,14 +83,14 @@ pub fn chrome_path() -> Option<PathBuf> {
             "chromium",
             "chromium-browser",
         ] {
-            if let Ok(output) = std::process::Command::new("which").arg(name).output() {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    if let Some(first) = text.lines().next() {
-                        if !first.trim().is_empty() {
-                            return Some(PathBuf::from(first.trim()));
-                        }
-                    }
+            if let Ok(output) = std::process::Command::new("which").arg(name).output()
+                && output.status.success()
+            {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if let Some(first) = text.lines().next()
+                    && !first.trim().is_empty()
+                {
+                    return Some(PathBuf::from(first.trim()));
                 }
             }
         }
