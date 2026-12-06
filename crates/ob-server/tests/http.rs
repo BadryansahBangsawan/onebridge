@@ -32,7 +32,10 @@ use ob_core::{
 use ob_router::RouterConfig;
 use ob_server::{
     AppState, EventBus, ServerConfig,
-    surface::{Assembly, BuiltinProvider, InstanceFactory, InstanceSpec, SessionReset, Surface},
+    surface::{
+        AccountImporter, Assembly, BuiltinProvider, ImportedAccount, InstanceFactory, InstanceSpec,
+        SessionReset, Surface,
+    },
 };
 use ob_store::{MasterKey, MasterKeySource, NewAccount, Scope, Store};
 use serde_json::{Value, json};
@@ -269,6 +272,7 @@ struct HarnessOptions {
     scopes: Vec<Scope>,
     settings: Vec<(&'static str, Value)>,
     extra_providers: Vec<(String, Vec<Model>)>,
+    importers: Vec<(String, Arc<dyn AccountImporter>)>,
 }
 
 impl Default for HarnessOptions {
@@ -278,6 +282,7 @@ impl Default for HarnessOptions {
             scopes: vec![Scope::Pool],
             settings: Vec::new(),
             extra_providers: Vec::new(),
+            importers: Vec::new(),
         }
     }
 }
@@ -314,7 +319,9 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         providers: builtins,
         enabled: vec![id.clone()],
         instance_factory: Some(Arc::new(TestFactory)),
+        importers: options.importers.into_iter().collect(),
         session_reset: Some(Arc::new(OkReset)),
+        notifier: None,
     })
     .await
     .expect("surface");
@@ -1023,6 +1030,462 @@ async fn freepi_session_reset_is_accepted() {
         "{}",
         String::from_utf8_lossy(&body)
     );
+}
+
+// --- M3 observe and manage ----------------------------------------------------------------
+
+async fn admin_call(
+    harness: &Harness,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let req = match body {
+        Some(body) => json_request(method, path, body),
+        None => request(method, path),
+    };
+    let (status, _, bytes) = call(&harness.router, req).await;
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, value)
+}
+
+/// The request writer batches up to one second; poll until it has what the test needs.
+async fn wait_for_request(harness: &Harness) -> Value {
+    for _ in 0..50 {
+        let (status, value) = admin_call(harness, Method::GET, "/api/admin/requests", None).await;
+        assert_eq!(status, StatusCode::OK);
+        if let Some(item) = value["items"].as_array().and_then(|items| items.first()) {
+            return item.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the request log never received the row");
+}
+
+#[tokio::test]
+async fn requests_detail_and_usage_serve_the_observe_contract() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "model".to_string(),
+            },
+            ChatEvent::Delta("hi".to_string()),
+            ChatEvent::Usage(Usage {
+                input: 3,
+                output: 2,
+                cached: 0,
+                reasoning: 0,
+            }),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let item = wait_for_request(&harness).await;
+    assert_eq!(item["model"], "fake/model");
+    assert_eq!(item["status"], "ok");
+    assert_eq!(item["provider"], "fake");
+    assert_eq!(item["tokens"]["in"], 3);
+    assert_eq!(item["tokens"]["out"], 2);
+    let id = item["id"].as_str().unwrap().to_string();
+
+    // Timeline rows are events with this request id; poll until the batch lands.
+    let mut timeline = Vec::new();
+    for _ in 0..50 {
+        let (status, value) = admin_call(
+            &harness,
+            Method::GET,
+            &format!("/api/admin/requests/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        timeline = value["timeline"].as_array().cloned().unwrap_or_default();
+        if timeline.iter().any(|entry| entry["kind"] == "done") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let kinds: Vec<&str> = timeline
+        .iter()
+        .filter_map(|entry| entry["kind"].as_str())
+        .collect();
+    for expected in ["attempt", "commit", "done"] {
+        assert!(kinds.contains(&expected), "timeline is {kinds:?}");
+    }
+
+    let (status, usage) = admin_call(&harness, Method::GET, "/api/admin/usage?days=7", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(usage["daily"].as_array().unwrap().len(), 7);
+    assert!(usage["totals"]["requests"].as_i64().unwrap() >= 1);
+    let by_model = usage["by_model"].as_array().unwrap();
+    assert!(
+        by_model
+            .iter()
+            .any(|row| row["model"] == "fake/model" && row["provider"] == "fake"),
+        "by_model = {by_model:?}, totals = {}",
+        usage["totals"]
+    );
+
+    let (status, overview) = admin_call(&harness, Method::GET, "/api/admin/overview", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(overview["today"]["requests"].as_i64().unwrap() >= 1);
+    assert_eq!(overview["per_minute"].as_array().unwrap().len(), 60);
+    assert!(
+        overview["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|provider| provider["id"] == "fake")
+    );
+    assert!(overview["activity"].as_array().is_some());
+}
+
+#[tokio::test]
+async fn a_system_prompt_is_applied_and_recorded() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "model".to_string(),
+            },
+            ChatEvent::Delta("ok".to_string()),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider.clone(),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, prompt) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/system-prompts",
+        Some(&json!({
+            "target_kind": "model",
+            "target": "fake/model",
+            "mode": "prepend",
+            "text": "Owner says {{model}} via {{provider}} on {{date}}",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{prompt}");
+    let prompt_id = prompt["id"].as_str().unwrap().to_string();
+    assert_eq!(prompt["version"], 1);
+
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen = provider.last_request().unwrap();
+    let first = &seen.messages[0];
+    assert_eq!(first.role, ob_core::Role::System);
+    let text = first.content.as_str().unwrap();
+    assert!(text.starts_with("Owner says model via fake on "), "{text}");
+    assert!(!text.contains("{{"));
+
+    let item = wait_for_request(&harness).await;
+    assert_eq!(item["model"], "fake/model");
+    let id = item["id"].as_str().unwrap().to_string();
+    for _ in 0..50 {
+        if let Some(row) = harness.store.request_by_id(&id).unwrap()
+            && row.prompt_id.as_deref() == Some(prompt_id.as_str())
+        {
+            assert_eq!(row.prompt_version, Some(1));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("prompt id never reached the request row");
+}
+
+#[tokio::test]
+async fn combos_and_aliases_round_trip_through_the_admin_api() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "model".to_string(),
+            },
+            ChatEvent::Delta("ok".to_string()),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    // An unknown step is refused unless forced.
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/combos/fast",
+        Some(&json!({"mode": "fallback", "steps": ["fake/model", "fake/missing"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "unknown_model");
+
+    let (status, combo) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/combos/fast",
+        Some(&json!({
+            "mode": "round-robin",
+            "stickiness": 2,
+            "steps": ["fake/model"],
+            "force": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{combo}");
+    assert_eq!(combo["mode"], "round-robin");
+    assert_eq!(combo["stickiness"], 2);
+    assert_eq!(combo["steps"][0]["model"], "fake/model");
+    let (status, combos) = admin_call(&harness, Method::GET, "/api/admin/combos", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(combos.as_array().unwrap().len(), 1);
+    // The router took the chain without a restart.
+    let (status, body) = chat(&harness, chat_body("combo:fast", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = admin_call(&harness, Method::DELETE, "/api/admin/combos/fast", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, alias) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/aliases",
+        Some(&json!({"kind": "model", "provider": "fake", "from": "cheap", "to": "model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{alias}");
+    let alias_id = alias["id"].as_str().unwrap().to_string();
+    assert_eq!(alias["source"], "user");
+    let (status, body) = chat(&harness, chat_body("cheap", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/aliases",
+        Some(&json!({"kind": "model", "provider": "fake", "from": "cheap", "to": "model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(value["error"]["code"], "alias_exists");
+
+    let (_, aliases) = admin_call(&harness, Method::GET, "/api/admin/aliases", None).await;
+    let seed_id = aliases
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["source"] == "seed")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, value) = admin_call(
+        &harness,
+        Method::DELETE,
+        &format!("/api/admin/aliases/{seed_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "seed_alias");
+    let (status, _) = admin_call(
+        &harness,
+        Method::DELETE,
+        &format!("/api/admin/aliases/{alias_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn settings_sections_system_and_peers_serve_the_manage_contract() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/retention",
+        Some(&json!({"request_days": 3, "events_days": 5, "backup_keep": 2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    let (_, retention) =
+        admin_call(&harness, Method::GET, "/api/admin/settings/retention", None).await;
+    assert_eq!(retention["request_days"], 3);
+    assert_eq!(retention["backup_keep"], 2);
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/retention",
+        Some(&json!({"request_days": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/egress",
+        Some(&json!({"fake": {"proxy_url": "http://127.0.0.1:9"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, egress) = admin_call(&harness, Method::GET, "/api/admin/settings/egress", None).await;
+    assert_eq!(egress["fake"]["proxy_url_set"], true);
+    assert!(egress["fake"].get("proxy_url").is_none());
+
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/telegram",
+        Some(&json!({"enabled": true, "chat_id": "42", "bot_token": "123456789"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, telegram) =
+        admin_call(&harness, Method::GET, "/api/admin/settings/telegram", None).await;
+    assert_eq!(telegram["bot_token_set"], true);
+    assert_eq!(telegram["bot_token_hint"], "6789");
+    assert!(telegram.get("bot_token").is_none());
+
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/agy",
+        Some(&json!({"reserve_percent": 10})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, agy) = admin_call(&harness, Method::GET, "/api/admin/settings/agy", None).await;
+    assert_eq!(agy["reserve_percent"], 10.0);
+
+    let (status, system) = admin_call(&harness, Method::GET, "/api/admin/system", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(system["version"].is_string());
+    assert!(system["uptime_s"].is_u64());
+    assert!(system["db_size_bytes"].as_u64().unwrap() > 0);
+    assert!(system["doctor"].as_array().is_some());
+
+    let (status, peer) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/peers",
+        Some(&json!({
+            "name": "backup",
+            "url": "https://peer.example.invalid",
+            "admin_key": "peer-secret-key",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{peer}");
+    assert_eq!(peer["admin_key_hint"], "-key");
+    assert_eq!(peer["cf_client_id_set"], false);
+    assert!(peer.get("admin_key").is_none());
+    let peer_id = peer["id"].as_str().unwrap().to_string();
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/peers",
+        Some(&json!({
+            "name": "plain",
+            "url": "http://peer.example.invalid",
+            "admin_key": "k",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    let (status, _) = admin_call(
+        &harness,
+        Method::DELETE,
+        &format!("/api/admin/peers/{peer_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+struct EmailImporter;
+
+impl AccountImporter for EmailImporter {
+    fn inspect(&self, provider: &str, secret: &Secret) -> Result<ImportedAccount, ChatError> {
+        if secret.expose() == b"bad" {
+            return Err(ChatError::new(Kind::Auth, "the cookie jar is unusable"));
+        }
+        let email = format!("{provider}@example.com");
+        Ok(ImportedAccount {
+            identity: Some(email.clone()),
+            meta: json!({"email": email}),
+            name: Some(email),
+        })
+    }
+}
+
+#[tokio::test]
+async fn pasted_credentials_create_an_account_and_are_verified_once() {
+    let provider = Arc::new(TestProvider::with_model("gemini", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            importers: vec![("gemini".to_string(), Arc::new(EmailImporter))],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "gemini", "name": "", "secret": "SID=...; SAPISID=..."})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(value["provider"], "gemini");
+    assert_eq!(value["name"], "gemini@example.com");
+    assert_eq!(value["details"]["email"], "gemini@example.com");
+    assert!(value.get("secret").is_none());
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "gemini", "name": "x", "secret": "bad"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "credential_rejected");
 }
 
 // Keep the sync surface honest: statuses and tags the dashboard relies on.

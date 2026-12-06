@@ -19,9 +19,13 @@ webui = ["ob-server/webui"]
 ob-core.workspace = true
 ob-router.workspace = true
 ob-store.workspace = true
-ob-freecode.workspace = true
-ob-freepi.workspace = true
+ob-agy.workspace = true
+ob-antigravity.workspace = true
 ob-commandcode.workspace = true
+ob-freecode.workspace = true
+ob-freelane.workspace = true
+ob-freepi.workspace = true
+ob-gemini.workspace = true
 ob-openai-compat.workspace = true
 ob-server = { workspace = true, default-features = false }
 anyhow.workspace = true

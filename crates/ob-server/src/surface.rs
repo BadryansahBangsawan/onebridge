@@ -20,8 +20,8 @@ use ob_core::{
 };
 use ob_router::{AccountFilter, Router, RouterConfig, Strategy, Target};
 use ob_store::{
-    AccountPatch, AccountRow, NewAccount, NewProviderInstance, ProviderInstanceRow, Store,
-    StoreError,
+    AccountPatch, AccountRow, NewAccount, NewProviderInstance, PeerRow, ProviderInstanceRow,
+    RequestFilter, Store, StoreError, SystemPromptRow,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -54,8 +54,12 @@ pub struct Assembly {
     pub enabled: Vec<String>,
     /// Builds an `openai-compat` instance from its stored spec. `None` disables instances.
     pub instance_factory: Option<Arc<dyn InstanceFactory>>,
+    /// Paste/import readers per built-in provider (`gemini`, `antigravity`).
+    pub importers: BTreeMap<String, Arc<dyn AccountImporter>>,
     /// Provider-specific owner action (FreePi session reset). `None` answers `unsupported`.
     pub session_reset: Option<Arc<dyn SessionReset>>,
+    /// Telegram delivery; `None` keeps the test endpoint a shape-only no-op.
+    pub notifier: Option<Arc<dyn Notifier>>,
 }
 
 /// The fields of one `provider_instances` row that the provider factory needs.
@@ -81,9 +85,40 @@ pub trait InstanceFactory: Send + Sync {
     fn build(&self, spec: &InstanceSpec) -> Result<Arc<dyn Provider>, ChatError>;
 }
 
+/// A pasted credential a provider crate knows how to read (Gemini cookies, an Antigravity
+/// refresh token). The server keeps the format knowledge in `onebridge` (PRD §5.4).
+pub trait AccountImporter: Send + Sync {
+    fn inspect(&self, provider: &str, secret: &Secret) -> Result<ImportedAccount, ChatError>;
+}
+
+/// What an [`AccountImporter`] learned from a pasted secret before any network call.
+#[derive(Clone, Debug, Default)]
+pub struct ImportedAccount {
+    /// Upstream identity for the `(provider, identity)` uniqueness key.
+    pub identity: Option<String>,
+    /// Public facts the dashboard may show (email, project id, plan).
+    pub meta: Value,
+    /// A name to use when the owner pasted a secret without one.
+    pub name: Option<String>,
+}
+
 /// Owner actions that are provider-specific and not part of the `Provider` trait.
 pub trait SessionReset: Send + Sync {
     fn reset<'a>(&'a self, account: &'a Account) -> BoxFuture<'a, Result<(), ChatError>>;
+}
+
+/// Telegram delivery. The M3 notify worker plugs in here; without one the test endpoint is a
+/// no-op so the dashboard shape works before the worker lands.
+pub trait Notifier: Send + Sync {
+    fn send<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<(), String>>;
+}
+
+struct NoNotifier;
+
+impl Notifier for NoNotifier {
+    fn send<'a>(&'a self, _text: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// An API failure with its HTTP status and envelope code (PRD §6).
@@ -172,10 +207,11 @@ struct Inner {
     enabled: Mutex<HashSet<String>>,
     instances: Mutex<Vec<InstanceEntry>>,
     factory: Option<Arc<dyn InstanceFactory>>,
+    importers: BTreeMap<String, Arc<dyn AccountImporter>>,
     reset_hook: Option<Arc<dyn SessionReset>>,
+    notifier: Arc<dyn Notifier>,
     router: ArcSwap<Router>,
     logins: Mutex<HashMap<String, LoginEntry>>,
-    aliases: Mutex<AliasIndex>,
     sync_lock: AsyncMutex<()>,
     /// Every provider id in the last successful rebuild.
     live: Mutex<HashSet<String>>,
@@ -211,10 +247,11 @@ impl Surface {
                 enabled: Mutex::new(enabled),
                 instances: Mutex::new(instances),
                 factory: assembly.instance_factory,
+                importers: assembly.importers,
                 reset_hook: assembly.session_reset,
+                notifier: assembly.notifier.unwrap_or_else(|| Arc::new(NoNotifier)),
                 router: ArcSwap::from_pointee(empty_router()),
                 logins: Mutex::new(HashMap::new()),
-                aliases: Mutex::new(AliasIndex::default()),
                 sync_lock: AsyncMutex::new(()),
                 live: Mutex::new(HashSet::new()),
             }),
@@ -238,10 +275,11 @@ impl Surface {
                 enabled: Mutex::new(HashSet::new()),
                 instances: Mutex::new(Vec::new()),
                 factory: None,
+                importers: BTreeMap::new(),
                 reset_hook: None,
+                notifier: Arc::new(NoNotifier),
                 router: ArcSwap::from_pointee(empty_router()),
                 logins: Mutex::new(HashMap::new()),
-                aliases: Mutex::new(AliasIndex::default()),
                 sync_lock: AsyncMutex::new(()),
                 live: Mutex::new(HashSet::new()),
             }),
@@ -268,11 +306,7 @@ impl Surface {
     // -------------------------------------------------------------------------------------
 
     fn rebuild(&self) -> Result<(), ApiError> {
-        let aliases = AliasIndex::load(&self.inner.store)?;
         let mut config = self.inner.base_config.clone();
-        if !aliases.prefixes.is_empty() {
-            config.prefixes = aliases.prefixes.clone();
-        }
 
         let enabled = lock(&self.inner.enabled);
         let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
@@ -286,7 +320,10 @@ impl Surface {
                 _ => enabled.contains(builtin.provider.id()),
             };
             if on {
-                providers.push(Arc::clone(&builtin.provider));
+                providers.push(Arc::new(TrackingProvider {
+                    inner: Arc::clone(&builtin.provider),
+                    events: Arc::clone(&self.inner.events),
+                }));
             }
         }
         let mut live = HashSet::new();
@@ -301,7 +338,10 @@ impl Surface {
         for entry in lock(&self.inner.instances).iter() {
             if !entry.row.disabled {
                 live.insert(entry.provider.id().to_string());
-                providers.push(Arc::clone(&entry.provider));
+                providers.push(Arc::new(TrackingProvider {
+                    inner: Arc::clone(&entry.provider),
+                    events: Arc::clone(&self.inner.events),
+                }));
                 if let Some(rpm) = entry.row.rpm
                     && let Some(concurrency) = entry.row.concurrency
                 {
@@ -375,27 +415,82 @@ impl Surface {
         for (account, quota) in self.inner.store.quotas()? {
             router.set_quota(&account, quota);
         }
+        self.push_router_data(&router)?;
         self.inner.router.store(Arc::new(router));
         *lock(&self.inner.live) = live;
-        *lock(&self.inner.aliases) = aliases;
         Ok(())
     }
 
-    /// Applies a stored model alias (`gemini/gemini-auto` → `gemini/…adapts-to-your-needs`).
-    pub fn apply_model_alias(&self, target: &mut Target) {
-        let aliases = lock(&self.inner.aliases);
-        if let Some(to) = aliases
-            .models
-            .get(&target.provider)
-            .and_then(|models| models.get(&target.model))
-        {
-            target.model = to.clone();
+    /// Aliases, combos and `gone` models live in the store; the router gets the whole
+    /// snapshot at start and after every change (PRD §5.9, §5.6.2).
+    fn push_router_data(&self, router: &Router) -> Result<(), ApiError> {
+        let mut aliases = Vec::new();
+        for row in self.inner.store.aliases()? {
+            match row.kind.as_str() {
+                "prefix" => aliases.push(ob_router::Alias {
+                    from: row.from,
+                    to: row.to,
+                    kind: ob_router::AliasKind::Prefix,
+                }),
+                "model" => {
+                    let to = if row.to.contains('/') {
+                        row.to
+                    } else if let Some(provider) = row.provider {
+                        format!("{provider}/{}", row.to)
+                    } else {
+                        continue;
+                    };
+                    aliases.push(ob_router::Alias {
+                        from: row.from,
+                        to,
+                        kind: ob_router::AliasKind::Model,
+                    });
+                }
+                _ => {}
+            }
         }
+        router.set_aliases(aliases);
+        let combos = self
+            .inner
+            .store
+            .combos()?
+            .into_iter()
+            .map(|row| ob_router::Combo {
+                name: row.name,
+                mode: if row.mode == "round-robin" {
+                    ob_router::ComboMode::RoundRobin
+                } else {
+                    ob_router::ComboMode::Fallback
+                },
+                stickiness: row.stickiness.max(1),
+                steps: row.steps,
+            })
+            .collect();
+        router.set_combos(combos);
+        router.set_gone_models(self.gone_models()?);
+        Ok(())
     }
 
-    /// Expands a bare `/v1` model alias (`gemini-auto`) when exactly one provider claims it.
-    pub fn bare_model_alias(&self, model: &str) -> Option<(String, String)> {
-        lock(&self.inner.aliases).bare.get(model).cloned()
+    /// Re-pushes the store snapshot after a combo/alias/catalog change, without rebuilding
+    /// accounts, providers or quota.
+    pub fn refresh_router_data(&self) -> Result<(), ApiError> {
+        self.push_router_data(&self.router())
+    }
+
+    fn gone_models(&self) -> Result<Vec<(String, String)>, ApiError> {
+        Ok(self
+            .inner
+            .store
+            .list_models(None)?
+            .into_iter()
+            .filter(|row| row.state == "gone")
+            .map(|row| (row.provider, row.id))
+            .collect())
+    }
+
+    fn refresh_gone_models(&self) -> Result<(), ApiError> {
+        self.router().set_gone_models(self.gone_models()?);
+        Ok(())
     }
 
     fn provider(&self, id: &str) -> Option<Arc<dyn Provider>> {
@@ -947,22 +1042,47 @@ impl Surface {
         let is_instance = lock(&self.inner.instances)
             .iter()
             .any(|entry| entry.provider.id() == provider_id);
-        if !is_commandcode && !is_instance {
+        let importer = self
+            .inner
+            .importers
+            .get(&provider_id)
+            .filter(|_| !is_commandcode && !is_instance)
+            .cloned();
+        if !is_commandcode && !is_instance && importer.is_none() {
             return Err(ApiError::unsupported(
                 "this provider adds accounts through its login flow",
             ));
-        }
-        if body.name.trim().is_empty() {
-            return Err(ApiError::invalid("name is required"));
         }
         let secret = Secret::new(body.secret.into_bytes());
         if secret.expose().is_empty() {
             return Err(ApiError::invalid("secret is required"));
         }
+        let imported = match &importer {
+            Some(importer) => importer.inspect(&provider_id, &secret).map_err(|error| {
+                ApiError::new(
+                    400,
+                    "credential_rejected",
+                    format!("the credential was rejected: {error}"),
+                )
+            })?,
+            None => ImportedAccount::default(),
+        };
+        let name = {
+            let typed = body.name.trim();
+            if !typed.is_empty() {
+                typed.to_string()
+            } else {
+                imported
+                    .name
+                    .clone()
+                    .or_else(|| imported.identity.clone())
+                    .ok_or_else(|| ApiError::invalid("name is required"))?
+            }
+        };
         let account = Account {
             id: AccountId("pending".to_string()),
             provider: provider_id.clone(),
-            name: body.name.trim().to_string(),
+            name,
             label: body.label.clone(),
             group: body.group.clone(),
             plan: body.plan.clone(),
@@ -970,9 +1090,16 @@ impl Surface {
             status: AccountStatus::Active,
             proxy_url: body.proxy_url.clone(),
             secret: secret.clone(),
-            meta: json!({}),
+            meta: imported.meta.clone(),
         };
-        let verified = tokio::time::timeout(PROBE_TIMEOUT, provider.models(&account))
+        // Antigravity onboarding can wait on two 12 s attempts; pasted credentials get a
+        // longer window than a probe.
+        let verify_timeout = if importer.is_some() {
+            Duration::from_secs(60)
+        } else {
+            PROBE_TIMEOUT
+        };
+        let verified = tokio::time::timeout(verify_timeout, provider.models(&account))
             .await
             .map_err(|_| {
                 ApiError::new(
@@ -991,13 +1118,13 @@ impl Surface {
         let id = self.inner.store.upsert_account(NewAccount {
             provider: provider_id.clone(),
             name: account.name.clone(),
-            identity: None,
+            identity: imported.identity.clone(),
             label: body.label,
             group: body.group,
             plan: body.plan,
             proxy_url: body.proxy_url,
             secret,
-            meta: json!({}),
+            meta: imported.meta,
         })?;
         if let Some(priority) = body.priority {
             self.inner.store.update_account(
@@ -1085,6 +1212,7 @@ impl Surface {
             let outcome = self.inner.store.sync_models(&account.provider, &models)?;
             let catalog = self.inner.store.router_models(&account.provider)?;
             self.router().set_catalog(&account.provider, catalog);
+            self.refresh_gone_models()?;
             if outcome.added > 0 || outcome.removed > 0 {
                 self.emit(
                     Level::Info,
@@ -1449,6 +1577,7 @@ impl Surface {
                 removed += outcome.removed;
                 let catalog = self.inner.store.router_models(&id)?;
                 self.router().set_catalog(&id, catalog);
+                self.refresh_gone_models()?;
                 if outcome.added > 0 || outcome.removed > 0 {
                     self.emit(
                         Level::Info,
@@ -1534,19 +1663,1085 @@ impl Surface {
         }
     }
 
+    // -------------------------------------------------------------------------------------
+    // Admin: requests, usage, overview (.briefs/m3-observe-contract.md)
+    // -------------------------------------------------------------------------------------
+
+    pub fn admin_requests(&self, query: &RequestQuery) -> Result<Value, ApiError> {
+        let limit = query.limit.unwrap_or(100).clamp(1, 500);
+        let mut filter = RequestFilter {
+            since_ms: query.since_ms,
+            until_ms: query.until_ms,
+            provider: query.provider.clone(),
+            model: query.model.clone(),
+            account_id: query.account_id.clone(),
+            status_text: query.status.clone(),
+            q: query.q.clone(),
+            key_id: query.key_id.clone(),
+            limit,
+            ..RequestFilter::default()
+        };
+        if let Some(cursor) = &query.cursor {
+            let (ts, id) = parse_cursor(cursor)
+                .ok_or_else(|| ApiError::invalid("cursor is not a OneBridge cursor"))?;
+            filter.before_ts_ms = Some(ts);
+            filter.before_id = Some(id);
+        }
+        let rows = self.inner.store.query_requests(&filter)?;
+        let accounts = self.account_names();
+        let keys = self.key_names();
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|row| request_row_json(row, &keys, &accounts))
+            .collect();
+        let next_cursor = if rows.len() == limit as usize {
+            rows.last().map(|row| format!("{}:{}", row.ts_ms, row.id))
+        } else {
+            None
+        };
+        Ok(json!({"items": items, "next_cursor": next_cursor}))
+    }
+
+    pub fn admin_request(&self, id: &str) -> Result<Value, ApiError> {
+        let row = self
+            .inner
+            .store
+            .request_by_id(id)?
+            .ok_or_else(|| ApiError::not_found(id))?;
+        let accounts = self.account_names();
+        let keys = self.key_names();
+        let mut value = request_row_json(&row, &keys, &accounts);
+        let timeline: Vec<Value> = self
+            .inner
+            .store
+            .events_for_request(id)?
+            .into_iter()
+            .filter_map(|event| {
+                let kind = match event.kind.as_str() {
+                    "request.attempt" => "attempt",
+                    "request.failover" => "failover",
+                    "request.commit" => "commit",
+                    "request.error" => "error",
+                    "request.done" => "done",
+                    _ => return None,
+                };
+                let account = event.account_id.as_ref().map(|id| id.0.clone());
+                json!({
+                    "ts_ms": event.ts_ms,
+                    "kind": kind,
+                    "provider": event.provider,
+                    "account_id": account,
+                    "account_name": account.as_ref().and_then(|id| accounts.get(id)).cloned(),
+                    "message": event.message,
+                    "code": event.data.get("code").cloned(),
+                })
+                .into()
+            })
+            .collect();
+        value["timeline"] = Value::Array(timeline);
+        Ok(value)
+    }
+
+    pub fn usage_json(&self, days: u32, provider: Option<&str>) -> Result<Value, ApiError> {
+        let now = now_ms();
+        let since = now.saturating_sub(i64::from(days) * 86_400_000);
+        let models = self.inner.store.usage_models(since, now, provider)?;
+        let mut ttft: std::collections::HashMap<(String, String), Vec<u32>> =
+            std::collections::HashMap::new();
+        for (model_provider, model, value) in self.inner.store.usage_ttft(since, now, provider)? {
+            ttft.entry((model_provider, model)).or_default().push(value);
+        }
+        let mut totals_requests = 0i64;
+        let mut totals_errors = 0i64;
+        let mut tokens_in = 0i64;
+        let mut tokens_out = 0i64;
+        let mut tokens_cached = 0i64;
+        let mut tokens_reasoning = 0i64;
+        let mut all_ttft = Vec::new();
+        let mut by_provider: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        let mut by_model = Vec::new();
+        for row in &models {
+            totals_requests += row.requests;
+            totals_errors += row.errors;
+            tokens_in += row.tokens_in;
+            tokens_out += row.tokens_out;
+            tokens_cached += row.tokens_cached;
+            tokens_reasoning += row.tokens_reasoning;
+            by_provider.entry(row.provider.clone()).or_default().0 += row.requests;
+            by_provider.entry(row.provider.clone()).or_default().1 +=
+                row.tokens_in + row.tokens_out;
+            let mut samples = ttft
+                .get(&(row.provider.clone(), row.model.clone()))
+                .cloned()
+                .unwrap_or_default();
+            all_ttft.extend(samples.iter().copied());
+            let p50 = percentile_50(&mut samples);
+            let success = if row.requests > 0 {
+                (row.requests - row.errors) as f64 / row.requests as f64
+            } else {
+                0.0
+            };
+            let seconds = row.duration_ms as f64 / 1000.0;
+            by_model.push(json!({
+                "model": row.model,
+                "provider": row.provider,
+                "requests": row.requests,
+                "tokens": row.tokens_in + row.tokens_out,
+                "success_rate": success,
+                "ttft_p50_ms": p50,
+                "tokens_per_s": (seconds > 0.0).then(|| row.tokens_out as f64 / seconds),
+            }));
+        }
+        let error_rate = if totals_requests > 0 {
+            totals_errors as f64 / totals_requests as f64
+        } else {
+            0.0
+        };
+        let daily: Vec<Value> = self
+            .inner
+            .store
+            .usage_days(days, provider)?
+            .into_iter()
+            .map(|day| {
+                json!({
+                    "day": day.day,
+                    "requests": day.requests,
+                    "tokens_in": day.tokens_in,
+                    "tokens_out": day.tokens_out,
+                    "tokens_cached": day.tokens_cached,
+                    "tokens_reasoning": day.tokens_reasoning,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "totals": {
+                "requests": totals_requests,
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+                "tokens_cached": tokens_cached,
+                "tokens_reasoning": tokens_reasoning,
+                "error_rate": error_rate,
+                "ttft_p50_ms": percentile_50(&mut all_ttft),
+            },
+            "daily": daily,
+            "by_provider": by_provider
+                .into_iter()
+                .map(|(provider, (requests, tokens))| {
+                    json!({"provider": provider, "requests": requests, "tokens": tokens})
+                })
+                .collect::<Vec<_>>(),
+            "by_model": by_model,
+        }))
+    }
+
+    pub fn overview_json(&self) -> Result<Value, ApiError> {
+        let now = now_ms();
+        let today_start = now - now.rem_euclid(86_400_000);
+        let today_models = self.inner.store.usage_models(today_start, now, None)?;
+        let requests: i64 = today_models.iter().map(|row| row.requests).sum();
+        let errors: i64 = today_models.iter().map(|row| row.errors).sum();
+        let tokens: i64 = today_models
+            .iter()
+            .map(|row| row.tokens_in + row.tokens_out)
+            .sum();
+        let mut ttft: Vec<u32> = self
+            .inner
+            .store
+            .usage_ttft(today_start, now, None)?
+            .into_iter()
+            .map(|(_, _, value)| value)
+            .collect();
+        let error_rate = if requests > 0 {
+            errors as f64 / requests as f64
+        } else {
+            0.0
+        };
+        let minute_now = (now / 60_000) * 60_000;
+        let observed: std::collections::HashMap<i64, (i64, i64)> = self
+            .inner
+            .store
+            .requests_per_minute(minute_now - 59 * 60_000)?
+            .into_iter()
+            .map(|(minute, requests, errors)| (minute, (requests, errors)))
+            .collect();
+        let per_minute: Vec<Value> = (0..60)
+            .map(|index| {
+                let minute = minute_now - (59 - index) * 60_000;
+                let (requests, errors) = observed.get(&minute).copied().unwrap_or((0, 0));
+                json!({"minute_ms": minute, "requests": requests, "errors": errors})
+            })
+            .collect();
+        let providers: Vec<Value> = self
+            .providers_json()?
+            .as_array()
+            .map(|providers| {
+                providers
+                    .iter()
+                    .map(|provider| {
+                        json!({
+                            "id": provider["id"],
+                            "display": provider["display"],
+                            "health": provider["health"],
+                            "accounts_ready": provider["accounts_ready"],
+                            "accounts_total": provider["accounts_total"],
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let accounts = self.account_names();
+        let events = self.inner.store.recent_events(200)?;
+        let mut attention = Vec::new();
+        for event in &events {
+            let kind = match event.kind.as_str() {
+                "account.status" => match event.data.get("to").and_then(Value::as_str) {
+                    Some("expired") | Some("quarantined") => "account_expired",
+                    _ => continue,
+                },
+                "quota.low" => "quota_low",
+                "provider.health" => {
+                    if event.data.get("health").and_then(Value::as_str) != Some("down") {
+                        continue;
+                    }
+                    "provider_down"
+                }
+                "backup.failed" | "backup_failed" => "backup_failed",
+                "cookie.rotate_failed" => "cookie_rotate_failed",
+                _ => continue,
+            };
+            let account_id = event.account_id.as_ref().map(|id| id.0.clone());
+            attention.push(json!({
+                "kind": kind,
+                "provider": event.provider,
+                "account_id": account_id,
+                "account_name": account_id.as_ref().and_then(|id| accounts.get(id)).cloned(),
+                "message": event.message,
+                "ts_ms": event.ts_ms,
+            }));
+            if attention.len() == 20 {
+                break;
+            }
+        }
+        let activity: Vec<Value> = self
+            .inner
+            .store
+            .recent_events(20)?
+            .into_iter()
+            .map(|event| {
+                json!({
+                    "ts_ms": event.ts_ms,
+                    "level": level_name(event.level),
+                    "kind": event.kind,
+                    "provider": event.provider,
+                    "message": event.message,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "today": {
+                "requests": requests,
+                "tokens": tokens,
+                "error_rate": error_rate,
+                "ttft_p50_ms": percentile_50(&mut ttft),
+            },
+            "per_minute": per_minute,
+            "providers": providers,
+            "attention": attention,
+            "activity": activity,
+        }))
+    }
+
+    fn account_names(&self) -> HashMap<String, String> {
+        self.inner
+            .store
+            .list_accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| (row.id.0, row.name))
+            .collect()
+    }
+
+    fn key_names(&self) -> HashMap<String, String> {
+        self.inner
+            .store
+            .list_api_keys()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|key| (key.id, key.name))
+            .collect()
+    }
+
+    // -------------------------------------------------------------------------------------
+    // Admin: combos, aliases, system prompts, settings sections, peers (.briefs/m3-manage-contract.md)
+    // -------------------------------------------------------------------------------------
+
+    pub fn combos_json(&self) -> Result<Value, ApiError> {
+        let gone: HashSet<(String, String)> = self.gone_models()?.into_iter().collect();
+        let out: Vec<Value> = self
+            .inner
+            .store
+            .combos()?
+            .into_iter()
+            .map(|row| combo_json(&row, &gone, self.router().as_ref()))
+            .collect();
+        Ok(Value::Array(out))
+    }
+
+    pub fn put_combo(&self, name: &str, body: Value) -> Result<Value, ApiError> {
+        let name = name.trim();
+        if !valid_combo_name(name) {
+            return Err(ApiError::invalid(
+                "combo names are 1-48 chars of [a-z0-9][a-z0-9._-]*",
+            ));
+        }
+        let body: ComboBody = serde_json::from_value(body)
+            .map_err(|error| ApiError::invalid(format!("invalid combo: {error}")))?;
+        let mode = match body.mode.as_str() {
+            "fallback" => "fallback",
+            "round-robin" => "round-robin",
+            other => {
+                return Err(ApiError::invalid(format!(
+                    "mode must be fallback or round-robin, not `{other}`"
+                )));
+            }
+        };
+        if body.steps.is_empty() {
+            return Err(ApiError::invalid("a combo needs at least one step"));
+        }
+        if !body.force.unwrap_or(false) {
+            let catalog: HashSet<String> = self
+                .router()
+                .catalog()
+                .into_iter()
+                .map(|entry| entry.public_id)
+                .collect();
+            let combos: HashSet<String> = self
+                .inner
+                .store
+                .combos()?
+                .into_iter()
+                .map(|row| format!("combo:{}", row.name))
+                .collect();
+            let unknown: Vec<&String> = body
+                .steps
+                .iter()
+                .filter(|step| !catalog.contains(*step) && !combos.contains(*step))
+                .collect();
+            if !unknown.is_empty() {
+                return Err(ApiError::new(
+                    400,
+                    "unknown_model",
+                    format!(
+                        "not in the catalog: {}",
+                        unknown
+                            .iter()
+                            .map(|step| step.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ));
+            }
+        }
+        let steps: Vec<String> = body
+            .steps
+            .iter()
+            .map(|step| step.trim().to_string())
+            .filter(|step| !step.is_empty())
+            .collect();
+        self.inner
+            .store
+            .upsert_combo(name, mode, body.stickiness.unwrap_or(1), &steps)?;
+        self.refresh_router_data()?;
+        let row = self
+            .inner
+            .store
+            .combos()?
+            .into_iter()
+            .find(|row| row.name == name)
+            .ok_or_else(|| ApiError::internal("combo vanished after save"))?;
+        let gone: HashSet<(String, String)> = self.gone_models()?.into_iter().collect();
+        Ok(combo_json(&row, &gone, self.router().as_ref()))
+    }
+
+    pub fn delete_combo(&self, name: &str) -> Result<(), ApiError> {
+        if !self.inner.store.delete_combo(name)? {
+            return Err(ApiError::not_found(name));
+        }
+        self.refresh_router_data()?;
+        Ok(())
+    }
+
+    pub fn aliases_json(&self) -> Result<Value, ApiError> {
+        let out: Vec<Value> = self
+            .inner
+            .store
+            .aliases()?
+            .into_iter()
+            .map(alias_json)
+            .collect();
+        Ok(Value::Array(out))
+    }
+
+    pub fn add_alias(&self, body: Value) -> Result<Value, ApiError> {
+        let body: AliasBody = serde_json::from_value(body)
+            .map_err(|error| ApiError::invalid(format!("invalid alias: {error}")))?;
+        let kind = match body.kind.as_str() {
+            "model" => "model",
+            "prefix" => "prefix",
+            other => {
+                return Err(ApiError::invalid(format!(
+                    "kind must be model or prefix, not `{other}`"
+                )));
+            }
+        };
+        let from = body.from.trim().to_string();
+        let to = body.to.trim().to_string();
+        if from.is_empty() || to.is_empty() {
+            return Err(ApiError::invalid("from and to are required"));
+        }
+        if kind == "model" && !to.contains('/') && body.provider.is_none() {
+            return Err(ApiError::invalid(
+                "a model alias needs `provider` or a to of provider/model",
+            ));
+        }
+        let id = self
+            .inner
+            .store
+            .add_alias(kind, body.provider.as_deref(), &from, &to)
+            .map_err(|error| match error {
+                StoreError::Conflict(from) => ApiError::new(
+                    409,
+                    "alias_exists",
+                    format!("alias `{from}` already exists"),
+                ),
+                other => other.into(),
+            })?;
+        self.refresh_router_data()?;
+        let row = self
+            .inner
+            .store
+            .alias_by_id(id)?
+            .ok_or_else(|| ApiError::internal("alias vanished after save"))?;
+        Ok(alias_json(row))
+    }
+
+    pub fn delete_alias(&self, id: i64) -> Result<(), ApiError> {
+        let row = self
+            .inner
+            .store
+            .alias_by_id(id)?
+            .ok_or_else(|| ApiError::not_found(id))?;
+        if row.source == "seed" {
+            return Err(ApiError::new(
+                400,
+                "seed_alias",
+                "seed aliases are built in; delete a user alias instead",
+            ));
+        }
+        self.inner.store.delete_alias(id)?;
+        self.refresh_router_data()?;
+        Ok(())
+    }
+
+    pub fn system_prompts_json(
+        &self,
+        target_kind: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        let out: Vec<Value> = self
+            .inner
+            .store
+            .list_system_prompts(target_kind, target)?
+            .into_iter()
+            .map(prompt_json)
+            .collect();
+        Ok(Value::Array(out))
+    }
+
+    pub fn put_system_prompt(&self, id: Option<&str>, body: Value) -> Result<Value, ApiError> {
+        let body: PromptBody = serde_json::from_value(body)
+            .map_err(|error| ApiError::invalid(format!("invalid system prompt: {error}")))?;
+        if !matches!(
+            body.target_kind.as_str(),
+            "model" | "combo" | "auto" | "provider"
+        ) {
+            return Err(ApiError::invalid(
+                "target_kind must be model, combo, auto or provider",
+            ));
+        }
+        if !matches!(body.mode.as_str(), "prepend" | "append" | "replace") {
+            return Err(ApiError::invalid("mode must be prepend, append or replace"));
+        }
+        if body.target.trim().is_empty() {
+            return Err(ApiError::invalid("target is required"));
+        }
+        if body.text.len() > 32 * 1024 {
+            return Err(ApiError::invalid("prompt text is limited to 32 KiB"));
+        }
+        let enabled = body.enabled.unwrap_or(true);
+        let existing = match id {
+            Some(id) => Some(
+                self.inner
+                    .store
+                    .system_prompt(id)?
+                    .ok_or_else(|| ApiError::not_found(id))?,
+            ),
+            None => None,
+        };
+        let row = SystemPromptRow {
+            id: existing
+                .as_ref()
+                .map(|row| row.id.clone())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            target_kind: body.target_kind,
+            target: body.target,
+            mode: body.mode,
+            text: body.text,
+            enabled,
+            version: 1,
+            updated_at_ms: 0,
+        };
+        let stored = match existing {
+            None => {
+                self.inner.store.insert_system_prompt(&row)?;
+                self.inner
+                    .store
+                    .system_prompt(&row.id)?
+                    .ok_or_else(|| ApiError::internal("prompt vanished after save"))?
+            }
+            Some(_) => {
+                let (version, updated_at) = self.inner.store.update_system_prompt(&row)?;
+                SystemPromptRow {
+                    version,
+                    updated_at_ms: updated_at,
+                    ..row
+                }
+            }
+        };
+        Ok(prompt_json(stored))
+    }
+
+    pub fn delete_system_prompt(&self, id: &str) -> Result<(), ApiError> {
+        if !self.inner.store.delete_system_prompt(id)? {
+            return Err(ApiError::not_found(id));
+        }
+        Ok(())
+    }
+
+    /// Typed settings sections (retention/egress/telegram/r2/agy). `None` means the key is not
+    /// one of these and the generic key/value route handles it.
+    pub fn settings_section(&self, key: &str) -> Option<Result<Value, ApiError>> {
+        if !matches!(key, "retention" | "egress" | "telegram" | "r2" | "agy") {
+            return None;
+        }
+        Some(self.settings_section_value(key))
+    }
+
+    fn settings_section_value(&self, key: &str) -> Result<Value, ApiError> {
+        match key {
+            "retention" => {
+                let stored = self
+                    .inner
+                    .store
+                    .setting("retention")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| json!({}));
+                Ok(json!({
+                    "request_days": stored.get("request_days").cloned().unwrap_or(json!(14)),
+                    "events_days": stored.get("events_days").cloned().unwrap_or(json!(14)),
+                    "backup_keep": stored.get("backup_keep").cloned().unwrap_or(json!(7)),
+                }))
+            }
+            "egress" => {
+                let stored = self
+                    .inner
+                    .store
+                    .setting("egress")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| json!({}));
+                let mut out = serde_json::Map::new();
+                if let Value::Object(map) = stored {
+                    for (provider, value) in map {
+                        let url = value.get("proxy_url").and_then(Value::as_str).unwrap_or("");
+                        out.insert(
+                            provider,
+                            json!({
+                                "proxy_url_set": !url.is_empty(),
+                                "proxy_url_hint": (!url.is_empty()).then(|| last4(url)),
+                            }),
+                        );
+                    }
+                }
+                Ok(Value::Object(out))
+            }
+            "telegram" => {
+                let stored = self
+                    .inner
+                    .store
+                    .setting("telegram")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| json!({}));
+                let token = self.inner.store.secret_setting("telegram.bot_token")?;
+                let hint = token.as_ref().and_then(secret_hint);
+                Ok(json!({
+                    "enabled": stored.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                    "chat_id": stored.get("chat_id").cloned().unwrap_or(json!("")),
+                    "bot_token_set": token.is_some(),
+                    "bot_token_hint": hint,
+                }))
+            }
+            "r2" => {
+                let stored = self
+                    .inner
+                    .store
+                    .setting("r2")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| json!({}));
+                let secret = self.inner.store.secret_setting("r2.secret_access_key")?;
+                let mut out = stored;
+                out["secret_set"] = json!(secret.is_some());
+                Ok(out)
+            }
+            "agy" => {
+                let stored = self
+                    .inner
+                    .store
+                    .setting("agy")
+                    .ok()
+                    .flatten()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                Ok(json!({
+                    "reserve_percent": stored.get("reserve_percent").cloned().unwrap_or(json!(5.0)),
+                }))
+            }
+            _ => Err(ApiError::internal("unknown settings section")),
+        }
+    }
+
+    pub fn put_settings_section(&self, key: &str, body: Value) -> Option<Result<(), ApiError>> {
+        if !matches!(key, "retention" | "egress" | "telegram" | "r2" | "agy") {
+            return None;
+        }
+        Some(self.put_settings_section_value(key, body))
+    }
+
+    fn put_settings_section_value(&self, key: &str, body: Value) -> Result<(), ApiError> {
+        match key {
+            "retention" => {
+                let request_days = body.get("request_days").and_then(Value::as_u64);
+                let events_days = body.get("events_days").and_then(Value::as_u64);
+                let backup_keep = body.get("backup_keep").and_then(Value::as_u64);
+                if let Some(days) = request_days
+                    && !(1..=365).contains(&days)
+                {
+                    return Err(ApiError::invalid("request_days must be 1..365"));
+                }
+                if let Some(days) = events_days
+                    && !(1..=365).contains(&days)
+                {
+                    return Err(ApiError::invalid("events_days must be 1..365"));
+                }
+                if let Some(keep) = backup_keep
+                    && !(1..=60).contains(&keep)
+                {
+                    return Err(ApiError::invalid("backup_keep must be 1..60"));
+                }
+                let mut stored = self
+                    .inner
+                    .store
+                    .setting("retention")
+                    .ok()
+                    .flatten()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                for (field, value) in [
+                    ("request_days", request_days),
+                    ("events_days", events_days),
+                    ("backup_keep", backup_keep),
+                ] {
+                    if let Some(value) = value {
+                        stored[field] = json!(value);
+                    }
+                }
+                self.inner.store.set_setting("retention", &stored)?;
+                if let Some(days) = request_days {
+                    // The rollup job reads the flat key.
+                    self.inner
+                        .store
+                        .set_setting("retention_days", &json!(days))?;
+                }
+                Ok(())
+            }
+            "egress" => {
+                let Value::Object(input) = body else {
+                    return Err(ApiError::invalid("egress must be an object"));
+                };
+                let mut stored = self
+                    .inner
+                    .store
+                    .setting("egress")
+                    .ok()
+                    .flatten()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                for (provider, value) in input {
+                    match value.get("proxy_url") {
+                        Some(Value::Null) => {
+                            stored[&provider] = Value::Null;
+                        }
+                        Some(Value::String(url)) => {
+                            let url = url.trim();
+                            if !(url.starts_with("http://")
+                                || url.starts_with("https://")
+                                || url.starts_with("socks5://")
+                                || url.starts_with("socks5h://"))
+                            {
+                                return Err(ApiError::invalid(format!(
+                                    "proxy_url for `{provider}` must be an http(s) or socks5 URL"
+                                )));
+                            }
+                            stored[&provider] = json!({"proxy_url": url});
+                        }
+                        _ => {
+                            return Err(ApiError::invalid(format!(
+                                "proxy_url for `{provider}` must be a string or null"
+                            )));
+                        }
+                    }
+                }
+                self.inner.store.set_setting("egress", &stored)?;
+                Ok(())
+            }
+            "telegram" => {
+                let mut stored = self
+                    .inner
+                    .store
+                    .setting("telegram")
+                    .ok()
+                    .flatten()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                if let Some(enabled) = body.get("enabled") {
+                    let Some(enabled) = enabled.as_bool() else {
+                        return Err(ApiError::invalid("enabled must be a bool"));
+                    };
+                    stored["enabled"] = json!(enabled);
+                }
+                if let Some(chat_id) = body.get("chat_id") {
+                    let Some(chat_id) = chat_id.as_str() else {
+                        return Err(ApiError::invalid("chat_id must be a string"));
+                    };
+                    stored["chat_id"] = json!(chat_id.trim());
+                }
+                if let Some(token) = body.get("bot_token").and_then(Value::as_str) {
+                    if token.trim().is_empty() {
+                        return Err(ApiError::invalid("bot_token must not be empty"));
+                    }
+                    self.inner.store.set_secret_setting(
+                        "telegram.bot_token",
+                        &Secret::new(token.trim().as_bytes().to_vec()),
+                    )?;
+                }
+                self.inner.store.set_setting("telegram", &stored)?;
+                Ok(())
+            }
+            "r2" => {
+                let mut stored = self
+                    .inner
+                    .store
+                    .setting("r2")
+                    .ok()
+                    .flatten()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                for field in [
+                    "enabled",
+                    "account_id",
+                    "bucket",
+                    "access_key_id",
+                    "prefix",
+                    "keep_days",
+                ] {
+                    if let Some(value) = body.get(field) {
+                        stored[field] = value.clone();
+                    }
+                }
+                if let Some(secret) = body.get("secret_access_key").and_then(Value::as_str) {
+                    self.inner.store.set_secret_setting(
+                        "r2.secret_access_key",
+                        &Secret::new(secret.trim().as_bytes().to_vec()),
+                    )?;
+                }
+                self.inner.store.set_setting("r2", &stored)?;
+                Ok(())
+            }
+            "agy" => {
+                let Some(value) = body.get("reserve_percent") else {
+                    return Err(ApiError::invalid("reserve_percent is required"));
+                };
+                let Some(value) = value.as_f64() else {
+                    return Err(ApiError::invalid("reserve_percent must be a number"));
+                };
+                if !(0.0..=50.0).contains(&value) {
+                    return Err(ApiError::invalid("reserve_percent must be 0..50"));
+                }
+                self.inner
+                    .store
+                    .set_setting("agy", &json!({"reserve_percent": value}))?;
+                Ok(())
+            }
+            _ => Err(ApiError::internal("unknown settings section")),
+        }
+    }
+
+    pub async fn telegram_test(&self) -> Value {
+        let stored = self
+            .inner
+            .store
+            .setting("telegram")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| json!({}));
+        if stored.get("enabled").and_then(Value::as_bool) != Some(true) {
+            return json!({"ok": false, "error": "telegram is disabled"});
+        }
+        if stored
+            .get("chat_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+        {
+            return json!({"ok": false, "error": "chat_id is not set"});
+        }
+        if self
+            .inner
+            .store
+            .secret_setting("telegram.bot_token")
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return json!({"ok": false, "error": "bot_token is not set"});
+        }
+        match self
+            .inner
+            .notifier
+            .send("<b>OneBridge</b> test notification")
+            .await
+        {
+            Ok(()) => json!({"ok": true}),
+            Err(error) => json!({"ok": false, "error": error}),
+        }
+    }
+
+    pub fn peers_json(&self) -> Result<Value, ApiError> {
+        let out: Vec<Value> = self
+            .inner
+            .store
+            .peers()?
+            .into_iter()
+            .map(peer_json)
+            .collect();
+        Ok(Value::Array(out))
+    }
+
+    pub fn add_peer(&self, body: Value) -> Result<Value, ApiError> {
+        let body: PeerBody = serde_json::from_value(body)
+            .map_err(|error| ApiError::invalid(format!("invalid peer: {error}")))?;
+        let name = body.name.trim().to_string();
+        let url = body.url.trim().trim_end_matches('/').to_string();
+        if name.is_empty() {
+            return Err(ApiError::invalid("name is required"));
+        }
+        if !peer_url_allowed(&url) {
+            return Err(ApiError::invalid(
+                "peer URLs must be https, or http on a loopback address",
+            ));
+        }
+        let admin_key = Secret::new(body.admin_key.trim().as_bytes().to_vec());
+        if admin_key.expose().is_empty() {
+            return Err(ApiError::invalid("admin_key is required"));
+        }
+        let cf_client_id = body
+            .cf_client_id
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| Secret::new(value.trim().as_bytes().to_vec()));
+        let cf_client_secret = body
+            .cf_client_secret
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| Secret::new(value.trim().as_bytes().to_vec()));
+        let id = uuid::Uuid::new_v4().to_string();
+        self.inner.store.upsert_peer(
+            &id,
+            &name,
+            &url,
+            Some(&admin_key),
+            cf_client_id.as_ref(),
+            cf_client_secret.as_ref(),
+        )?;
+        let peer = self
+            .inner
+            .store
+            .peer(&id)?
+            .ok_or_else(|| ApiError::internal("peer vanished after save"))?;
+        Ok(peer_json(peer))
+    }
+
+    pub fn delete_peer(&self, id: &str) -> Result<(), ApiError> {
+        if !self.inner.store.delete_peer(id)? {
+            return Err(ApiError::not_found(id));
+        }
+        Ok(())
+    }
+
+    pub async fn test_peer(&self, id: &str) -> Result<Value, ApiError> {
+        let peer = self
+            .inner
+            .store
+            .peer(id)?
+            .ok_or_else(|| ApiError::not_found(id))?;
+        let Some(admin_key) = &peer.admin_key else {
+            return Ok(json!({"ok": false, "error": "the peer has no admin key"}));
+        };
+        let key = admin_key.expose_str().unwrap_or_default().to_string();
+        let url = format!("{}/health", peer.url);
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => {
+                return Ok(json!({"ok": false, "error": error.to_string()}));
+            }
+        };
+        let started = Instant::now();
+        match client.get(&url).bearer_auth(key).send().await {
+            Ok(response) if response.status().is_success() => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let _ = self.inner.store.set_peer_status(id, "ok", Some(now_ms()));
+                Ok(json!({"ok": true, "latency_ms": latency_ms}))
+            }
+            Ok(response) => {
+                let _ = self.inner.store.set_peer_status(id, "down", Some(now_ms()));
+                Ok(json!({
+                    "ok": false,
+                    "latency_ms": started.elapsed().as_millis() as u64,
+                    "error": format!("peer answered {}", response.status()),
+                }))
+            }
+            Err(error) => {
+                let _ = self.inner.store.set_peer_status(id, "down", Some(now_ms()));
+                Ok(json!({"ok": false, "error": error.to_string()}))
+            }
+        }
+    }
+
+    /// `GET /api/admin/system` (manage contract): version, uptime, database, doctor checks.
+    pub fn system_json(&self) -> Value {
+        let path = self.inner.store.db_path();
+        let home = path
+            .parent()
+            .map(|parent| parent.display().to_string())
+            .unwrap_or_default();
+        let backups = path.parent().map(|parent| parent.join("backups"));
+        let last_backup = backups.and_then(|dir| newest_file_ms(&dir));
+        let backup_ok = last_backup.is_some_and(|ms| now_ms() - ms < 26 * 3_600_000);
+        let live = self.live_providers().len();
+        let size = self.inner.store.db_size_bytes();
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "home": home,
+            "db_size_bytes": size,
+            "last_backup_ms": last_backup,
+            "doctor": [
+                {
+                    "check": "database",
+                    "ok": size > 0,
+                    "detail": format!("{} bytes at {}", size, path.display()),
+                },
+                {
+                    "check": "backups",
+                    "ok": backup_ok,
+                    "detail": match last_backup {
+                        Some(ms) => format!("last backup {ms}"),
+                        None => "no backup yet".to_string(),
+                    },
+                },
+                {
+                    "check": "providers",
+                    "ok": live > 0,
+                    "detail": format!("{live} provider(s) live"),
+                },
+            ],
+        })
+    }
+
+    // -------------------------------------------------------------------------------------
+    // System prompts (PRD §5.16)
+    // -------------------------------------------------------------------------------------
+
+    /// Picks the prompt for this request: model, then combo/auto, then provider (PRD §5.16).
+    /// Returns the row and the rendered text.
+    pub fn resolve_prompt(
+        &self,
+        requested: &str,
+        target: &Target,
+    ) -> Result<Option<(SystemPromptRow, String)>, ApiError> {
+        let prompts = self.inner.store.list_system_prompts(None, None)?;
+        let enabled = |row: &&SystemPromptRow| row.enabled;
+        let pick = |kind: &str, name: &str| {
+            prompts
+                .iter()
+                .find(|row| row.target_kind == kind && row.target == name)
+                .filter(enabled)
+        };
+        let found = if target.provider == "combo" {
+            pick("combo", &target.model)
+        } else if requested.starts_with("auto/") || target.provider == "auto" {
+            pick("auto", requested)
+                .or_else(|| pick("auto", &target.model))
+                .or_else(|| pick("provider", &target.provider))
+        } else {
+            let canonical = format!("{}/{}", target.provider, target.model);
+            pick("model", &canonical)
+                .or_else(|| pick("model", &target.model))
+                .or_else(|| pick("provider", &target.provider))
+        };
+        let Some(row) = found else {
+            return Ok(None);
+        };
+        let text = render_prompt(&row.text, &target.model, &target.provider);
+        Ok(Some((row.clone(), text)))
+    }
+
+    /// Applies [`resolve_prompt`] to the request messages and returns `(prompt_id, version)`.
+    pub fn apply_prompt(
+        &self,
+        request: &mut ChatRequest,
+        requested: &str,
+        target: &Target,
+    ) -> Result<Option<(String, i64)>, ApiError> {
+        let Some((row, text)) = self.resolve_prompt(requested, target)? else {
+            return Ok(None);
+        };
+        apply_prompt_text(&mut request.messages, &row.mode, &text);
+        Ok(Some((row.id, row.version)))
+    }
+
     pub async fn test_model(&self, model: &str) -> Value {
         let entry = ob_router::Entry::V1;
-        let mut model = model.trim().to_string();
-        if !model.contains('/')
-            && let Some((provider, to)) = self.bare_model_alias(&model)
-        {
-            model = format!("{provider}/{to}");
-        }
-        let mut target = match self.router().resolve(entry, &model) {
+        let model = model.trim().to_string();
+        let target = match self.router().resolve(entry, &model) {
             Ok(target) => target,
             Err(error) => return test_error(&model, 0, &error),
         };
-        self.apply_model_alias(&mut target);
         self.test_target(&model, target).await
     }
 
@@ -2033,41 +3228,94 @@ fn apply_gates(policy: &mut ob_router::ProviderPolicy, gates: &serde_json::Map<S
     }
 }
 
-#[derive(Default)]
-struct AliasIndex {
-    prefixes: BTreeMap<String, String>,
-    models: HashMap<String, HashMap<String, String>>,
-    bare: HashMap<String, (String, String)>,
+/// The request id the server stashes in `ChatRequest.extra` for the tracking wrapper.
+pub const REQUEST_ID_EXTRA: &str = "_onebridge_request_id";
+
+/// Wraps every router provider so each account attempt and pre-commit failure becomes an
+/// `events` row with the request id, which the Logs timeline reads (PRD §5.9, observe
+/// contract). The shared key is removed before the provider sees the request.
+struct TrackingProvider {
+    inner: Arc<dyn Provider>,
+    events: Arc<EventBus>,
 }
 
-impl AliasIndex {
-    fn load(store: &Store) -> Result<Self, ApiError> {
-        let mut index = Self::default();
-        let mut bare_counts: HashMap<String, usize> = HashMap::new();
-        for alias in store.aliases()? {
-            match alias.kind.as_str() {
-                "prefix" => {
-                    index.prefixes.insert(alias.from, alias.to);
+#[async_trait]
+impl Provider for TrackingProvider {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    async fn models(&self, account: &Account) -> Result<Vec<ob_core::Model>, ChatError> {
+        self.inner.models(account).await
+    }
+
+    async fn chat(
+        &self,
+        account: &Account,
+        mut request: ChatRequest,
+    ) -> Result<ob_core::EventStream, ChatError> {
+        let request_id = request
+            .extra
+            .remove(REQUEST_ID_EXTRA)
+            .and_then(|value| value.as_str().map(str::to_string));
+        let model = request.model.clone();
+        if let Some(id) = &request_id {
+            self.events.emit(Event {
+                ts_ms: now_ms(),
+                level: Level::Info,
+                kind: "request.attempt".to_string(),
+                provider: Some(account.provider.clone()),
+                account_id: Some(account.id.clone()),
+                request_id: Some(id.clone()),
+                message: format!(
+                    "attempt on {} ({}/{})",
+                    account.name, account.provider, model
+                ),
+                data: json!({"model": model}),
+            });
+        }
+        match self.inner.chat(account, request).await {
+            Ok(stream) => Ok(stream),
+            Err(error) => {
+                if let Some(id) = &request_id {
+                    self.events.emit(Event {
+                        ts_ms: now_ms(),
+                        level: Level::Warn,
+                        kind: "request.failover".to_string(),
+                        provider: Some(account.provider.clone()),
+                        account_id: Some(account.id.clone()),
+                        request_id: Some(id.clone()),
+                        message: format!("attempt on {} failed: {}", account.name, error.message),
+                        data: json!({"code": error.envelope_code(), "model": model}),
+                    });
                 }
-                "model" => {
-                    if let Some(provider) = &alias.provider {
-                        index
-                            .models
-                            .entry(provider.clone())
-                            .or_default()
-                            .insert(alias.from.clone(), alias.to.clone());
-                        *bare_counts.entry(alias.from.clone()).or_default() += 1;
-                        index.bare.insert(alias.from, (provider.clone(), alias.to));
-                    }
-                }
-                _ => {}
+                Err(error)
             }
         }
-        // A bare alias is only usable when one provider owns it.
-        index
-            .bare
-            .retain(|name, _| bare_counts.get(name) == Some(&1));
-        Ok(index)
+    }
+
+    async fn quota(&self, account: &Account) -> Result<ob_core::Quota, ChatError> {
+        self.inner.quota(account).await
+    }
+
+    fn responder(&self) -> Option<&dyn ob_core::provider::Responder> {
+        self.inner.responder()
+    }
+
+    fn media(&self) -> Option<&dyn ob_core::provider::MediaMaker> {
+        self.inner.media()
+    }
+
+    fn login(&self) -> Option<&dyn ob_core::provider::Loginer> {
+        self.inner.login()
+    }
+
+    fn jobs(&self) -> Vec<JobSpec> {
+        self.inner.jobs()
+    }
+
+    fn shared_account(&self) -> Option<Account> {
+        self.inner.shared_account()
     }
 }
 
@@ -2078,6 +3326,302 @@ fn test_error(model: &str, latency_ms: u64, error: &ChatError) -> Value {
         "latency_ms": latency_ms,
         "error": {"code": error.envelope_code(), "message": error.message},
     })
+}
+
+// --- M3 admin helpers ---------------------------------------------------------------------
+
+/// Query of `GET /api/admin/requests` (observe contract).
+#[derive(Default, Deserialize)]
+pub struct RequestQuery {
+    #[serde(default)]
+    pub since_ms: Option<i64>,
+    #[serde(default)]
+    pub until_ms: Option<i64>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub key_id: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ComboBody {
+    mode: String,
+    #[serde(default)]
+    stickiness: Option<u32>,
+    steps: Vec<String>,
+    #[serde(default)]
+    force: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct AliasBody {
+    kind: String,
+    #[serde(default)]
+    provider: Option<String>,
+    from: String,
+    to: String,
+}
+
+#[derive(Deserialize)]
+struct PromptBody {
+    target_kind: String,
+    target: String,
+    mode: String,
+    text: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct PeerBody {
+    name: String,
+    url: String,
+    admin_key: String,
+    #[serde(default)]
+    cf_client_id: Option<String>,
+    #[serde(default)]
+    cf_client_secret: Option<String>,
+}
+
+/// One `requests` row as the dashboard sees it (observe contract).
+pub(crate) fn request_row_json(
+    row: &ob_store::RequestLog,
+    keys: &HashMap<String, String>,
+    accounts: &HashMap<String, String>,
+) -> Value {
+    let account_id = row.account_id.as_ref().map(|id| id.0.clone());
+    json!({
+        "id": row.id,
+        "ts_ms": row.ts_ms,
+        "key_id": row.key_id,
+        "key_name": row.key_id.as_ref().and_then(|id| keys.get(id)).cloned(),
+        "model": row.model,
+        "served_model": row.served_model,
+        "provider": row.provider,
+        "account_id": account_id,
+        "account_name": account_id.as_ref().and_then(|id| accounts.get(id)).cloned(),
+        "status": if row.status == 200 { "ok" } else { "error" },
+        "error_code": row.error_code,
+        "ttft_ms": row.ttft_ms,
+        "duration_ms": row.duration_ms,
+        "tokens": {
+            "in": row.tokens_in,
+            "out": row.tokens_out,
+            "cached": row.tokens_cached,
+            "reasoning": row.tokens_reasoning,
+        },
+        "failovers": row.failovers,
+    })
+}
+
+fn parse_cursor(cursor: &str) -> Option<(i64, String)> {
+    let (ts, id) = cursor.split_once(':')?;
+    Some((ts.parse().ok()?, id.to_string()))
+}
+
+/// Lower median of the samples; `None` when nothing was measured.
+fn percentile_50(samples: &mut [u32]) -> Option<u32> {
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_unstable();
+    Some(samples[(samples.len() - 1) / 2])
+}
+
+fn level_name(level: Level) -> &'static str {
+    match level {
+        Level::Info => "info",
+        Level::Warn => "warn",
+        Level::Error => "error",
+    }
+}
+
+/// `{{date}}`, `{{model}}` and `{{provider}}` are the only variables (PRD §5.16).
+fn render_prompt(text: &str, model: &str, provider: &str) -> String {
+    text.replace("{{date}}", &utc_date())
+        .replace("{{model}}", model)
+        .replace("{{provider}}", provider)
+}
+
+fn apply_prompt_text(messages: &mut Vec<ob_core::Message>, mode: &str, text: &str) {
+    let system_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role == Role::System)
+        .map(|(index, _)| index)
+        .collect();
+    let prompt = ob_core::Message {
+        role: Role::System,
+        content: json!(text),
+        name: None,
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+    };
+    match mode {
+        "replace" => {
+            messages.retain(|message| message.role != Role::System);
+            messages.insert(0, prompt);
+        }
+        "append" => {
+            let at = system_indices.last().map(|index| index + 1).unwrap_or(0);
+            messages.insert(at, prompt);
+        }
+        // `prepend` is the default: the owner's prompt goes before the client's.
+        _ => {
+            let at = system_indices.first().copied().unwrap_or(0);
+            messages.insert(at, prompt);
+        }
+    }
+}
+
+/// `YYYY-MM-DD` in UTC without a date crate (the observed contract uses timestamps, not zones).
+fn utc_date() -> String {
+    let days = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() / 86_400)
+        .unwrap_or(0) as i64;
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn valid_combo_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=48).contains(&bytes.len())
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        && bytes
+            .iter()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+}
+
+fn combo_json(
+    row: &ob_store::ComboRow,
+    gone_models: &HashSet<(String, String)>,
+    router: &Router,
+) -> Value {
+    let steps: Vec<Value> = row
+        .steps
+        .iter()
+        .map(|step| {
+            let gone = router
+                .resolve(ob_router::Entry::V1, step)
+                .ok()
+                .is_some_and(|target| gone_models.contains(&(target.provider, target.model)));
+            json!({"model": step, "gone": gone})
+        })
+        .collect();
+    json!({
+        "name": row.name,
+        "mode": row.mode,
+        "stickiness": row.stickiness,
+        "steps": steps,
+        "updated_at_ms": row.updated_at_ms,
+    })
+}
+
+fn alias_json(row: ob_store::AliasRow) -> Value {
+    json!({
+        "id": row.id.to_string(),
+        "kind": row.kind,
+        "provider": row.provider,
+        "from": row.from,
+        "to": row.to,
+        "source": row.source,
+    })
+}
+
+fn prompt_json(row: SystemPromptRow) -> Value {
+    json!({
+        "id": row.id,
+        "target_kind": row.target_kind,
+        "target": row.target,
+        "mode": row.mode,
+        "text": row.text,
+        "enabled": row.enabled,
+        "version": row.version,
+        "updated_at_ms": row.updated_at_ms,
+    })
+}
+
+fn peer_json(peer: PeerRow) -> Value {
+    json!({
+        "id": peer.id,
+        "name": peer.name,
+        "url": peer.url,
+        "admin_key_hint": peer.admin_key_hint,
+        "cf_client_id_set": peer.cf_client_id.is_some(),
+        "status": peer.status,
+        "last_seen_ms": peer.last_seen_ms,
+    })
+}
+
+fn peer_url_allowed(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    authority.starts_with("127.0.0.1")
+        || authority.starts_with("localhost")
+        || authority.starts_with("[::1]")
+}
+
+fn secret_hint(secret: &Secret) -> Option<String> {
+    let text = secret.expose_str()?;
+    Some(last4(text))
+}
+
+fn last4(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    chars[chars.len().saturating_sub(4)..].iter().collect()
+}
+
+fn newest_file_ms(dir: &std::path::Path) -> Option<i64> {
+    let mut newest = None;
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("onebridge-") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH) else {
+            continue;
+        };
+        let ms = since.as_millis() as i64;
+        newest = Some(newest.map_or(ms, |current: i64| current.max(ms)));
+    }
+    newest
 }
 
 pub fn now_ms() -> i64 {

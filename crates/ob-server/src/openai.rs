@@ -22,7 +22,9 @@ use axum::{
     },
 };
 use futures::{Stream, StreamExt};
-use ob_core::{ChatError, ChatEvent, ChatRequest, EventStream, FinishReason, Role, Usage};
+use ob_core::{
+    ChatError, ChatEvent, ChatRequest, EventSink, EventStream, FinishReason, Role, Usage,
+};
 use ob_router::{Entry, Target};
 use ob_store::RequestLog;
 use serde_json::{Value, json};
@@ -220,8 +222,8 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
     request.conversation_key = conversation_key(&request);
     request.allow_model_fallback = true;
 
-    // Resolve after the alias pass; on `/v1` a bare `gemini-auto` is a model alias too.
-    let mut target = match resolve_target(ctx, &entry, &client_model) {
+    // Resolve after the alias pass; the router owns aliases now (PRD §5.6.2).
+    let target = match resolve_target(ctx, &entry, &client_model) {
         Ok(target) => target,
         Err(error) => {
             log_failed(
@@ -238,9 +240,34 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
             return chat_error_response(&error);
         }
     };
-    ctx.surface.apply_model_alias(&mut target);
+
+    // System prompts are applied after model resolution and before the provider (PRD §5.16).
+    let prompt_meta = match ctx
+        .surface
+        .apply_prompt(&mut request, &client_model, &target)
+    {
+        Ok(applied) => applied,
+        Err(error) => {
+            log_failed(
+                ctx,
+                &request_id,
+                &principal,
+                Some(&target.provider),
+                None,
+                &client_model,
+                error.status,
+                &error.code,
+                started.elapsed(),
+            );
+            return api_error_response(error);
+        }
+    };
 
     let router = ctx.surface.router();
+    request.extra.insert(
+        crate::surface::REQUEST_ID_EXTRA.to_string(),
+        json!(request_id.clone()),
+    );
     let routed = match router.chat(&target, &principal.filter, request).await {
         Ok(routed) => routed,
         Err(error) => {
@@ -262,9 +289,20 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
     let provider = routed.provider.clone();
     let account = routed.account.clone();
     let attempts = routed.attempts;
+    request_event(
+        &ctx.events,
+        &request_id,
+        "request.commit",
+        ob_core::Level::Info,
+        Some(&provider),
+        Some(&account.0),
+        format!("committed after {attempts} attempt(s)"),
+        json!({"attempts": attempts}),
+    );
 
     let mut meta = LogMeta {
         store: ctx.store.clone(),
+        events: ctx.events.clone(),
         id: request_id.clone(),
         key_id: principal.key_id.clone(),
         model: client_model.clone(),
@@ -273,6 +311,8 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
         attempts,
         started,
         logged: false,
+        prompt_id: prompt_meta.as_ref().map(|(id, _)| id.clone()),
+        prompt_version: prompt_meta.as_ref().map(|(_, version)| *version),
     };
 
     if incoming.stream {
@@ -311,6 +351,16 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
     }
     let latency_ms = started.elapsed().as_millis() as u64;
     if let Some(error) = failure {
+        request_event(
+            &ctx.events,
+            &request_id,
+            "request.error",
+            ob_core::Level::Warn,
+            Some(&provider),
+            Some(&account.0),
+            format!("request failed after commit: {}", error.message),
+            json!({"code": error.envelope_code()}),
+        );
         meta.log(
             chat_error_status(&error),
             Some(error.envelope_code()),
@@ -321,6 +371,16 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
         );
         return chat_error_response(&error);
     }
+    request_event(
+        &ctx.events,
+        &request_id,
+        "request.done",
+        ob_core::Level::Info,
+        Some(&provider),
+        Some(&account.0),
+        "answer complete".to_string(),
+        json!({"status": 200}),
+    );
     meta.log(
         200,
         None,
@@ -405,15 +465,6 @@ fn parse_incoming(value: Value) -> Result<Incoming, ApiError> {
 }
 
 fn resolve_target(ctx: &Ctx, entry: &Entry, client_model: &str) -> Result<Target, ChatError> {
-    if matches!(entry, Entry::V1)
-        && !client_model.contains('/')
-        && let Some((provider, to)) = ctx.surface.bare_model_alias(client_model)
-    {
-        return Ok(Target {
-            provider,
-            model: to,
-        });
-    }
     ctx.surface.router().resolve(entry.clone(), client_model)
 }
 
@@ -493,6 +544,7 @@ fn headers_for(response: &mut Response, request_id: &str, provider: &str, accoun
 
 struct LogMeta {
     store: ob_store::Store,
+    events: crate::EventBus,
     id: String,
     key_id: String,
     model: String,
@@ -501,9 +553,24 @@ struct LogMeta {
     attempts: usize,
     started: Instant,
     logged: bool,
+    prompt_id: Option<String>,
+    prompt_version: Option<i64>,
 }
 
 impl LogMeta {
+    fn event(&self, kind: &str, level: ob_core::Level, message: String, data: Value) {
+        request_event(
+            &self.events,
+            &self.id,
+            kind,
+            level,
+            Some(&self.provider),
+            Some(&self.account),
+            message,
+            data,
+        );
+    }
+
     fn log(
         &mut self,
         status: u16,
@@ -517,7 +584,7 @@ impl LogMeta {
             return;
         }
         self.logged = true;
-        let _ = self.store.log_request(RequestLog {
+        let row = RequestLog {
             id: self.id.clone(),
             ts_ms: now_ms(),
             key_id: Some(self.key_id.clone()),
@@ -525,8 +592,8 @@ impl LogMeta {
             served_model,
             provider: Some(self.provider.clone()),
             account_id: Some(ob_core::AccountId(self.account.clone())),
-            prompt_id: None,
-            prompt_version: None,
+            prompt_id: self.prompt_id.clone(),
+            prompt_version: self.prompt_version,
             status,
             error_code,
             ttft_ms: ttft_ms.map(|value| value.min(u32::MAX as u64) as u32),
@@ -536,7 +603,22 @@ impl LogMeta {
             tokens_cached: usage.cached,
             tokens_reasoning: usage.reasoning,
             failovers: self.attempts.saturating_sub(1).min(255) as u8,
+        };
+        // The dashboard's live tail (`request.logged`) gets the contract row. Names stay
+        // unknown here; the store join fills them in the list route.
+        let payload =
+            crate::surface::request_row_json(&row, &Default::default(), &Default::default());
+        self.events.publish(ob_core::Event {
+            ts_ms: row.ts_ms,
+            level: ob_core::Level::Info,
+            kind: "request.logged".to_string(),
+            provider: row.provider.clone(),
+            account_id: row.account_id.clone(),
+            request_id: Some(row.id.clone()),
+            message: format!("request {} logged", row.id),
+            data: payload,
         });
+        let _ = self.store.log_request(row);
     }
 }
 
@@ -638,6 +720,12 @@ impl ChatSse {
             self.push_usage();
         }
         self.push_done();
+        self.meta.event(
+            "request.done",
+            ob_core::Level::Info,
+            "stream finished".to_string(),
+            json!({"status": 200}),
+        );
         self.meta.log(
             200,
             None,
@@ -663,6 +751,12 @@ impl ChatSse {
         });
         self.push_data(&body.to_string());
         self.push_done();
+        self.meta.event(
+            "request.error",
+            ob_core::Level::Warn,
+            format!("stream failed: {}", error.message),
+            json!({"code": error.envelope_code()}),
+        );
         self.meta.log(
             chat_error_status(error),
             Some(error.envelope_code()),
@@ -678,6 +772,12 @@ impl ChatSse {
             return;
         }
         self.done = true;
+        self.meta.event(
+            "request.error",
+            ob_core::Level::Warn,
+            "client disconnected".to_string(),
+            json!({"code": "client_disconnected"}),
+        );
         self.meta.log(
             499,
             Some("client_disconnected".to_string()),
@@ -745,6 +845,12 @@ impl Stream for ChatSse {
                 Poll::Ready(None) => {
                     this.done = true;
                     this.push_done();
+                    this.meta.event(
+                        "request.done",
+                        ob_core::Level::Info,
+                        "upstream stream ended".to_string(),
+                        json!({"status": 200}),
+                    );
                     this.meta.log(
                         200,
                         None,
@@ -830,5 +936,41 @@ fn log_failed(
         tokens_cached: 0,
         tokens_reasoning: 0,
         failovers: 0,
+    });
+    request_event(
+        &ctx.events,
+        request_id,
+        "request.error",
+        ob_core::Level::Warn,
+        provider,
+        account,
+        format!("request failed: {error_code}"),
+        json!({"code": error_code, "status": status}),
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call names every field of a timeline event"
+)]
+fn request_event(
+    events: &crate::EventBus,
+    request_id: &str,
+    kind: &str,
+    level: ob_core::Level,
+    provider: Option<&str>,
+    account: Option<&str>,
+    message: String,
+    data: Value,
+) {
+    events.emit(ob_core::Event {
+        ts_ms: now_ms(),
+        level,
+        kind: kind.to_string(),
+        provider: provider.map(str::to_string),
+        account_id: account.map(|id| ob_core::AccountId(id.to_string())),
+        request_id: Some(request_id.to_string()),
+        message,
+        data,
     });
 }
