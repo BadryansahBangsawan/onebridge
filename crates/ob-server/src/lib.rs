@@ -37,6 +37,8 @@ use crate::http_error::envelope;
 
 mod admin;
 mod auth;
+pub mod auto;
+pub mod bench;
 mod handlers;
 mod http_error;
 mod jwt;
@@ -312,6 +314,13 @@ fn build(ctx: Ctx) -> Router {
         )
         .route("/api/admin/peers/{id}", delete(admin::delete_peer))
         .route("/api/admin/peers/{id}/test", post(admin::test_peer))
+        .route("/api/admin/auto-profiles", get(auto::list))
+        .route(
+            "/api/admin/auto-profiles/{name}",
+            put(auto::put).delete(auto::delete),
+        )
+        .route("/api/admin/bench", get(bench::list))
+        .route("/api/admin/bench/run", post(bench::run))
         .route("/api/admin/telegram/test", post(admin::telegram_test))
         .route_layer(middleware::from_fn_with_state(
             ctx.clone(),

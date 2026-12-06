@@ -218,6 +218,46 @@ pub struct PeerRow {
     pub last_seen_ms: Option<i64>,
 }
 
+/// One `auto/*` profile (PRD §5.16). Capabilities and weights are JSON so a new field does
+/// not need a migration; the server validates them before saving.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutoProfileRow {
+    /// `auto/<short>`, the name the dashboard and the router share.
+    pub name: String,
+    pub required: serde_json::Value,
+    pub allow_providers: Vec<String>,
+    pub deny_providers: Vec<String>,
+    pub weights: serde_json::Value,
+    /// Shipped profiles cannot be deleted.
+    pub seed: bool,
+    pub updated_at_ms: Option<i64>,
+}
+
+/// One benchmark run against one model (PRD §5.16).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BenchRunRow {
+    pub id: String,
+    /// The upstream model id, bare (the dashboard joins it with `provider`).
+    pub model: String,
+    pub provider: String,
+    pub started_ms: i64,
+    pub score_total: i64,
+    /// `{tools, json, code, math, format}`, each 0–100.
+    pub scores: serde_json::Value,
+    pub ttft_ms: Option<i64>,
+    pub tokens_per_s: f64,
+    pub tokens_used: i64,
+}
+
+/// One `requests` row reduced to what auto scoring and the bench scheduler need.
+#[derive(Clone, Debug)]
+pub struct RequestStatRow {
+    pub provider: String,
+    pub model: String,
+    pub ok: bool,
+    pub ttft_ms: Option<u32>,
+}
+
 /// Aggregated request counters for the usage and overview pages.
 #[derive(Clone, Debug, Default)]
 pub struct UsageAggRow {
@@ -1342,6 +1382,197 @@ impl Store {
         })
     }
 
+    // --- M6 admin: auto profiles and benchmark runs (PRD §5.16) -----------------------
+
+    pub fn auto_profiles(&self) -> Result<Vec<AutoProfileRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT name, caps_required, min_context, providers_allow, providers_deny,
+                        weights, seed
+                 FROM auto_profiles ORDER BY name",
+            )?;
+            let rows = stmt.query_map([], auto_profile_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn auto_profile(&self, name: &str) -> Result<Option<AutoProfileRow>> {
+        self.inner.readers.with(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT name, caps_required, min_context, providers_allow, providers_deny,
+                            weights, seed
+                     FROM auto_profiles WHERE name = ?1",
+                    [name],
+                    auto_profile_row,
+                )
+                .optional()?)
+        })
+    }
+
+    /// Inserts or replaces an owner profile. Seed rows keep their flag and `updated_at` is
+    /// bumped on every save.
+    pub fn put_auto_profile(&self, row: AutoProfileRow) -> Result<()> {
+        let mut required = row.required;
+        let min_context = required
+            .get("min_context")
+            .and_then(serde_json::Value::as_i64)
+            .filter(|value| *value > 0);
+        if let serde_json::Value::Object(map) = &mut required {
+            map.remove("min_context");
+        }
+        let required = required.to_string();
+        let allow = serde_json::to_string(&row.allow_providers)?;
+        let deny = serde_json::to_string(&row.deny_providers)?;
+        let weights = row.weights.to_string();
+        self.write(move |conn| {
+            conn.execute(
+                "INSERT INTO auto_profiles
+                    (name, caps_required, min_context, providers_allow, providers_deny, weights,
+                     enabled, seed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0)
+                 ON CONFLICT (name) DO UPDATE SET
+                     caps_required = excluded.caps_required,
+                     min_context = excluded.min_context,
+                     providers_allow = excluded.providers_allow,
+                     providers_deny = excluded.providers_deny,
+                     weights = excluded.weights",
+                params![row.name, required, min_context, allow, deny, weights],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Deletes a profile. `Some(true)` means it exists but is a seed and was kept.
+    pub fn delete_auto_profile(&self, name: &str) -> Result<Option<bool>> {
+        let name = name.to_string();
+        self.write(move |conn| {
+            let seed: Option<bool> = conn
+                .query_row(
+                    "SELECT seed FROM auto_profiles WHERE name = ?1",
+                    [&name],
+                    |row| row.get::<_, i64>(0).map(|value| value != 0),
+                )
+                .optional()?;
+            let Some(seed) = seed else {
+                return Ok(None);
+            };
+            if seed {
+                return Ok(Some(true));
+            }
+            conn.execute("DELETE FROM auto_profiles WHERE name = ?1", [&name])?;
+            Ok(Some(false))
+        })
+    }
+
+    pub fn bench_runs(&self, model: Option<&str>) -> Result<Vec<BenchRunRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, model, provider, ts, total, scores, ttft_ms, tok_s, tokens
+                 FROM bench_runs
+                 WHERE (?1 IS NULL OR model = ?1 OR provider || '/' || model = ?1)
+                 ORDER BY ts DESC LIMIT 500",
+            )?;
+            let rows = stmt.query_map([model], bench_run_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn insert_bench_run(&self, row: BenchRunRow) -> Result<()> {
+        let scores = row.scores.to_string();
+        self.write(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO bench_runs
+                    (id, model, provider, ts, total, scores, ttft_ms, tok_s, tokens)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    row.id,
+                    row.model,
+                    row.provider,
+                    row.started_ms,
+                    row.score_total,
+                    scores,
+                    row.ttft_ms,
+                    row.tokens_per_s,
+                    row.tokens_used
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The latest score per provider+model, for `ModelStats.bench_score`.
+    pub fn latest_bench_scores(&self) -> Result<Vec<(String, String, f64)>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT b.provider, b.model, b.total
+                 FROM bench_runs b
+                 WHERE b.ts = (
+                     SELECT MAX(ts) FROM bench_runs
+                     WHERE provider = b.provider AND model = b.model
+                 )",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, f64>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// When a model was last benchmarked, for the seven-day nightly rule.
+    pub fn last_bench_ms(&self, provider: &str, model: &str) -> Result<Option<i64>> {
+        self.inner.readers.with(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT MAX(ts) FROM bench_runs WHERE provider = ?1 AND model = ?2",
+                    params![provider, model],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    /// Rows for the 24-hour auto score: success flag and TTFT only.
+    pub fn request_stats_since(&self, since_ms: i64) -> Result<Vec<RequestStatRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT provider, model, status, ttft_ms
+                 FROM requests
+                 WHERE ts >= ?1 AND provider IS NOT NULL AND provider <> ''",
+            )?;
+            let rows = stmt.query_map([since_ms], |row| {
+                Ok(RequestStatRow {
+                    provider: row.get(0)?,
+                    model: row.get(1)?,
+                    ok: row.get::<_, i64>(2)? == 200,
+                    ttft_ms: row.get(3)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     // --- M3 admin: request log, events, usage -----------------------------------------
 
     pub fn request_by_id(&self, id: &str) -> Result<Option<RequestLog>> {
@@ -2251,6 +2482,42 @@ fn raw_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLog> {
         tokens_cached: row.get::<_, i64>(15)? as u64,
         tokens_reasoning: row.get::<_, i64>(16)? as u64,
         failovers: row.get::<_, i64>(17)? as u8,
+    })
+}
+
+fn auto_profile_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutoProfileRow> {
+    let allow: String = row.get(3)?;
+    let deny: String = row.get(4)?;
+    let mut required: serde_json::Value =
+        serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or_default();
+    if let serde_json::Value::Object(map) = &mut required {
+        map.insert(
+            "min_context".to_string(),
+            serde_json::json!(row.get::<_, Option<i64>>(2)?),
+        );
+    }
+    Ok(AutoProfileRow {
+        name: row.get(0)?,
+        required,
+        allow_providers: serde_json::from_str(&allow).unwrap_or_default(),
+        deny_providers: serde_json::from_str(&deny).unwrap_or_default(),
+        weights: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or_default(),
+        seed: row.get::<_, i64>(6)? != 0,
+        updated_at_ms: None,
+    })
+}
+
+fn bench_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BenchRunRow> {
+    Ok(BenchRunRow {
+        id: row.get(0)?,
+        model: row.get(1)?,
+        provider: row.get(2)?,
+        started_ms: row.get(3)?,
+        score_total: row.get::<_, f64>(4)? as i64,
+        scores: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or_default(),
+        ttft_ms: row.get(6)?,
+        tokens_per_s: row.get(7)?,
+        tokens_used: row.get(8)?,
     })
 }
 

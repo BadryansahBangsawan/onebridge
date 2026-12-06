@@ -287,6 +287,8 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
     };
     let ttft_ms = started.elapsed().as_millis() as u64;
     let provider = routed.provider.clone();
+    // The answer to `auto/<name>` names the model that actually served it (PRD §5.16).
+    let served_model = routed.model.clone();
     let account = routed.account.clone();
     let attempts = routed.attempts;
     request_event(
@@ -318,7 +320,7 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
     if incoming.stream {
         let stream = ChatSse::new(
             routed.stream,
-            client_model,
+            client_model.clone(),
             incoming.include_usage,
             meta,
             ttft_ms,
@@ -327,6 +329,7 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
             .keep_alive(KeepAlive::new().interval(STREAM_IDLE_PING).text("ping"))
             .into_response();
         headers_for(&mut response, &request_id, &provider, &account.0);
+        auto_model_header(&mut response, &client_model, &provider, &served_model);
         return response;
     }
 
@@ -419,6 +422,7 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
     });
     let mut response = Json(body).into_response();
     headers_for(&mut response, &request_id, &provider, &account.0);
+    auto_model_header(&mut response, &client_model, &provider, &served_model);
     response
 }
 
@@ -513,6 +517,17 @@ fn message_text(content: &Value) -> Option<String> {
             Some(out)
         }
         _ => None,
+    }
+}
+
+fn auto_model_header(response: &mut Response, client_model: &str, provider: &str, model: &str) {
+    if !client_model.starts_with("auto/") {
+        return;
+    }
+    if let Ok(value) = HeaderValue::from_str(&format!("{provider}/{model}")) {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("x-onebridge-model"), value);
     }
 }
 

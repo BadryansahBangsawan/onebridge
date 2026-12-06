@@ -26,6 +26,10 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0004_probe_reports.sql"),
     ),
     ("0005_combos", include_str!("../migrations/0005_combos.sql")),
+    (
+        "0006_auto_bench",
+        include_str!("../migrations/0006_auto_bench.sql"),
+    ),
 ];
 
 pub(crate) fn now_ms() -> i64 {

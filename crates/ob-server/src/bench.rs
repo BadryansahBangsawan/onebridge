@@ -1,0 +1,517 @@
+//! The benchmark suite and its scheduler job (PRD §5.16).
+//!
+//! Five short prompts are scored by deterministic checks, never by another model. A run goes
+//! through the router like a normal request, so the score reflects what a client would get.
+//! Results live in `bench_runs`; the nightly job stays inside each provider's request budget.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use futures::StreamExt;
+use ob_core::{ChatEvent, ChatRequest, Job, Message, Role};
+use ob_router::{AccountFilter, Target};
+use ob_store::BenchRunRow;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{
+    Ctx,
+    http_error::envelope,
+    surface::{ApiError, Surface},
+};
+
+/// The nightly job wakes every 15 minutes and starts once per night, at or after the stored
+/// hour. The write is local SQLite; the cost is a `settings` read.
+pub const NIGHTLY_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// Requests one benchmark run spends: one per category.
+const RUN_REQUESTS: usize = 5;
+
+/// The suite is small; a hung provider must not hold the job forever.
+const RUN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What a provider may spend in one night when the settings do not say otherwise.
+const DEFAULT_BUDGET: u64 = 20;
+
+#[derive(Default, Deserialize)]
+pub(crate) struct BenchQuery {
+    model: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RunBody {
+    model: Option<String>,
+    provider: Option<String>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn failure(error: ApiError) -> Response {
+    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    envelope(status, &error.message, "invalid_request_error", &error.code)
+}
+
+// --- routes -------------------------------------------------------------------------------
+
+pub(crate) async fn list(State(ctx): State<Ctx>, Query(query): Query<BenchQuery>) -> Response {
+    match ctx.store.bench_runs(query.model.as_deref()) {
+        Ok(rows) => Json(Value::Array(rows.into_iter().map(run_json).collect())).into_response(),
+        Err(error) => failure(error.into()),
+    }
+}
+
+pub(crate) async fn run(State(ctx): State<Ctx>, body: Bytes) -> Response {
+    let body: RunBody = if body.is_empty() {
+        RunBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(error) => return failure(ApiError::invalid(format!("invalid JSON body: {error}"))),
+        }
+    };
+    let selected = match select_models(
+        &ctx.surface,
+        body.model.as_deref(),
+        body.provider.as_deref(),
+        false,
+    ) {
+        Ok(models) => models,
+        Err(error) => return failure(error),
+    };
+    let queued = selected.len();
+    if queued > 0 {
+        let surface = ctx.surface.clone();
+        tokio::spawn(async move {
+            run_models(&surface, selected).await;
+        });
+    }
+    (StatusCode::ACCEPTED, Json(json!({"queued": queued}))).into_response()
+}
+
+fn run_json(row: BenchRunRow) -> Value {
+    json!({
+        "id": row.id,
+        "model": row.model,
+        "provider": row.provider,
+        "started_ms": row.started_ms,
+        "score_total": row.score_total,
+        "scores": row.scores,
+        "ttft_ms": row.ttft_ms,
+        "tokens_per_s": row.tokens_per_s,
+        "tokens_used": row.tokens_used,
+    })
+}
+
+// --- model selection ----------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct JobModel {
+    provider: String,
+    model: String,
+}
+
+/// Resolves the request filter to concrete provider+upstream-model pairs. `due_only` is the
+/// nightly rule: `new`, or not benchmarked in the last seven days.
+fn select_models(
+    surface: &Surface,
+    model: Option<&str>,
+    provider: Option<&str>,
+    due_only: bool,
+) -> Result<Vec<JobModel>, ApiError> {
+    let rows = surface.store().list_models(None)?;
+    let mut selected: Vec<JobModel> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for row in rows {
+        if row.state == "gone" {
+            continue;
+        }
+        if provider.is_some_and(|provider| provider != row.provider) {
+            continue;
+        }
+        let public_id = format!("{}/{}", row.provider, row.id);
+        if let Some(wanted) = model {
+            let matches = wanted == public_id || wanted == row.id;
+            if !matches {
+                continue;
+            }
+        } else if due_only {
+            let due = row.state == "new"
+                || surface
+                    .store()
+                    .last_bench_ms(&row.provider, &row.id)?
+                    .is_none_or(|last| now_ms() - last >= 7 * 24 * 60 * 60 * 1000);
+            if !due {
+                continue;
+            }
+        }
+        if seen.insert((row.provider.clone(), row.id.clone())) {
+            selected.push(JobModel {
+                provider: row.provider,
+                model: row.id,
+            });
+        }
+    }
+    if model.is_some() && selected.is_empty() {
+        return Err(ApiError::invalid("unknown model"));
+    }
+    selected.sort_by(|a, b| (&a.provider, &a.model).cmp(&(&b.provider, &b.model)));
+    Ok(selected)
+}
+
+// --- nightly job --------------------------------------------------------------------------
+
+pub struct NightlyJob {
+    surface: Surface,
+}
+
+impl NightlyJob {
+    pub fn new(surface: Surface) -> Self {
+        Self { surface }
+    }
+}
+
+#[async_trait::async_trait]
+impl Job for NightlyJob {
+    async fn run(&self) -> Result<(), ob_core::ChatError> {
+        let settings = self
+            .surface
+            .store()
+            .setting("bench")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| json!({}));
+        let hour = settings
+            .get("hour")
+            .and_then(Value::as_str)
+            .map(parse_hour)
+            .unwrap_or(2 * 60);
+        let now = now_ms();
+        let day = now / 1000 / 86_400;
+        let minutes = (now / 1000 % 86_400) / 60;
+        let last_night = self
+            .surface
+            .store()
+            .setting("bench.last_night")
+            .ok()
+            .flatten()
+            .and_then(|value| value.as_i64());
+        if minutes < hour || last_night == Some(day) {
+            return Ok(());
+        }
+        // Mark the night before running so a long run cannot start twice.
+        let _ = self
+            .surface
+            .store()
+            .set_setting("bench.last_night", &json!(day));
+
+        let budgets = nightly_budgets(&settings);
+        let mut models = match select_models(&self.surface, None, None, true) {
+            Ok(models) => models,
+            Err(_) => return Ok(()),
+        };
+        // Spend the budget in provider order, five requests at a time.
+        let mut remaining: HashMap<String, u64> = budgets;
+        models.retain(|model| {
+            let fallback = default_budget(&model.provider);
+            let left = remaining.entry(model.provider.clone()).or_insert(fallback);
+            if *left >= RUN_REQUESTS as u64 {
+                *left -= RUN_REQUESTS as u64;
+                true
+            } else {
+                false
+            }
+        });
+        run_models(&self.surface, models).await;
+        Ok(())
+    }
+}
+
+fn parse_hour(text: &str) -> i64 {
+    let mut parts = text.split(':');
+    let hour = parts.next().and_then(|part| part.parse::<i64>().ok());
+    let minute = parts.next().and_then(|part| part.parse::<i64>().ok());
+    match (hour, minute) {
+        (Some(hour), Some(minute)) if (0..24).contains(&hour) && (0..60).contains(&minute) => {
+            hour * 60 + minute
+        }
+        _ => 2 * 60,
+    }
+}
+
+/// The nightly default: 20 requests per provider, none for Antigravity (its quota is the
+/// most expensive; PRD §5.16).
+fn default_budget(provider: &str) -> u64 {
+    if provider == "antigravity" {
+        0
+    } else {
+        DEFAULT_BUDGET
+    }
+}
+
+fn nightly_budgets(settings: &Value) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    if let Some(map) = settings.get("nightly_budget").and_then(Value::as_object) {
+        for (provider, value) in map {
+            if let Some(budget) = value.as_u64() {
+                out.insert(provider.clone(), budget);
+            }
+        }
+    }
+    out
+}
+
+// --- running ------------------------------------------------------------------------------
+
+/// One run per provider at a time, shared by the nightly job and manual runs (PRD §5.16).
+fn provider_locks() -> &'static tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: LazyLock<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
+    &LOCKS
+}
+
+async fn provider_lock(provider: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let lock = {
+        let mut locks = provider_locks().lock().await;
+        Arc::clone(locks.entry(provider.to_string()).or_default())
+    };
+    lock.lock_owned().await
+}
+
+/// Runs the suite over the selected models, one provider at a time. Failures are recorded as
+/// zero scores, so one broken model never stops the rest.
+async fn run_models(surface: &Surface, models: Vec<JobModel>) {
+    for model in models {
+        let _guard = provider_lock(&model.provider).await;
+        if let Err(message) = run_one(surface, &model).await {
+            tracing::warn!(provider = %model.provider, model = %model.model, %message, "bench run failed");
+        }
+    }
+}
+
+async fn run_one(surface: &Surface, model: &JobModel) -> Result<(), String> {
+    let started_ms = now_ms();
+    let target = Target {
+        provider: model.provider.clone(),
+        model: model.model.clone(),
+    };
+    let mut scores = serde_json::Map::new();
+    let mut total_ttft: Option<u64> = None;
+    let mut tokens_used = 0u64;
+    let mut output_tokens = 0u64;
+    let mut generation_ms = 0u64;
+    for case in cases() {
+        match run_case(surface, &target, &case).await {
+            Ok((score, used, output, ttft, duration)) => {
+                scores.insert(case.name.to_string(), json!(score));
+                tokens_used += used;
+                output_tokens += output;
+                generation_ms += duration.saturating_sub(ttft).max(1);
+                total_ttft = Some(total_ttft.map_or(ttft, |old| old.min(ttft)));
+            }
+            Err(message) => {
+                tracing::warn!(model = %model.model, case = case.name, %message, "bench case failed");
+                scores.insert(case.name.to_string(), json!(0));
+            }
+        }
+    }
+    let score_total = if scores.is_empty() {
+        0
+    } else {
+        let sum: u64 = scores.values().filter_map(Value::as_u64).sum();
+        sum / scores.len() as u64
+    };
+    let row = BenchRunRow {
+        id: uuid::Uuid::new_v4().to_string(),
+        model: model.model.clone(),
+        provider: model.provider.clone(),
+        started_ms,
+        score_total: score_total as i64,
+        scores: Value::Object(scores),
+        ttft_ms: total_ttft.map(|value| value as i64),
+        tokens_per_s: if generation_ms > 0 {
+            output_tokens as f64 * 1000.0 / generation_ms as f64
+        } else {
+            0.0
+        },
+        tokens_used: tokens_used as i64,
+    };
+    let summary = json!({
+        "id": row.id,
+        "model": row.model,
+        "provider": row.provider,
+        "score_total": row.score_total,
+    });
+    if let Err(error) = surface.store().insert_bench_run(row) {
+        return Err(error.to_string());
+    }
+    surface.publish_event(
+        "bench.finished",
+        format!("bench finished for {}/{}", model.provider, model.model),
+        summary,
+    );
+    Ok(())
+}
+
+async fn run_case(
+    surface: &Surface,
+    target: &Target,
+    case: &Case,
+) -> Result<(u64, u64, u64, u64, u64), String> {
+    let request = case.request(&target.model);
+    let router = surface.router();
+    let started = Instant::now();
+    let routed = tokio::time::timeout(
+        RUN_TIMEOUT,
+        router.chat(target, &AccountFilter::Any, request),
+    )
+    .await
+    .map_err(|_| "timed out".to_string())?
+    .map_err(|error| error.message.clone())?;
+    let ttft = started.elapsed().as_millis() as u64;
+    let mut stream = routed.stream;
+    let mut content = String::new();
+    let mut used = 0u64;
+    let mut output = 0u64;
+    let collect = async {
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(ChatEvent::Delta(text)) => content.push_str(&text),
+                Ok(ChatEvent::ToolCall {
+                    name, arguments, ..
+                }) => {
+                    content.push_str(&format!("tool:{}:{arguments}", name.unwrap_or_default()));
+                }
+                Ok(ChatEvent::Usage(usage)) => {
+                    used = used.max(usage.input + usage.output);
+                    output = output.max(usage.output);
+                }
+                Ok(ChatEvent::Done(_)) => break,
+                Ok(_) => {}
+                Err(error) => return Err(error.message),
+            }
+        }
+        Ok(())
+    };
+    tokio::time::timeout(RUN_TIMEOUT, collect)
+        .await
+        .map_err(|_| "timed out while reading the answer".to_string())??;
+    let duration = started.elapsed().as_millis() as u64;
+    let score = if (case.check)(&content) { 100 } else { 0 };
+    Ok((score, used, output, ttft, duration))
+}
+
+struct Case {
+    name: &'static str,
+    prompt: &'static str,
+    tools: Option<Vec<Value>>,
+    check: fn(&str) -> bool,
+}
+
+impl Case {
+    fn request(&self, model: &str) -> ChatRequest {
+        ChatRequest {
+            model: model.to_string(),
+            messages: vec![Message {
+                role: Role::User,
+                content: Value::String(self.prompt.to_string()),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }],
+            tools: self.tools.clone(),
+            tool_choice: None,
+            max_tokens: Some(256),
+            temperature: Some(0.0),
+            top_p: None,
+            stop: None,
+            response_format: None,
+            reasoning_effort: None,
+            extra: Default::default(),
+            allow_model_fallback: false,
+            conversation_key: None,
+        }
+    }
+}
+
+fn cases() -> Vec<Case> {
+    vec![
+        Case {
+            name: "tools",
+            prompt: "Call the add tool with a=2 and b=3.",
+            tools: Some(vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "add",
+                    "description": "Add two integers",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "a": {"type": "integer"},
+                            "b": {"type": "integer"}
+                        },
+                        "required": ["a", "b"]
+                    }
+                }
+            })]),
+            check: |content| {
+                let Some(rest) = content.strip_prefix("tool:add:") else {
+                    return false;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(rest) else {
+                    return false;
+                };
+                value.get("a").and_then(Value::as_i64) == Some(2)
+                    && value.get("b").and_then(Value::as_i64) == Some(3)
+            },
+        },
+        Case {
+            name: "json",
+            prompt: "Reply with only this JSON object: {\"answer\": 42}",
+            tools: None,
+            check: |content| {
+                serde_json::from_str::<Value>(content.trim())
+                    .ok()
+                    .and_then(|value| value.get("answer").and_then(Value::as_i64))
+                    == Some(42)
+            },
+        },
+        Case {
+            name: "code",
+            prompt: "Fix this Rust function so it adds: fn add(a: i32, b: i32) -> i32 { a - b }. Reply with the corrected function only.",
+            tools: None,
+            check: |content| {
+                let compact: String = content.split_whitespace().collect();
+                compact.contains("a+b") && !compact.contains("a-b")
+            },
+        },
+        Case {
+            name: "math",
+            prompt: "Compute 17 * 3 + 9. Reply with only the number.",
+            tools: None,
+            check: |content| content.trim() == "60",
+        },
+        Case {
+            name: "format",
+            prompt: "Reply with exactly OK:42 and nothing else.",
+            tools: None,
+            check: |content| content.trim() == "OK:42",
+        },
+    ]
+}
