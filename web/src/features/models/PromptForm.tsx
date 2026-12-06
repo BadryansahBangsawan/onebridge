@@ -1,4 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Eye } from "lucide-react";
 import { useState } from "react";
 import { ApiError, api, type PromptMode, type PromptTargetKind, type SystemPrompt } from "../../lib/api";
 import { Button } from "../../ui/Button";
@@ -21,6 +22,7 @@ import {
 
 const KINDS: PromptTargetKind[] = ["model", "combo", "auto", "provider"];
 const MODES: PromptMode[] = ["prepend", "append", "replace"];
+const VARIABLES = ["{{date}}", "{{model}}", "{{provider}}"] as const;
 
 /** Write or edit one prompt. Fixed-target mode is the model panel; free mode is the list dialog. */
 export function PromptForm({
@@ -48,6 +50,7 @@ export function PromptForm({
         : EMPTY_PROMPT,
   );
   const [attempted, setAttempted] = useState(false);
+  const [preview, setPreview] = useState(false);
   const errors = promptErrors(draft);
   const targets = fixedTarget ? [] : promptTargets(draft.target_kind, sources);
 
@@ -65,113 +68,174 @@ export function PromptForm({
 
   const blocked = !!errors.target || !!errors.text;
 
+  function insertVar(token: string) {
+    setDraft((prev) => ({
+      ...prev,
+      text: prev.text
+        ? `${prev.text}${prev.text.endsWith(" ") || prev.text.endsWith("\n") ? "" : " "}${token}`
+        : token,
+    }));
+  }
+
+  const resolvedPreview = draft.text
+    .replaceAll("{{date}}", new Date().toISOString().slice(0, 10))
+    .replaceAll("{{model}}", fixedTarget?.target || draft.target || "model")
+    .replaceAll(
+      "{{provider}}",
+      (fixedTarget?.target || draft.target || "provider").split("/")[0] ?? "provider",
+    );
+
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-3.5">
       {fixedTarget ? (
-        <div className="flex flex-wrap items-center gap-2 text-[13px]">
-          <span className="rounded-full bg-raise px-2.5 py-1 text-xs font-medium text-fg-2">
-            {TARGET_KIND_LABEL[fixedTarget.kind]}
-          </span>
-          <span className="truncate text-fg-2 num">{fixedTarget.target}</span>
-          {initial && <span className="ml-auto text-xs text-fg-3">version {initial.version}</span>}
-        </div>
-      ) : (
-        <div className="grid gap-4 sm:grid-cols-[150px_1fr]">
-          <Field label="Applies to">
+        <div className="grid grid-cols-2 gap-2.5">
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] font-medium text-fg-3">Applies to</span>
+            <div className="flex h-9 items-center rounded-xl border border-line bg-panel-2 px-3 text-xs font-medium text-fg-2">
+              This model
+            </div>
+          </div>
+          <Field label="Mode">
             {({ id }) => (
               <Select
                 id={id}
-                value={draft.target_kind}
-                onChange={(e) =>
-                  setDraft({ ...draft, target_kind: e.target.value as PromptTargetKind, target: "" })
-                }
+                value={draft.mode}
+                onChange={(e) => setDraft({ ...draft, mode: e.target.value as PromptMode })}
+                className="h-9 text-xs"
               >
-                {KINDS.map((k) => (
-                  <option key={k} value={k}>
-                    {TARGET_KIND_LABEL[k]}
+                {MODES.map((m) => (
+                  <option key={m} value={m}>
+                    {PROMPT_MODE_LABEL[m]}
                   </option>
                 ))}
               </Select>
             )}
           </Field>
-          <Field
-            label={TARGET_KIND_LABEL[draft.target_kind]}
-            error={attempted ? errors.target : undefined}
-            hint={
-              draft.target_kind === "model"
-                ? "The canonical id, e.g. gemini/gemini-4-neon."
-                : draft.target_kind === "combo"
-                  ? "The combo's name without the combo: prefix."
-                  : draft.target_kind === "auto"
-                    ? "One of the auto/* profiles."
-                    : "The provider kind, e.g. gemini."
-            }
-          >
-            {({ id, described, invalid }) => (
-              <>
-                <TextInput
+        </div>
+      ) : (
+        <>
+          <div className="grid gap-4 sm:grid-cols-[150px_1fr]">
+            <Field label="Applies to">
+              {({ id }) => (
+                <Select
                   id={id}
-                  described={described}
-                  invalid={invalid}
-                  list={`${id}-targets`}
-                  value={draft.target}
-                  onChange={(e) => setDraft({ ...draft, target: e.target.value })}
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder={draft.target_kind === "auto" ? "auto/coding" : ""}
-                />
-                <datalist id={`${id}-targets`}>
-                  {targets.map((t) => (
-                    <option key={t} value={t} />
+                  value={draft.target_kind}
+                  onChange={(e) =>
+                    setDraft({ ...draft, target_kind: e.target.value as PromptTargetKind, target: "" })
+                  }
+                >
+                  {KINDS.map((k) => (
+                    <option key={k} value={k}>
+                      {TARGET_KIND_LABEL[k]}
+                    </option>
                   ))}
-                </datalist>
-              </>
+                </Select>
+              )}
+            </Field>
+            <Field
+              label={TARGET_KIND_LABEL[draft.target_kind]}
+              error={attempted ? errors.target : undefined}
+              hint={
+                draft.target_kind === "model"
+                  ? "The canonical id, e.g. gemini/gemini-4-neon."
+                  : draft.target_kind === "combo"
+                    ? "The combo's name without the combo: prefix."
+                    : draft.target_kind === "auto"
+                      ? "One of the auto/* profiles."
+                      : "The provider kind, e.g. gemini."
+              }
+            >
+              {({ id, described, invalid }) => (
+                <>
+                  <TextInput
+                    id={id}
+                    described={described}
+                    invalid={invalid}
+                    list={`${id}-targets`}
+                    value={draft.target}
+                    onChange={(e) => setDraft({ ...draft, target: e.target.value })}
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder={draft.target_kind === "auto" ? "auto/coding" : ""}
+                  />
+                  <datalist id={`${id}-targets`}>
+                    {targets.map((t) => (
+                      <option key={t} value={t} />
+                    ))}
+                  </datalist>
+                </>
+              )}
+            </Field>
+          </div>
+          <Field label="Mode" hint={PROMPT_MODE_HINT[draft.mode]}>
+            {({ id, described }) => (
+              <Select
+                id={id}
+                described={described}
+                value={draft.mode}
+                onChange={(e) => setDraft({ ...draft, mode: e.target.value as PromptMode })}
+              >
+                {MODES.map((m) => (
+                  <option key={m} value={m}>
+                    {PROMPT_MODE_LABEL[m]}
+                  </option>
+                ))}
+              </Select>
             )}
           </Field>
+        </>
+      )}
+
+      <div className="flex flex-col gap-2">
+        <Field label="Prompt" error={attempted ? errors.text : undefined}>
+          {({ id, described, invalid }) => (
+            <TextArea
+              id={id}
+              described={described}
+              invalid={invalid}
+              rows={fixedTarget ? 7 : 9}
+              value={draft.text}
+              onChange={(e) => setDraft({ ...draft, text: e.target.value })}
+              spellCheck={false}
+              placeholder="You are a coding assistant. Answer in the language the user writes in."
+              className="border-lime/25 bg-well font-mono text-[12.5px] leading-relaxed focus:border-lime/60"
+            />
+          )}
+        </Field>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1">
+            {VARIABLES.map((token) => (
+              <button
+                key={token}
+                type="button"
+                onClick={() => insertVar(token)}
+                className="rounded-md border border-line bg-panel-2 px-1.5 py-0.5 font-mono text-[10.5px] text-fg-2 transition-colors hover:border-line-2 hover:text-fg"
+              >
+                {token}
+              </button>
+            ))}
+          </div>
+          <span className="text-[11px] text-fg-3 num">
+            {draft.text.length.toLocaleString()} / {PROMPT_MAX.toLocaleString()}
+          </span>
+        </div>
+      </div>
+
+      {preview && (
+        <div className="rounded-xl border border-line bg-well px-3 py-2.5">
+          <p className="mb-1 text-[10.5px] font-medium text-fg-3 uppercase">Resolved preview</p>
+          <p className="whitespace-pre-wrap font-mono text-xs leading-relaxed text-fg-2">
+            {resolvedPreview || "Prompt is empty."}
+          </p>
         </div>
       )}
 
-      <Field label="Mode" hint={PROMPT_MODE_HINT[draft.mode]}>
-        {({ id, described }) => (
-          <Select
-            id={id}
-            described={described}
-            value={draft.mode}
-            onChange={(e) => setDraft({ ...draft, mode: e.target.value as PromptMode })}
-          >
-            {MODES.map((m) => (
-              <option key={m} value={m}>
-                {PROMPT_MODE_LABEL[m]}
-              </option>
-            ))}
-          </Select>
-        )}
-      </Field>
-
-      <Field
-        label="Prompt"
-        error={attempted ? errors.text : undefined}
-        hint={`${draft.text.length.toLocaleString()} / ${PROMPT_MAX.toLocaleString()} characters. {{date}}, {{model}} and {{provider}} fill in at request time.`}
-      >
-        {({ id, described, invalid }) => (
-          <TextArea
-            id={id}
-            described={described}
-            invalid={invalid}
-            rows={9}
-            value={draft.text}
-            onChange={(e) => setDraft({ ...draft, text: e.target.value })}
-            spellCheck={false}
-            placeholder="You are a coding assistant. Answer in the language the user writes in."
-            className="font-mono text-[13px] leading-relaxed"
-          />
-        )}
-      </Field>
-
-      <div className="flex items-center justify-between gap-4 rounded-xl border border-line-2 bg-panel-2 px-3 py-2.5">
-        <div>
+      <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-panel-2 px-3 py-2.5">
+        <div className="min-w-0">
           <p className="text-[13px] font-medium">Enabled</p>
-          <p className="text-xs text-fg-3">A disabled prompt is kept but not applied.</p>
+          <p className="truncate text-[11.5px] text-fg-3">
+            {initial ? `v${initial.version} · active when enabled` : "Applied on matching requests"}
+          </p>
         </div>
         <Toggle
           checked={draft.enabled}
@@ -188,9 +252,15 @@ export function PromptForm({
         </p>
       )}
 
-      <div className="flex items-center justify-end gap-2">
+      <div className="flex items-center gap-2 pt-0.5">
+        <Button size="sm" onClick={() => setPreview((v) => !v)}>
+          <Eye size={13} />
+          {preview ? "Hide preview" : "Preview"}
+        </Button>
         <Button
           variant="primary"
+          size="sm"
+          className="flex-1"
           onClick={() => {
             setAttempted(true);
             if (!blocked) save.mutate();

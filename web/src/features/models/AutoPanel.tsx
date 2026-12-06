@@ -223,8 +223,9 @@ function ProfileDialog({
     <Dialog
       open={open}
       onClose={onClose}
-      title={profile ? `Edit ${profile.name}` : "New auto profile"}
-      width={580}
+      title={profile ? `Edit auto profile` : "New auto profile"}
+      subtitle="Clients call auto/<name>; OneBridge picks the model."
+      width={560}
     >
       {open && <ProfileForm profile={profile} existing={existing} onClose={onClose} />}
     </Dialog>
@@ -274,40 +275,22 @@ function ProfileForm({
 
   return (
     <form onSubmit={submit} noValidate className="flex flex-col gap-4">
-      <Field label="Name" error={errors.name} hint="Called as auto/name. Slashes are allowed.">
-        {(ids) => (
-          <TextInput
-            {...ids}
-            value={form.name}
-            onChange={(e) => set("name", e.target.value)}
-            placeholder="auto/fast"
-            disabled={profile !== null}
-            autoComplete="off"
-            spellCheck={false}
-            className="num"
-          />
-        )}
-      </Field>
-
-      <fieldset className="flex flex-col gap-2">
-        <legend className="mb-1 text-[13px] font-medium">Required</legend>
-        <div className="flex flex-wrap gap-2">
-          {(["tools", "vision", "reasoning"] as const).map((key) => (
-            <label
-              key={key}
-              className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-line px-3 py-2 text-[13px] hover:border-line-2 has-[:checked]:border-lime/40 has-[:checked]:bg-lime/[0.04]"
-            >
-              <input
-                type="checkbox"
-                checked={form[key]}
-                onChange={(e) => set(key, e.target.checked)}
-                className="size-4 accent-[#d4ff3a]"
-              />
-              {key}
-            </label>
-          ))}
-        </div>
-        <Field label="Minimum context" error={errors.min_context} hint="Tokens. 0 means no minimum.">
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="Name" error={errors.name} hint="Called as auto/name.">
+          {(ids) => (
+            <TextInput
+              {...ids}
+              value={form.name}
+              onChange={(e) => set("name", e.target.value)}
+              placeholder="auto/coding"
+              disabled={profile !== null}
+              autoComplete="off"
+              spellCheck={false}
+              className="num"
+            />
+          )}
+        </Field>
+        <Field label="Min context" error={errors.min_context} hint="Tokens. 0 = no minimum.">
           {(ids) => (
             <TextInput
               {...ids}
@@ -320,7 +303,95 @@ function ProfileForm({
             />
           )}
         </Field>
+      </div>
+
+      <fieldset className="flex flex-col gap-2">
+        <legend className="mb-1 text-[13px] font-medium">Must support</legend>
+        <div className="flex flex-wrap gap-2">
+          {(
+            [
+              ["tools", "Tools"],
+              ["reasoning", "Reasoning"],
+              ["vision", "Vision"],
+            ] as const
+          ).map(([key, label]) => {
+            const active = form[key];
+            return (
+              <label
+                key={key}
+                className={`inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-2 text-[13px] font-medium transition-colors ${
+                  active
+                    ? "border-lime/45 bg-lime/[0.08] text-fg"
+                    : "border-line bg-panel-2 text-fg-2 hover:border-line-2"
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={active}
+                  onChange={(e) => set(key, e.target.checked)}
+                  className="size-4 accent-[#d4ff3a]"
+                />
+                {label}
+              </label>
+            );
+          })}
+        </div>
       </fieldset>
+
+      <div className="rounded-2xl border border-line bg-panel-2 p-3.5">
+        <p className="mb-2.5 text-xs font-medium text-fg-2">Rank by</p>
+        <div className="flex flex-col gap-2.5">
+          {[
+            { label: "Success rate", value: form.wSuccess, key: "wSuccess" as const, err: errors.wSuccess },
+            { label: "Speed (TTFT)", value: form.wTtft, key: "wTtft" as const, err: errors.wTtft },
+            { label: "Bench score", value: form.wBench, key: "wBench" as const, err: errors.wBench },
+          ].map((w) => {
+            const numVal = Math.max(0, Math.min(100, Number(w.value) || 0));
+            return (
+              <div key={w.key} className="grid grid-cols-[110px_minmax(0,1fr)_52px] items-center gap-3">
+                <span className="text-xs text-fg-2">{w.label}</span>
+                <input
+                  type="range"
+                  aria-label={w.label}
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={numVal}
+                  onChange={(e) => set(w.key, e.target.value)}
+                  className="h-1.5 w-full cursor-pointer accent-[#d4ff3a]"
+                />
+                <TextInput
+                  type="number"
+                  aria-label={`${w.label} numeric weight`}
+                  min={0}
+                  step={1}
+                  invalid={!!w.err}
+                  value={w.value}
+                  onChange={(e) => set(w.key, e.target.value)}
+                  className="h-7 px-1.5 text-right text-xs font-semibold num"
+                />
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {profile && profile.candidates.length > 0 && (
+        <div className="rounded-2xl border border-line bg-panel-2 p-3.5">
+          <p className="mb-2 text-xs font-medium text-fg-2">Right now it picks</p>
+          <ol className="flex flex-col gap-1.5">
+            {profile.candidates.slice(0, 3).map((c, i) => (
+              <li key={c.model} className="flex items-center justify-between gap-3 text-xs">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="w-3 shrink-0 text-fg-3 num">{i + 1}</span>
+                  <span className="truncate font-medium text-fg num">{c.model}</span>
+                </div>
+                <span className="shrink-0 font-semibold text-lime num">{c.score.toFixed(0)}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
 
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Allow providers" hint="Comma separated. Empty allows all.">
@@ -351,64 +422,22 @@ function ProfileForm({
         </Field>
       </div>
 
-      <fieldset className="flex flex-col gap-2">
-        <legend className="mb-1 text-[13px] font-medium">Weights</legend>
-        <div className="grid gap-3 sm:grid-cols-3">
-          <Field label="Success" error={errors.wSuccess}>
-            {(ids) => (
-              <TextInput
-                {...ids}
-                type="number"
-                min={0}
-                step={0.1}
-                value={form.wSuccess}
-                onChange={(e) => set("wSuccess", e.target.value)}
-                className="num"
-              />
-            )}
-          </Field>
-          <Field label="TTFT" error={errors.wTtft}>
-            {(ids) => (
-              <TextInput
-                {...ids}
-                type="number"
-                min={0}
-                step={0.1}
-                value={form.wTtft}
-                onChange={(e) => set("wTtft", e.target.value)}
-                className="num"
-              />
-            )}
-          </Field>
-          <Field label="Bench" error={errors.wBench}>
-            {(ids) => (
-              <TextInput
-                {...ids}
-                type="number"
-                min={0}
-                step={0.1}
-                value={form.wBench}
-                onChange={(e) => set("wBench", e.target.value)}
-                className="num"
-              />
-            )}
-          </Field>
-        </div>
-      </fieldset>
-
       {save.isError && (
         <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
           {errorText(save.error)}
         </p>
       )}
 
-      <div className="mt-1 flex justify-end gap-2">
-        <Button variant="ghost" onClick={onClose}>
-          Cancel
-        </Button>
-        <Button variant="primary" type="submit" disabled={save.isPending} busy={save.isPending}>
-          {save.isPending ? "Saving…" : "Save profile"}
-        </Button>
+      <div className="mt-1 flex items-center justify-between gap-2 border-t border-line pt-4">
+        <span className="text-xs text-fg-3">Top 3 become the fallback chain</span>
+        <div className="flex gap-2">
+          <Button variant="secondary" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button variant="primary" type="submit" disabled={save.isPending} busy={save.isPending}>
+            {save.isPending ? "Saving…" : "Save profile"}
+          </Button>
+        </div>
       </div>
     </form>
   );

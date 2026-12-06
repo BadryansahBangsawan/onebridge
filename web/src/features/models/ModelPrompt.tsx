@@ -8,7 +8,7 @@ import { promptFor } from "./prompt";
 export function ModelPrompt({ modelId }: { modelId: string }) {
   const prompts = useQuery(systemPromptsQuery({ target_kind: "model", target: modelId }));
 
-  if (prompts.isPending) return <Skeleton className="h-40" />;
+  if (prompts.isPending) return <Skeleton className="h-44" />;
   if (prompts.isError) {
     return (
       <div className="rounded-xl border border-line">
@@ -19,13 +19,11 @@ export function ModelPrompt({ modelId }: { modelId: string }) {
 
   const prompt = promptFor(prompts.data, "model", modelId) ?? null;
   return (
-    <div className="rounded-xl border border-line bg-panel-2/40 p-3.5">
-      <PromptForm
-        key={prompt?.id ?? "new"}
-        initial={prompt}
-        fixedTarget={{ kind: "model", target: modelId }}
-        sources={{ models: [], combos: [], providers: [] }}
-      />
-    </div>
+    <PromptForm
+      key={prompt?.id ?? "new"}
+      initial={prompt}
+      fixedTarget={{ kind: "model", target: modelId }}
+      sources={{ models: [], combos: [], providers: [] }}
+    />
   );
 }
