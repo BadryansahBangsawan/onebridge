@@ -1,8 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Outlet, redirect, useRouterState } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ShellContext } from "../features/shell/ShellContext";
 import { OfflineBanner } from "../features/shell/OfflineBanner";
+import { ShellContext } from "../features/shell/ShellContext";
 import { Sidebar } from "../features/shell/Sidebar";
 import { isUnauthorized } from "../lib/api";
 import { capabilitiesQuery } from "../lib/queries";
