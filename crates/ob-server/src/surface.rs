@@ -1996,6 +1996,7 @@ fn strategy_name(strategy: Strategy) -> &'static str {
         Strategy::Lru => "lru",
         Strategy::FillFirst => "fill-first",
         Strategy::Priority => "priority",
+        Strategy::Sticky => "sticky",
     }
 }
 
@@ -2005,6 +2006,7 @@ fn parse_strategy(value: &str) -> Option<Strategy> {
         "lru" => Some(Strategy::Lru),
         "priority" => Some(Strategy::Priority),
         "fill-first" => Some(Strategy::FillFirst),
+        "sticky" => Some(Strategy::Sticky),
         _ => None,
     }
 }
