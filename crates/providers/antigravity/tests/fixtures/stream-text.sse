@@ -1,0 +1,4 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hello","thought":false}]}}]}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":" from Antigravity"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":5,"cachedContentTokenCount":2,"thoughtsTokenCount":1}}
+
