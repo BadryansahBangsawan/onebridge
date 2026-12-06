@@ -1813,7 +1813,13 @@ dependencies = [
 name = "ob-openai-compat"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "futures",
  "ob-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -1,0 +1,7 @@
+{
+  "object": "list",
+  "data": [
+    { "id": "nexa-large", "object": "model", "context_length": 131072 },
+    { "id": "nexa-small", "object": "model", "contextLength": 8192, "name": "Nexa Small" }
+  ]
+}
