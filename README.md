@@ -42,6 +42,10 @@ Requests from the same machine (loopback, no proxy headers) need no admin key. E
 | `make web` | Dashboard build only (into `crates/ob-server/webui/dist`) |
 | `cd web && ONEBRIDGE_URL=http://127.0.0.1:20140 bunx vite` | Dashboard dev server against a running instance |
 | `cargo bench -p ob-server --features ob-core/testkit` | Baseline latency benchmarks (`stack`, `upstream`, `sse`) |
+| `make release` | Tags `v<workspace version>` (clean tree, new tag only) and pushes it; `.github/workflows/release.yml` builds `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` on native runners and attaches the archives with `SHA256SUMS` |
+| `make deploy-bbserver [TAG=vX]` / `make deploy-mac [TAG=vX]` | `deploy/deploy.sh`: download + checksum on the Mac, DB snapshot (`sqlite3 VACUUM INTO`), keep `onebridge.prev`, atomic `mv -f`, restart, poll `/readyz` for 30 s, automatic rollback with the last 50 log lines on failure |
+
+Service files: `deploy/onebridge.service` (bbserver, `~/apps/onebridge/`, env file `onebridge.env` and `master.key` 0600 in the app folder via `LoadCredential`, loopback `:20140`) and `deploy/dev.onebridge.plist` (Mac LaunchAgent `dev.onebridge`, master key in the Keychain, logs in `~/.onebridge/logs`). First-install steps are in the comments at the top of `deploy/deploy.sh`.
 
 CI (`.github/workflows/ci.yml`) runs `make check` on every pull request and on pushes to `main`.
 

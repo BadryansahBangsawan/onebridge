@@ -439,7 +439,7 @@ Backup: task `ob-store` pukul 03:15 menjalankan `VACUUM INTO '<file>.tmp'` ke fi
 | `make web` | `bun install && bun run build` di `web/`, hasil ke `crates/ob-server/webui/dist` |
 | `make check` | `make web` dulu (dashboard tertanam butuh `webui/dist`), lalu `cargo fmt --check`, `cargo clippy --workspace -- -D warnings`, `cargo test --workspace`, `bun run typecheck && bun run lint && bun run test` di `web/` |
 | `make build` | `cargo build --release` (LTO penuh, `codegen-units = 1`), satu file `onebridge` |
-| `make release` | GitHub Actions dengan runner asli: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` + checksum. Build Linux dari Mac lewat `cargo-zigbuild` hanya untuk uji cepat |
+| `make release` | GitHub Actions dengan runner asli: `x86_64-unknown-linux-gnu` dan `aarch64-apple-darwin` + checksum (aarch64 Linux dihapus 2026-12-07: tidak ada host yang memakainya dan runner Arm hosted tidak tersedia untuk repo private). Build Linux dari Mac lewat `cargo-zigbuild` hanya untuk uji cepat |
 | `make deploy-bbserver` | Unduh artefak + `SHA256SUMS` ke `~/apps/onebridge/`, verifikasi `sha256sum -c`, simpan `onebridge.prev` + snapshot `VACUUM INTO`, tukar atomik `mv -f`, lalu `sudo systemctl restart onebridge.service`. Poll `/readyz` tiap 1 dtk maks 30 dtk; bila gagal, `mv -f onebridge.prev onebridge` + restart + `journalctl -n 50`, exit non-nol. |
 | `make deploy-mac` | Alur unduh dan `shasum -a 256 -c` sama; tukar biner atomik, restart `launchctl kickstart -kp gui/$(id -u)/dev.onebridge`; poll `/readyz` 1 dtk maks 30 dtk, gagal → pulihkan `onebridge.prev` dan kickstart ulang. |
 
