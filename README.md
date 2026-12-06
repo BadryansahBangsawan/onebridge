@@ -21,7 +21,7 @@ Status: M0 (skeleton) built: config, SQLite store with sealed secrets, admin aut
 
 ## Quick start
 
-Needs the Rust toolchain from `rust-toolchain.toml` and bun.
+Needs the Rust toolchain from `rust-toolchain.toml`, bun, and `cmake` plus a C toolchain (the Gemini provider builds BoringSSL through `wreq`; GitHub's `ubuntu-latest` image already has both).
 
 ```sh
 make build                       # web build + release binary with the dashboard embedded

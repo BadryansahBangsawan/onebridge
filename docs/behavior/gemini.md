@@ -1,0 +1,56 @@
+# Gemini provider behaviour (slice 1)
+
+Copied from gemini-stealth-bridge (gsb, Go) into `crates/providers/gemini`: Gemini Web chat, catalog, quota and cookie rotation. Each row names the gsb source and the test that pins it.
+
+| Quirk | Source (gsb) | Test |
+|---|---|---|
+| 23 canonical cookie names in wire order; unknown names dropped | `internal/cookies/jar.go:17-45,106-116` | `cookies::tests::parses_all_essential_cookies_in_canonical_order`, `unknown_cookies_are_not_emitted` |
+| The M0 17-cookie subset is accepted as long as the core groups exist (`SID`; `__Secure-1PSID` or `__Secure-3PSID`; `SAPISID`; `OSID` or `__Secure-OSID`) | `docs/behavior/m0-spikes.md` (a), PRD §5.6.1 | `a_17_cookie_subset_is_accepted_and_keeps_what_is_present`, `missing_core_group_is_reported_without_values` |
+| Raw Cookie header, multiline F12 header block, quoted values; gsb credential JSON (`cookies`, `at`, `bl`, `fSid`, `authUser`, `email`) round-trips and never prints a value | `jar.go:83-103,244-263` | `multiline_cookie_headers_and_quotes_are_understood`, `credential_round_trips_raw_and_json_secrets`, `debug_never_prints_values` |
+| `Set-Cookie` absorption only for the 23 names; deletion on empty/`deleted`/`""`/`Max-Age<=0`/past `Expires` (RFC 1123, RFC 850 and ANSI C dates, as Go's `http.ParseTime` accepts); deletion alone is not a rotation | `jar.go:122-216,547-563` | `set_cookie_absorbs_values_and_honours_every_deletion_marker`, `expired_and_future_expires_are_compared_to_now`, `rfc850_and_ansi_dates_are_understood`, `deletion_only_is_not_a_rotation` |
+| `Authorization: SAPISIDHASH <unix>_<sha1(unix sapisid origin)>` | `jar.go:224-236` | `sapisid_hash_matches_the_documented_google_scheme` (vector from `shasum -a 1`) |
+| Rotation interval default 9 min, clamp 60 s–1 h | `rotate.go:14-56` | `clamp_and_init_parsing_follow_gsb` |
+| Sentinel `POST https://accounts.google.com/RotateCookies` body `[000,"-0000000000000000000"]` verbatim, canonical jar, CORS headers | `rotate.go:15-30,110-165` | `sentinel_path_rotates_and_saves_the_canonical_jar` |
+| Per-account 60 s sentinel gate; a second call inside it returns without network or iframe fallback (a second `/RotateCookies` would 429) | `rotate.go:110-121,238-273` | `second_call_within_sixty_seconds_touches_no_network` |
+| 401/403/429 on the sentinel path stop there; other non-200 falls through | `rotate.go:145-165` | `sentinel_401_403_429_stop_without_the_iframe_path` |
+| Iframe `GET RotateCookiesPage?og_pid=658…`, `init('<id>',x,<interval>)`, then `POST [658,"<id>"]`; server interval honoured | `rotate.go:14-24,167-240` | `iframe_path_posts_the_658_id_and_honours_the_page_interval` |
+| Rejected iframe POST restores the pre-page jar; deletion-only 200 is not `rotated` | `rotate.go:240-270` | `rejected_iframe_post_restores_the_pre_page_jar`, `deletion_only_200_is_not_reported_as_rotated` |
+| `/app` bootstrap extracts `SNlM0e` (at), `cfb2h` (bl), `FdrFJe` (f.sid), email; `DefaultBL` fallback; 4 safe same-origin redirects; sign-in redirect/401/403/missing token = Auth; explicit `TOS_VIOLATION`/`PERMISSION_DENIED` = Banned | `client.go:36,615-680,695-930` | `extracts_tokens_from_the_embedded_page_json`, `safe_redirect_rejects_other_hosts_and_keeps_the_account_slot`, `sign_in_locations_are_recognised`, `missing_core_cookies_are_auth_without_network`, `stream_401_is_reported_before_the_stream` |
+| StreamGenerate URL/query (`hl`, `_reqid`, `authuser`, `bl`, `f.sid`) and headers (`x-same-domain`, `x-goog-ext-525005358/73010989/73010990`, model header); no `Authorization` | `internal/gemini/stream.go:378-470` | `chat_sends_the_gsb_envelope_and_streams_events` |
+| 81-slot inner request; `inner[59]` UUID, `[79]` model number, `[80]` thinking level, token streaming; model header 17/18-slot shape with capacity field 12/13 | `stream.go:255-355`, `models.go:358-382` | `inner_request_sets_the_slots_gsb_sets`, `model_header_carries_id_capacity_and_fsid` |
+| Form/query encoding matches Go `url.Values.Encode` (space `+`, `%XX`) | `stream.go:425-440` | `form_and_query_encoding_match_go` |
+| JSPB envelope: `wrb.fr`, `er` codes, `e`/`di`/`af.httprm` stream end, ids at `[1]`, context at `[25]`, answered model at `[39]/[42]` (14–16 hex), activity at `[6]`, candidates at `[4]`, done at `c[8][0]==2`, thoughts at `c[37][0][0]` | `parser.go:728-873,894-1016` | `keepalive_and_metadata_frames_parse`, `stream_emits_start_then_deltas_and_done` |
+| Candidate text/thoughts are cumulative; only the suffix becomes `Delta`/`Reasoning`; a revision after streaming is `upstream_revision` | `parser.go:961-1016`, `stream.go:520-560` | `stream_emits_start_then_deltas_and_done` |
+| Inline `<think>`/`<thinking>`/`<thought>` and ```thinking blocks move to reasoning; an unclosed block is reasoning, not answer | `parser.go:303-446` | `inline_thinking_is_moved_out_of_the_answer` |
+| Error codes: 1014 Upstream, 1016 Auth, 1037/1060 RateLimit, 1185 Upstream, 1013 Upstream, 1050/1052 BadRequest, 400 BadRequest, 401/403 Auth, default Upstream; the numeric code is kept verbatim in `ChatError::code` | `parser.go:1261-1356` | `rpc_errors_are_classified`, `error::tests::rpc_codes_map_to_router_kinds_and_keep_the_code_in_the_message`, `stream_1016_is_an_expired_account` |
+| Model id prefixes stripped one at a time (`gsb/`, `google/`, `models/`, `vx/`, `vertex/`) and `@think=` split | `models.go:384-410` | `strips_gsb_prefixes_and_reads_the_inline_think_suffix` |
+| Model identity: id equal, or served label matches name/alias with a thinking suffix stripped; `gemini-auto` is a router tier and may serve any label; a mismatch is `Kind::Quota` code `model_substitution` (429) before Start | `models.go:412-600`, `server/chat.go:1358-1375` | `downgrade_is_rejected_before_the_first_delta`, `downgrade_is_rejected_before_start`, `a_thinking_label_suffix_still_identifies_the_tier`, `router_tier_accepts_any_served_label` |
+| Thinking enum low=1 / medium=4 / high=2; default medium when advertised, else the first level, else low | `models.go:237-330,620-720` | `thinking_levels_follow_the_registry_policy` |
+| Role-prefix defanging at line start (`Assistant:`, `Instruction:`, `[Harness/Tool reminder:`, `[Context note:` from gsb; PRD also names `User:`, `[System note:`, `[System correction:`) | `internal/prompt/prompt.go:36,446-476` | `role_prefixes_are_defanged_at_line_start_only` |
+| Prompt flattening: one user turn stays raw; multiple turns become `User:`/`Assistant:`/`Instruction:` plus a trailing `Assistant:`; system text is a header; tool output is a `User: [Harness tool result for …]` turn | `prompt.go:543-660,780-806` | `one_user_turn_stays_raw_and_multi_turn_is_labeled`, `system_becomes_a_header_and_tool_output_is_a_user_turn` |
+| Catalog `otAQ7b`: `p[15]` models, `p[16]/p[17]` tier/cap flags → capacity, `p[24]` thinking policy; name is `gemini-<category-slug>`, registry id and display are aliases; capabilities stay Unknown unless the registry proves reasoning | `client.go:1266-1425`, `models.go:142-192` | `registry_entries_become_onebridge_models`, `missing_or_empty_registry_is_a_clean_error`, `catalog_lists_registry_names_and_caches_them` |
+| Account verdicts from `p[14]`: 0/1000 ok, 1014 Upstream, 1016 Auth, every other code Banned | `client.go:1288-1335,1685-1716` | `account_verdicts_stop_a_registry_sync`, `account_status_keeps_permanent_verdicts_apart_from_retries` |
+| Quota `qpEbW` with gsb's Flash/Advanced payloads; a bucket >5000 total is the weekly window, others the 5 h window; GraphQL `GXU_FIVE_HOURLY`/`GXU_WEEKLY` percentages override; the weekly remaining also lowers the 5 h bucket | `client.go:38,1434-1660` | `quota_items_are_classified_by_total_size`, `quota_pools_parse_percentages_and_resets`, `quota_falls_back_to_the_qpebw_windows` |
+| Rotation job saves through `CredentialSink` and emits `account.expired` / `cookie.rotate_failed` / `cookie.rotate_throttled` events, never a cookie value | `rotate.go`, OneBridge scheduler | `rotation_job_saves_rotated_cookies_through_the_sink`, `rotate_never_logs_cookie_values` |
+| Chrome 150 browser identity and TLS/HTTP2 fingerprint via `wreq`; one client per `proxy_url`, pooled, no system proxy for a direct account | `internal/transport/client.go:80-116,693-885` | `clients_are_reused_per_egress_and_reject_a_bad_proxy` (build/refusal only; no live handshake test) |
+| Dropping the client stream cancels the upstream request | PRD §5.5; gsb stops streaming on drop | `dropping_the_stream_closes_the_upstream_request` |
+| A keepalive-only stream fails the no-frame watchdog instead of hanging | `stream.go:53-57,520-580` | `stream_watchdog_fails_a_keepalive_only_turn` |
+| JSPB scanner tolerates length lines, a single outer array, split XSSI prefixes, and a UTF-8 character split across chunks | `stream.go:736-880` | `scanner_handles_length_lines_and_split_chunks`, `scanner_accepts_one_outer_array`, `scanner_keeps_a_multibyte_character_split_across_chunks` |
+| Contract order Start → Reasoning/Delta/ToolCall* → Usage? → Done; no Usage because Gemini Web sends no token counts | `ob_core::testkit::contract` | `provider_contract_passes` |
+
+## Deliberate differences from gsb
+
+- `tools` and `response_format` are rejected with `Kind::Unsupported`, code `unsupported_input`, before any upstream call. Tool bridging is explicitly out of slice 1; silently ignoring a tool schema would produce a plausible but unusable answer.
+- An unknown model returns `Kind::Unsupported` / `model_not_found` even in passthrough mode. Gemini Web needs the registry model id and number to build `x-goog-ext-525001261-jspb`; there is no honest passthrough. PRD §5.6.2's passthrough rule cannot be met for this provider without inventing a registry id. Test: `unknown_model_is_rejected_without_sending_a_turn`.
+- `quota()` reports the real `5h`/`week` windows only. Synthetic `sub:<model>` buckets are router state (already implemented by `m1-router`); the provider signals a substitution with `Kind::Quota` code `model_substitution` so the router creates/extends that bucket. Duplicating the ladder inside the provider would create two sources of truth.
+- The provider never mutates account status. A chat `Auth` error is how the router marks `expired`; rotation 401/403 emits `account.expired` for the dashboard but the scheduler cannot change the DB row.
+- `wreq` cannot reproduce bogdanfinn's `Chrome_150_PSK` exactly: no PSK extension, and one Chrome header order (the CORS one) for all request kinds instead of separate navigate/iframe orders. TLS version/cipher/sigalg/curve order, ALPN, GREASE, ECH GREASE, session tickets, HTTP/2 pseudo order and window sizes are set.
+- The numeric Google RPC code is what `ChatError::code` carries.
+
+## Build requirement
+
+`wreq` builds BoringSSL (`btls-sys`), so `cmake` and a C toolchain must be installed, also on CI.
+
+## Not in slice 1
+
+Responses API, image and video media, grounding `web_search`, tool bridge, session/continuation cache, Login with Google, peers. No live Google call was made; every test runs on a loopback `FakeUpstream` or a pure function.
