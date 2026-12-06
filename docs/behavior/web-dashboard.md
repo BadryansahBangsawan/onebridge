@@ -44,3 +44,15 @@ Models has Combos, Aliases and System prompts tabs (plus the System prompt tab o
 - Provider stat boxes (requests, TTFT p50, success rate) and "Test all": the M1 admin API has no request stats or bulk test endpoint.
 - Per-account `auto_ad` toggle: the API exposes `details.auto_ad` read-only; FreePi's provider-level toggle writes `settings.auto_ad`.
 - Auto profiles, combos and system prompt editors (M3+).
+
+## M4 screens (account logins, forecasts, auto profiles, bench)
+
+- Quota forecast: card shows the soonest `eta_exhausted_ms`; <1 min or past → "any minute", <1 h → minutes, <1 d → hours, <7 d → days, else weeks; cards without an ETA show nothing (`web/src/features/accounts/forecast.test.ts`).
+- Paste fallback rejects before the round trip: Gemini requires SAPISID, `__Secure-1PSID`, HSID, `__Secure-1PSIDTS`, OSID (header, F12 table or gsb JSON); Antigravity requires JSON containing `refresh_token`/`refreshToken`, including nested `tokens` (`paste.test.ts`).
+- Popup login: `flow: "popup"` shows the server `message`, a "Waiting for the Chrome window…" status and the deadline; `capabilities.browser_login=false` hides Login with Google and shows the open-from-the-Mac/paste note (browser pass).
+- Auto profiles: PUT body has no `candidates`/`seed`; name is immutable when editing; names allow lowercase/digits/`-_/`; min context is a whole number; at least one weight must be > 0; seed profiles render without Delete (`auto.test.ts`).
+- Bench budget: every registry provider gets an input (default 20); stored providers outside the registry stay; budgets are whole numbers ≥ 0; start time is 24-hour `HH:MM`; score tone is ok ≥ 80, warn ≥ 60, else bad (`bench.test.ts`).
+- Endpoints: `/api/admin/auto-profiles/{name}` encodes `/` as `%2F`; `/api/admin/bench?model=` omits the empty filter; `/api/admin/bench/run` accepts `{}`; the budget lives under settings key `bench` (`web/src/lib/api.test.ts`).
+- Stream kinds `auto.*` invalidate `["auto-profiles"]`, `bench.*` invalidate `["bench"]` (`web/src/lib/stream.test.ts`).
+
+Verified against the contract mock at 1440×900 and 390×844; not yet against a live `ob-server`.
