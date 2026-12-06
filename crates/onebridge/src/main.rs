@@ -7,6 +7,7 @@ mod config;
 mod doctor;
 mod home;
 mod jobs;
+mod notify;
 mod schedule;
 mod serve;
 
