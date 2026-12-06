@@ -78,7 +78,7 @@ export const STATUS_LABEL: Record<AccountStatus, string> = {
 export const STATUS_TONE: Record<AccountStatus, Tone> = {
   active: "ok",
   cooling: "warn",
-  expired: "warn",
+  expired: "bad",
   exhausted: "bad",
   degraded: "warn",
   quarantined: "bad",

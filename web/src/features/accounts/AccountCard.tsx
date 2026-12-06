@@ -20,6 +20,19 @@ const DETAIL_KEYS: [string, string][] = [
   ["in_flight", "In flight"],
 ];
 
+function shortQuotaLabel(bucket: string, group?: string): string {
+  const g = group?.trim().toLowerCase();
+  if (g === "daily" || g === "day" || g === "24h") return "Day";
+  if (g === "weekly" || g === "week" || g === "7d") return "Week";
+  if (g === "hourly" || g === "hour" || g === "1h") return "Hour";
+  if (g && g.length <= 7) return group ?? bucket;
+  const b = bucket.trim().toLowerCase();
+  if (b === "requests") return "Req";
+  if (b === "tokens") return "Tokens";
+  if (b === "credits") return "Credits";
+  return bucket;
+}
+
 export function AccountCard({
   account,
   selected,
@@ -58,12 +71,15 @@ export function AccountCard({
       }`}
     >
       <div className="flex items-center gap-3">
-        <ProviderLogo kind={a.provider} name={accountTitle(a)} size={34} />
+        <ProviderLogo kind={a.provider} name={accountTitle(a)} size={36} />
         <div className="min-w-0 flex-1">
-          <p className="truncate text-[14.5px] font-semibold leading-tight text-fg">{accountTitle(a)}</p>
+          <p className="truncate text-[14.5px] leading-tight font-semibold text-fg">{accountTitle(a)}</p>
           <p className="mt-0.5 truncate text-xs text-fg-3">{accountSecondary(a)}</p>
         </div>
-        <label className="relative grid size-6 shrink-0 cursor-pointer place-items-center">
+        <div className="shrink-0 sm:hidden">
+          <Pill tone={STATUS_TONE[a.status]}>{STATUS_LABEL[a.status]}</Pill>
+        </div>
+        <label className="relative hidden size-6 shrink-0 cursor-pointer place-items-center sm:grid">
           <input
             type="checkbox"
             checked={selected}
@@ -82,7 +98,7 @@ export function AccountCard({
         </label>
       </div>
 
-      <div className="flex items-center justify-between gap-2.5">
+      <div className="hidden items-center justify-between gap-2.5 sm:flex">
         <p className="min-w-0 truncate text-[12.5px] text-fg-2">
           {kindLabel(a.provider)}
           {a.group ? ` · ${a.group}` : a.plan ? ` · ${a.plan}` : ""}
@@ -104,15 +120,16 @@ export function AccountCard({
         <div className="flex flex-col gap-2">
           {a.quota.slice(0, 3).map((q) => {
             const pct = expired ? null : quotaPercent(q.remaining, q.total);
-            const label = q.group ? `${q.bucket} · ${q.group}` : q.bucket;
+            const fullLabel = q.group ? `${q.bucket} · ${q.group}` : q.bucket;
+            const label = shortQuotaLabel(q.bucket, q.group);
             return (
               <div key={`${q.bucket}:${q.group ?? ""}`} className="flex items-center gap-2.5">
-                <span className="w-14 shrink-0 truncate text-[11px] text-fg-3" title={label}>
+                <span className="w-11 shrink-0 truncate text-[11px] text-fg-3" title={fullLabel}>
                   {label}
                 </span>
                 <div
                   role="progressbar"
-                  aria-label={`${label} quota`}
+                  aria-label={`${fullLabel} quota`}
                   aria-valuenow={pct ?? undefined}
                   aria-valuemin={0}
                   aria-valuemax={100}
@@ -130,7 +147,7 @@ export function AccountCard({
                       className={`h-full rounded-full ${
                         pct === 0 ? "bg-bad" : pct !== null && pct < 25 ? "bg-warn" : "bg-lime"
                       }`}
-                      style={{ width: `${pct ?? 100}%` }}
+                      style={{ width: pct === 0 ? "4px" : `${pct ?? 100}%` }}
                     />
                   )}
                 </div>

@@ -36,16 +36,18 @@ interface ProviderChoice {
   label: string;
   accentBorder: string;
   accentBg: string;
-  accentDot: string;
+  accentIcon: string;
+  accentRadio: string;
 }
 
 const DEFAULT_CHOICE: ProviderChoice = {
   id: "gemini",
   kind: "gemini",
   label: "Gemini",
-  accentBorder: "border-lime/60",
-  accentBg: "bg-lime/[0.08]",
-  accentDot: "border-lime bg-lime",
+  accentBorder: "border-[1.5px] border-lime",
+  accentBg: "bg-olive-tint",
+  accentIcon: "bg-lime/12 text-lime",
+  accentRadio: "border-[6px] border-lime",
 };
 
 const BUILTIN_CHOICES: ProviderChoice[] = [
@@ -54,33 +56,37 @@ const BUILTIN_CHOICES: ProviderChoice[] = [
     id: "freepi",
     kind: "freepi",
     label: "FreePi",
-    accentBorder: "border-[#2dd4bf]/60",
+    accentBorder: "border-[1.5px] border-[#2dd4bf]",
     accentBg: "bg-[#2dd4bf]/[0.08]",
-    accentDot: "border-[#2dd4bf] bg-[#2dd4bf]",
+    accentIcon: "bg-[#2dd4bf]/12 text-[#2dd4bf]",
+    accentRadio: "border-[6px] border-[#2dd4bf]",
   },
   {
     id: "freecode",
     kind: "freecode",
     label: "freecode",
-    accentBorder: "border-[#f472b6]/60",
+    accentBorder: "border-[1.5px] border-[#f472b6]",
     accentBg: "bg-[#f472b6]/[0.08]",
-    accentDot: "border-[#f472b6] bg-[#f472b6]",
+    accentIcon: "bg-[#f472b6]/12 text-[#f472b6]",
+    accentRadio: "border-[6px] border-[#f472b6]",
   },
   {
     id: "antigravity",
     kind: "antigravity",
     label: "agy",
-    accentBorder: "border-lime/60",
-    accentBg: "bg-lime/[0.08]",
-    accentDot: "border-lime bg-lime",
+    accentBorder: "border-[1.5px] border-lime",
+    accentBg: "bg-olive-tint",
+    accentIcon: "bg-lime/12 text-lime",
+    accentRadio: "border-[6px] border-lime",
   },
   {
     id: "commandcode",
     kind: "commandcode",
     label: "Command Code",
-    accentBorder: "border-[#fb923c]/60",
+    accentBorder: "border-[1.5px] border-[#fb923c]",
     accentBg: "bg-[#fb923c]/[0.08]",
-    accentDot: "border-[#fb923c] bg-[#fb923c]",
+    accentIcon: "bg-[#fb923c]/12 text-[#fb923c]",
+    accentRadio: "border-[6px] border-[#fb923c]",
   },
 ];
 
@@ -104,9 +110,10 @@ export function AddAccountDialog({
       id: p.id,
       kind: p.kind,
       label: p.display || p.id,
-      accentBorder: "border-lime/60",
-      accentBg: "bg-lime/[0.08]",
-      accentDot: "border-lime bg-lime",
+      accentBorder: "border-[1.5px] border-lime",
+      accentBg: "bg-olive-tint",
+      accentIcon: "bg-lime/12 text-lime",
+      accentRadio: "border-[6px] border-lime",
     })),
   ];
 
@@ -247,8 +254,40 @@ export function AddAccountDialog({
 
   const busy = startLogin.isPending || createAccount.isPending;
 
+  const formFooter = session ? undefined : (
+    <>
+      <Button variant="secondary" onClick={close} className="h-10 rounded-[12px] bg-panel-2 px-4 text-sm">
+        Cancel
+      </Button>
+      <Button
+        variant="primary"
+        type="submit"
+        form="add-account-form"
+        disabled={busy || (method === "browser" && !caps.browser_login)}
+        busy={busy}
+        className="h-10 rounded-[12px] px-4 text-sm"
+      >
+        {method === "browser" ? (
+          <>
+            <ExternalLink size={15} />
+            {startLogin.isPending ? "Opening…" : "Launch browser"}
+          </>
+        ) : method === "login" ? (
+          <>
+            <ExternalLink size={15} />
+            {startLogin.isPending ? "Starting…" : `Sign in to ${kindLabel(provider)}`}
+          </>
+        ) : createAccount.isPending ? (
+          "Checking…"
+        ) : (
+          "Add account"
+        )}
+      </Button>
+    </>
+  );
+
   return (
-    <Dialog open={open} onClose={close} title="Add account" width={600}>
+    <Dialog open={open} onClose={close} title="Add account" width={600} footer={formFooter}>
       {session ? (
         <SessionStep
           start={session}
@@ -259,7 +298,7 @@ export function AddAccountDialog({
           }}
         />
       ) : (
-        <form onSubmit={submit} noValidate className="flex flex-col gap-4">
+        <form id="add-account-form" onSubmit={submit} noValidate className="flex flex-col gap-5">
           <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
             {choices.slice(0, 5).map((item) => {
               const active = item.id === provider;
@@ -268,14 +307,14 @@ export function AddAccountDialog({
                   key={item.id}
                   type="button"
                   onClick={() => selectProvider(item.id)}
-                  className={`flex flex-col items-center gap-2 rounded-2xl border px-2 py-3 text-center transition-colors ${
+                  className={`flex h-[74px] flex-col items-center justify-center gap-1.5 rounded-[16px] border px-2 text-center transition-colors ${
                     active
                       ? `${item.accentBorder} ${item.accentBg}`
-                      : "border-line bg-panel-2/60 hover:border-line-2 hover:bg-panel-2"
+                      : "border-line-2 bg-panel-2 hover:border-line-3"
                   }`}
                 >
-                  <ProviderLogo kind={item.kind} name={item.label} size={34} />
-                  <span className="truncate text-xs font-medium text-fg">{item.label}</span>
+                  <ProviderLogo kind={item.kind} name={item.label} size={30} />
+                  <span className="max-w-full truncate text-xs font-semibold text-fg">{item.label}</span>
                 </button>
               );
             })}
@@ -283,7 +322,7 @@ export function AddAccountDialog({
 
           {choices.length > 5 && (
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-medium text-fg-3">Custom instances:</span>
+              <span className="text-xs font-medium text-fg-3">Custom:</span>
               {choices.slice(5).map((item) => {
                 const active = item.id === provider;
                 return (
@@ -291,10 +330,10 @@ export function AddAccountDialog({
                     key={item.id}
                     type="button"
                     onClick={() => selectProvider(item.id)}
-                    className={`inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    className={`inline-flex items-center gap-1.5 rounded-[10px] border px-2.5 py-1 text-xs font-medium transition-colors ${
                       active
-                        ? "border-lime/50 bg-lime/10 text-fg"
-                        : "border-line bg-panel-2 text-fg-2 hover:border-line-2"
+                        ? "border-lime bg-olive-tint text-fg"
+                        : "border-line-2 bg-panel-2 text-fg-2 hover:border-line-3"
                     }`}
                   >
                     <ProviderLogo kind={item.kind} name={item.label} size={18} />
@@ -306,14 +345,15 @@ export function AddAccountDialog({
           )}
 
           {isGoogle && (
-            <div className="flex flex-col gap-2.5">
+            <div className="flex flex-col gap-2">
               <MethodCard
                 selected={method === "browser"}
                 onSelect={() => setMethod("browser")}
                 accentBorder={choice.accentBorder}
                 accentBg={choice.accentBg}
-                accentDot={choice.accentDot}
-                icon={<AppWindow size={16} />}
+                accentIcon={choice.accentIcon}
+                accentRadio={choice.accentRadio}
+                icon={<AppWindow size={18} />}
                 title="Isolated browser"
                 badge="Recommended"
                 description={
@@ -327,8 +367,9 @@ export function AddAccountDialog({
                 onSelect={() => setMethod("paste")}
                 accentBorder={choice.accentBorder}
                 accentBg={choice.accentBg}
-                accentDot={choice.accentDot}
-                icon={<Cookie size={16} />}
+                accentIcon={choice.accentIcon}
+                accentRadio={choice.accentRadio}
+                icon={<Cookie size={18} />}
                 title={provider === "gemini" ? "Paste cookies" : "Paste refresh-token JSON"}
                 description={
                   provider === "gemini"
@@ -340,14 +381,15 @@ export function AddAccountDialog({
           )}
 
           {isFlow && (
-            <div className="flex flex-col gap-2.5">
+            <div className="flex flex-col gap-2">
               <MethodCard
                 selected
                 onSelect={() => setMethod("login")}
                 accentBorder={choice.accentBorder}
                 accentBg={choice.accentBg}
-                accentDot={choice.accentDot}
-                icon={provider === "freepi" ? <ExternalLink size={16} /> : <FileCode2 size={16} />}
+                accentIcon={choice.accentIcon}
+                accentRadio={choice.accentRadio}
+                icon={provider === "freepi" ? <ExternalLink size={18} /> : <FileCode2 size={18} />}
                 title={provider === "freepi" ? "Sign in with GitHub" : "Device code sign-in"}
                 badge="Recommended"
                 description={
@@ -360,14 +402,15 @@ export function AddAccountDialog({
           )}
 
           {isKey && (
-            <div className="flex flex-col gap-2.5">
+            <div className="flex flex-col gap-2">
               <MethodCard
                 selected
                 onSelect={() => setMethod("apikey")}
                 accentBorder={choice.accentBorder}
                 accentBg={choice.accentBg}
-                accentDot={choice.accentDot}
-                icon={<KeyRound size={16} />}
+                accentIcon={choice.accentIcon}
+                accentRadio={choice.accentRadio}
+                icon={<KeyRound size={18} />}
                 title="API key"
                 badge="Recommended"
                 description={
@@ -449,24 +492,28 @@ export function AddAccountDialog({
                   {...ids}
                   value={group}
                   onChange={(e) => setGroup(e.target.value)}
-                  placeholder={provider === "commandcode" ? "go" : "pro (optional)"}
+                  placeholder={provider === "commandcode" ? "go" : "pro"}
                   autoComplete="off"
                 />
               )}
             </Field>
           </div>
 
-          <div className="rounded-xl border border-line bg-panel-2/60">
+          <div className="flex flex-col gap-3">
             <button
               type="button"
               onClick={() => setShowAdvanced((v) => !v)}
-              className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-xs font-medium text-fg-2 hover:text-fg"
+              className="inline-flex w-fit items-center gap-1.5 text-[13px] font-medium text-fg-2 transition-colors hover:text-fg"
             >
-              {showAdvanced ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              {showAdvanced ? (
+                <ChevronDown size={14} className="text-fg-3" />
+              ) : (
+                <ChevronRight size={14} className="text-fg-3" />
+              )}
               Proxy and egress
             </button>
             {showAdvanced && (
-              <div className="grid gap-3 border-t border-line px-3 py-3 sm:grid-cols-3">
+              <div className="grid gap-3 rounded-[14px] border border-line-2 bg-panel-2/60 p-3.5 sm:grid-cols-3">
                 <Field label="Label">
                   {(ids) => <TextInput {...ids} value={label} onChange={(e) => setLabel(e.target.value)} />}
                 </Field>
@@ -503,34 +550,6 @@ export function AddAccountDialog({
               {errorText(startLogin.error ?? createAccount.error)}
             </p>
           )}
-
-          <div className="mt-1 flex justify-end gap-2 border-t border-line pt-4">
-            <Button variant="secondary" onClick={close}>
-              Cancel
-            </Button>
-            <Button
-              variant="primary"
-              type="submit"
-              disabled={busy || (method === "browser" && !caps.browser_login)}
-              busy={busy}
-            >
-              {method === "browser" ? (
-                <>
-                  <ExternalLink size={14} />
-                  {startLogin.isPending ? "Opening…" : "Launch browser"}
-                </>
-              ) : method === "login" ? (
-                <>
-                  <ExternalLink size={14} />
-                  {startLogin.isPending ? "Starting…" : `Sign in to ${kindLabel(provider)}`}
-                </>
-              ) : createAccount.isPending ? (
-                "Checking…"
-              ) : (
-                "Add account"
-              )}
-            </Button>
-          </div>
         </form>
       )}
     </Dialog>
@@ -542,7 +561,8 @@ function MethodCard({
   onSelect,
   accentBorder,
   accentBg,
-  accentDot,
+  accentIcon,
+  accentRadio,
   icon,
   title,
   badge,
@@ -552,7 +572,8 @@ function MethodCard({
   onSelect: () => void;
   accentBorder: string;
   accentBg: string;
-  accentDot: string;
+  accentIcon: string;
+  accentRadio: string;
   icon: React.ReactNode;
   title: string;
   badge?: string;
@@ -562,32 +583,34 @@ function MethodCard({
     <button
       type="button"
       onClick={onSelect}
-      className={`flex w-full items-center gap-3.5 rounded-2xl border px-3.5 py-3 text-left transition-colors ${
-        selected ? `${accentBorder} ${accentBg}` : "border-line bg-panel-2/60 hover:border-line-2"
+      className={`flex w-full items-center gap-3.5 rounded-[16px] border p-3.5 text-left transition-colors ${
+        selected ? `${accentBorder} ${accentBg}` : "border-line-2 bg-panel-2 hover:border-line-3"
       }`}
     >
-      <span className="grid size-9 shrink-0 place-items-center rounded-xl border border-line-2 bg-panel text-fg-2">
+      <span
+        className={`grid size-[38px] shrink-0 place-items-center rounded-[11px] ${
+          selected ? accentIcon : "bg-line-2 text-fg-2"
+        }`}
+      >
         {icon}
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex flex-wrap items-center gap-2">
-          <span className="text-[13.5px] font-semibold text-fg">{title}</span>
+          <span className="text-[14px] font-semibold text-fg">{title}</span>
           {badge && (
-            <span className="rounded-full border border-ok/25 bg-ok/12 px-2 py-0.5 text-[10.5px] font-medium text-ok">
+            <span className="rounded-full bg-ok/12 px-2 py-0.5 text-[11px] font-semibold text-ok">
               {badge}
             </span>
           )}
         </span>
-        <span className="mt-0.5 block text-xs text-fg-3">{description}</span>
+        <span className="mt-0.5 block text-[13px] text-fg-3">{description}</span>
       </span>
       <span
         aria-hidden
-        className={`grid size-4 shrink-0 place-items-center rounded-full border ${
-          selected ? accentDot : "border-ring-off"
+        className={`size-5 shrink-0 rounded-full ${
+          selected ? `${accentRadio} bg-panel` : "border-[1.5px] border-ring-off"
         }`}
-      >
-        {selected && <span className="size-1.5 rounded-full bg-ink" />}
-      </span>
+      />
     </button>
   );
 }

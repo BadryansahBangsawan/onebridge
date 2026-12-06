@@ -58,6 +58,7 @@ export function AccountsPage() {
   const [bulkDelete, setBulkDelete] = useState(false);
   const [bulkMessage, setBulkMessage] = useState<string | null>(null);
   const [refreshingQuota, setRefreshingQuota] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const now = useNow(1000);
 
   const all = accounts.data ?? [];
@@ -159,11 +160,25 @@ export function AccountsPage() {
         <Plus size={15} />
         Add account
       </Button>
-      <span className="sm:hidden">
-        <Button variant="primary" size="icon" onClick={() => openAdd()} aria-label="Add account">
-          <Plus size={17} />
-        </Button>
-      </span>
+      <Button
+        variant="secondary"
+        size="icon"
+        onClick={() => setMobileSearchOpen((v) => !v)}
+        aria-label="Filter accounts"
+        aria-expanded={mobileSearchOpen}
+        className="sm:hidden"
+      >
+        <Search size={17} />
+      </Button>
+      <Button
+        variant="primary"
+        size="icon"
+        onClick={() => openAdd()}
+        aria-label="Add account"
+        className="sm:hidden"
+      >
+        <Plus size={17} />
+      </Button>
     </>
   );
 
@@ -245,8 +260,12 @@ export function AccountsPage() {
               })}
             </div>
 
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-              <label className="relative flex min-w-0 flex-1 items-center sm:w-[240px] sm:flex-none">
+            <div
+              className={`${
+                mobileSearchOpen || view.search || view.status ? "flex" : "hidden"
+              } flex-col gap-2 sm:flex sm:flex-row sm:items-center`}
+            >
+              <label className="relative flex min-w-0 flex-1 items-center sm:w-[260px] sm:flex-none">
                 <Search size={14} className="pointer-events-none absolute left-3 text-fg-3" />
                 <span className="sr-only">Search accounts</span>
                 <input
@@ -265,7 +284,7 @@ export function AccountsPage() {
                   id="account-status"
                   value={view.status}
                   onChange={(e) => setFilters({ status: e.target.value as AccountView["status"] })}
-                  className="h-[38px] rounded-xl border border-line bg-panel px-3 text-[13px] focus:border-lime/50 focus:outline-none"
+                  className="h-[38px] rounded-xl border border-line bg-panel px-3.5 text-[13px] focus:border-lime/50 focus:outline-none"
                 >
                   <option value="">Any status</option>
                   <option value="active">Active</option>
@@ -284,7 +303,7 @@ export function AccountsPage() {
                   id="account-sort"
                   value={view.sort}
                   onChange={(e) => setFilters({ sort: e.target.value as SortKey })}
-                  className="h-[38px] rounded-xl border border-line bg-panel px-3 text-[13px] focus:border-lime/50 focus:outline-none"
+                  className="h-[38px] rounded-xl border border-line bg-panel px-3.5 text-[13px] focus:border-lime/50 focus:outline-none"
                 >
                   {SORTS.map((s) => (
                     <option key={s.value} value={s.value}>
