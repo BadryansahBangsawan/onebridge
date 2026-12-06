@@ -26,3 +26,9 @@ OneBridge differences from the old bridge (PRD §6): `n != 1`, `response_format`
 
 
 Also different: model and alias ids may contain `:`. `quota()` is empty for now (the old bridge has no quota endpoint); accounts are added by API key or import, not a login flow.
+
+## Review fixes (2026-12-07)
+
+- Upstream 400 and 422 map to `Kind::BadRequest` (`invalid_request`), so a bad client payload does not fail over or cool the account (`tests/commandcode.rs::upstream_status_maps_to_router_kinds`).
+- `account.proxy_url` is honoured per account for chat and catalog; an invalid URL is `Kind::Upstream` + `bad_proxy` and never falls back to direct (`an_invalid_account_proxy_never_falls_back_to_direct`).
+- A `role: tool` message without `name` takes `toolName` from the earlier assistant `tool_calls` entry with the same `tool_call_id` (`request::tests::tool_result_names_resolve_through_the_tool_call_id`).

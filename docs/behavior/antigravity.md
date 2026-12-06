@@ -34,3 +34,12 @@ Direct Cloud Code path copied from 9router-go into `crates/providers/antigravity
 - Gates (1 parallel, queue 4, 60 s wait, 1.5 s min interval, 20 RPM) and the quota refresh cadence are the router's.
 - Competitive-prompt rewriting, decoy tools, image models and media lanes from 9router-go were not ported.
 - The login loopback listener and browser launch are not integration-tested; no live Antigravity call was made (needs a spare account over residential egress, M4 live check).
+
+## Review fixes (2026-12-07)
+
+- Errors row: `TOS_VIOLATION` keeps `Kind::Banned`; when Google ships an allowlisted appeal link the code is `TOS_VIOLATION::[verification-url]` and the message carries the same marker, so the persisted status reason, dashboard and Telegram notice show that an appeal exists. The single-use URL/token is never in `code`, `message` or a log line. `extract_appeal_url` remains the allowlisted extractor for an owner-only channel.
+- Refresh row: the refreshed credential is cached per account in memory under the single-flight lock; concurrent requests holding the same stale snapshot share one POST. Forced refresh on 401 skips the cache. `chat/models/quota` refresh before `project()` so `loadCodeAssist`/`onboardUser` use the new token.
+- Egress row: invalid provider/account proxy URL → `Kind::Upstream`, code `egress_invalid` (failover-eligible), never a 400.
+- Stream row: an in-stream `{"error":…}` frame terminates the stream immediately; later frames in the same chunk and trailing keepalives are not processed.
+
+Open: the raw appeal link has no owner-only channel yet (`ChatError` has no field for it); the owner sees the redacted marker.

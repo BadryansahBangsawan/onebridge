@@ -56,3 +56,8 @@ Copied from `freepi-bridge` (Rust, `src/bridge.rs`) and the 9router-go FreePi fi
 Not tested against the live upstream; every test is fixture-driven on a loopback `FakeUpstream`.
 
 The router also enforces the credit rules (`docs/behavior/router.md`, FreePi credits row): the provider's catalog filter is not the only enforcement point.
+
+## Review fixes (2026-12-07)
+
+- `clears_at`, `refill_at` and `retry_after_seconds` are also read inside `{"error":{...}}` (`error::tests::reset_time_inside_the_error_object_is_read`).
+- An invalid account `proxy_url` is `Kind::Upstream` + `bad_proxy` (`chat_flow::an_invalid_account_proxy_is_an_upstream_error`).

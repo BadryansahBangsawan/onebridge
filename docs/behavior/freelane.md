@@ -31,3 +31,9 @@ Copied from OFM (`dsh-our-free-model`) into `crates/providers/freelane`: the Ope
 - Kilo: keyless `kilo-auto/free` chat answered 200 on `https://api.kilo.ai/api/gateway/chat/completions` (the PRD URL) and on the old `https://ai-gateway.kilo.ai/api/v1`, from bbserver.
 - OpenCode: `big-pickle` answered `429 FreeUsageLimitError` ("Free models work in OpenCode") from both the Mac and bbserver, with the old `bash`/`read` tool rule and through the running OFM v2.9.0 (which sends the official v2 tool set). The free pool is closed to non-official clients for now; this crate keeps the PRD rule. OFM's notes from 2026-10-16 to 2026-11-22 describe a newer gate (`read` + `shell` with byte-identical official definitions, official prompt, `mcp_<hash>` tool names); port it only once a client that sends it gets answers again.
 - OpenCode's `/inference/v1/models` has no free marker, so the free id set is built in (PRD §6.1 ids plus the bridge's current list); entries marked `isFree: true` are accepted too.
+
+## Review fixes (2026-12-07)
+
+- The conversation→session map holds at most 512 conversations (`opencode::tests::the_session_map_stays_bounded`).
+- The buffer used before the response shape is known is capped at `MAX_JSON_BODY`; past it the stream fails as a protocol error (`stream::tests::unbounded_leading_whitespace_is_a_protocol_error`).
+- An invalid account `proxy_url` is `Kind::Upstream` + `bad_proxy`, so the router fails over (`tests/egress.rs`).

@@ -123,3 +123,10 @@ New crate dependencies: `sha2`, `base64` (both already in the workspace dependen
 - `stop` is rejected 400; `max_tokens` and `n` are not enforced by the provider.
 - Responses API: `responder` stays `None`; the server can adapt Responses to Chat.
 - The server must implement `ob_gemini::media::MediaStore`, wire `/v1/images/generations`, `/v1/videos/generations`, `GET /v1/media/<id>` and MCP `generate_image`/`generate_video`, and render the `Popup` login flow (Mac instance only).
+
+## Review fixes (2026-12-07)
+
+- SSRF: `url_host` handles bracketed IPv6 and `userinfo@`; every redirect hop re-checks the literal address before dialing (the DNS resolver does not run for IP literals).
+- Stream: text that arrives before `answered_model_id`/`label` goes through `gate_buffer` when tools or `response_format: json_object` buffer the turn.
+- Tool bridge: trailing-comma repair is UTF-8 safe.
+- Login CDP: the 2 s read bound covers the frame header, extended length and payload.

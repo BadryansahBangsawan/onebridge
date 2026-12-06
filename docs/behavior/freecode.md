@@ -32,3 +32,9 @@ Copied from `freecode-bridge` (Go, `remake-to-one-bridge/freecode-bridge`) into 
 - The model catalogue cache is per provider (shared by its accounts); tokens, refresh locks and proxies are per account.
 
 Not tested against the live upstream; every test is fixture-driven on a loopback `FakeUpstream`.
+
+## Review fixes (2026-12-07)
+
+- A gate remembers up to 8 rotated-out refresh tokens, so an account snapshot that arrives before the router swap does not reseed the gate with a revoked token (`tests/parity.rs::a_stale_account_snapshot_keeps_the_rotated_gate`).
+- `n != 1` is `Kind::Unsupported` + `unsupported_input` (PRD §6).
+- Login attempts that are finished or expired are evicted, so their credentials do not stay in memory (`login::tests::finished_attempts_do_not_accumulate_forever`).
