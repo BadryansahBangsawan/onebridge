@@ -78,9 +78,9 @@ export function SystemSection() {
                   ) : (
                     <XCircle size={15} className="mt-0.5 shrink-0 text-bad" />
                   )}
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <p className="text-[13px] font-medium">{c.check}</p>
-                    <p className="text-xs text-fg-3">{c.detail}</p>
+                    <p className="text-xs [overflow-wrap:anywhere] text-fg-3">{c.detail}</p>
                   </div>
                   <span className={`ml-auto shrink-0 text-xs font-semibold ${c.ok ? "text-ok" : "text-bad"}`}>
                     {c.ok ? "ok" : "fail"}
