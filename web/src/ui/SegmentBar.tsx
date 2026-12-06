@@ -4,24 +4,27 @@ export function SegmentBar({
   total,
   color,
   maxSlots = 12,
+  height = 6,
 }: {
   ready: number;
   total: number;
   color: string;
   maxSlots?: number;
+  height?: number;
 }) {
-  const count = Math.min(maxSlots, Math.max(1, total));
+  const count = total > 0 ? Math.min(maxSlots, total) : 6;
   const filled = total > 0 ? Math.round((ready / total) * count) : 0;
   const slots = Array.from({ length: count }, (_, n) => n + 1);
 
   return (
-    <div className="flex gap-1" aria-hidden>
+    <div className="flex gap-[3px]" aria-hidden>
       {slots.map((slot) => (
         <span
           key={slot}
-          className="h-1.5 flex-1 rounded-full"
+          className="flex-1 rounded-[3px]"
           style={{
-            background: slot <= filled ? color : "var(--color-line-2)",
+            height,
+            background: slot <= filled ? color : "#2a2a2f",
           }}
         />
       ))}

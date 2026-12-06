@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { ArrowUpRight, ChevronRight, KeyRound, Radio, Search } from "lucide-react";
+import { ArrowUpRight, ChevronRight, KeyRound, Radio, Search, TrendingDown, TrendingUp } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { formatMs, HEALTH_LABEL, HEALTH_TONE, kindColor, STRATEGY_LABEL } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
@@ -144,6 +144,12 @@ export function OverviewPage() {
 
   const providerMeta = new Map((providersList.data ?? []).map((p) => [p.id, p]));
   const providerUsage = new Map((usage.data?.by_provider ?? []).map((p) => [p.provider, p]));
+  const providerTtft = new Map<string, number>();
+  for (const m of usage.data?.by_model ?? []) {
+    if (m.ttft_p50_ms != null && !providerTtft.has(m.provider)) {
+      providerTtft.set(m.provider, m.ttft_p50_ms);
+    }
+  }
   const minutes = lastMinutes(o.per_minute, Date.now());
   const rangeUsage = range !== "24h" ? usage.data : undefined;
   const heroRequests = rangeUsage ? rangeUsage.totals.requests : o.today.requests;
@@ -160,6 +166,10 @@ export function OverviewPage() {
   const chartValues = rangeUsage ? chartDays.map((d) => d.requests) : minutes.map((m) => m.requests);
   const chartErrors = rangeUsage ? undefined : minutes.map((m) => m.errors);
   const hasTraffic = chartValues.some((v) => v > 0);
+  const half = Math.floor(chartValues.length / 2);
+  const firstHalf = chartValues.slice(0, half).reduce((a, b) => a + b, 0);
+  const secondHalf = chartValues.slice(half).reduce((a, b) => a + b, 0);
+  const trendPct = firstHalf > 0 ? Math.round(((secondHalf - firstHalf) / firstHalf) * 100) : null;
   const chartTicks = rangeUsage
     ? [
         chartDays[0]?.day.slice(5) ?? "",
@@ -173,14 +183,15 @@ export function OverviewPage() {
         formatClock(minutes.at(-1)?.minute_ms ?? 0),
       ];
 
-  const errorTone = heroErrorRate >= 0.1 ? "text-bad" : heroErrorRate > 0 ? "text-warn" : "text-fg";
-
   return (
     <Page>
       {header}
 
-      <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
-        <section className="panel min-w-0 p-5 sm:p-[22px]" aria-labelledby="traffic-title">
+      <div className="grid min-w-0 items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
+        <section
+          className="panel flex h-full min-w-0 flex-col p-[18px] sm:p-[22px]"
+          aria-labelledby="traffic-title"
+        >
           <div className="mb-3 flex items-center justify-between gap-2 sm:hidden">
             <LiveBadge
               label={totalProviders > 0 ? `Live · ${healthyCount} of ${totalProviders}` : undefined}
@@ -190,6 +201,7 @@ export function OverviewPage() {
               value={range}
               onChange={setRange}
               size="sm"
+              surface="inset"
               ariaLabel="Timeframe"
             />
           </div>
@@ -199,26 +211,38 @@ export function OverviewPage() {
               <p id="traffic-title" className="text-xs font-medium text-fg-3">
                 {range === "24h" ? "Requests today" : `Requests · ${range}`}
               </p>
-              <p className="mt-1.5 text-[40px] leading-none font-semibold tracking-[-0.03em] sm:text-[52px] num">
-                {exact(heroRequests)}
-              </p>
+              <div className="mt-1.5 flex items-baseline gap-2.5">
+                <p className="text-[40px] leading-none font-semibold tracking-[-0.03em] sm:text-[52px] num">
+                  {exact(heroRequests)}
+                </p>
+                {trendPct !== null && (
+                  <span
+                    className={`inline-flex h-[22px] items-center gap-1 rounded-full px-2 text-xs font-semibold num ${
+                      trendPct >= 0 ? "bg-ok/10 text-ok" : "bg-bad/10 text-bad"
+                    }`}
+                  >
+                    {trendPct >= 0 ? <TrendingUp size={12} /> : <TrendingDown size={12} />}
+                    {trendPct >= 0 ? `+${trendPct}%` : `${trendPct}%`}
+                  </span>
+                )}
+              </div>
             </div>
             <div className="hidden grid-cols-3 gap-7 pt-1 sm:grid">
               <div>
-                <p className="text-[11.5px] text-fg-3">Tokens</p>
-                <p className="mt-1 text-xl leading-none font-semibold tracking-[-0.02em] num">
+                <p className="text-xs text-fg-3">Tokens</p>
+                <p className="mt-1 text-xl leading-none font-semibold tracking-[-0.02em] text-fg num">
                   {compact(heroTokens)}
                 </p>
               </div>
               <div>
-                <p className="text-[11.5px] text-fg-3">Errors</p>
-                <p className={`mt-1 text-xl leading-none font-semibold tracking-[-0.02em] num ${errorTone}`}>
+                <p className="text-xs text-fg-3">Errors</p>
+                <p className="mt-1 text-xl leading-none font-semibold tracking-[-0.02em] text-fg num">
                   {formatPercent(heroErrorRate)}
                 </p>
               </div>
               <div>
-                <p className="text-[11.5px] text-fg-3">TTFT p50</p>
-                <p className="mt-1 text-xl leading-none font-semibold tracking-[-0.02em] num">
+                <p className="text-xs text-fg-3">TTFT p50</p>
+                <p className="mt-1 text-xl leading-none font-semibold tracking-[-0.02em] text-fg num">
                   {heroTtft == null ? "—" : formatMs(heroTtft)}
                 </p>
               </div>
@@ -226,7 +250,7 @@ export function OverviewPage() {
           </div>
 
           {!hasTraffic ? (
-            <div className="grid h-[230px] place-items-center rounded-2xl border border-dashed border-line-2 text-[13px] text-fg-3">
+            <div className="grid h-[110px] place-items-center rounded-2xl border border-dashed border-line-2 text-[13px] text-fg-3 sm:h-[250px]">
               {range === "24h" ? "No requests in the last hour" : `No requests in the last ${range}`}
             </div>
           ) : (
@@ -239,22 +263,28 @@ export function OverviewPage() {
                 rangeUsage ? (chartDays[i]?.day ?? "") : formatClock(minutes[i]?.minute_ms ?? 0)
               }
               format={exact}
-              height={240}
+              height={250}
+              mobileHeight={110}
+              hideTicksOnMobile
             />
           )}
 
-          <div className="mt-4 grid grid-cols-3 gap-2 sm:hidden">
-            <div className="rounded-xl border border-line bg-panel-2 p-2.5">
-              <p className="text-[10.5px] text-fg-3">Tokens</p>
-              <p className="mt-1 text-sm font-semibold num">{compact(heroTokens)}</p>
+          <div className="mt-3.5 grid grid-cols-3 gap-2 sm:hidden">
+            <div className="rounded-[12px] bg-panel-2 p-2.5">
+              <p className="text-[11px] text-fg-3">Tokens</p>
+              <p className="mt-1 text-base leading-none font-semibold text-fg num">{compact(heroTokens)}</p>
             </div>
-            <div className="rounded-xl border border-line bg-panel-2 p-2.5">
-              <p className="text-[10.5px] text-fg-3">Errors</p>
-              <p className={`mt-1 text-sm font-semibold num ${errorTone}`}>{formatPercent(heroErrorRate)}</p>
+            <div className="rounded-[12px] bg-panel-2 p-2.5">
+              <p className="text-[11px] text-fg-3">Errors</p>
+              <p className="mt-1 text-base leading-none font-semibold text-fg num">
+                {formatPercent(heroErrorRate)}
+              </p>
             </div>
-            <div className="rounded-xl border border-line bg-panel-2 p-2.5">
-              <p className="text-[10.5px] text-fg-3">TTFT</p>
-              <p className="mt-1 text-sm font-semibold num">{heroTtft == null ? "—" : formatMs(heroTtft)}</p>
+            <div className="rounded-[12px] bg-panel-2 p-2.5">
+              <p className="text-[11px] text-fg-3">TTFT</p>
+              <p className="mt-1 text-base leading-none font-semibold text-fg num">
+                {heroTtft == null ? "—" : formatMs(heroTtft)}
+              </p>
             </div>
           </div>
         </section>
@@ -262,8 +292,11 @@ export function OverviewPage() {
         <AttentionCard attention={o.attention} />
       </div>
 
-      <div className="mt-4 grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
-        <section className="panel min-w-0 p-5 sm:p-[22px]" aria-labelledby="providers-title">
+      <div className="mt-4 grid min-w-0 items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
+        <section
+          className="panel flex h-full min-w-0 flex-col p-[18px] sm:p-[22px]"
+          aria-labelledby="providers-title"
+        >
           <div className="flex items-center justify-between gap-3">
             <h2 id="providers-title" className="text-[15px] font-semibold">
               Providers
@@ -279,22 +312,23 @@ export function OverviewPage() {
           {o.providers.length === 0 ? (
             <PanelEmpty>No providers registered on this host yet.</PanelEmpty>
           ) : (
-            <ul className="mt-3.5 flex flex-col gap-1">
+            <ul className="mt-3 flex flex-col gap-1">
               {o.providers.map((p) => {
                 const meta = providerMeta.get(p.id);
                 const kind = meta?.kind ?? p.id;
                 const color = kindColor(kind);
+                const ttft = providerTtft.get(p.id);
 
                 return (
                   <li key={p.id}>
                     <Link
                       to="/providers"
-                      className="flex items-center gap-3.5 rounded-[14px] px-3 py-3 transition-colors hover:bg-panel-2/70"
+                      className="flex items-center gap-3.5 rounded-[14px] px-3 py-3 transition-colors hover:bg-panel-2"
                     >
                       <ProviderLogo kind={kind} name={p.display} size={36} />
-                      <div className="min-w-0 flex-1 sm:flex-none sm:w-[148px]">
-                        <p className="truncate text-[13.5px] font-semibold text-fg">{p.display}</p>
-                        <p className="mt-0.5 truncate text-[11.5px] text-fg-3">
+                      <div className="min-w-0 flex-1 sm:w-[144px] sm:flex-none">
+                        <p className="truncate text-[14px] font-semibold text-fg">{p.display}</p>
+                        <p className="mt-0.5 truncate text-[12px] text-fg-3">
                           {meta ? `Pool · ${STRATEGY_LABEL[meta.strategy].toLowerCase()}` : kind}
                         </p>
                       </div>
@@ -303,32 +337,37 @@ export function OverviewPage() {
                         <Pill tone={HEALTH_TONE[p.health]}>{HEALTH_LABEL[p.health]}</Pill>
                       </div>
 
-                      <div className="hidden min-w-[140px] flex-1 flex-col gap-1.5 md:flex">
-                        <SegmentBar ready={p.accounts_ready} total={p.accounts_total} color={color} />
+                      <div className="hidden w-[144px] shrink-0 flex-col gap-1.5 md:flex">
+                        <SegmentBar
+                          ready={p.accounts_ready}
+                          total={p.accounts_total}
+                          color={color}
+                          height={8}
+                        />
                         <p className="text-[11px] text-fg-3 num">
                           {p.accounts_total > 0
                             ? `${p.accounts_ready} of ${p.accounts_total} accounts ready`
-                            : `${meta?.models ?? 0} models`}
+                            : `${meta?.models ?? 0} ${meta?.models === 1 ? "model" : "models"}`}
                         </p>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-4">
+                      <div className="ml-auto flex shrink-0 items-center gap-4">
                         <div className="sm:hidden">
                           <Pill tone={HEALTH_TONE[p.health]}>{HEALTH_LABEL[p.health]}</Pill>
                         </div>
-                        <div className="hidden text-right lg:block">
-                          <p className="text-[13px] font-semibold num">
+                        <div className="hidden w-[72px] text-right lg:block">
+                          <p className="text-[14px] font-semibold num">
                             {exact(providerUsage.get(p.id)?.requests ?? 0)}
                           </p>
-                          <p className="text-[10.5px] text-fg-3">requests</p>
+                          <p className="text-[11px] text-fg-3">requests</p>
                         </div>
-                        {meta && (
-                          <div className="hidden text-right lg:block">
-                            <p className="text-[13px] font-semibold num">{meta.models}</p>
-                            <p className="text-[10.5px] text-fg-3">models</p>
-                          </div>
-                        )}
-                        <ChevronRight size={15} className="hidden text-fg-3 sm:block" />
+                        <div className="hidden w-[60px] text-right lg:block">
+                          <p className="text-[14px] font-semibold num">
+                            {ttft != null ? formatMs(ttft) : "—"}
+                          </p>
+                          <p className="text-[11px] text-fg-3">TTFT</p>
+                        </div>
+                        <ChevronRight size={16} className="hidden text-fg-3 sm:block" />
                       </div>
                     </Link>
                   </li>
@@ -338,7 +377,10 @@ export function OverviewPage() {
           )}
         </section>
 
-        <section className="panel min-w-0 p-5 sm:p-[22px]" aria-labelledby="activity-title">
+        <section
+          className="panel flex h-full min-w-0 flex-col p-[18px] sm:p-[22px]"
+          aria-labelledby="activity-title"
+        >
           <div className="flex items-center justify-between gap-3">
             <h2 id="activity-title" className="text-[15px] font-semibold">
               Activity
@@ -356,26 +398,39 @@ export function OverviewPage() {
               Nothing has happened yet. Account changes, health checks and backups show up here.
             </PanelEmpty>
           ) : (
-            <ol className="mt-4 flex flex-col">
+            <ol className="mt-4 flex flex-1 flex-col">
               {o.activity.slice(0, 6).map((e, i, arr) => {
-                const dotColor =
-                  e.level === "error"
-                    ? "bg-bad"
-                    : e.level === "warn"
-                      ? "bg-warn"
-                      : e.provider
-                        ? undefined
-                        : "bg-fg-3";
+                const isErr = e.level === "error";
+                const isWarn = e.level === "warn";
                 const providerColor = e.provider ? kindColor(e.provider) : undefined;
+                const dotClass = isErr ? "bg-bad" : isWarn ? "bg-warn" : providerColor ? "" : "bg-fg-3";
+                const haloClass = isErr
+                  ? "bg-bad/20"
+                  : isWarn
+                    ? "bg-warn/20"
+                    : providerColor
+                      ? ""
+                      : "bg-fg-3/20";
                 return (
-                  <li key={`${e.ts_ms}-${e.kind}-${e.message}`} className="flex gap-3">
-                    <div className="flex w-3 shrink-0 flex-col items-center pt-1.5">
+                  <li key={`${e.ts_ms}-${e.kind}-${e.message}`} className="flex gap-3.5">
+                    <div className="flex w-3 shrink-0 flex-col items-center pt-1">
                       <span
                         aria-hidden
-                        className={`size-2 rounded-full ring-4 ring-panel-2 ${dotColor ?? ""}`}
-                        style={!dotColor && providerColor ? { background: providerColor } : undefined}
-                      />
-                      {i < arr.length - 1 && <span aria-hidden className="my-1 w-px flex-1 bg-line-3" />}
+                        className={`grid size-3 shrink-0 place-items-center rounded-full ${haloClass}`}
+                        style={
+                          !isErr && !isWarn && providerColor
+                            ? { background: `${providerColor}33` }
+                            : undefined
+                        }
+                      >
+                        <span
+                          className={`size-1.5 rounded-full ${dotClass}`}
+                          style={
+                            !isErr && !isWarn && providerColor ? { background: providerColor } : undefined
+                          }
+                        />
+                      </span>
+                      {i < arr.length - 1 && <span aria-hidden className="my-1 w-px flex-1 bg-[#2a2a2f]" />}
                     </div>
                     <div className="min-w-0 flex-1 pb-4">
                       <div className="flex items-baseline justify-between gap-2">

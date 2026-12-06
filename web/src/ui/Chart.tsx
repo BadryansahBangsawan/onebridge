@@ -1,6 +1,27 @@
 import { useId, useState } from "react";
 import { areaGeometry, HEAT_CLASS, heatLevel } from "../lib/observe";
 
+function smoothLinePath(points: { x: number; y: number }[], maxY: number, minY: number): string {
+  if (points.length === 0) return "";
+  const first = points[0];
+  if (!first) return "";
+  if (points.length === 1) return `M ${first.x} ${first.y}`;
+  const clamp = (y: number) => Math.max(minY, Math.min(maxY, y));
+  let d = `M ${first.x} ${first.y}`;
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[Math.max(0, i - 1)] ?? first;
+    const p1 = points[i] ?? first;
+    const p2 = points[i + 1] ?? p1;
+    const p3 = points[Math.min(points.length - 1, i + 2)] ?? p2;
+    const cp1x = Math.round((p1.x + (p2.x - p0.x) / 6) * 10) / 10;
+    const cp1y = Math.round(clamp(p1.y + (p2.y - p0.y) / 6) * 10) / 10;
+    const cp2x = Math.round((p2.x - (p3.x - p1.x) / 6) * 10) / 10;
+    const cp2y = Math.round(clamp(p2.y - (p3.y - p1.y) / 6) * 10) / 10;
+    d += ` C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${p2.x} ${p2.y}`;
+  }
+  return d;
+}
+
 /** Tiny trend line for the sidebar pulse card. Pure decoration; the text carries the numbers. */
 export function Sparkline({
   values,
@@ -47,6 +68,8 @@ export function AreaChart({
   labelFor,
   format = (v) => String(v),
   height = 240,
+  mobileHeight,
+  hideTicksOnMobile = false,
   name,
 }: {
   values: number[];
@@ -55,6 +78,8 @@ export function AreaChart({
   labelFor: (index: number) => string;
   format?: (value: number) => string;
   height?: number;
+  mobileHeight?: number;
+  hideTicksOnMobile?: boolean;
   name: string;
 }) {
   const id = useId();
@@ -62,24 +87,39 @@ export function AreaChart({
   const W = 1000;
   const H = 240;
   const g = areaGeometry(values, W, H, 10);
+  const smoothLine = smoothLinePath(g.points, H - 4, 8);
+  const firstPt = g.points[0];
+  const lastPt = g.points.at(-1);
+  const smoothArea =
+    smoothLine && firstPt && lastPt ? `${smoothLine} L ${lastPt.x} ${H} L ${firstPt.x} ${H} Z` : g.area;
   const point = hover === null ? null : g.points[hover];
   const peak = values.length > 0 ? Math.max(...values) : 0;
   const maxErr = errors && errors.length > 0 ? Math.max(0, ...errors) : 0;
   const errorBars =
-    errors && errors.length > 0
-      ? errors.map((err, i) => {
-          const step = errors.length > 1 ? W / (errors.length - 1) : W / 2;
-          const cx = errors.length > 1 ? i * step : W / 2;
-          const barH = maxErr > 0 ? Math.max(err > 0 ? 12 : 4, Math.round((err / maxErr) * 48)) : 4;
-          return { x: Math.round((cx - 2.5) * 10) / 10, barH, err };
-        })
+    errors && errors.length > 0 && maxErr > 0
+      ? errors
+          .map((err, i) => {
+            if (err <= 0) return null;
+            const step = errors.length > 1 ? W / (errors.length - 1) : W / 2;
+            const cx = errors.length > 1 ? i * step : W / 2;
+            const barH = Math.max(10, Math.round((err / maxErr) * 44));
+            return { x: Math.round((cx - 2) * 10) / 10, barH, err };
+          })
+          .filter((b): b is { x: number; barH: number; err: number } => b !== null)
       : [];
   const label = `${name} chart, ${values.length} points, peak ${format(peak)}`;
   const hoveredErr = hover !== null && errors ? (errors[hover] ?? 0) : undefined;
 
   return (
     <div className="flex flex-col gap-2">
-      <div className="relative" style={{ height }}>
+      <div
+        className={`relative ${mobileHeight ? "h-[var(--chart-h-sm)] sm:h-[var(--chart-h)]" : ""}`}
+        style={
+          mobileHeight
+            ? ({ "--chart-h": `${height}px`, "--chart-h-sm": `${mobileHeight}px` } as React.CSSProperties)
+            : { height }
+        }
+      >
         <svg
           viewBox={`0 0 ${W} ${H}`}
           preserveAspectRatio="none"
@@ -97,7 +137,7 @@ export function AreaChart({
         >
           <defs>
             <linearGradient id={`fill-${id}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--color-lime)" stopOpacity="0.28" />
+              <stop offset="0%" stopColor="var(--color-lime)" stopOpacity="0.25" />
               <stop offset="100%" stopColor="var(--color-lime)" stopOpacity="0" />
             </linearGradient>
           </defs>
@@ -108,30 +148,30 @@ export function AreaChart({
               x2={W}
               y1={H * f}
               y2={H * f}
-              stroke="var(--color-line)"
+              stroke="rgba(255, 255, 255, 0.05)"
               strokeWidth="1"
               vectorEffect="non-scaling-stroke"
             />
           ))}
-          {g.area && <path d={g.area} fill={`url(#fill-${id})`} />}
+          {smoothArea && <path d={smoothArea} fill={`url(#fill-${id})`} />}
           {errorBars.map((b) => (
             <rect
               key={`bar-${b.x}`}
               x={Math.max(0, b.x)}
               y={H - b.barH}
-              width={5}
+              width={4}
               height={b.barH}
-              rx={2.5}
+              rx={2}
               fill="var(--color-bad)"
-              fillOpacity={b.err > 0 ? 0.65 : 0.25}
+              fillOpacity={0.4}
             />
           ))}
-          {g.line && (
+          {smoothLine && (
             <path
-              d={g.line}
+              d={smoothLine}
               fill="none"
               stroke="var(--color-lime)"
-              strokeWidth="2"
+              strokeWidth="2.4"
               strokeLinejoin="round"
               strokeLinecap="round"
               vectorEffect="non-scaling-stroke"
@@ -194,7 +234,11 @@ export function AreaChart({
         )}
       </div>
       {ticks && ticks.length > 0 && (
-        <div className="flex items-center justify-between text-[11px] text-fg-3 num">
+        <div
+          className={`items-center justify-between text-[11px] text-fg-3 num ${
+            hideTicksOnMobile ? "hidden sm:flex" : "flex"
+          }`}
+        >
           {ticks.map((t) => (
             <span key={t}>{t}</span>
           ))}
@@ -204,11 +248,23 @@ export function AreaChart({
   );
 }
 
+export function HeatmapLegend() {
+  return (
+    <div className="flex items-center gap-1.5 text-[11px] text-fg-3">
+      <span>Less</span>
+      {[0, 1, 2, 3, 4].map((l) => (
+        <span key={l} className={`size-3 rounded-[3px] ${HEAT_CLASS[l as 0 | 1 | 2 | 3 | 4]}`} />
+      ))}
+      <span>More</span>
+    </div>
+  );
+}
+
 /** Token-per-day heatmap: one column per week, Monday-first rows. */
 export function Heatmap({
   days,
   format,
-  showLegend = true,
+  showLegend = false,
 }: {
   days: { day: string; value: number }[];
   format: (n: number) => string;
@@ -231,45 +287,42 @@ export function Heatmap({
     }
   });
   return (
-    <div className="overflow-x-auto pb-1">
-      <div className="flex min-w-fit gap-1.5">
-        <div className="hidden flex-col gap-[5px] pr-1.5 pt-[20px] text-[10.5px] leading-[15px] text-fg-3 sm:flex">
-          {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => (
-            <span key={d} className="h-[15px]">
-              {d === "Mon" || d === "Wed" || d === "Fri" ? d : ""}
-            </span>
-          ))}
+    <div className="flex flex-col gap-2">
+      <div className="flex items-stretch gap-2.5">
+        <div className="hidden w-7 shrink-0 flex-col justify-between py-0.5 text-[11px] text-fg-3 sm:flex">
+          <span>Mon</span>
+          <span>Wed</span>
+          <span>Fri</span>
         </div>
-        <div>
-          <div className="mb-1.5 flex gap-[5px] text-[10.5px] text-fg-3">
-            {columns.map((col, i) => (
-              <span key={col[0]?.day ?? `m${i}`} className="w-[15px] whitespace-nowrap">
-                {monthLabels.find((m) => m.index === i)?.label ?? ""}
-              </span>
-            ))}
-          </div>
-          <div className="flex gap-[5px]">
+        <div className="min-w-0 flex-1">
+          <div
+            className="grid gap-1"
+            style={{ gridTemplateColumns: `repeat(${Math.max(1, columns.length)}, minmax(0, 1fr))` }}
+          >
             {columns.map((col) => (
-              <div key={col[0]?.day ?? "week"} className="flex flex-col gap-[5px]">
+              <div key={col[0]?.day ?? "week"} className="flex flex-col gap-1">
                 {col.map((d) => (
                   <span
                     key={d.day}
                     title={`${d.day}: ${format(d.value)}`}
-                    className={`size-[15px] rounded-[4px] ${HEAT_CLASS[heatLevel(d.value, max)]}`}
+                    className={`aspect-square w-full max-h-[22px] rounded-[4px] ${HEAT_CLASS[heatLevel(d.value, max)]}`}
                   />
                 ))}
               </div>
             ))}
           </div>
+          {monthLabels.length > 0 && (
+            <div className="mt-2 hidden items-center justify-between text-[11px] text-fg-3 sm:flex">
+              {monthLabels.map((m) => (
+                <span key={`${m.index}-${m.label}`}>{m.label}</span>
+              ))}
+            </div>
+          )}
         </div>
       </div>
       {showLegend && (
-        <div className="mt-2.5 flex items-center justify-end gap-1.5 text-[11px] text-fg-3">
-          <span>Less</span>
-          {[0, 1, 2, 3, 4].map((l) => (
-            <span key={l} className={`size-[12px] rounded-[3px] ${HEAT_CLASS[l as 0 | 1 | 2 | 3 | 4]}`} />
-          ))}
-          <span>More</span>
+        <div className="mt-1 hidden justify-end sm:flex">
+          <HeatmapLegend />
         </div>
       )}
     </div>

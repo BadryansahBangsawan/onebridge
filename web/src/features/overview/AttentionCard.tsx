@@ -15,22 +15,25 @@ function actionLabel(kind: string): string {
 
 export function AttentionCard({ attention }: { attention: Attention[] }) {
   return (
-    <section className="panel min-w-0 p-5 sm:p-[22px]" aria-labelledby="attention-title">
+    <section
+      className="panel flex h-full min-w-0 flex-col p-[18px] sm:p-[22px]"
+      aria-labelledby="attention-title"
+    >
       <div className="flex items-center justify-between gap-3">
         <h2 id="attention-title" className="text-[15px] font-semibold">
           Needs attention
         </h2>
         {attention.length > 0 && (
-          <span className="grid h-6 min-w-6 place-items-center rounded-full border border-bad/25 bg-bad/15 px-1.5 text-xs font-semibold text-bad num">
+          <span className="grid h-6 min-w-6 place-items-center rounded-full bg-bad/14 px-1.5 text-xs font-semibold text-bad num">
             {attention.length}
           </span>
         )}
       </div>
 
       {attention.length === 0 ? (
-        <div className="mt-3.5 flex items-center gap-2.5 rounded-2xl border border-dashed border-line-2 px-4 py-7 text-[12.5px] text-fg-3">
-          <CheckCircle2 size={15} className="shrink-0 text-ok" />
-          All clear — no expiring accounts, low quotas or failed backups.
+        <div className="mt-3.5 flex flex-1 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-line-2 px-4 py-7 text-center text-[12.5px] text-fg-3">
+          <CheckCircle2 size={18} className="shrink-0 text-ok" />
+          <p className="max-w-[260px]">All clear — no expiring accounts, low quotas or failed backups.</p>
         </div>
       ) : (
         <ul className="mt-3.5 flex flex-col gap-2.5">
