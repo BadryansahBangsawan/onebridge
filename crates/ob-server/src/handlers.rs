@@ -82,7 +82,7 @@ pub(crate) async fn login(
     Json(body): Json<LoginBody>,
 ) -> Response {
     let peer = Some(ConnectInfo(peer));
-    let ip = auth::client_ip(peer, &headers);
+    let ip = auth::client_ip(peer, &headers, ctx.config.cf_access.is_some());
     if let Some(wait) = ctx.limiter.blocked_for(ip) {
         return crate::http_error::too_many(wait);
     }

@@ -744,3 +744,59 @@ async fn events_are_persisted_by_the_bus() {
     }
     panic!("event was not persisted");
 }
+
+#[tokio::test]
+async fn serve_answers_then_stops_on_shutdown() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let addr = listener.local_addr().expect("addr");
+    let (_dir, ctx) = default_ctx();
+    let app = build(ctx);
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(crate::serve(listener, app, async {
+        let _ = stop_rx.await;
+    }));
+
+    let response = reqwest::get(format!("http://{addr}/health"))
+        .await
+        .expect("health request");
+    assert_eq!(response.status(), 200);
+
+    stop_tx.send(()).expect("shutdown signal");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server stopped")
+        .expect("join")
+        .expect("serve result");
+}
+
+#[tokio::test]
+async fn spoofed_cf_connecting_ip_cannot_dodge_the_rate_limit_off_tunnel() {
+    let (router, _dir, _) = router(); // no Cloudflare Access: forwarded IPs are not trusted
+    for i in 0..5u8 {
+        let req = with_header(
+            with_header(
+                request(Method::GET, "/api/admin/capabilities", REMOTE),
+                "authorization",
+                "Bearer wrong",
+            ),
+            "cf-connecting-ip",
+            &format!("198.51.100.{i}"),
+        );
+        let (status, _, _) = call(&router, req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let req = with_header(
+        with_header(
+            request(Method::GET, "/api/admin/capabilities", REMOTE),
+            "authorization",
+            &format!("Bearer {ADMIN_KEY}"),
+        ),
+        "cf-connecting-ip",
+        "198.51.100.99",
+    );
+    let (status, _, _) = call(&router, req).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}

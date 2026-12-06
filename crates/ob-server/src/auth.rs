@@ -212,15 +212,24 @@ pub(crate) fn peer_ip(peer: Option<ConnectInfo<SocketAddr>>) -> Option<IpAddr> {
     peer.map(|ConnectInfo(addr)| addr.ip())
 }
 
-/// The real client IP: `Cf-Connecting-IP` for tunnel traffic, else the socket peer.
-pub(crate) fn client_ip(peer: Option<ConnectInfo<SocketAddr>>, headers: &HeaderMap) -> IpAddr {
-    headers
-        .get("cf-connecting-ip")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .and_then(|value| value.trim().parse().ok())
-        .or_else(|| peer_ip(peer))
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+/// The real client IP for the rate limit: `Cf-Connecting-IP` only once Cloudflare Access is
+/// configured (a direct deployment would let a client spoof the header and dodge the limit),
+/// else the socket peer.
+pub(crate) fn client_ip(
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+    trust_forwarded: bool,
+) -> IpAddr {
+    if trust_forwarded
+        && let Some(ip) = headers
+            .get("cf-connecting-ip")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .and_then(|value| value.trim().parse().ok())
+    {
+        return ip;
+    }
+    peer_ip(peer).unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
 }
 
 pub(crate) fn has_tunnel_header(headers: &HeaderMap) -> bool {
@@ -404,7 +413,7 @@ pub(crate) async fn require_admin(
 ) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().copied();
     let headers = req.headers();
-    let ip = client_ip(peer, headers);
+    let ip = client_ip(peer, headers, ctx.config.cf_access.is_some());
     if let Some(wait) = ctx.limiter.blocked_for(ip) {
         return http_error::too_many(wait);
     }
