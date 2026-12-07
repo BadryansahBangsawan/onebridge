@@ -89,18 +89,27 @@ describe("api", () => {
     expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({});
   });
 
-  it("drives the login flow endpoints", async () => {
+  it("drives the login flow endpoints including target_peer and peer account creation", async () => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
-      reply(200, { id: "l1", state: "pending" }),
+      reply(200, { id: "l1", state: "pending", target_peer: "p1" }),
     );
     vi.stubGlobal("fetch", fetchMock);
-    await api.loginFlows.start({ provider: "freecode", label: "work" });
+    await api.loginFlows.start({ provider: "freecode", label: "work", target_peer: "p1" });
     expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/admin/login/start");
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      provider: "freecode",
+      label: "work",
+      target_peer: "p1",
+    });
     await api.loginFlows.poll("l1");
     expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/login/l1");
     await api.loginFlows.cancel("l1");
     expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/admin/login/l1");
     expect(fetchMock.mock.calls[2]?.[1]?.method).toBe("DELETE");
+
+    await api.accounts.create({ provider: "commandcode", name: "cc1", secret: "user_123" }, "p1");
+    expect(fetchMock.mock.calls[3]?.[0]).toBe("/api/admin/peers/p1/accounts");
+    expect(fetchMock.mock.calls[3]?.[1]?.method).toBe("POST");
   });
 
   it("syncs models and keeps the upstream error code", async () => {

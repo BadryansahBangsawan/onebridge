@@ -17,12 +17,12 @@ import {
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api, type LoginStart, type NewAccount } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
-import { loginPollQuery, providersQuery } from "../../lib/queries";
+import { loginPollQuery, peersQuery, providersQuery } from "../../lib/queries";
 import { formatCountdown } from "../../lib/useNow";
 import { useOnce } from "../../lib/useOnce";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
-import { Field, TextArea, TextInput } from "../../ui/Fields";
+import { Field, Select, TextArea, TextInput } from "../../ui/Fields";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 import { errorText } from "../../ui/States";
 import { useCopy } from "../shell/clipboard";
@@ -35,6 +35,13 @@ interface LoginNotice {
   state: "failed" | "expired" | "cancelled";
   title: string;
   detail: string;
+  openProxy?: boolean;
+}
+
+export interface AddedAccountInfo {
+  provider: string;
+  hostName: string;
+  targetPeer: string | null;
 }
 
 interface ProviderChoice {
@@ -114,14 +121,18 @@ export function AddAccountDialog({
   open,
   initialProvider,
   onClose,
+  onAdded,
 }: {
   open: boolean;
   initialProvider?: string;
   onClose: () => void;
+  onAdded?: (info: AddedAccountInfo) => void;
 }) {
   const qc = useQueryClient();
   const { caps } = useShell();
   const providers = useQuery({ ...providersQuery, enabled: open });
+  const peers = useQuery({ ...peersQuery, enabled: open });
+  const peerList = peers.data ?? [];
 
   const { builtinChoices, compatChoices } = useMemo(() => {
     const registered = providers.data ? new Set(providers.data.map((p) => p.id)) : null;
@@ -158,6 +169,7 @@ export function AddAccountDialog({
   const [paste, setPaste] = useState("");
   const [proxy, setProxy] = useState("");
   const [priority, setPriority] = useState(0);
+  const [targetPeer, setTargetPeer] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [touched, setTouched] = useState(false);
@@ -176,10 +188,20 @@ export function AddAccountDialog({
     void qc.invalidateQueries({ queryKey: ["overview"] });
   };
 
+  const localHostName = caps.host_name?.trim() || "this host";
+  const localOptionLabel = caps.host_name?.trim() ? `This host (${caps.host_name.trim()})` : "This host";
+  const selectedPeer = peerList.find((p) => p.id === targetPeer) ?? null;
+
+  function hostNameFor(peerId: string | null | undefined): string {
+    if (!peerId) return localHostName;
+    return peerList.find((p) => p.id === peerId)?.name ?? peerId;
+  }
+
   const startLogin = useMutation({
     mutationFn: () =>
       api.loginFlows.start({
         provider,
+        target_peer: targetPeer || undefined,
         label: name.trim() || label.trim() || undefined,
         group: group.trim() || undefined,
         proxy_url: proxy.trim() || undefined,
@@ -193,13 +215,21 @@ export function AddAccountDialog({
   const launchFlow = useOnce(() => startLogin.mutateAsync());
 
   const createAccount = useMutation({
-    mutationFn: (body: NewAccount) => api.accounts.create(body),
-    onSuccess: () => {
+    mutationFn: ({ body, peerId }: { body: NewAccount; peerId?: string }) =>
+      api.accounts.create(body, peerId),
+    onSuccess: (_data, vars) => {
       invalidate();
+      onAdded?.({
+        provider: vars.body.provider,
+        hostName: hostNameFor(vars.peerId),
+        targetPeer: vars.peerId ?? null,
+      });
       finishAndClose();
     },
   });
-  const saveAccount = useOnce((body: NewAccount) => createAccount.mutateAsync(body));
+  const saveAccount = useOnce((body: NewAccount) =>
+    createAccount.mutateAsync({ body, peerId: targetPeer || undefined }),
+  );
 
   function resetForm(target: string) {
     setProvider(target);
@@ -211,6 +241,7 @@ export function AddAccountDialog({
     setPaste("");
     setProxy("");
     setPriority(0);
+    setTargetPeer("");
     setShowKey(false);
     setShowAdvanced(false);
     setTouched(false);
@@ -394,13 +425,22 @@ export function AddAccountDialog({
       {session ? (
         <SessionStep
           start={session}
+          targetHostName={hostNameFor(session.target_peer ?? (targetPeer || null))}
+          isPeerTarget={Boolean(session.target_peer ?? targetPeer)}
           onEnd={(notice) => {
             setSession(null);
             setLoginNotice(notice);
+            if (notice.openProxy) setShowAdvanced(true);
             startLogin.reset();
           }}
-          onDone={() => {
+          onDone={(resolvedPeer) => {
+            const peerId = resolvedPeer ?? session.target_peer ?? (targetPeer || null);
             invalidate();
+            onAdded?.({
+              provider: session.provider,
+              hostName: hostNameFor(peerId),
+              targetPeer: peerId,
+            });
             finishAndClose();
           }}
         />
@@ -462,6 +502,30 @@ export function AddAccountDialog({
             </fieldset>
           )}
 
+          {peerList.length > 0 && (
+            <Field
+              label="Add to"
+              hint={
+                selectedPeer
+                  ? selectedPeer.status === "down"
+                    ? `${selectedPeer.name} was unreachable on the last check. Sign-in still runs here and forwards credentials to ${selectedPeer.name}.`
+                    : `Sign-in runs on ${localHostName} and sends credentials straight to ${selectedPeer.name} without saving them locally.`
+                  : undefined
+              }
+            >
+              {(ids) => (
+                <Select {...ids} value={targetPeer} onChange={(e) => setTargetPeer(e.target.value)}>
+                  <option value="">{localOptionLabel}</option>
+                  {peerList.map((peer) => (
+                    <option key={peer.id} value={peer.id}>
+                      {peer.status === "down" ? `${peer.name} (offline)` : peer.name}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </Field>
+          )}
+
           {isGoogle && (
             <fieldset className="m-0 flex flex-col gap-2 border-0 p-0" aria-label="Sign-in method">
               <MethodCard
@@ -479,7 +543,7 @@ export function AddAccountDialog({
                 description={
                   caps.browser_login
                     ? "Opens a clean browser window and saves the session once you sign in."
-                    : "Available only when opening OneBridge locally on the host with browser login enabled."
+                    : `Available locally on a host with browser login, or run "onebridge login ${provider} --peer ${caps.host_name || "host"}" from your Mac.`
                 }
               />
               <MethodCard
@@ -519,6 +583,12 @@ export function AddAccountDialog({
                     : "Open the verification link and approve the short code in your browser."
                 }
               />
+              {provider === "freepi" && (
+                <p className="px-1 text-xs text-fg-3">
+                  FreePi&apos;s Terms apply to each connected account; multi-account use can trigger upstream
+                  review.
+                </p>
+              )}
             </fieldset>
           )}
 
@@ -793,12 +863,16 @@ function MethodCard({
 
 function SessionStep({
   start,
+  targetHostName,
+  isPeerTarget,
   onEnd,
   onDone,
 }: {
   start: LoginStart;
+  targetHostName: string;
+  isPeerTarget: boolean;
   onEnd: (notice: LoginNotice) => void;
-  onDone: () => void;
+  onDone: (targetPeer: string | null) => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
   const [cancelling, setCancelling] = useState(false);
@@ -819,27 +893,46 @@ function SessionStep({
     if (finished.current) return;
     if (state === "done") {
       finished.current = true;
-      onDone();
+      onDone(poll.data?.target_peer ?? start.target_peer ?? null);
       return;
     }
     if (state === "failed" || state === "expired" || state === "cancelled") {
       finished.current = true;
+      const errCode = poll.data?.error?.code;
+      const errMessage = poll.data?.error?.message;
       const title =
         state === "expired"
           ? "This attempt expired"
           : state === "cancelled"
             ? "Sign-in was cancelled"
-            : "Sign-in failed";
+            : errCode === "peer_unreachable"
+              ? `Could not reach ${targetHostName}`
+              : errCode === "peer_rejected"
+                ? `${targetHostName} rejected the credentials`
+                : "Sign-in failed";
       const detail =
-        poll.data?.error?.message ??
+        errMessage ??
         (state === "expired"
           ? "The code or link timed out. Your details were kept — start again to get a fresh one."
           : state === "cancelled"
             ? "Your details were kept. Start again whenever you're ready."
-            : "Start again to get a new code or link.");
-      onEnd({ state, title, detail });
+            : errCode === "peer_unreachable"
+              ? `Check that ${targetHostName} is online in Settings → Peers and try again.`
+              : errCode === "peer_rejected"
+                ? "Try setting a Proxy URL under Proxy and egress, then start again."
+                : "Start again to get a new code or link.");
+      onEnd({ state, title, detail, openProxy: errCode === "peer_rejected" });
     }
-  }, [state, poll.data?.error?.message, onDone, onEnd]);
+  }, [
+    state,
+    poll.data?.error?.code,
+    poll.data?.error?.message,
+    poll.data?.target_peer,
+    start.target_peer,
+    targetHostName,
+    onDone,
+    onEnd,
+  ]);
 
   const cancelAttempt = useOnce(async () => {
     if (finished.current) return;
@@ -863,6 +956,12 @@ function SessionStep({
 
   return (
     <div className="flex flex-col gap-4">
+      {isPeerTarget && (
+        <p className="rounded-xl border border-line-2 bg-panel-2 px-3 py-2 text-xs text-fg-2">
+          Target host: <span className="font-semibold text-fg">{targetHostName}</span>. Credentials will be
+          forwarded straight to {targetHostName} once sign-in finishes.
+        </p>
+      )}
       {start.flow === "device_code" ? (
         <>
           <p className="text-[13px] text-fg-2">

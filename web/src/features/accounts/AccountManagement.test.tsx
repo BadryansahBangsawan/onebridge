@@ -197,4 +197,79 @@ describe("AccountsPage", () => {
 
     await waitFor(() => expect(screen.queryByText("1 selected")).toBeNull());
   });
+
+  it("shows which host received the account after AddAccountDialog completes", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/accounts") return jsonReply(200, []);
+        if (path === "/api/admin/providers") {
+          return jsonReply(200, [
+            {
+              id: "commandcode",
+              kind: "commandcode",
+              display: "Command Code",
+              enabled: true,
+              health: "idle",
+              accounts_ready: 0,
+              accounts_total: 0,
+              models: 0,
+              endpoint: "/p/commandcode/v1",
+              strategy: "priority",
+              gates: { rpm: 0, concurrency: 4, queue_wait_ms: 30000, min_interval_ms: 0 },
+              settings: {},
+              removable: false,
+            },
+          ]);
+        }
+        if (path === "/api/admin/peers") {
+          return jsonReply(200, [
+            {
+              id: "peer-bb",
+              name: "bbserver",
+              url: "https://onebridge.badry.engineer",
+              admin_key_hint: "9999",
+              cf_client_id_set: false,
+              status: "ok",
+            },
+          ]);
+        }
+        if (path === "/api/admin/peers/peer-bb/accounts" && init?.method === "POST") {
+          return jsonReply(201, makeAccount("a-bb", "cc-bb", "commandcode"));
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{
+            caps: { ...CAPS, host_name: "mac" },
+            stream: "live",
+            openDrawer: () => {},
+            openCommand: () => {},
+          }}
+        >
+          <AccountsPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("No accounts yet")).toBeTruthy());
+    const openBtn = screen.getAllByRole("button", { name: "Add account" })[0];
+    expect(openBtn).toBeDefined();
+    if (openBtn) fireEvent.click(openBtn);
+    const hostSelect = await screen.findByLabelText("Add to");
+    fireEvent.change(hostSelect, { target: { value: "peer-bb" } });
+    fireEvent.click(screen.getByRole("button", { name: "Command Code" }));
+    fireEvent.change(screen.getByLabelText("API key"), { target: { value: "user_valid123" } });
+    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "cc-bb" } });
+    const submitBtn = screen.getAllByRole("button", { name: "Add account" }).at(-1);
+    expect(submitBtn).toBeDefined();
+    if (submitBtn) fireEvent.click(submitBtn);
+
+    await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/added to bbserver/i));
+  });
 });

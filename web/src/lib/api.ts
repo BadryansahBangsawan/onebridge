@@ -9,6 +9,8 @@ export interface Capabilities {
   auth: AuthMode;
   /** OpenAI-compatible base URL for clients, e.g. http://127.0.0.1:20140/v1. */
   api_base: string;
+  /** Short host label (from ONEBRIDGE_HOST_NAME or OS hostname), e.g. "mac" / "bbserver". */
+  host_name?: string;
 }
 
 export type Scope =
@@ -189,6 +191,8 @@ export interface LoginStart {
   id: string;
   provider: string;
   flow: LoginFlow;
+  /** Optional peer id when credentials will be forwarded to a peer after sign-in. */
+  target_peer?: string | null;
   /** Popup only: what the server is doing while the Chrome window is open. */
   message?: string | null;
   user_code?: string | null;
@@ -202,6 +206,7 @@ export interface LoginStart {
 export interface LoginPoll {
   id: string;
   state: LoginState;
+  target_peer?: string | null;
   account_id?: string | null;
   error?: { code: string; message: string } | null;
 }
@@ -654,7 +659,12 @@ export const api = {
         "GET",
         `/api/admin/accounts${query({ provider: filters.provider, status: filters.status, q: filters.q })}`,
       ),
-    create: (body: NewAccount) => request<Account>("POST", "/api/admin/accounts", body),
+    create: (body: NewAccount, targetPeer?: string) =>
+      request<Account>(
+        "POST",
+        targetPeer ? `/api/admin/peers/${enc(targetPeer)}/accounts` : "/api/admin/accounts",
+        body,
+      ),
     update: (id: string, patch: AccountPatch) =>
       request<Account>("PATCH", `/api/admin/accounts/${enc(id)}`, patch),
     remove: (id: string) => request<void>("DELETE", `/api/admin/accounts/${enc(id)}`),
@@ -662,8 +672,13 @@ export const api = {
     resetSession: (id: string) => request<void>("POST", `/api/admin/accounts/${enc(id)}/reset-session`),
   },
   loginFlows: {
-    start: (body: { provider: string; label?: string; group?: string; proxy_url?: string }) =>
-      request<LoginStart>("POST", "/api/admin/login/start", body),
+    start: (body: {
+      provider: string;
+      target_peer?: string;
+      label?: string;
+      group?: string;
+      proxy_url?: string;
+    }) => request<LoginStart>("POST", "/api/admin/login/start", body),
     poll: (id: string) => request<LoginPoll>("GET", `/api/admin/login/${enc(id)}`),
     cancel: (id: string) => request<void>("DELETE", `/api/admin/login/${enc(id)}`),
   },
