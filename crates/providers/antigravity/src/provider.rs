@@ -1,7 +1,7 @@
 //! The Antigravity provider: direct Cloud Code path behind `ob_core::Provider` (PRD §5.6).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -26,15 +26,23 @@ const MODEL_MISS_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 /// An empty onboarding answer is cached for this long (9router `projectNoCacheTTL`).
 const PROJECT_MISS_TTL_MS: i64 = 10 * 60 * 1000;
 
+#[derive(Clone)]
+struct CachedRefresh {
+    /// The access token this refresh replaced, so concurrent callers holding the same stale
+    /// snapshot reuse the rotated credential while a newly re-logged-in token bypasses it.
+    source_access_token: String,
+    credential: Credential,
+}
+
 pub struct AntigravityProvider {
     pub(crate) config: AntigravityConfig,
     clients: Mutex<HashMap<String, reqwest::Client>>,
     sink: Option<Arc<dyn CredentialSink>>,
     lease: Option<Arc<dyn AccountLease>>,
     refresh_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
-    /// Last credential obtained by a refresh, so a second request holding the same stale
-    /// account snapshot reuses it instead of POSTing the same refresh token again.
-    refreshed: Mutex<HashMap<AccountId, Credential>>,
+    /// Last credential obtained by a refresh, keyed by account and tagged with the access token
+    /// it superseded so concurrent stale snapshots (including concurrent 401s) share one POST.
+    refreshed: Mutex<HashMap<AccountId, CachedRefresh>>,
     project_cache: Mutex<HashMap<AccountId, (String, Instant, bool)>>,
     model_misses: Mutex<HashMap<(AccountId, String), i64>>,
     pub(crate) login: login::LoginStore,
@@ -155,54 +163,84 @@ impl AntigravityProvider {
     }
 
     /// Single-flight refresh: one POST per account, saved through the credential sink.
+    /// When `rejected_token` is `Some`, a cached credential is only reused if it already
+    /// replaced that exact token; otherwise the latest known refresh token is used to rotate.
     async fn refresh(
         &self,
         account: &Account,
         current: &Credential,
         client: &reqwest::Client,
-        force: bool,
+        rejected_token: Option<&str>,
     ) -> Result<Credential, ChatError> {
         let lock = self.account_lock(&account.id);
         let _guard = lock.lock().await;
-        // A request that waited on the lock holds the same stale snapshot; the refresh it
-        // was about to repeat already happened. A forced refresh (reactive 401) must not
-        // hand back the token upstream just rejected.
-        if !force
-            && let Some(cached) = self
-                .refreshed
+        let now = credential::now_ms();
+        let is_pending = account.id.0 == "pending";
+
+        let cached = if is_pending {
+            None
+        } else {
+            self.refreshed
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(&account.id)
                 .cloned()
-            && cached.access_token != current.access_token
-            && !cached.needs_refresh(credential::now_ms())
-        {
-            return Ok(cached);
-        }
-        let fresh = match oauth::refresh(client, &self.config, current).await {
-            Ok(fresh) => fresh,
-            Err(error) => return Err(error),
         };
-        self.refreshed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(account.id.clone(), fresh.clone());
-        if let Some(sink) = &self.sink {
-            let meta = Value::Object(
-                [
-                    ("project_id", fresh.project_id.clone()),
-                    ("email", fresh.email.clone()),
-                ]
-                .into_iter()
-                .filter_map(|(key, value)| {
-                    value.map(|value| (key.to_string(), Value::String(value)))
-                })
-                .collect(),
-            );
-            let secret = fresh.secret()?;
-            // A failed save must not fail the request: the token in hand is valid; the next
-            // request refreshes from the old pair if it is still on disk.
-            let _ = sink.save(&account.id, secret, Some(meta)).await;
+
+        if let Some(entry) = &cached {
+            let supersedes_caller = entry.source_access_token == current.access_token
+                || rejected_token.is_some_and(|tok| entry.source_access_token == tok);
+            let still_fresh = !entry.credential.needs_refresh(now);
+            let not_rejected =
+                rejected_token.is_none_or(|tok| entry.credential.access_token != tok);
+            if supersedes_caller && still_fresh && not_rejected {
+                return Ok(entry.credential.clone());
+            }
+        }
+
+        // If a previous refresh rotated the refresh_token and that newer access_token is now
+        // what needs refreshing, use the cached credential so we never replay an old token.
+        let source = match &cached {
+            Some(entry)
+                if rejected_token.is_some_and(|tok| entry.credential.access_token == tok)
+                    || entry.source_access_token == current.access_token
+                    || entry.credential.access_token == current.access_token =>
+            {
+                entry.credential.clone()
+            }
+            _ => current.clone(),
+        };
+
+        let fresh = oauth::refresh(client, &self.config, &source).await?;
+        if !is_pending {
+            let source_tag = rejected_token.unwrap_or(&current.access_token).to_string();
+            self.refreshed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(
+                    account.id.clone(),
+                    CachedRefresh {
+                        source_access_token: source_tag,
+                        credential: fresh.clone(),
+                    },
+                );
+            if let Some(sink) = &self.sink {
+                let meta = Value::Object(
+                    [
+                        ("project_id", fresh.project_id.clone()),
+                        ("email", fresh.email.clone()),
+                    ]
+                    .into_iter()
+                    .filter_map(|(key, value)| {
+                        value.map(|value| (key.to_string(), Value::String(value)))
+                    })
+                    .collect(),
+                );
+                let secret = fresh.secret()?;
+                // A failed save must not fail the request: the token in hand is valid; the next
+                // request refreshes from the old pair if it is still on disk.
+                let _ = sink.save(&account.id, secret, Some(meta)).await;
+            }
         }
         Ok(fresh)
     }
@@ -212,12 +250,13 @@ impl AntigravityProvider {
         account: &Account,
         credential: &Credential,
         client: &reqwest::Client,
-        force: bool,
+        rejected_token: Option<&str>,
     ) -> Result<String, ChatError> {
+        let force = rejected_token.is_some();
         if force || credential.needs_refresh(credential::now_ms()) {
             if credential.can_refresh() {
                 return Ok(self
-                    .refresh(account, credential, client, force)
+                    .refresh(account, credential, client, rejected_token)
                     .await?
                     .access_token);
             }
@@ -232,18 +271,94 @@ impl AntigravityProvider {
         Ok(credential.access_token.clone())
     }
 
-    /// The credential a request should use now: an expired snapshot is refreshed before the
-    /// project lookup, so the onboarding RPC and the chat request carry the same new token.
+    /// The credential a request should use now: reuses a fresh cached rotation for the same
+    /// snapshot, or refreshes an expired snapshot before project lookup so onboarding and chat
+    /// carry the same new token.
     async fn fresh_credential(
         &self,
         account: &Account,
         client: &reqwest::Client,
     ) -> Result<Credential, ChatError> {
         let credential = Credential::from_account(account)?;
-        if credential.needs_refresh(credential::now_ms()) && credential.can_refresh() {
-            self.refresh(account, &credential, client, false).await
+        let now = credential::now_ms();
+        let cached = if account.id.0 != "pending" {
+            self.refreshed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&account.id)
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(cached) = cached
+            && (cached.source_access_token == credential.access_token
+                || cached.credential.access_token == credential.access_token)
+        {
+            if !cached.credential.needs_refresh(now) {
+                return Ok(cached.credential);
+            }
+            if cached.credential.can_refresh() {
+                return self
+                    .refresh(account, &cached.credential, client, None)
+                    .await;
+            }
+        }
+        if credential.needs_refresh(now) && credential.can_refresh() {
+            self.refresh(account, &credential, client, None).await
         } else {
             Ok(credential)
+        }
+    }
+
+    async fn project_with_refresh(
+        &self,
+        account: &Account,
+        credential: &mut Credential,
+        client: &reqwest::Client,
+    ) -> Result<String, ChatError> {
+        match self.project(account, credential, client).await {
+            Ok(project) => Ok(project),
+            Err(error) if error.upstream_status == Some(401) && credential.can_refresh() => {
+                let rejected = credential.access_token.clone();
+                *credential = self
+                    .refresh(account, credential, client, Some(&rejected))
+                    .await?;
+                self.project(account, credential, client).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn fetch_available_with_refresh(
+        &self,
+        account: &Account,
+        credential: &mut Credential,
+        client: &reqwest::Client,
+        project: &str,
+    ) -> Result<crate::catalog::Available, ChatError> {
+        match crate::catalog::fetch_available(
+            client,
+            &self.config,
+            &credential.access_token,
+            project,
+        )
+        .await
+        {
+            Ok(available) => Ok(available),
+            Err(error) if error.upstream_status == Some(401) && credential.can_refresh() => {
+                let rejected = credential.access_token.clone();
+                *credential = self
+                    .refresh(account, credential, client, Some(&rejected))
+                    .await?;
+                crate::catalog::fetch_available(
+                    client,
+                    &self.config,
+                    &credential.access_token,
+                    project,
+                )
+                .await
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -366,9 +481,7 @@ impl AntigravityProvider {
         body: &Value,
         stream: bool,
     ) -> Result<reqwest::Response, ChatError> {
-        let mut token = self
-            .access_token(account, credential, client, false)
-            .await?;
+        let mut token = self.access_token(account, credential, client, None).await?;
         let mut current = body.clone();
         let mut refreshed = false;
         let mut folded = false;
@@ -403,7 +516,10 @@ impl AntigravityProvider {
 
             if status == 401 && !refreshed && credential.can_refresh() {
                 refreshed = true;
-                token = self.access_token(account, credential, client, true).await?;
+                let rejected = token.clone();
+                token = self
+                    .access_token(account, credential, client, Some(&rejected))
+                    .await?;
                 continue;
             }
             if error::is_bare_resource_exhausted(status, &bytes)
@@ -478,11 +594,13 @@ impl Provider for AntigravityProvider {
             return Err(leased_error());
         }
         let client = self.client_for(account.proxy_url.as_deref())?;
-        let credential = self.fresh_credential(account, &client).await?;
-        let token = credential.access_token.clone();
-        let project = self.project(account, &credential, &client).await?;
-        let available =
-            crate::catalog::fetch_available(&client, &self.config, &token, &project).await?;
+        let mut credential = self.fresh_credential(account, &client).await?;
+        let project = self
+            .project_with_refresh(account, &mut credential, &client)
+            .await?;
+        let available = self
+            .fetch_available_with_refresh(account, &mut credential, &client, &project)
+            .await?;
         Ok(available
             .models
             .into_iter()
@@ -495,8 +613,10 @@ impl Provider for AntigravityProvider {
             return Err(leased_error());
         }
         let client = self.client_for(account.proxy_url.as_deref())?;
-        let credential = self.fresh_credential(account, &client).await?;
-        let project = self.project(account, &credential, &client).await?;
+        let mut credential = self.fresh_credential(account, &client).await?;
+        let project = self
+            .project_with_refresh(account, &mut credential, &client)
+            .await?;
         let upstream_model = translate::upstream_model(&req.model, req.reasoning_effort.as_deref());
         if self.blocked(account, &upstream_model) {
             return Err(ChatError::new(
@@ -578,12 +698,46 @@ impl Provider for AntigravityProvider {
             return Err(leased_error());
         }
         let client = self.client_for(account.proxy_url.as_deref())?;
-        let credential = self.fresh_credential(account, &client).await?;
-        let token = credential.access_token.clone();
-        let project = self.project(account, &credential, &client).await?;
-        let available =
-            crate::catalog::fetch_available(&client, &self.config, &token, &project).await?;
+        let mut credential = self.fresh_credential(account, &client).await?;
+        let project = self
+            .project_with_refresh(account, &mut credential, &client)
+            .await?;
+        let available = self
+            .fetch_available_with_refresh(account, &mut credential, &client, &project)
+            .await?;
         Ok(crate::catalog::quota_from(available))
+    }
+
+    async fn rotate_credential(&self, account: &Account) -> Result<(), ChatError> {
+        if self.is_leased(account) {
+            return Err(leased_error());
+        }
+        let client = self.client_for(account.proxy_url.as_deref())?;
+        let current = self.fresh_credential(account, &client).await?;
+        let rejected = current.access_token.clone();
+        self.refresh(account, &current, &client, Some(&rejected))
+            .await
+            .map(|_| ())
+    }
+
+    fn retain_accounts(&self, live: &[Account]) {
+        let live: HashSet<AccountId> = live.iter().map(|acc| acc.id.clone()).collect();
+        self.refresh_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id, _| live.contains(id));
+        self.refreshed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id, _| live.contains(id));
+        self.project_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id, _| live.contains(id));
+        self.model_misses
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(id, _), _| live.contains(id));
     }
 
     fn login(&self) -> Option<&dyn ob_core::provider::Loginer> {

@@ -1136,3 +1136,140 @@ async fn thought_signature_retry_returns_retry_error_instead_of_stale_400() {
     assert_eq!(err.kind, Kind::Banned);
     assert_eq!(err.upstream_status, Some(403));
 }
+
+#[tokio::test]
+async fn agy_blob_credential_is_parsed_and_refreshed_when_expired() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh-from-agy","refresh_token":"rot-agy","expires_in":3600}"#,
+            0,
+        ),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    // Exact shape `agy` / `agy-profiler` writes to keyring/file.
+    let agy_blob = json!({
+        "token": {
+            "access_token": "expired-agy",
+            "token_type": "Bearer",
+            "refresh_token": "ref-agy",
+            "expiry": "2020-01-01T00:00:00Z"
+        },
+        "auth_method": "consumer"
+    })
+    .to_string();
+    let parsed = ob_antigravity::Credential::from_secret(
+        &ob_core::Secret::new(agy_blob.as_bytes().to_vec()),
+        &json!({"project_id": "proj-test"}),
+    )
+    .expect("agy blob must parse");
+    assert_eq!(parsed.refresh_token.as_deref(), Some("ref-agy"));
+    assert_eq!(parsed.project_id.as_deref(), Some("proj-test"));
+
+    let account = make_account(&agy_blob);
+    collect(provider.chat(&account, chat_request("m")).await.unwrap()).await;
+    assert_eq!(upstream.requests()[0].path, "/token");
+    assert_eq!(
+        upstream.requests()[1].headers.get("authorization").unwrap(),
+        "Bearer fresh-from-agy"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_reactive_401_requests_share_one_refresh() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 401).chunk(r#"{"error":{"code":401}}"#, 0),
+        Fixture::new("POST", STREAM, 401).chunk(r#"{"error":{"code":401}}"#, 0),
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh-401","refresh_token":"rot-401","expires_in":3600}"#,
+            0,
+        ),
+        Fixture::new("POST", "/token", 400).chunk(r#"{"error":"refresh_token_reused"}"#, 0),
+        stream_fixture(),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    // Token looks unexpired locally, so both requests hit 401 concurrently.
+    let account = make_account(&credential("revoked-tok", 3_600_000));
+    let (first, second) = tokio::join!(
+        provider.chat(&account, chat_request("m")),
+        provider.chat(&account, chat_request("m")),
+    );
+    collect(first.expect("first succeeds after single refresh")).await;
+    collect(second.expect("second reuses single refresh without refresh_token_reused")).await;
+    let refreshes = upstream
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/token")
+        .count();
+    assert_eq!(
+        refreshes, 1,
+        "concurrent 401s must share one refresh POST to avoid refresh_token_reused"
+    );
+}
+
+#[tokio::test]
+async fn models_quota_and_onboarding_refresh_reactively_on_401_and_rotate_honors_lease() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 401)
+            .chunk(r#"{"error":{"code":401}}"#, 0),
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh-onboard","refresh_token":"rot-1","expires_in":3600}"#,
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .chunk(r#"{"cloudaicompanionProject":"proj-refreshed"}"#, 0),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            std::fs::read_to_string("tests/fixtures/available-models.json").unwrap(),
+            0,
+        ),
+        // Manual rotate_credential call
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"manual-rot","refresh_token":"rot-2","expires_in":3600}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let sink = shared_sink();
+    let provider = make_provider(&upstream)
+        .await
+        .with_credential_sink(sink.clone());
+    let mut secret: Value = serde_json::from_str(&credential("revoked", 3_600_000)).unwrap();
+    secret.as_object_mut().unwrap().remove("project_id");
+    let mut account = make_account(&secret.to_string());
+    account.meta = json!({});
+
+    let models = provider
+        .models(&account)
+        .await
+        .expect("401 during onboarding refreshed");
+    assert_eq!(models.len(), 2);
+
+    // Manual rotate works for active accounts.
+    provider
+        .rotate_credential(&account)
+        .await
+        .expect("rotate succeeds");
+    assert!(
+        sink.saved
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, s, _)| s.contains("manual-rot"))
+    );
+
+    // Manual rotate refuses leased accounts without calling upstream.
+    let leased = make_provider(&upstream)
+        .await
+        .with_lease(Arc::new(Lease(AccountId("acc-1".to_string()))));
+    let err = leased.rotate_credential(&account).await.err().unwrap();
+    assert_eq!(err.kind, Kind::Capacity);
+
+    // retain_accounts drops removed accounts cleanly.
+    provider.retain_accounts(&[]);
+}
