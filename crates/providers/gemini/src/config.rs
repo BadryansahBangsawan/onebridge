@@ -40,6 +40,10 @@ pub struct GeminiConfig {
     /// gsb keeps a continuation for 30 minutes and at most 256 conversations.
     pub session_ttl: Duration,
     pub session_max_entries: usize,
+    /// Optional deterministic starting `_reqid` counter for tests. Production uses `None`,
+    /// which seeds each account randomly in `100_000..900_000` and increments by `+100_000`
+    /// per RPC, matching gsb `client.go:141,1672`.
+    pub initial_req_id: Option<i64>,
 }
 
 impl Default for GeminiConfig {
@@ -72,6 +76,7 @@ impl Default for GeminiConfig {
             max_bootstrap_redirects: 4,
             session_ttl: Duration::from_secs(30 * 60),
             session_max_entries: 256,
+            initial_req_id: None,
         }
     }
 }
