@@ -1,15 +1,55 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowLeftRight } from "lucide-react";
+import { Repeat2 } from "lucide-react";
 import { type ReactNode, useEffect, useRef } from "react";
 import type { RequestRow } from "../../lib/api";
 import { formatMs, kindLabel } from "../../lib/entities";
 import { formatDateTime } from "../../lib/format";
-import { compact, formatClock, requestLabel, requestTone } from "../../lib/observe";
+import { compact, requestLabel, requestTone } from "../../lib/observe";
 import { useMediaQuery } from "../../lib/useMediaQuery";
-import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 
-const DESKTOP_GRID = "grid-cols-[64px_minmax(0,2fr)_78px_78px_68px_56px_62px_88px]";
+const DESKTOP_GRID = "grid-cols-[64px_minmax(0,1fr)_80px_70px_50px_56px_60px_84px]";
+
+const clockSeconds = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
+export function formatClockSeconds(ms: number): string {
+  return clockSeconds.format(new Date(ms));
+}
+
+export function shortModelName(model: string): string {
+  const idx = model.indexOf("/");
+  return idx > 0 ? model.slice(idx + 1) : model;
+}
+
+export function httpStatusChip(row: RequestRow): { label: string; cls: string } {
+  const code = row.error_code?.toLowerCase() ?? "";
+  const raw = row.status.toLowerCase();
+  if (raw === "ok" || raw === "200") {
+    return { label: "200", cls: "bg-ok/12 text-ok" };
+  }
+  if (raw === "429" || code.includes("rate") || code.includes("quota") || code.includes("limit")) {
+    return { label: "429", cls: "bg-warn/12 text-warn" };
+  }
+  if (raw === "401" || code.includes("auth") || code.includes("expired") || code.includes("unauth")) {
+    return { label: "401", cls: "bg-bad/12 text-bad" };
+  }
+  if (/^\d{3}$/.test(row.status)) {
+    const num = Number(row.status);
+    if (num >= 200 && num < 300) return { label: row.status, cls: "bg-ok/12 text-ok" };
+    if (num === 429 || num === 409) return { label: row.status, cls: "bg-warn/12 text-warn" };
+    return { label: row.status, cls: "bg-bad/12 text-bad" };
+  }
+  const tone = requestTone(row);
+  return {
+    label: tone === "bad" ? "502" : tone === "warn" ? "429" : requestLabel(row),
+    cls: tone === "ok" ? "bg-ok/12 text-ok" : tone === "warn" ? "bg-warn/12 text-warn" : "bg-bad/12 text-bad",
+  };
+}
 
 function Tokens({ row }: { row: RequestRow }) {
   return (
@@ -48,31 +88,33 @@ export function RequestTable({
   useEffect(() => virtualizer.measure(), [desktop]);
 
   return (
-    <div className="panel overflow-hidden p-2">
+    <div className="panel flex flex-col overflow-hidden p-2">
       <div
         aria-hidden
-        className={`hidden items-center gap-3 border-b border-line px-3.5 py-2.5 text-xs text-fg-3 lg:grid ${DESKTOP_GRID}`}
+        className={`hidden items-center gap-2.5 px-3.5 py-2.5 text-xs text-fg-3 lg:grid ${DESKTOP_GRID}`}
       >
         <span>Time</span>
         <span>Model</span>
         <span>Account</span>
         <span>Key</span>
         <span>Status</span>
-        <span className="text-right">TTFT</span>
-        <span className="text-right">Duration</span>
-        <span className="text-right">Tokens</span>
+        <span>TTFT</span>
+        <span>Duration</span>
+        <span>Tokens</span>
       </div>
 
       <section
         ref={scrollRef}
         aria-label="Request log"
-        className="max-h-[calc(100dvh-310px)] min-h-[260px] overflow-y-auto pt-1"
+        className="max-h-[calc(100dvh-280px)] min-h-[340px] flex-1 overflow-y-auto pt-0.5"
       >
         <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
           {virtualizer.getVirtualItems().map((item) => {
             const row = rows[item.index];
             if (!row) return null;
-            const active = row.id === selectedId;
+            const active = row.id === selectedId || (!selectedId && item.index === 0);
+            const chip = httpStatusChip(row);
+            const displayModel = shortModelName(row.model);
             return (
               <button
                 type="button"
@@ -80,19 +122,19 @@ export function RequestTable({
                 aria-label={`Request ${row.model} at ${formatDateTime(row.ts_ms)}, ${requestLabel(row)}`}
                 data-status={active ? "active" : undefined}
                 onClick={() => onSelect(row)}
-                className={`absolute inset-x-0 block w-full cursor-pointer rounded-[12px] border text-left outline-offset-[-2px] transition-colors ${
+                className={`absolute inset-x-0 block w-full cursor-pointer rounded-[13px] border text-left outline-offset-[-2px] transition-colors ${
                   active
-                    ? "border-lime/25 bg-lime/[0.04]"
+                    ? "border-lime/30 bg-lime/[0.05]"
                     : "border-transparent hover:bg-panel-2/70 focus-visible:bg-panel-2"
                 }`}
                 style={{ transform: `translateY(${item.start}px)` }}
               >
                 {/* desktop row */}
                 <div
-                  className={`hidden h-[50px] items-center gap-3 px-3.5 text-[12.5px] lg:grid ${DESKTOP_GRID}`}
+                  className={`hidden h-[50px] items-center gap-2.5 px-3.5 text-[12.5px] lg:grid ${DESKTOP_GRID}`}
                 >
                   <span className="text-fg-3 num" title={formatDateTime(row.ts_ms)}>
-                    {formatClock(row.ts_ms)}
+                    {formatClockSeconds(row.ts_ms)}
                   </span>
 
                   <div className="flex min-w-0 items-center gap-2">
@@ -101,13 +143,15 @@ export function RequestTable({
                       name={row.provider ? kindLabel(row.provider) : row.model}
                       size={22}
                     />
-                    <span className="truncate font-medium text-fg">{row.model}</span>
+                    <span className="truncate font-medium text-fg" title={row.model}>
+                      {displayModel}
+                    </span>
                     {row.failovers > 0 && (
                       <span
                         title={`${row.failovers} failover${row.failovers === 1 ? "" : "s"}`}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-warn/25 bg-warn/12 px-1.5 py-0.5 text-[10.5px] font-semibold text-warn num"
+                        className="inline-flex h-5 shrink-0 items-center gap-1 rounded-[6px] bg-warn/12 px-1.5 text-[11px] font-semibold text-warn num"
                       >
-                        <ArrowLeftRight size={10} />
+                        <Repeat2 size={11} />
                         {row.failovers}
                       </span>
                     )}
@@ -116,45 +160,53 @@ export function RequestTable({
                   <span className="truncate text-fg-2">{row.account_name ?? "—"}</span>
                   <span className="truncate text-fg-3">{row.key_name ?? "—"}</span>
                   <div>
-                    <Pill tone={requestTone(row)} dot={false}>
-                      {requestLabel(row)}
-                    </Pill>
+                    <span
+                      className={`inline-flex h-[22px] items-center rounded-[7px] px-2 text-xs font-semibold num ${chip.cls}`}
+                    >
+                      {chip.label}
+                    </span>
                   </div>
-                  <span className="text-right text-fg-2 num">{formatMs(row.ttft_ms ?? undefined)}</span>
-                  <span className="text-right text-fg-2 num">{formatMs(row.duration_ms)}</span>
-                  <span className="text-right">
+                  <span className="text-fg-2 num">{formatMs(row.ttft_ms ?? undefined)}</span>
+                  <span className="text-fg-2 num">{formatMs(row.duration_ms)}</span>
+                  <span>
                     <Tokens row={row} />
                   </span>
                 </div>
 
                 {/* phone row */}
-                <div className="flex items-center justify-between gap-3 px-3 py-2.5 lg:hidden">
-                  <div className="flex min-w-0 items-center gap-2.5">
+                <div className="flex h-[62px] items-center justify-between gap-3 px-2.5 lg:hidden">
+                  <div className="flex min-w-0 items-center gap-3">
                     <ProviderLogo
                       kind={row.provider ?? "openai-compat"}
                       name={row.provider ? kindLabel(row.provider) : row.model}
-                      size={26}
+                      size={30}
                     />
                     <div className="min-w-0">
                       <p className="flex items-center gap-1.5">
-                        <span className="truncate text-[13px] font-medium text-fg">{row.model}</span>
+                        <span className="truncate text-[13.5px] font-semibold text-fg" title={row.model}>
+                          {displayModel}
+                        </span>
                         {row.failovers > 0 && (
-                          <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-warn/15 px-1 text-[10px] font-semibold text-warn num">
-                            ⇄{row.failovers}
-                          </span>
+                          <Repeat2
+                            size={12}
+                            className="shrink-0 text-warn"
+                            aria-label={`${row.failovers} failovers`}
+                          />
                         )}
                       </p>
-                      <p className="truncate text-[11px] text-fg-3 num">
-                        {formatClock(row.ts_ms)}
+                      <p className="mt-0.5 truncate text-[11.5px] text-fg-3 num">
+                        {formatClockSeconds(row.ts_ms)}
                         {row.account_name ? ` · ${row.account_name}` : ""}
                         {row.key_name ? ` · ${row.key_name}` : ""}
                       </p>
                     </div>
                   </div>
                   <div className="flex shrink-0 flex-col items-end gap-1">
-                    <Pill tone={requestTone(row)} dot={false}>
-                      {requestLabel(row)}
-                    </Pill>
+                    <span
+                      className={`inline-flex h-[22px] items-center rounded-[7px] px-2 text-xs font-semibold num ${chip.cls}`}
+                    >
+                      {chip.label}
+                    </span>
                     <span className="text-[11px] text-fg-3 num">
                       {row.ttft_ms != null ? `${formatMs(row.ttft_ms)} · ` : ""}
                       {formatMs(row.duration_ms)}
@@ -167,7 +219,7 @@ export function RequestTable({
         </div>
       </section>
 
-      {footer && <div className="border-t border-line px-3.5 pt-2.5 pb-1">{footer}</div>}
+      {footer && <div className="hidden border-t border-line px-3.5 pt-2.5 pb-1 sm:block">{footer}</div>}
     </div>
   );
 }

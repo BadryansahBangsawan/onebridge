@@ -1,5 +1,14 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { AlertCircle, Pause, Play, RotateCw, ScrollText, Search, SlidersHorizontal } from "lucide-react";
+import {
+  AlertCircle,
+  ChevronLeft,
+  ChevronRight,
+  Pause,
+  Play,
+  ScrollText,
+  Search,
+  SlidersHorizontal,
+} from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type RequestRow } from "../../lib/api";
 import { keysQuery, providersQuery } from "../../lib/queries";
@@ -33,13 +42,14 @@ const RANGE_MS: Record<Exclude<TimeRange, "all">, number> = {
 
 export function LogsPage() {
   const [filters, setFilters] = useState<LogFilters>(EMPTY_FILTERS);
-  const [range, setRange] = useState<TimeRange>("all");
+  const [range, setRange] = useState<TimeRange>("24h");
   const [keyId, setKeyId] = useState("");
   const [search, setSearch] = useState("");
   const [live, setLive] = useState(true);
   const [liveRows, setLiveRows] = useState<RequestRow[]>([]);
   const [selected, setSelected] = useState<RequestRow | null>(null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const desktop = useMediaQuery("(min-width: 1280px)");
 
   useEffect(() => {
@@ -102,22 +112,22 @@ export function LogsPage() {
     }
   }, [desktop, rows, selected]);
 
-  const filtered = hasFilters(filters) || range !== "all" || Boolean(keyId);
+  const filtered = hasFilters(filters) || range !== "24h" || Boolean(keyId);
   const errorsOnly = filters.status === "error";
 
   const headerActions = (
     <>
+      <LiveBadge className="h-[30px] px-2.5" />
       <div className="hidden md:block">
         <Segmented
           ariaLabel="Log timeframe"
-          value={range}
+          value={range === "all" ? "7d" : range}
           onChange={setRange}
           options={[
             { value: "15m", label: "15m" },
             { value: "1h", label: "1h" },
             { value: "24h", label: "24h" },
             { value: "7d", label: "7d" },
-            { value: "all", label: "All" },
           ]}
         />
       </div>
@@ -138,17 +148,21 @@ export function LogsPage() {
         aria-label={live ? "Pause tail" : "Resume tail"}
         className="sm:hidden"
       >
-        {live ? <Pause size={15} /> : <Play size={15} />}
+        {live ? <Pause size={16} /> : <Play size={16} />}
       </Button>
     </>
   );
 
   return (
     <Page>
-      <PageHeader title="Logs" badge={<LiveBadge />} actions={headerActions} />
+      <PageHeader title="Logs" actions={headerActions} />
 
       <div className="mb-4 flex flex-wrap items-center gap-2">
-        <div className="relative w-full min-w-0 sm:w-[250px] sm:flex-none">
+        <div
+          className={`${
+            mobileSearchOpen || search ? "block" : "hidden"
+          } relative w-full min-w-0 sm:block sm:w-[290px] sm:flex-none`}
+        >
           <Search
             size={14}
             aria-hidden
@@ -164,85 +178,95 @@ export function LogsPage() {
           />
         </div>
 
-        <label className="sr-only" htmlFor="log-range">
-          Timeframe
-        </label>
-        <select
-          id="log-range"
-          value={range}
-          onChange={(e) => setRange(e.target.value as TimeRange)}
-          className="h-[38px] rounded-xl border border-line bg-panel px-3 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none md:hidden"
-        >
-          <option value="all">All time</option>
-          <option value="15m">15m</option>
-          <option value="1h">1h</option>
-          <option value="24h">24h</option>
-          <option value="7d">7d</option>
-        </select>
+        <div className="flex w-full items-center gap-1.5 overflow-x-auto sm:w-auto sm:gap-2">
+          <label className="sr-only" htmlFor="log-range">
+            Timeframe
+          </label>
+          <select
+            id="log-range"
+            value={range}
+            onChange={(e) => setRange(e.target.value as TimeRange)}
+            className="h-8 shrink-0 rounded-full border border-line bg-panel px-3 text-[13px] font-medium text-fg focus:border-lime/50 focus:outline-none sm:h-[38px] sm:rounded-xl sm:font-normal sm:text-fg-2 md:hidden"
+          >
+            <option value="15m">15m</option>
+            <option value="1h">1h</option>
+            <option value="24h">24h</option>
+            <option value="7d">7d</option>
+            <option value="all">All</option>
+          </select>
 
-        <label className="sr-only" htmlFor="log-provider">
-          Provider
-        </label>
-        <select
-          id="log-provider"
-          value={filters.provider}
-          onChange={(e) => setFilters((f) => ({ ...f, provider: e.target.value }))}
-          className="h-[38px] rounded-xl border border-line bg-panel px-3 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none"
-        >
-          <option value="">All providers</option>
-          {(providers.data ?? []).map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.display || p.id}
-            </option>
-          ))}
-        </select>
+          <label className="sr-only" htmlFor="log-provider">
+            Provider
+          </label>
+          <select
+            id="log-provider"
+            value={filters.provider}
+            onChange={(e) => setFilters((f) => ({ ...f, provider: e.target.value }))}
+            className="h-8 shrink-0 rounded-full border border-line bg-panel px-3 text-[13px] font-medium text-fg focus:border-lime/50 focus:outline-none sm:h-[38px] sm:rounded-xl sm:font-normal sm:text-fg-2"
+          >
+            <option value="">All providers</option>
+            {(providers.data ?? []).map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.display || p.id}
+              </option>
+            ))}
+          </select>
 
-        <label className="sr-only" htmlFor="log-status">
-          Status
-        </label>
-        <select
-          id="log-status"
-          value={filters.status}
-          onChange={(e) => setFilters((f) => ({ ...f, status: e.target.value }))}
-          className="h-[38px] rounded-xl border border-line bg-panel px-3 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none"
-        >
-          {STATUS_OPTIONS.map((o) => (
-            <option key={o.value} value={o.value}>
-              {o.label}
-            </option>
-          ))}
-        </select>
+          <label className="sr-only" htmlFor="log-status">
+            Status
+          </label>
+          <select
+            id="log-status"
+            value={filters.status}
+            onChange={(e) => setFilters((f) => ({ ...f, status: e.target.value }))}
+            className="h-8 shrink-0 rounded-full border border-line bg-panel px-3 text-[13px] font-medium text-fg focus:border-lime/50 focus:outline-none sm:h-[38px] sm:rounded-xl sm:font-normal sm:text-fg-2"
+          >
+            {STATUS_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
+          </select>
 
-        <label className="sr-only" htmlFor="log-key">
-          API key
-        </label>
-        <select
-          id="log-key"
-          value={keyId}
-          onChange={(e) => setKeyId(e.target.value)}
-          className="hidden h-[38px] rounded-xl border border-line bg-panel px-3 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none sm:block"
-        >
-          <option value="">All keys</option>
-          {(keys.data ?? []).map((k) => (
-            <option key={k.id} value={k.id}>
-              {k.name}
-            </option>
-          ))}
-        </select>
+          <button
+            type="button"
+            onClick={() => setMobileSearchOpen((v) => !v)}
+            aria-label="Toggle search"
+            aria-expanded={mobileSearchOpen}
+            className="grid size-8 shrink-0 place-items-center rounded-full border border-line bg-panel text-fg-2 sm:hidden"
+          >
+            <Search size={13} />
+          </button>
 
-        <button
-          type="button"
-          aria-pressed={errorsOnly}
-          onClick={() => setFilters((f) => ({ ...f, status: f.status === "error" ? "" : "error" }))}
-          className={`inline-flex h-[38px] items-center gap-1.5 rounded-xl border px-3 text-[13px] font-medium transition-colors ${
-            errorsOnly
-              ? "border-bad/40 bg-bad/15 text-bad"
-              : "border-bad/20 bg-bad/[0.06] text-bad/80 hover:bg-bad/12 hover:text-bad"
-          }`}
-        >
-          <AlertCircle size={14} />
-          Errors only
-        </button>
+          <label className="sr-only" htmlFor="log-key">
+            API key
+          </label>
+          <select
+            id="log-key"
+            value={keyId}
+            onChange={(e) => setKeyId(e.target.value)}
+            className="hidden h-[38px] rounded-xl border border-line bg-panel px-3 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none sm:block"
+          >
+            <option value="">All keys</option>
+            {(keys.data ?? []).map((k) => (
+              <option key={k.id} value={k.id}>
+                {k.name}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            aria-pressed={errorsOnly}
+            onClick={() => setFilters((f) => ({ ...f, status: f.status === "error" ? "" : "error" }))}
+            className={`hidden h-[38px] shrink-0 items-center gap-2 rounded-xl px-3 text-[13px] font-medium transition-colors sm:inline-flex ${
+              errorsOnly ? "bg-bad/18 text-bad" : "bg-bad/12 text-bad hover:bg-bad/16"
+            }`}
+          >
+            <AlertCircle size={14} />
+            Errors only
+          </button>
+        </div>
 
         {filtered && (
           <Button
@@ -251,7 +275,7 @@ export function LogsPage() {
             onClick={() => {
               setFilters(EMPTY_FILTERS);
               setSearch("");
-              setRange("all");
+              setRange("24h");
               setKeyId("");
             }}
           >
@@ -309,7 +333,7 @@ export function LogsPage() {
       )}
 
       {log.isSuccess && rows.length > 0 && (
-        <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
+        <div className="grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
           <RequestTable
             rows={rows}
             selectedId={selected?.id}
@@ -318,30 +342,37 @@ export function LogsPage() {
               if (!desktop) setMobileDetailOpen(true);
             }}
             footer={
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-fg-3">
-                <span className="inline-flex items-center gap-2 num">
-                  <span className={`size-1.5 rounded-full ${live ? "bg-ok" : "bg-fg-3"}`} />
-                  {live ? "Tailing" : "Paused"} · {rows.length.toLocaleString("en")} shown
+              <div className="hidden items-center justify-between gap-2 text-xs text-fg-3 sm:flex">
+                <span className="num">
+                  Showing 1–{rows.length.toLocaleString("en")}
+                  {log.hasNextPage ? "+" : ""}
                 </span>
-                {log.hasNextPage ? (
-                  <Button
-                    size="sm"
-                    onClick={() => log.fetchNextPage()}
-                    disabled={log.isFetchingNextPage}
-                    busy={log.isFetchingNextPage}
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled
+                    aria-label="Newer requests"
+                    className="grid size-8 place-items-center rounded-[10px] border border-line bg-panel text-fg-3 disabled:opacity-40"
                   >
-                    <RotateCw size={12} className={log.isFetchingNextPage ? "animate-spin" : ""} />
-                    {log.isFetchingNextPage ? "Loading…" : "Load older"}
-                  </Button>
-                ) : (
-                  <span>End of the log</span>
-                )}
+                    <ChevronLeft size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => log.fetchNextPage()}
+                    disabled={!log.hasNextPage || log.isFetchingNextPage}
+                    aria-label="Load older requests"
+                    title={log.hasNextPage ? "Load older requests" : "End of the log"}
+                    className="grid size-8 place-items-center rounded-[10px] border border-line bg-panel text-fg transition-colors hover:bg-panel-2 disabled:opacity-40"
+                  >
+                    <ChevronRight size={15} />
+                  </button>
+                </div>
               </div>
             }
           />
 
           {selected && (
-            <aside className="panel hidden p-5 xl:block" aria-label="Request details">
+            <aside className="panel hidden flex-col p-[22px] xl:flex" aria-label="Request details">
               <RequestDetailBody row={selected} onClose={() => setSelected(null)} />
             </aside>
           )}
