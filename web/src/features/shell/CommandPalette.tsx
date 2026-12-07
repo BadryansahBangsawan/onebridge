@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Search } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { accountTitle, providerTitle } from "../../lib/entities";
 import { accountsQuery, modelsQuery, providersQuery } from "../../lib/queries";
 import { Dialog } from "../../ui/Dialog";
@@ -20,6 +20,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
   const navigate = useNavigate();
   const [q, setQ] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
   const providers = useQuery(providersQuery);
   const accounts = useQuery(accountsQuery);
   const models = useQuery(modelsQuery);
@@ -28,6 +29,8 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
     if (!open) {
       setQ("");
       setActiveIndex(0);
+    } else {
+      queueMicrotask(() => inputRef.current?.focus());
     }
   }, [open]);
 
@@ -90,6 +93,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
             className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-3"
           />
           <input
+            ref={inputRef}
             type="search"
             autoFocus
             value={q}

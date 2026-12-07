@@ -49,17 +49,33 @@ function Settings() {
         }
       />
       <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_400px]">
-        <div className="flex flex-col gap-4">
-          <KeysPanel />
-          <EgressSection />
-          <PeersSection />
-          <R2Section />
+        <div className="contents xl:flex xl:flex-col xl:gap-4">
+          <div className="order-1 xl:order-none">
+            <KeysPanel />
+          </div>
+          <div className="order-4 xl:order-none">
+            <EgressSection />
+          </div>
+          <div className="order-5 xl:order-none">
+            <PeersSection />
+          </div>
+          <div className="order-7 xl:order-none">
+            <R2Section />
+          </div>
         </div>
-        <div className="flex flex-col gap-4">
-          <RetentionSection />
-          <SystemSection />
-          <TelegramSection />
-          <AgySection />
+        <div className="contents xl:flex xl:flex-col xl:gap-4">
+          <div className="order-2 xl:order-none">
+            <RetentionSection />
+          </div>
+          <div className="order-3 xl:order-none">
+            <SystemSection />
+          </div>
+          <div className="order-6 xl:order-none">
+            <TelegramSection />
+          </div>
+          <div className="order-8 xl:order-none">
+            <AgySection />
+          </div>
         </div>
       </div>
 

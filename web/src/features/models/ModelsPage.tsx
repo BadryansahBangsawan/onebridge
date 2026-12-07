@@ -236,7 +236,7 @@ export function ModelsPage() {
         </div>
 
         <div
-          className="flex w-full min-w-0 items-center gap-2 overflow-x-auto pr-4 pb-1 sm:hidden"
+          className="flex w-full min-w-0 items-center gap-2 overflow-x-auto pr-6 pb-1 [mask-image:linear-gradient(to_right,black_88%,transparent)] sm:hidden"
           role="tablist"
           aria-label="Models views"
         >

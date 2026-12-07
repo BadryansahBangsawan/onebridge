@@ -38,6 +38,8 @@ describe("CommandPalette", () => {
     );
 
     const input = screen.getByPlaceholderText(/Filter pages/i) as HTMLInputElement;
+    await Promise.resolve();
+    expect(document.activeElement).toBe(input);
     // Move selection from Overview (0) -> Logs (1) -> Usage (2) -> back to Logs (1)
     fireEvent.keyDown(input, { key: "ArrowDown" });
     fireEvent.keyDown(input, { key: "ArrowDown" });
