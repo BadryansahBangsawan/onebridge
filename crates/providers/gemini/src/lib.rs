@@ -326,7 +326,9 @@ impl GeminiProvider {
     }
 
     fn client(&self, account: &Account) -> Result<Client, ChatError> {
-        self.inner.clients.get(account.proxy_url.as_deref())
+        self.inner
+            .clients
+            .get_for_account(&account.id.0, account.proxy_url.as_deref())
     }
 }
 
@@ -335,7 +337,10 @@ impl GeminiProvider {
     /// (PRD §7 account action). Saves the new credential through the sink and updates the
     /// provider's in-memory jar.
     pub async fn rotate_account(&self, account: &Account) -> Result<(), ChatError> {
-        let client = self.inner.clients.get(account.proxy_url.as_deref())?;
+        let client = self
+            .inner
+            .clients
+            .get_for_account(&account.id.0, account.proxy_url.as_deref())?;
         let mut credential = Credential::from_account(account)?;
         let before = credential.jar.header();
         // A manual click must not be swallowed by the 60 s sentinel gate.
@@ -746,6 +751,7 @@ impl GeminiProvider {
 
         let http = client
             .post(format!("{}?{query}", self.inner.config.stream_url()))
+            .orig_headers(client::orig_headers_for(client::RequestKind::Cors))
             .header(
                 "content-type",
                 "application/x-www-form-urlencoded;charset=utf-8",
@@ -980,6 +986,8 @@ impl Provider for GeminiProvider {
     /// account out.
     fn retain_accounts(&self, live: &[Account]) {
         let live: HashSet<AccountId> = live.iter().map(|acc| acc.id.clone()).collect();
+        let live_names: HashSet<String> = live.iter().map(|id| id.0.clone()).collect();
+        self.inner.clients.retain_accounts(&live_names);
         self.inner
             .accounts
             .lock()
@@ -1220,7 +1228,11 @@ impl Job for RotateJob {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let client = match self.inner.clients.get(account.proxy_url.as_deref()) {
+            let client = match self
+                .inner
+                .clients
+                .get_for_account(&account.id.0, account.proxy_url.as_deref())
+            {
                 Ok(client) => client,
                 Err(error) => {
                     emit(

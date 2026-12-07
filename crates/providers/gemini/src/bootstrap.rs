@@ -47,6 +47,9 @@ pub async fn bootstrap(
     for hop in 0..=config.max_bootstrap_redirects {
         let request = client
             .get(&url)
+            .orig_headers(crate::client::orig_headers_for(
+                crate::client::RequestKind::Navigate,
+            ))
             .header("cookie", jar.header())
             .header("user-agent", USER_AGENT)
             .header("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7")
@@ -208,6 +211,9 @@ pub async fn batch_call(
 
     let mut request = client
         .post(format!("{}?{}", config.batch_url(), query.join("&")))
+        .orig_headers(crate::client::orig_headers_for(
+            crate::client::RequestKind::Cors,
+        ))
         .header(
             "content-type",
             "application/x-www-form-urlencoded;charset=utf-8",
@@ -240,6 +246,7 @@ pub async fn batch_call(
         .header("sec-fetch-dest", "empty")
         .header("accept-language", ACCEPT_LANGUAGE_VALUE)
         .header("accept-encoding", "gzip, deflate, br, zstd")
+        .header("priority", "u=1, i")
         .timeout(config.header_timeout)
         .body(body);
     if let Some(hash) = sapisid_hash(jar, &config.base_url, unix_now()) {

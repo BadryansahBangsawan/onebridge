@@ -11,10 +11,14 @@ use serde_json::Value;
 use wreq::Client;
 
 use crate::{
-    bootstrap::{batch_call, unix_now},
-    client::{ACCEPT_LANGUAGE_VALUE, SEC_CH_UA, SEC_CH_UA_PLATFORM, USER_AGENT},
+    bootstrap::batch_call,
+    client::{
+        ACCEPT_LANGUAGE_VALUE, RequestKind, SEC_CH_UA, SEC_CH_UA_ARCH, SEC_CH_UA_BITNESS,
+        SEC_CH_UA_FULL_VERSION_LIST, SEC_CH_UA_PLATFORM, SEC_CH_UA_PLATFORM_VERSION, USER_AGENT,
+        orig_headers_for,
+    },
     config::GeminiConfig,
-    cookies::{Jar, Tokens, sapisid_hash},
+    cookies::{Jar, Tokens},
     error::{account_status_code, classify_account_status},
     time::parse_rfc3339_ms,
 };
@@ -406,14 +410,24 @@ async fn fetch_usage_pools(
     if auth_user > 0 {
         url.push_str(&format!("&authuser={auth_user}"));
     }
-    let mut request = client
+    let request = client
         .get(url)
+        .orig_headers(orig_headers_for(RequestKind::Cors))
+        .header("x-same-domain", "1")
         .header("cookie", jar.header())
         .header("accept", "application/json")
         .header("user-agent", USER_AGENT)
+        .header("origin", config.base_url.clone())
         .header("accept-language", ACCEPT_LANGUAGE_VALUE)
+        .header("accept-encoding", "gzip, deflate, br, zstd")
         .header("sec-ch-ua", SEC_CH_UA)
         .header("sec-ch-ua-mobile", "?0")
+        .header("sec-ch-ua-full-version-list", SEC_CH_UA_FULL_VERSION_LIST)
+        .header("sec-ch-ua-arch", SEC_CH_UA_ARCH)
+        .header("sec-ch-ua-platform-version", SEC_CH_UA_PLATFORM_VERSION)
+        .header("sec-ch-ua-model", "\"\"")
+        .header("sec-ch-ua-bitness", SEC_CH_UA_BITNESS)
+        .header("sec-ch-ua-wow64", "?0")
         .header("sec-ch-ua-platform", SEC_CH_UA_PLATFORM)
         .header("sec-fetch-site", "same-origin")
         .header("sec-fetch-mode", "cors")
@@ -422,10 +436,8 @@ async fn fetch_usage_pools(
             "referer",
             format!("{}{}", config.base_url, config.source_path(auth_user)),
         )
+        .header("priority", "u=1, i")
         .timeout(Duration::from_secs(10));
-    if let Some(hash) = sapisid_hash(jar, &config.base_url, unix_now()) {
-        request = request.header("authorization", hash);
-    }
     let response = request.send().await.ok()?;
     if response.status().as_u16() != 200 {
         return None;
