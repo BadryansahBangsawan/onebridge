@@ -1562,7 +1562,7 @@ fn matches_filter(filter: &AccountFilter, account: &Account) -> bool {
     }
 }
 
-const FREEPI: &str = "freepi";
+pub(crate) const FREEPI: &str = "freepi";
 
 /// FreePi models that can only run on an account holding paid credits (PRD §5.9).
 fn requires_credits(model: Option<&Model>) -> bool {

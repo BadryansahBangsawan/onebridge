@@ -315,9 +315,13 @@ impl Runtime {
                 },
             );
             // FreePi hourly caps cover every model of the account; a daily cap covers paid
-            // models only (PRD §5.6.1). Both keep the model cooldown above as well, so the
+            // models only (PRD §5.6.1). Other providers' quota codes stay per account+model. Both keep the model cooldown above as well, so the
             // account-limit ladder still advances on each failure.
-            let code = err.code.as_deref().map(str::to_ascii_lowercase);
+            let code = err
+                .code
+                .as_deref()
+                .filter(|_| self.provider == crate::router::FREEPI)
+                .map(str::to_ascii_lowercase);
             let account_scope = code.as_deref().and_then(|code| {
                 if HOURLY_ACCOUNT_CODES.contains(&code) {
                     Some(false)

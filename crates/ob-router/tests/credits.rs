@@ -329,3 +329,44 @@ async fn region_and_global_codes_from_other_providers_do_not_pause_siblings() {
         assert_eq!(routed.account.0, "b", "{code}");
     }
 }
+
+/// The account-wide FreePi caps are FreePi's own (PRD §5.6.1). Another provider's
+/// `insufficient_quota` or `hourly_ceiling` stays a cooldown of that account and model only.
+#[tokio::test]
+async fn account_limit_codes_from_other_providers_cool_only_the_model() {
+    for code in ["insufficient_quota", "hourly_ceiling", "daily_cap"] {
+        let provider = Arc::new(Scripted::new("nexa"));
+        provider.error(
+            "a",
+            ob_core::ChatError::new(Kind::Quota, "out of quota")
+                .with_code(code)
+                .with_retry_after(std::time::Duration::from_secs(3600)),
+        );
+        let (router, _) = support::router_with(
+            RouterConfig::default(),
+            vec![provider.clone()],
+            vec![support::account("a", "nexa")],
+        );
+        router.set_catalog(
+            "nexa",
+            vec![
+                model("m1", serde_json::json!({})),
+                model("m2", serde_json::json!({})),
+            ],
+        );
+        let target = |model: &str| Target {
+            provider: "nexa".to_string(),
+            model: model.to_string(),
+        };
+        router
+            .chat(&target("m1"), &AccountFilter::Any, request("m1"))
+            .await
+            .unwrap_err();
+        provider.ok("a");
+        let routed = router
+            .chat(&target("m2"), &AccountFilter::Any, request("m2"))
+            .await
+            .unwrap_or_else(|error| panic!("{code}: {error:?}"));
+        assert_eq!(routed.account.0, "a", "{code}");
+    }
+}
