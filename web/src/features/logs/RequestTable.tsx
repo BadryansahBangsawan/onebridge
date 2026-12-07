@@ -106,7 +106,7 @@ export function RequestTable({
       <section
         ref={scrollRef}
         aria-label="Request log"
-        className="max-h-[calc(100dvh-280px)] min-h-[340px] flex-1 overflow-y-auto pt-0.5"
+        className="max-h-[calc(100dvh-168px)] min-h-[340px] flex-1 overflow-y-auto pt-0.5 lg:max-h-[calc(100dvh-280px)]"
       >
         <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
           {virtualizer.getVirtualItems().map((item) => {

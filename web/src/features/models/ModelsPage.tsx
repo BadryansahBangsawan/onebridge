@@ -252,7 +252,7 @@ export function ModelsPage() {
                 setView((v) => ({ ...v, capability: e.target.value as "" | Capability }));
                 setPage(1);
               }}
-              className="h-[38px] self-start rounded-xl border border-line bg-panel px-3.5 text-[13px] focus:border-lime/50 focus:outline-none"
+              className="h-[38px] self-start rounded-xl border border-line bg-panel pl-3.5 pr-8 text-[13px] focus:border-lime/50 focus:outline-none"
             >
               <option value="">Any capability</option>
               <option value="tools">Tools</option>

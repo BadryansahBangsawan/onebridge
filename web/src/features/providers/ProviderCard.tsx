@@ -202,9 +202,9 @@ export function ProviderCard({
 
 function Stat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-[14px] bg-panel-2 px-2.5 py-2.5">
-      <p className="text-[11px] text-fg-3">{label}</p>
-      <p className="mt-1 truncate text-[17px] leading-none font-semibold text-fg num">{value}</p>
+    <div className="min-w-0 rounded-[14px] bg-panel-2 px-2 py-2.5">
+      <p className="truncate text-[11px] text-fg-3">{label}</p>
+      <p className="mt-1 truncate text-[15px] leading-none font-semibold text-fg num">{value}</p>
     </div>
   );
 }

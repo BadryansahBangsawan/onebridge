@@ -61,7 +61,7 @@ export function UsagePage() {
               aria-label="Filter by provider"
               value={provider}
               onChange={(e) => setProvider(e.target.value)}
-              className="h-[38px] rounded-xl border border-line bg-panel px-3 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none"
+              className="h-[38px] rounded-xl border border-line bg-panel pl-3 pr-8 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none"
             >
               <option value="">All providers</option>
               {(providers.data ?? []).map((p) => (
@@ -330,28 +330,28 @@ export function UsagePage() {
               <thead>
                 <tr className="text-[11px] text-fg-3">
                   <th className="py-2 pr-2 font-medium">Model</th>
-                  <th className="w-[60px] px-2 py-2 text-right font-medium">TTFT</th>
-                  <th className="w-[60px] px-2 py-2 text-right font-medium">tok/s</th>
-                  <th className="w-[64px] py-2 pl-2 text-right font-medium">Success</th>
+                  <th className="px-2 py-2 text-right font-medium whitespace-nowrap">TTFT</th>
+                  <th className="px-2 py-2 text-right font-medium whitespace-nowrap">tok/s</th>
+                  <th className="py-2 pl-2 text-right font-medium whitespace-nowrap">Success</th>
                 </tr>
               </thead>
               <tbody>
                 {u.by_model.slice(0, 10).map((m) => (
                   <tr key={`${m.provider}-${m.model}`}>
-                    <td className="max-w-[200px] py-2 pr-2" title={`${m.provider} · ${m.model}`}>
+                    <td className="max-w-[180px] py-2 pr-2" title={`${m.provider} · ${m.model}`}>
                       <div className="flex items-center gap-2.5">
                         <ProviderLogo kind={m.provider} name={kindLabel(m.provider)} size={24} />
                         <span className="truncate font-medium text-fg">{shortModelName(m.model)}</span>
                       </div>
                     </td>
-                    <td className="px-2 py-2 text-right text-fg-2 num">
+                    <td className="px-2 py-2 text-right whitespace-nowrap text-fg-2 num">
                       {m.ttft_p50_ms == null ? "—" : formatMs(m.ttft_p50_ms)}
                     </td>
-                    <td className="px-2 py-2 text-right text-fg-2 num">
+                    <td className="px-2 py-2 text-right whitespace-nowrap text-fg-2 num">
                       {m.tokens_per_s == null ? "—" : Math.round(m.tokens_per_s * 10) / 10}
                     </td>
                     <td
-                      className={`py-2 pl-2 text-right font-semibold num ${
+                      className={`py-2 pl-2 text-right font-semibold whitespace-nowrap num ${
                         m.success_rate >= 0.95 ? "text-ok" : "text-warn"
                       }`}
                     >
@@ -384,7 +384,7 @@ function UsageKpi({
   return (
     <div className="panel flex flex-col justify-between gap-2 rounded-[18px] p-3.5 sm:gap-2.5 sm:rounded-[22px] sm:p-5">
       <p className="text-xs text-fg-2 sm:text-[13px]">{label}</p>
-      <div className="flex flex-wrap items-end justify-between gap-2">
+      <div className="flex flex-col items-start gap-1.5 sm:flex-row sm:items-end sm:justify-between sm:gap-2">
         <p className="text-[22px] leading-none font-semibold tracking-[-0.025em] text-fg sm:text-[30px] num">
           {value}
         </p>

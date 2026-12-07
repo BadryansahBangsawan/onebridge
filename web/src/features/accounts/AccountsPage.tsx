@@ -284,7 +284,7 @@ export function AccountsPage() {
                   id="account-status"
                   value={view.status}
                   onChange={(e) => setFilters({ status: e.target.value as AccountView["status"] })}
-                  className="h-[38px] rounded-xl border border-line bg-panel px-3.5 text-[13px] focus:border-lime/50 focus:outline-none"
+                  className="h-[38px] rounded-xl border border-line bg-panel pl-3.5 pr-8 text-[13px] focus:border-lime/50 focus:outline-none"
                 >
                   <option value="">Any status</option>
                   <option value="active">Active</option>
@@ -303,7 +303,7 @@ export function AccountsPage() {
                   id="account-sort"
                   value={view.sort}
                   onChange={(e) => setFilters({ sort: e.target.value as SortKey })}
-                  className="h-[38px] rounded-xl border border-line bg-panel px-3.5 text-[13px] focus:border-lime/50 focus:outline-none"
+                  className="h-[38px] rounded-xl border border-line bg-panel pl-3.5 pr-8 text-[13px] focus:border-lime/50 focus:outline-none"
                 >
                   {SORTS.map((s) => (
                     <option key={s.value} value={s.value}>

@@ -212,9 +212,12 @@ export function ProvidersPage() {
                     }`}
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <GitBranch size={15} className={idx === 0 ? "text-lime" : "text-fg-3"} />
-                      <span className="truncate font-semibold">{combo.name}</span>
-                      <span className="truncate text-xs text-fg-3">
+                      <GitBranch
+                        size={15}
+                        className={idx === 0 ? "shrink-0 text-lime" : "shrink-0 text-fg-3"}
+                      />
+                      <span className="shrink-0 font-semibold">{combo.name}</span>
+                      <span className="min-w-0 truncate text-xs text-fg-3">
                         {combo.steps.map((s) => s.model).join(" → ")}
                       </span>
                     </div>

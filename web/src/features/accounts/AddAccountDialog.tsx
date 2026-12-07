@@ -307,14 +307,16 @@ export function AddAccountDialog({
                   key={item.id}
                   type="button"
                   onClick={() => selectProvider(item.id)}
-                  className={`flex h-[74px] flex-col items-center justify-center gap-1.5 rounded-[16px] border px-2 text-center transition-colors ${
+                  className={`flex h-[74px] flex-col items-center justify-center gap-1.5 rounded-[16px] border px-1.5 text-center transition-colors ${
                     active
                       ? `${item.accentBorder} ${item.accentBg}`
                       : "border-line-2 bg-panel-2 hover:border-line-3"
                   }`}
                 >
                   <ProviderLogo kind={item.kind} name={item.label} size={30} />
-                  <span className="max-w-full truncate text-xs font-semibold text-fg">{item.label}</span>
+                  <span className="max-w-full truncate text-[11.5px] font-semibold tracking-[-0.01em] text-fg">
+                    {item.label}
+                  </span>
                 </button>
               );
             })}

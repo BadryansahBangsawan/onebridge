@@ -186,7 +186,7 @@ export function LogsPage() {
             id="log-range"
             value={range}
             onChange={(e) => setRange(e.target.value as TimeRange)}
-            className="h-8 shrink-0 rounded-full border border-line bg-panel px-3 text-[13px] font-medium text-fg focus:border-lime/50 focus:outline-none sm:h-[38px] sm:rounded-xl sm:font-normal sm:text-fg-2 md:hidden"
+            className="h-8 shrink-0 rounded-full border border-line bg-panel pl-3 pr-7 text-[13px] font-medium text-fg focus:border-lime/50 focus:outline-none sm:h-[38px] sm:rounded-xl sm:pr-8 sm:font-normal sm:text-fg-2 md:hidden"
           >
             <option value="15m">15m</option>
             <option value="1h">1h</option>
@@ -202,7 +202,7 @@ export function LogsPage() {
             id="log-provider"
             value={filters.provider}
             onChange={(e) => setFilters((f) => ({ ...f, provider: e.target.value }))}
-            className="h-8 shrink-0 rounded-full border border-line bg-panel px-3 text-[13px] font-medium text-fg focus:border-lime/50 focus:outline-none sm:h-[38px] sm:rounded-xl sm:font-normal sm:text-fg-2"
+            className="h-8 shrink-0 rounded-full border border-line bg-panel pl-3 pr-7 text-[13px] font-medium text-fg focus:border-lime/50 focus:outline-none sm:h-[38px] sm:rounded-xl sm:pr-8 sm:font-normal sm:text-fg-2"
           >
             <option value="">All providers</option>
             {(providers.data ?? []).map((p) => (
@@ -219,7 +219,7 @@ export function LogsPage() {
             id="log-status"
             value={filters.status}
             onChange={(e) => setFilters((f) => ({ ...f, status: e.target.value }))}
-            className="h-8 shrink-0 rounded-full border border-line bg-panel px-3 text-[13px] font-medium text-fg focus:border-lime/50 focus:outline-none sm:h-[38px] sm:rounded-xl sm:font-normal sm:text-fg-2"
+            className="h-8 shrink-0 rounded-full border border-line bg-panel pl-3 pr-7 text-[13px] font-medium text-fg focus:border-lime/50 focus:outline-none sm:h-[38px] sm:rounded-xl sm:pr-8 sm:font-normal sm:text-fg-2"
           >
             {STATUS_OPTIONS.map((o) => (
               <option key={o.value} value={o.value}>
@@ -245,7 +245,7 @@ export function LogsPage() {
             id="log-key"
             value={keyId}
             onChange={(e) => setKeyId(e.target.value)}
-            className="hidden h-[38px] rounded-xl border border-line bg-panel px-3 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none sm:block"
+            className="hidden h-[38px] rounded-xl border border-line bg-panel pl-3 pr-8 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none sm:block"
           >
             <option value="">All keys</option>
             {(keys.data ?? []).map((k) => (

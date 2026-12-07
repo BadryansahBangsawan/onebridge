@@ -202,20 +202,20 @@ export function PromptForm({
             />
           )}
         </Field>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex min-w-0 items-center gap-1">
             {VARIABLES.map((token) => (
               <button
                 key={token}
                 type="button"
                 onClick={() => insertVar(token)}
-                className="inline-flex h-[26px] items-center rounded-[8px] border border-line-2 bg-raise px-[9px] text-xs font-medium text-fg-2 transition-colors hover:border-line-3 hover:text-fg"
+                className="inline-flex h-[26px] shrink-0 items-center rounded-[8px] border border-line-2 bg-raise px-[7px] text-[11px] font-medium text-fg-2 transition-colors hover:border-line-3 hover:text-fg"
               >
                 {token}
               </button>
             ))}
           </div>
-          <span className="text-xs text-fg-3 num">
+          <span className="shrink-0 text-[11px] text-fg-3 num">
             {draft.text.length.toLocaleString()} / {PROMPT_MAX.toLocaleString()}
           </span>
         </div>

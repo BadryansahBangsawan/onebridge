@@ -433,7 +433,7 @@ export function OverviewPage() {
                       {i < arr.length - 1 && <span aria-hidden className="my-1 w-px flex-1 bg-[#2a2a2f]" />}
                     </div>
                     <div className="min-w-0 flex-1 pb-4">
-                      <div className="flex items-baseline justify-between gap-2">
+                      <div className="flex items-baseline justify-between gap-3">
                         <p className="truncate text-[13px] font-medium text-fg">{e.message}</p>
                         <span className="shrink-0 text-[11px] text-fg-3 num">{formatClock(e.ts_ms)}</span>
                       </div>

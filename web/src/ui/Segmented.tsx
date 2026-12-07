@@ -31,7 +31,7 @@ export function Segmented<T extends string>({
     size === "sm"
       ? "h-6 px-2.5 text-[12px] rounded-[7px]"
       : fullWidth
-        ? "h-[34px] px-3 text-[13px] rounded-[9px]"
+        ? "h-[34px] px-2.5 text-[12.5px] rounded-[9px]"
         : "h-[30px] px-3 text-[12.5px] rounded-[8px]";
   const shell = surface === "inset" ? "border border-line-2 bg-panel-2" : "border border-line bg-panel";
 
@@ -51,7 +51,7 @@ export function Segmented<T extends string>({
             aria-selected={active}
             onClick={() => onChange(opt.value)}
             className={`inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
-              fullWidth ? "min-w-0 flex-1" : "shrink-0"
+              fullWidth ? "flex-auto" : "shrink-0"
             } ${btn} ${
               active ? "bg-line-2 font-semibold text-fg" : "font-medium text-fg-2/80 hover:text-fg"
             }`}

@@ -289,10 +289,12 @@ export function Heatmap({
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-stretch gap-2.5">
-        <div className="hidden w-7 shrink-0 flex-col justify-between py-0.5 text-[11px] text-fg-3 sm:flex">
-          <span>Mon</span>
-          <span>Wed</span>
-          <span>Fri</span>
+        <div className="hidden w-7 shrink-0 grid-rows-7 gap-1 text-[11px] leading-none text-fg-3 sm:grid">
+          {["Mon", "", "Wed", "", "Fri", "", ""].map((dayLabel, i) => (
+            <span key={dayLabel || `row-${i}`} className="flex items-center">
+              {dayLabel}
+            </span>
+          ))}
         </div>
         <div className="min-w-0 flex-1">
           <div

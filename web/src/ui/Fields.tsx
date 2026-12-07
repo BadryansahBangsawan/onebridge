@@ -81,7 +81,7 @@ export function Select({
     <select
       aria-invalid={invalid || undefined}
       aria-describedby={described}
-      className={`h-[42px] px-3.5 ${CONTROL} ${className}`}
+      className={`h-[42px] pl-3.5 pr-8 ${CONTROL} ${className}`}
       {...rest}
     >
       {children}
