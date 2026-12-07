@@ -186,22 +186,45 @@ export function PromptForm({
         </>
       )}
 
-      <div className={`flex flex-col gap-2.5 ${fixedTarget ? "flex-1" : ""}`}>
-        <Field label={fixedTarget ? "System prompt" : "Prompt"} error={attempted ? errors.text : undefined}>
-          {({ id, described, invalid }) => (
+      <div className={`flex flex-col gap-2 ${fixedTarget ? "flex-1" : ""}`}>
+        {fixedTarget ? (
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="fixed-model-prompt" className="sr-only">
+              System prompt
+            </label>
             <TextArea
-              id={id}
-              described={described}
-              invalid={invalid}
-              rows={fixedTarget ? 12 : 9}
+              id="fixed-model-prompt"
+              invalid={attempted && !!errors.text}
+              rows={7}
               value={draft.text}
               onChange={(e) => setDraft({ ...draft, text: e.target.value })}
               spellCheck={false}
               placeholder="You are a coding assistant. Answer in the language the user writes in."
-              className="min-h-[240px] rounded-[14px] border-lime/20 bg-well p-3.5 text-[13px] leading-relaxed text-[#e4e4e7] focus:border-lime"
+              className="min-h-[156px] rounded-[14px] border-lime/25 bg-well p-3.5 text-[13px] leading-relaxed text-[#e4e4e7] focus:border-lime"
             />
-          )}
-        </Field>
+            {attempted && errors.text && (
+              <p role="alert" className="text-xs text-bad">
+                {errors.text}
+              </p>
+            )}
+          </div>
+        ) : (
+          <Field label="Prompt" error={attempted ? errors.text : undefined}>
+            {({ id, described, invalid }) => (
+              <TextArea
+                id={id}
+                described={described}
+                invalid={invalid}
+                rows={9}
+                value={draft.text}
+                onChange={(e) => setDraft({ ...draft, text: e.target.value })}
+                spellCheck={false}
+                placeholder="You are a coding assistant. Answer in the language the user writes in."
+                className="min-h-[220px] rounded-[14px] border-lime/20 bg-well p-3.5 text-[13px] leading-relaxed text-[#e4e4e7] focus:border-lime"
+              />
+            )}
+          </Field>
+        )}
         <div className="flex items-center justify-between gap-1.5">
           <div className="flex min-w-0 items-center gap-1">
             {VARIABLES.map((token) => (

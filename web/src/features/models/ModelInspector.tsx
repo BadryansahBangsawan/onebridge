@@ -26,6 +26,7 @@ export function ModelInspector({
   testError,
   testing,
   onRunTest,
+  onNewCombo,
   onClose,
 }: {
   model: Model | null;
@@ -37,10 +38,16 @@ export function ModelInspector({
   testError: unknown;
   testing: boolean;
   onRunTest: (modelId: string) => void;
+  onNewCombo?: () => void;
   onClose?: () => void;
 }) {
+  const qc = useQueryClient();
   const bench = useQuery({ ...benchQuery(model?.id), enabled: model !== null });
   const latestBench = bench.data?.[0];
+  const runBench = useMutation({
+    mutationFn: (modelId: string) => api.bench.run({ model: modelId }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["bench"] }),
+  });
 
   return (
     <div className="flex h-full flex-col gap-4">
@@ -164,6 +171,29 @@ export function ModelInspector({
 
           {mode === "bench" && (
             <div className="flex flex-col gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-fg-2">Recent runs</span>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => runBench.mutate(model.id)}
+                  disabled={runBench.isPending}
+                  busy={runBench.isPending}
+                >
+                  <Play size={12} />
+                  {runBench.isPending ? "Queueing…" : "Run bench"}
+                </Button>
+              </div>
+              {runBench.isSuccess && (
+                <p role="status" className="rounded-xl bg-ok/10 px-3 py-2 text-xs text-ok">
+                  Queued {runBench.data.queued} {runBench.data.queued === 1 ? "run" : "runs"}.
+                </p>
+              )}
+              {runBench.isError && (
+                <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-xs text-bad">
+                  {errorText(runBench.error)}
+                </p>
+              )}
               {bench.data && bench.data.length > 0 ? (
                 <ul className="flex flex-col gap-2">
                   {bench.data.slice(0, 4).map((run) => (
@@ -179,7 +209,9 @@ export function ModelInspector({
                       </div>
                       <div className="text-right num">
                         <p className="font-semibold text-lime">{run.score_total.toFixed(0)}</p>
-                        <p className="text-[11px] text-fg-3">{formatMs(run.ttft_ms)}</p>
+                        <p className="text-[11px] text-fg-3">
+                          {run.ttft_ms != null ? formatMs(run.ttft_ms) : "—"}
+                        </p>
                       </div>
                     </li>
                   ))}
@@ -194,12 +226,12 @@ export function ModelInspector({
         </section>
       ) : null}
 
-      {mode !== "prompt" && <QuickComboCard models={models} />}
+      {mode !== "prompt" && <QuickComboCard models={models} onNewCombo={onNewCombo} />}
     </div>
   );
 }
 
-function QuickComboCard({ models }: { models: Model[] }) {
+function QuickComboCard({ models, onNewCombo }: { models: Model[]; onNewCombo?: () => void }) {
   const combos = useQuery(combosQuery);
   const qc = useQueryClient();
   const list = combos.data ?? [];
@@ -231,7 +263,24 @@ function QuickComboCard({ models }: { models: Model[] }) {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["combos"] }),
   });
 
-  if (list.length === 0) return null;
+  if (list.length === 0) {
+    return (
+      <section className="panel flex flex-col gap-3 p-5" aria-label="Combo editor">
+        <div>
+          <h3 className="text-[15px] font-semibold">Combo</h3>
+          <p className="mt-0.5 text-xs text-fg-3">
+            Chain fallback models for quota, rate limit or upstream errors.
+          </p>
+        </div>
+        {onNewCombo && (
+          <Button size="sm" variant="secondary" onClick={onNewCombo} className="w-fit">
+            <Plus size={13} />
+            New combo
+          </Button>
+        )}
+      </section>
+    );
+  }
 
   return (
     <section className="panel flex flex-1 flex-col gap-3.5 p-[22px]" aria-label="Combo editor">

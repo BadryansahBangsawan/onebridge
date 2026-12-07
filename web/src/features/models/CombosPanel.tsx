@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, ListOrdered, Plus, Trash2, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ApiError, api, type Combo, type ComboMode, type Model } from "../../lib/api";
 import { formatAgo } from "../../lib/format";
 import { combosQuery, modelsQuery } from "../../lib/queries";
@@ -21,12 +21,16 @@ import {
   stepState,
 } from "./combo";
 
-export function CombosPanel() {
+export function CombosPanel({ openNewSignal = 0 }: { openNewSignal?: number } = {}) {
   const combos = useQuery(combosQuery);
   const models = useQuery(modelsQuery);
   const qc = useQueryClient();
   const [editor, setEditor] = useState<Combo | "new" | null>(null);
   const [deleting, setDeleting] = useState<Combo | null>(null);
+
+  useEffect(() => {
+    if (openNewSignal > 0) setEditor("new");
+  }, [openNewSignal]);
 
   const known = new Set((models.data ?? []).map((m) => m.id));
 
