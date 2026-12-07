@@ -586,3 +586,57 @@ async fn an_invalid_account_proxy_never_falls_back_to_direct() {
     assert_eq!(error.code.as_deref(), Some("bad_proxy"));
     assert!(upstream.requests().is_empty(), "no request left the host");
 }
+
+#[tokio::test]
+async fn upstream_error_message_is_kept_and_redacted() {
+    // The real refusal for a key without credits is a 400 whose reason was previously lost.
+    let body = r#"{"success":false,"error":{"code":"BAD_REQUEST","status":400,"message":"You have insufficient credits to make this request. key=user_test"}}"#;
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE_PATH, 400)
+            .header("content-type", "application/json")
+            .chunk(body, 0),
+    ])
+    .await
+    .unwrap();
+    let first_provider = provider(&upstream);
+    let error = first_provider
+        .chat(&account(&[("m", None)]), request("m"))
+        .await
+        .err()
+        .expect("the status is an error");
+    assert_eq!(error.kind, Kind::BadRequest);
+    assert_eq!(error.code.as_deref(), Some("invalid_request"));
+    assert_eq!(error.upstream_status, Some(400));
+    assert!(
+        error.message.contains("insufficient credits"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("<redacted>"), "{}", error.message);
+    assert!(!error.message.contains("user_test"), "{}", error.message);
+
+    // A plan refusal keeps its own reason too.
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE_PATH, 403)
+            .header("content-type", "application/json")
+            .chunk(
+                r#"{"success":false,"error":{"code":"FORBIDDEN","status":403,"message":"MODEL_NOT_IN_PLAN: Claude Haiku 4.5 available in Pro and above plans"}}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let plan_provider = provider(&upstream);
+    let error = plan_provider
+        .chat(&account(&[("m", None)]), request("m"))
+        .await
+        .err()
+        .expect("the status is an error");
+    assert_eq!(error.kind, Kind::Upstream);
+    assert_eq!(error.code.as_deref(), Some("upstream_forbidden"));
+    assert!(
+        error.message.contains("MODEL_NOT_IN_PLAN"),
+        "{}",
+        error.message
+    );
+}

@@ -21,6 +21,7 @@ use ob_core::{
     Account, ChatError, ChatEvent, ChatRequest, EventStream, Kind, Model, Provider, Quota,
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use serde_json::Value;
 
 pub use catalog::CATALOG_PATH;
 
@@ -256,7 +257,8 @@ impl Provider for CommandcodeProvider {
         .await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(status_error(status.as_u16()));
+            let body = response.bytes().await.map_err(http::from_reqwest_error)?;
+            return Err(upstream_error(status.as_u16(), &body, credential.api_key()));
         }
 
         let raw = Box::pin(
@@ -348,6 +350,44 @@ fn status_error(status: u16) -> ChatError {
         .with_code("upstream_error"),
     };
     error.with_status(status)
+}
+
+/// The upstream refusal with its own reason appended, so the request row explains a 400/403
+/// ("insufficient credits", "MODEL_NOT_IN_PLAN") instead of a bare code. The key is stripped
+/// if upstream ever echoes it.
+fn upstream_error(status: u16, body: &[u8], api_key: &[u8]) -> ChatError {
+    let mut error = status_error(status);
+    if let Some(message) = upstream_message(body) {
+        error.message = format!("{}: {}", error.message, redact(&message, api_key));
+    }
+    error
+}
+
+fn upstream_message(body: &[u8]) -> Option<String> {
+    let message = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("error").and_then(Value::as_str))
+                .or_else(|| value.get("message").and_then(Value::as_str))
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            let text = String::from_utf8_lossy(body).trim().to_string();
+            (!text.is_empty()).then_some(text)
+        })?;
+    let message = message.trim();
+    (!message.is_empty()).then(|| message.chars().take(500).collect())
+}
+
+fn redact(message: &str, api_key: &[u8]) -> String {
+    let key = String::from_utf8_lossy(api_key);
+    if key.is_empty() {
+        return message.to_string();
+    }
+    message.replace(key.as_ref(), "<redacted>")
 }
 
 fn default_environment() -> String {
