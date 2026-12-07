@@ -73,8 +73,7 @@ async fn upload_signs_a_put_and_sends_the_snapshot() {
         .expect("the fake S3 got a request");
     let first = head.lines().next().unwrap_or_default();
     assert_eq!(
-        first,
-        "PUT /owner-backups/onebridge/onebridge-20261207.db HTTP/1.1",
+        first, "PUT /owner-backups/onebridge/onebridge-20261207.db HTTP/1.1",
         "{head}"
     );
     let lower = head.to_ascii_lowercase();
@@ -97,9 +96,8 @@ async fn a_refused_upload_is_an_error_for_the_backup_job() {
         let (mut stream, _) = listener.accept().expect("accept");
         let mut scratch = [0u8; 4096];
         let _ = stream.read(&mut scratch);
-        let _ = stream.write_all(
-            b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-        );
+        let _ = stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
     });
     let dir = tempfile::tempdir().expect("tempdir");
     let snapshot = dir.path().join("onebridge-20261207.db");
@@ -111,6 +109,8 @@ async fn a_refused_upload_is_an_error_for_the_backup_job() {
         secret_access_key: "SECRETEXAMPLE".to_string(),
         prefix: String::new(),
     };
-    let error = upload(&settings, &snapshot).await.expect_err("403 is an error");
+    let error = upload(&settings, &snapshot)
+        .await
+        .expect_err("403 is an error");
     assert!(error.contains("403"), "{error}");
 }

@@ -417,7 +417,11 @@ async fn the_scheduled_job_reports_one_ad_for_a_used_account() {
         .into_iter()
         .filter(|request| request.path.starts_with("/ads"))
         .collect();
-    assert_eq!(ads.len(), 2, "one /ads/next and one /ads/impression: {ads:?}");
+    assert_eq!(
+        ads.len(),
+        2,
+        "one /ads/next and one /ads/impression: {ads:?}"
+    );
 
     let off = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
         config.auto_ad = false;

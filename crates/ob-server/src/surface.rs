@@ -797,10 +797,7 @@ impl Surface {
                 .disabled
                 .then_some("disabled")
                 .or((!active).then_some("no_active_account"));
-            candidates.push(Candidate {
-                id: row.id,
-                status,
-            });
+            candidates.push(Candidate { id: row.id, status });
         }
         if !only.is_empty() {
             let mut selected = Vec::new();
@@ -2119,7 +2116,10 @@ impl Surface {
 
     /// Filter dropdown values from the last 30 days of requests (dashboard contract).
     pub fn request_facets(&self) -> Result<Value, ApiError> {
-        let facets = self.inner.store.request_facets(now_ms() - 30 * 86_400_000)?;
+        let facets = self
+            .inner
+            .store
+            .request_facets(now_ms() - 30 * 86_400_000)?;
         let accounts = self.inner.store.list_accounts()?;
         let names: HashMap<String, (String, String)> = accounts
             .into_iter()
@@ -3428,18 +3428,15 @@ impl Job for FreepiAdJob {
             .store
             .list_accounts()
             .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?;
-        for row in accounts
-            .iter()
-            .filter(|row| {
-                row.provider == "freepi"
-                    && !row.disabled
-                    && row.status == AccountStatus::Active
-                    && self
-                        .surface
-                        .router()
-                        .used_within(&row.id, Duration::from_secs(30 * 60))
-            })
-        {
+        for row in accounts.iter().filter(|row| {
+            row.provider == "freepi"
+                && !row.disabled
+                && row.status == AccountStatus::Active
+                && self
+                    .surface
+                    .router()
+                    .used_within(&row.id, Duration::from_secs(30 * 60))
+        }) {
             let account = self
                 .surface
                 .inner
@@ -4573,15 +4570,15 @@ mod pool_eta_tests {
         let at = now_ms();
         let a = AccountId("a".to_string());
         let b = AccountId("b".to_string());
-        let accounts = vec![
-            (a.clone(), "p".to_string()),
-            (b.clone(), "p".to_string()),
-        ];
+        let accounts = vec![(a.clone(), "p".to_string()), (b.clone(), "p".to_string())];
         let quotas = HashMap::from([
             (a.clone(), quota("day", 0.9, None)),
             (b.clone(), quota("day", 0.9, None)),
         ]);
-        let mut forecast = HashMap::from([(a.clone(), HashMap::from([("day".to_string(), samples(now))]))]);
+        let mut forecast = HashMap::from([(
+            a.clone(),
+            HashMap::from([("day".to_string(), samples(now))]),
+        )]);
         // `a` empties in 5400 s; `b` empties in 1800 s, so the pool lasts 5400 s.
         forecast.insert(
             b.clone(),
@@ -4609,13 +4606,14 @@ mod pool_eta_tests {
         assert!(pool_etas(&accounts, &quotas, &forecast, now, at).is_empty());
 
         // A bucket that resets before it empties never exhausts.
-        forecast.insert(b.clone(), HashMap::from([("day".to_string(), samples(now))]));
+        forecast.insert(
+            b.clone(),
+            HashMap::from([("day".to_string(), samples(now))]),
+        );
         let reset_quotas = HashMap::from([
             (a, quota("day", 0.9, None)),
             (b, quota("day", 0.9, Some(at + 60_000))),
         ]);
-        assert!(
-            pool_etas(&accounts, &reset_quotas, &forecast, now, at).is_empty()
-        );
+        assert!(pool_etas(&accounts, &reset_quotas, &forecast, now, at).is_empty());
     }
 }

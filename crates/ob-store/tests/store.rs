@@ -899,11 +899,7 @@ fn usage_days_follow_the_configured_zone_offset() {
     let (store, _) = open_store(dir.path());
     let conn = rusqlite::Connection::open(&db).expect("open db");
     let expected: String = conn
-        .query_row(
-            "SELECT date('now', '+540 minutes')",
-            [],
-            |row| row.get(0),
-        )
+        .query_row("SELECT date('now', '+540 minutes')", [], |row| row.get(0))
         .expect("local day");
     let rows = store.usage_days_at(1, None, 540).expect("usage days");
     assert_eq!(rows.len(), 1);

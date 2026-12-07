@@ -507,7 +507,11 @@ async fn provider_down_pool_eta_and_backup_failure_use_their_own_keys() {
     notifier.handle(&eta).await;
     assert_eq!(fixture.api.sent().len(), 2);
     assert!(fixture.state.sent_at("pool:eta:gemini").is_some());
-    assert!(fixture.api.sent()[1].1.contains("20m"), "{:?}", fixture.api.sent());
+    assert!(
+        fixture.api.sent()[1].1.contains("20m"),
+        "{:?}",
+        fixture.api.sent()
+    );
 
     let backup = Event {
         ts_ms: now_ms(),

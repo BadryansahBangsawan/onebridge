@@ -41,10 +41,7 @@ impl R2Settings {
         };
         let endpoint = match text("endpoint") {
             Some(endpoint) => endpoint.trim_end_matches('/').to_string(),
-            None => format!(
-                "https://{}.r2.cloudflarestorage.com",
-                text("account_id")?
-            ),
+            None => format!("https://{}.r2.cloudflarestorage.com", text("account_id")?),
         };
         let secret_access_key = store
             .secret_setting("r2.secret_access_key")

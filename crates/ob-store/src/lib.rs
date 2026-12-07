@@ -2335,9 +2335,7 @@ impl Store {
     /// Deletes `events` rows older than `cutoff_ms`; returns how many were removed. Runs on
     /// the writer thread so it commits in order with the event rows already queued.
     pub fn prune_events(&self, cutoff_ms: i64) -> Result<usize> {
-        self.write(move |conn| {
-            Ok(conn.execute("DELETE FROM events WHERE ts < ?1", [cutoff_ms])?)
-        })
+        self.write(move |conn| Ok(conn.execute("DELETE FROM events WHERE ts < ?1", [cutoff_ms])?))
     }
 
     /// Flushes the writer and closes the database. Called on shutdown.
