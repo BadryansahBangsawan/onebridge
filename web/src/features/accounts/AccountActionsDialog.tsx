@@ -51,6 +51,7 @@ export function AccountActionsDialog({
 
   const pending = patch.isPending || probe.isPending || reset.isPending;
   const paused = a?.status === "paused";
+  const quarantined = a?.status === "quarantined";
 
   const action = (label: string, icon: ReactNode, run: () => void, extra = "") => (
     <Button variant="ghost" className={`justify-start ${extra}`} onClick={run} disabled={pending}>
@@ -82,8 +83,10 @@ export function AccountActionsDialog({
             <RefreshCw size={15} className={probe.isPending ? "animate-spin" : ""} />,
             () => probe.mutate(),
           )}
-          {action(paused ? "Resume" : "Pause", paused ? <Play size={15} /> : <Pause size={15} />, () =>
-            patch.mutate({ status: paused ? "active" : "paused" }),
+          {action(
+            quarantined ? "Unlock account" : paused ? "Resume" : "Pause",
+            quarantined || paused ? <Play size={15} /> : <Pause size={15} />,
+            () => patch.mutate({ status: quarantined || paused ? "active" : "paused" }),
           )}
           <div className="flex gap-1">
             {action("Priority up", <ArrowUp size={15} />, () => patch.mutate({ priority: a.priority + 1 }))}

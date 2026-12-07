@@ -26,7 +26,7 @@ import { Segmented } from "../../ui/Segmented";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
 import { AccountActionsDialog } from "./AccountActionsDialog";
 import { AccountCard } from "./AccountCard";
-import { AddAccountDialog } from "./AddAccountDialog";
+import { AddAccountDialog, type AddedAccountInfo } from "./AddAccountDialog";
 import {
   type AccountView,
   EMPTY_VIEW,
@@ -59,6 +59,7 @@ export function AccountsPage() {
   const [bulkMessage, setBulkMessage] = useState<string | null>(null);
   const [refreshingQuota, setRefreshingQuota] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [addedNotice, setAddedNotice] = useState<AddedAccountInfo | null>(null);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const now = useNow(1000);
 
@@ -239,6 +240,26 @@ export function AccountsPage() {
         </section>
       )}
 
+      {addedNotice && (
+        <div
+          role="status"
+          className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-ok/25 bg-ok/10 px-3.5 py-2.5 text-[13px] text-ok"
+        >
+          <span>
+            <span className="font-semibold">{kindLabel(addedNotice.provider)}</span> account added to{" "}
+            <span className="font-semibold">{addedNotice.hostName}</span>.
+          </span>
+          <button
+            type="button"
+            onClick={() => setAddedNotice(null)}
+            aria-label="Dismiss account added notice"
+            className="grid size-6 shrink-0 place-items-center rounded-md text-ok/80 hover:bg-ok/15 hover:text-ok"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {refreshError && (
         <p role="alert" className="mb-4 rounded-xl bg-bad/10 px-3.5 py-2 text-[13px] text-bad">
           {refreshError}
@@ -355,7 +376,7 @@ export function AccountsPage() {
             </section>
           ) : (
             <>
-              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+              <div className="grid min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-4">
                 {current.items.map((a) => (
                   <AccountCard
                     key={a.id}
@@ -453,6 +474,7 @@ export function AccountsPage() {
       <AddAccountDialog
         open={addingOpen}
         initialProvider={addingProvider ?? undefined}
+        onAdded={(info) => setAddedNotice(info)}
         onClose={() => {
           setAddingOpen(false);
           setAddingProvider(null);

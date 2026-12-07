@@ -55,31 +55,36 @@ const DEFAULT_PROVIDERS: Provider[] = [
 
 function renderDialog({
   browserLogin = false,
+  hostName = "mac",
   initialProvider,
   onClose = vi.fn(),
+  onAdded = vi.fn(),
   open = true,
   qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } }),
 }: {
   browserLogin?: boolean;
+  hostName?: string;
   initialProvider?: string;
   onClose?: () => void;
+  onAdded?: (info: { provider: string; hostName: string; targetPeer: string | null }) => void;
   open?: boolean;
   qc?: QueryClient;
 } = {}) {
   const caps: Capabilities = {
     browser_login: browserLogin,
-    version: "0.1.3",
+    version: "0.1.4",
     auth: "loopback",
     api_base: "http://127.0.0.1:20199/v1",
+    host_name: hostName,
   };
   const view = render(
     <QueryClientProvider client={qc}>
       <ShellContext.Provider value={{ caps, stream: "live", openDrawer: () => {}, openCommand: () => {} }}>
-        <AddAccountDialog open={open} initialProvider={initialProvider} onClose={onClose} />
+        <AddAccountDialog open={open} initialProvider={initialProvider} onClose={onClose} onAdded={onAdded} />
       </ShellContext.Provider>
     </QueryClientProvider>,
   );
-  return { ...view, onClose, qc };
+  return { ...view, onClose, onAdded, qc };
 }
 
 describe("AddAccountDialog", () => {
@@ -424,5 +429,155 @@ describe("AddAccountDialog", () => {
     await waitFor(() =>
       expect(screen.getAllByText(/A Chrome window opened on the machine running OneBridge/i)).toHaveLength(1),
     );
+  });
+
+  it("hides the Add to host selector when no peers exist", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/peers") return jsonReply(200, []);
+        return jsonReply(404);
+      }),
+    );
+
+    renderDialog({ hostName: "mac" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Gemini" })).toBeTruthy());
+    expect(screen.queryByLabelText("Add to")).toBeNull();
+  });
+
+  it("shows Add to selector with local host and peers, sends target_peer, and reports target host on done", async () => {
+    let startBody: Record<string, unknown> | null = null;
+    let pollCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/peers") {
+          return jsonReply(200, [
+            {
+              id: "peer-bb",
+              name: "bbserver",
+              url: "https://onebridge.badry.engineer",
+              admin_key_hint: "9999",
+              cf_client_id_set: false,
+              status: "ok",
+            },
+          ]);
+        }
+        if (path === "/api/admin/login/start" && init?.method === "POST") {
+          startBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(200, {
+            id: "gem-peer",
+            provider: "gemini",
+            flow: "popup",
+            target_peer: "peer-bb",
+            message: "Chrome opened on mac",
+            expires_at_ms: Date.now() + 300_000,
+            interval_ms: 500,
+          });
+        }
+        if (path === "/api/admin/login/gem-peer") {
+          pollCount += 1;
+          return jsonReply(200, {
+            id: "gem-peer",
+            state: pollCount === 1 ? "pending" : "done",
+            target_peer: "peer-bb",
+            account_id: pollCount === 1 ? null : "acc-bb-1",
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const onClose = vi.fn();
+    const onAdded = vi.fn();
+    renderDialog({ browserLogin: true, hostName: "mac", onClose, onAdded });
+
+    const hostSelect = (await screen.findByLabelText("Add to")) as HTMLSelectElement;
+    expect(hostSelect.options[0]?.textContent).toBe("This host (mac)");
+    expect(hostSelect.options[1]?.textContent).toContain("bbserver");
+
+    fireEvent.change(hostSelect, { target: { value: "peer-bb" } });
+    fireEvent.click(screen.getByRole("button", { name: /Launch browser/i }));
+
+    await waitFor(() => expect(screen.getByText(/bbserver/i)).toBeTruthy());
+    expect(startBody).toMatchObject({ provider: "gemini", target_peer: "peer-bb" });
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1), { timeout: 2000 });
+    expect(onAdded).toHaveBeenCalledWith({
+      provider: "gemini",
+      hostName: "bbserver",
+      targetPeer: "peer-bb",
+    });
+  });
+
+  it("shows peer_unreachable and peer_rejected errors clearly and opens Proxy and egress on rejection", async () => {
+    let attempt = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/peers") {
+          return jsonReply(200, [
+            {
+              id: "peer-bb",
+              name: "bbserver",
+              url: "https://onebridge.badry.engineer",
+              admin_key_hint: "9999",
+              cf_client_id_set: false,
+              status: "ok",
+            },
+          ]);
+        }
+        if (path === "/api/admin/login/start" && init?.method === "POST") {
+          attempt += 1;
+          return jsonReply(200, {
+            id: `gem-fail-${attempt}`,
+            provider: "gemini",
+            flow: "popup",
+            target_peer: "peer-bb",
+            message: "Chrome opened",
+            expires_at_ms: Date.now() + 300_000,
+            interval_ms: 500,
+          });
+        }
+        if (path === "/api/admin/login/gem-fail-1") {
+          return jsonReply(200, {
+            id: "gem-fail-1",
+            state: "failed",
+            target_peer: "peer-bb",
+            error: { code: "peer_unreachable", message: "Connection timed out to bbserver" },
+          });
+        }
+        if (path === "/api/admin/login/gem-fail-2") {
+          return jsonReply(200, {
+            id: "gem-fail-2",
+            state: "failed",
+            target_peer: "peer-bb",
+            error: {
+              code: "peer_rejected",
+              message: "Google rejected cookies from datacenter IP; try setting a proxy_url.",
+            },
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    renderDialog({ browserLogin: true, hostName: "mac" });
+    const hostSelect = await screen.findByLabelText("Add to");
+    fireEvent.change(hostSelect, { target: { value: "peer-bb" } });
+    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "gem-bb" } });
+    fireEvent.click(screen.getByRole("button", { name: /Launch browser/i }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/Could not reach bbserver/i));
+    expect(screen.getByRole("alert").textContent).toMatch(/Connection timed out to bbserver/i);
+    expect((screen.getByLabelText(/^Name/i) as HTMLInputElement).value).toBe("gem-bb");
+
+    fireEvent.click(screen.getByRole("button", { name: /Launch browser/i }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/bbserver rejected/i));
+    expect(screen.getByRole("alert").textContent).toMatch(/proxy_url/i);
+    expect(screen.getByLabelText("Proxy URL")).toBeTruthy();
   });
 });

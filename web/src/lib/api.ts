@@ -9,6 +9,8 @@ export interface Capabilities {
   auth: AuthMode;
   /** OpenAI-compatible base URL for clients, e.g. http://127.0.0.1:20140/v1. */
   api_base: string;
+  /** Short host label (from ONEBRIDGE_HOST_NAME or OS hostname), e.g. "mac" / "bbserver". */
+  host_name?: string;
 }
 
 export type Scope =
@@ -46,6 +48,13 @@ export interface Gates {
   reserve_percent?: number;
 }
 
+export interface ProviderStats24h {
+  requests: number;
+  errors: number;
+  success_rate: number | null;
+  ttft_p50_ms: number | null;
+}
+
 export interface Provider {
   id: string;
   kind: string;
@@ -60,6 +69,8 @@ export interface Provider {
   gates: Gates;
   settings: Record<string, unknown>;
   removable: boolean;
+  /** 24-hour request stats (excluding benchmark traffic). */
+  stats_24h?: ProviderStats24h;
 }
 
 export interface NewProvider {
@@ -114,6 +125,7 @@ export interface Account {
   status: AccountStatus;
   status_reason: string;
   cooldown_until_ms?: number;
+  cooldown_reason?: string;
   quota: QuotaBucket[];
   details: Record<string, unknown>;
   proxy_url_set: boolean;
@@ -182,6 +194,18 @@ export interface TestResult {
   error?: { code: string; message: string };
 }
 
+export interface TestAllItem {
+  provider: string;
+  ok: boolean;
+  model: string | null;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface TestAllResponse {
+  results: TestAllItem[];
+}
+
 export type LoginFlow = "device_code" | "connect_url" | "popup";
 export type LoginState = "pending" | "done" | "failed" | "expired" | "cancelled";
 
@@ -189,6 +213,8 @@ export interface LoginStart {
   id: string;
   provider: string;
   flow: LoginFlow;
+  /** Optional peer id when credentials will be forwarded to a peer after sign-in. */
+  target_peer?: string | null;
   /** Popup only: what the server is doing while the Chrome window is open. */
   message?: string | null;
   user_code?: string | null;
@@ -202,6 +228,7 @@ export interface LoginStart {
 export interface LoginPoll {
   id: string;
   state: LoginState;
+  target_peer?: string | null;
   account_id?: string | null;
   error?: { code: string; message: string } | null;
 }
@@ -259,9 +286,27 @@ export interface RequestFilters {
   account_id?: string;
   key_id?: string;
   status?: string;
+  error_code?: string;
   q?: string;
   cursor?: string;
   limit?: number;
+}
+
+export interface RequestFacetAccount {
+  id: string;
+  name: string;
+  provider: string;
+}
+
+export interface RequestFacetKey {
+  id: string;
+  name: string;
+}
+
+export interface RequestFacets {
+  accounts: RequestFacetAccount[];
+  keys: RequestFacetKey[];
+  error_codes: string[];
 }
 
 export interface RequestPage {
@@ -647,6 +692,8 @@ export const api = {
     remove: (id: string) => request<void>("DELETE", `/api/admin/providers/${enc(id)}`),
     test: (id: string, model?: string) =>
       request<TestResult>("POST", `/api/admin/providers/${enc(id)}/test`, model ? { model } : {}),
+    testAll: (providers?: string[]) =>
+      request<TestAllResponse>("POST", "/api/admin/test-all", providers ? { providers } : {}),
   },
   accounts: {
     list: (filters: AccountFilters = {}) =>
@@ -654,7 +701,12 @@ export const api = {
         "GET",
         `/api/admin/accounts${query({ provider: filters.provider, status: filters.status, q: filters.q })}`,
       ),
-    create: (body: NewAccount) => request<Account>("POST", "/api/admin/accounts", body),
+    create: (body: NewAccount, targetPeer?: string) =>
+      request<Account>(
+        "POST",
+        targetPeer ? `/api/admin/peers/${enc(targetPeer)}/accounts` : "/api/admin/accounts",
+        body,
+      ),
     update: (id: string, patch: AccountPatch) =>
       request<Account>("PATCH", `/api/admin/accounts/${enc(id)}`, patch),
     remove: (id: string) => request<void>("DELETE", `/api/admin/accounts/${enc(id)}`),
@@ -662,8 +714,13 @@ export const api = {
     resetSession: (id: string) => request<void>("POST", `/api/admin/accounts/${enc(id)}/reset-session`),
   },
   loginFlows: {
-    start: (body: { provider: string; label?: string; group?: string; proxy_url?: string }) =>
-      request<LoginStart>("POST", "/api/admin/login/start", body),
+    start: (body: {
+      provider: string;
+      target_peer?: string;
+      label?: string;
+      group?: string;
+      proxy_url?: string;
+    }) => request<LoginStart>("POST", "/api/admin/login/start", body),
     poll: (id: string) => request<LoginPoll>("GET", `/api/admin/login/${enc(id)}`),
     cancel: (id: string) => request<void>("DELETE", `/api/admin/login/${enc(id)}`),
   },
@@ -690,12 +747,14 @@ export const api = {
           account_id: filters.account_id,
           key_id: filters.key_id,
           status: filters.status,
+          error_code: filters.error_code,
           q: filters.q,
           cursor: filters.cursor,
           limit: filters.limit?.toString(),
         })}`,
       ),
     get: (id: string) => request<RequestDetail>("GET", `/api/admin/requests/${enc(id)}`),
+    facets: () => request<RequestFacets>("GET", "/api/admin/requests/facets"),
   },
   usage: (days: 7 | 30 | 112, provider?: string) =>
     request<UsageReport>("GET", `/api/admin/usage${query({ days: String(days), provider })}`),

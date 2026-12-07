@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { RequestRow } from "../../lib/api";
-import { hasFilters, matchesFilters, timelineOffset, toRequestFilters } from "./filters";
+import {
+  DEFAULT_LOG_SEARCH,
+  hasFilters,
+  matchesFilters,
+  parseLogSearchParams,
+  serializeLogSearchParams,
+  timelineOffset,
+  toRequestFilters,
+} from "./filters";
 
 const row: RequestRow = {
   id: "req_1",
@@ -8,7 +16,9 @@ const row: RequestRow = {
   model: "gemini-2.5-pro",
   served_model: "gemini-2.5-pro-001",
   provider: "gemini",
+  account_id: "acc-1",
   account_name: "work",
+  key_id: "key-1",
   key_name: "laptop",
   status: "error",
   error_code: "rate_limited",
@@ -43,6 +53,42 @@ describe("log filters", () => {
     expect(matchesFilters({ ...row, status: "ok" }, { q: "", provider: "", status: "ok" })).toBe(true);
     expect(matchesFilters({ ...row, status: "ok" }, { q: "", provider: "", status: "error" })).toBe(false);
     expect(matchesFilters(row, { q: "nope", provider: "", status: "" })).toBe(false);
+    expect(matchesFilters(row, { q: "", provider: "", status: "", account_id: "acc-1" })).toBe(true);
+    expect(matchesFilters(row, { q: "", provider: "", status: "", account_id: "acc-2" })).toBe(false);
+    expect(matchesFilters(row, { q: "", provider: "", status: "", key_id: "key-1" })).toBe(true);
+    expect(matchesFilters(row, { q: "", provider: "", status: "", key_id: "key-2" })).toBe(false);
+    expect(matchesFilters(row, { q: "", provider: "", status: "", error_code: "rate_limited" })).toBe(true);
+    expect(matchesFilters(row, { q: "", provider: "", status: "", error_code: "ads_required" })).toBe(false);
+  });
+
+  it("round-trips filters and custom date range through URL search params", () => {
+    expect(parseLogSearchParams("")).toEqual(DEFAULT_LOG_SEARCH);
+    const params = serializeLogSearchParams({
+      q: "gemini",
+      provider: "gemini",
+      status: "error",
+      account_id: "acc-1",
+      key_id: "key-1",
+      error_code: "rate_limited",
+      range: "custom",
+      since_ms: 1733500000000,
+      until_ms: 1733586400000,
+    });
+    expect(params.toString()).toBe(
+      "q=gemini&provider=gemini&status=error&account_id=acc-1&key_id=key-1&error_code=rate_limited&range=custom&since=1733500000000&until=1733586400000",
+    );
+    expect(parseLogSearchParams(params)).toEqual({
+      q: "gemini",
+      provider: "gemini",
+      status: "error",
+      account_id: "acc-1",
+      key_id: "key-1",
+      error_code: "rate_limited",
+      range: "custom",
+      since_ms: 1733500000000,
+      until_ms: 1733586400000,
+    });
+    expect(serializeLogSearchParams(DEFAULT_LOG_SEARCH).toString()).toBe("");
   });
 });
 

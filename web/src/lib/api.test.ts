@@ -87,20 +87,40 @@ describe("api", () => {
     await api.providers.test("nexa");
     expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/providers/nexa/test");
     expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({});
+
+    await api.providers.testAll();
+    expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/admin/test-all");
+    expect(fetchMock.mock.calls[2]?.[1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({});
+
+    await api.providers.testAll(["freepi", "gemini"]);
+    expect(fetchMock.mock.calls[3]?.[0]).toBe("/api/admin/test-all");
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toEqual({
+      providers: ["freepi", "gemini"],
+    });
   });
 
-  it("drives the login flow endpoints", async () => {
+  it("drives the login flow endpoints including target_peer and peer account creation", async () => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
-      reply(200, { id: "l1", state: "pending" }),
+      reply(200, { id: "l1", state: "pending", target_peer: "p1" }),
     );
     vi.stubGlobal("fetch", fetchMock);
-    await api.loginFlows.start({ provider: "freecode", label: "work" });
+    await api.loginFlows.start({ provider: "freecode", label: "work", target_peer: "p1" });
     expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/admin/login/start");
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      provider: "freecode",
+      label: "work",
+      target_peer: "p1",
+    });
     await api.loginFlows.poll("l1");
     expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/login/l1");
     await api.loginFlows.cancel("l1");
     expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/admin/login/l1");
     expect(fetchMock.mock.calls[2]?.[1]?.method).toBe("DELETE");
+
+    await api.accounts.create({ provider: "commandcode", name: "cc1", secret: "user_123" }, "p1");
+    expect(fetchMock.mock.calls[3]?.[0]).toBe("/api/admin/peers/p1/accounts");
+    expect(fetchMock.mock.calls[3]?.[1]?.method).toBe("POST");
   });
 
   it("syncs models and keeps the upstream error code", async () => {
@@ -112,17 +132,28 @@ describe("api", () => {
     expect(err).toMatchObject({ status: 400, code: "invalid_request" });
   });
 
-  it("builds the request log query with cursor, filters and limit", async () => {
+  it("builds the request log query with cursor, filters, error_code and facets", async () => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
       reply(200, { items: [], next_cursor: null }),
     );
     vi.stubGlobal("fetch", fetchMock);
-    await api.requests.list({ provider: "gemini", status: "error", q: "slow", limit: 100, cursor: "c2" });
+    await api.requests.list({
+      provider: "gemini",
+      status: "error",
+      error_code: "rate_limited",
+      account_id: "acc-1",
+      key_id: "key-1",
+      q: "slow",
+      limit: 100,
+      cursor: "c2",
+    });
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      "/api/admin/requests?provider=gemini&status=error&q=slow&cursor=c2&limit=100",
+      "/api/admin/requests?provider=gemini&account_id=acc-1&key_id=key-1&status=error&error_code=rate_limited&q=slow&cursor=c2&limit=100",
     );
     await api.requests.get("req/1");
     expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/requests/req%2F1");
+    await api.requests.facets();
+    expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/admin/requests/facets");
   });
 
   it("asks usage for the selected window and provider", async () => {

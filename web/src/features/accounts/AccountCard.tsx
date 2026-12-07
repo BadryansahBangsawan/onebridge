@@ -51,14 +51,24 @@ export function AccountCard({
   const a = account;
   const cooling = a.status === "cooling";
   const expired = a.status === "expired";
+  const hasActiveCooldown = typeof a.cooldown_until_ms === "number" && (a.cooldown_until_ms > now || cooling);
+  const cooldownReason = a.cooldown_reason || a.status_reason;
   const resets = a.quota
     .map((q) => q.reset_at_ms)
     .filter((x): x is number => typeof x === "number" && x > now)
     .sort((x, y) => x - y)[0];
-  const details = DETAIL_KEYS.map(([key, label]) => {
+  const details: (readonly [string, string])[] = DETAIL_KEYS.map(([key, label]) => {
     const v = a.details[key];
     return typeof v === "string" || typeof v === "number" ? ([label, String(v)] as const) : null;
   }).filter((x): x is readonly [string, string] => x !== null);
+  const tokenExpires = a.details.token_expires_ms;
+  if (typeof tokenExpires === "number") {
+    details.push(["Token expires", tokenExpires > now ? formatCountdown(tokenExpires, now) : "Expired"]);
+  }
+  const autoAd = a.details.auto_ad;
+  if (typeof autoAd === "boolean") {
+    details.push(["Auto-ad", autoAd ? "On" : "Off"]);
+  }
   const isFreepi = a.provider === "freepi";
   const eta = soonestEta(a);
   const etaText = eta ? forecastText(eta.eta, now) : null;
@@ -66,7 +76,7 @@ export function AccountCard({
 
   return (
     <article
-      className={`panel flex flex-col gap-3.5 rounded-[20px] p-4 transition-colors ${
+      className={`panel flex min-w-0 flex-col gap-3.5 rounded-[20px] p-4 transition-colors ${
         selected ? "border-lime/35 bg-gradient-to-b from-lime/[0.06] to-panel" : "hover:border-line-2"
       }`}
     >
@@ -188,14 +198,17 @@ export function AccountCard({
 
       <div className="mt-auto flex items-center gap-2 pt-0.5 text-xs text-fg-3">
         <span className="min-w-0 flex-1 truncate">
-          {cooling && a.cooldown_until_ms ? (
+          {hasActiveCooldown && a.cooldown_until_ms ? (
             <>
-              Cooling <span className="num">{formatCountdown(a.cooldown_until_ms, now)}</span>
-              {a.status_reason && (
+              Cooling{" "}
+              <span className="num">
+                {a.cooldown_until_ms > now ? formatCountdown(a.cooldown_until_ms, now) : "0 s"}
+              </span>
+              {cooldownReason && (
                 <>
                   {" · "}
-                  <span className="text-warn" title={a.status_reason}>
-                    {a.status_reason}
+                  <span className="text-warn" title={cooldownReason}>
+                    {cooldownReason}
                   </span>
                 </>
               )}
