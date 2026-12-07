@@ -644,3 +644,35 @@ async fn cancelled_ad_report_releases_inflight_and_parallel_waiters_wait_for_imp
         "both retries must wait until /ads/impression completes: chats={chat_positions:?}, impression={impression_at}"
     );
 }
+
+/// A stalled `/ads/next` body must not hold the account forever: the ad report has a total
+/// budget, so the request finishes (here with the original refusal) and later reports run.
+#[tokio::test]
+async fn a_stalled_ad_body_does_not_hang_the_request() {
+    let pixel = pixel_upstream().await;
+    let upstream = FakeUpstream::start(vec![
+        ads_needed("stall-model"),
+        Fixture::new("GET", "/ads/next?slot=banner", 200)
+            .header("content-type", "application/json")
+            .chunk(ads_body(&pixel), 500)
+            .stall(),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
+        ad_config(config);
+        config.http.header_timeout = std::time::Duration::from_millis(300);
+    });
+    let acc = account("acc-stall-ad", "t", json!({"session_id": "s"}));
+
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        if let Ok(stream) = freepi.chat(&acc, request("stall-model", true, false)).await {
+            let _ = collect(stream).await;
+        }
+    })
+    .await;
+    assert!(
+        finished.is_ok(),
+        "the ad report must give up within its budget"
+    );
+}

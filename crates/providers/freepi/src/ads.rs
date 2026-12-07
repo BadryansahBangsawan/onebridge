@@ -169,8 +169,11 @@ impl super::provider::Inner {
             }
         };
 
+        // `/ads/next`, the pixel and the impression each get one call budget; the whole report,
+        // and anyone waiting on it, gives up after that so a stalled body never holds the account.
+        let budget = AD_TIMEOUT.min(self.cfg.http.header_timeout) * 3;
         if let Some(mut rx) = wait_for {
-            let _ = rx.wait_for(|done| *done).await;
+            let _ = tokio::time::timeout(budget, rx.wait_for(|done| *done)).await;
             let now = crate::error::now_ms();
             let states = self
                 .ads
@@ -186,9 +189,9 @@ impl super::provider::Inner {
             account: acc.id.clone(),
             done: done_tx,
         };
-        let reported_ms = self
-            .send_ad(acc, turn_id, context)
+        let reported_ms = tokio::time::timeout(budget, self.send_ad(acc, turn_id, context))
             .await
+            .unwrap_or(false)
             .then(crate::error::now_ms);
         guard.finish(reported_ms);
 
