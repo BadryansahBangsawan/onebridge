@@ -501,3 +501,157 @@ async fn an_invalid_account_proxy_is_an_upstream_error() {
     assert_eq!(error.code.as_deref(), Some("bad_proxy"));
     assert!(upstream.requests().is_empty());
 }
+
+#[tokio::test]
+async fn sse_edge_cases_null_error_empty_data_served_model_reasoning_and_usage() {
+    let body = concat!(
+        "data: \n\n",
+        "data: {\"id\":\"c1\",\"model\":\"deepseek/deepseek-v4.1-flash\",\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"step 1 \"},\"finish_reason\":\"\"}]}\n\n",
+        "data: {\"id\":\"c1\",\"model\":\"deepseek/deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"step 2\",\"content\":\"hello\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"prompt_cache_hit_tokens\":7}}\n\n",
+        "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"max_tokens\"}]}\n\n",
+        "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8,\"completion_tokens_details\":{\"reasoning_tokens\":4}}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let fixture = ob_core::testkit::Fixture::new("POST", "/v1/chat/completions", 200)
+        .header("content-type", "Text/Event-Stream; charset=utf-8")
+        .chunk(body, 0)
+        .request_body(json!({"model": "deepseek-v4.1-flash"}));
+    let upstream = FakeUpstream::start(vec![fixture]).await.unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let acc = account("acc-sse-edge", "t", json!({"session_id": "s"}));
+
+    let events = ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("deepseek-v4.1-flash", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert_eq!(
+        events,
+        vec![
+            ChatEvent::Start {
+                served_model: "deepseek/deepseek-v4.1-flash".to_string(),
+            },
+            ChatEvent::Reasoning("step 1 ".to_string()),
+            ChatEvent::Reasoning("step 2".to_string()),
+            ChatEvent::Delta("hello".to_string()),
+            ChatEvent::Usage(ob_core::Usage {
+                input: 10,
+                output: 8,
+                cached: 7,
+                reasoning: 4,
+            }),
+            ChatEvent::Done(ob_core::FinishReason::Length),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sse_tool_calls_ignore_null_arguments_and_empty_continuation_ids() {
+    // Ends without [DONE] or finish_reason: tool calls were emitted, so finish is ToolCalls.
+    let body = concat!(
+        "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":null}}]}}]}\n\n",
+        "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"type\":\"function\",\"function\":{\"name\":\"\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]}}]}\n\n",
+    );
+    let upstream = FakeUpstream::start(vec![
+        sse_fixture("POST", "/v1/chat/completions", body)
+            .request_body(json!({"model": "tool-model"})),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let acc = account("acc-tools", "t", json!({"session_id": "s"}));
+
+    let events = ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("tool-model", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert_eq!(
+        events,
+        vec![
+            ChatEvent::Start {
+                served_model: "tool-model".to_string(),
+            },
+            ChatEvent::ToolCall {
+                index: 0,
+                id: Some("call_1".to_string()),
+                name: Some("read_file".to_string()),
+                arguments: String::new(),
+            },
+            ChatEvent::ToolCall {
+                index: 0,
+                id: None,
+                name: None,
+                arguments: r#"{"path":"a.rs"}"#.to_string(),
+            },
+            ChatEvent::Done(ob_core::FinishReason::ToolCalls),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn non_stream_json_handles_null_error_and_reasoning_alias() {
+    let body = json!({
+        "id": "c-json",
+        "model": "deepseek/deepseek-v4.1-flash",
+        "error": null,
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "reasoning": "thought",
+                "content": "answer"
+            },
+            "finish_reason": "stop"
+        }],
+        "usage": {
+            "prompt_tokens": 12,
+            "completion_tokens": 6,
+            "prompt_cache_hit_tokens": 5
+        }
+    })
+    .to_string();
+    let upstream = FakeUpstream::start(vec![
+        json_fixture("POST", "/v1/chat/completions", 200, &body)
+            .request_body(json!({"model": "json-reasoning"})),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let acc = account("acc-json-r", "t", json!({"session_id": "s"}));
+
+    let events = ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("json-reasoning", false, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert_eq!(
+        events,
+        vec![
+            ChatEvent::Start {
+                served_model: "deepseek/deepseek-v4.1-flash".to_string(),
+            },
+            ChatEvent::Reasoning("thought".to_string()),
+            ChatEvent::Delta("answer".to_string()),
+            ChatEvent::Usage(ob_core::Usage {
+                input: 12,
+                output: 6,
+                cached: 5,
+                reasoning: 0,
+            }),
+            ChatEvent::Done(ob_core::FinishReason::Stop),
+        ]
+    );
+}

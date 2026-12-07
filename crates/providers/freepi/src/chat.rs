@@ -183,7 +183,12 @@ impl super::provider::Inner {
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("text/event-stream"));
+            .is_some_and(|value| {
+                value
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("text/event-stream")
+            });
         if event_stream {
             return Ok(sse_stream(
                 response,
@@ -201,7 +206,7 @@ impl super::provider::Inner {
             )
             .with_code("malformed_response")
         })?;
-        if value.get("error").is_some() {
+        if value.get("error").is_some_and(|error| !error.is_null()) {
             return Err(error::map_body_error(&value, error::now_ms()));
         }
         let served_model = value
@@ -248,12 +253,13 @@ fn sse_stream(
     let inner: Pin<Box<dyn Stream<Item = Result<Bytes, ChatError>> + Send>> = Box::pin(
         with_idle_timeout(Box::pin(response.bytes_stream()), idle_timeout),
     );
-    let mut pending = VecDeque::new();
-    pending.push_back(Ok(ChatEvent::Start { served_model }));
     let state = SseState {
         inner,
         parser: SseParser::new(),
-        pending,
+        pending: VecDeque::new(),
+        served_model,
+        started: false,
+        saw_tool_calls: false,
         usage: None,
         finish: None,
         done: false,
@@ -302,16 +308,37 @@ struct SseState {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, ChatError>> + Send>>,
     parser: SseParser,
     pending: VecDeque<Result<ChatEvent, ChatError>>,
+    served_model: String,
+    started: bool,
+    saw_tool_calls: bool,
     usage: Option<Usage>,
     finish: Option<FinishReason>,
     done: bool,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
+fn ensure_started(state: &mut SseState, chunk_model: Option<&str>) {
+    if state.started {
+        return;
+    }
+    let served_model = chunk_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| state.served_model.clone());
+    state.started = true;
+    state
+        .pending
+        .push_back(Ok(ChatEvent::Start { served_model }));
+}
+
 fn process_sse(event: SseEvent, state: &mut SseState) {
     match event {
         SseEvent::Done => finish_stream(state),
         SseEvent::Data(data) => {
+            if data.trim().is_empty() {
+                return;
+            }
             let Ok(value) = serde_json::from_str::<Value>(&data) else {
                 push_error(
                     state,
@@ -320,17 +347,15 @@ fn process_sse(event: SseEvent, state: &mut SseState) {
                 );
                 return;
             };
-            if value.get("error").is_some() {
+            if value.get("error").is_some_and(|error| !error.is_null()) {
                 push_error(state, error::map_body_error(&value, error::now_ms()));
                 return;
             }
+            ensure_started(state, value.get("model").and_then(Value::as_str));
             if let Some(usage) = usage_from(value.get("usage")) {
-                state.usage = Some(usage);
+                merge_usage(&mut state.usage, usage);
             }
-            let Some(choices) = value.get("choices").and_then(Value::as_array) else {
-                return;
-            };
-            let Some(choice) = choices.first() else {
+            let Some(choice) = first_choice(&value) else {
                 return;
             };
             if let Some(delta) = choice.get("delta") {
@@ -351,16 +376,22 @@ fn process_sse(event: SseEvent, state: &mut SseState) {
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for (index, call) in calls.iter().enumerate() {
+                        state.saw_tool_calls = true;
                         state.pending.push_back(Ok(ChatEvent::ToolCall {
                             index: call
                                 .get("index")
                                 .and_then(Value::as_u64)
                                 .and_then(|index| u32::try_from(index).ok())
                                 .unwrap_or(index as u32),
-                            id: call.get("id").and_then(Value::as_str).map(str::to_string),
+                            id: call
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_string),
                             name: call
                                 .pointer("/function/name")
                                 .and_then(Value::as_str)
+                                .filter(|name| !name.is_empty())
                                 .map(str::to_string),
                             arguments: call
                                 .pointer("/function/arguments")
@@ -370,7 +401,11 @@ fn process_sse(event: SseEvent, state: &mut SseState) {
                     }
                 }
             }
-            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            if let Some(reason) = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.is_empty())
+            {
                 state.finish = Some(finish_reason(reason));
             }
         }
@@ -381,11 +416,17 @@ fn finish_stream(state: &mut SseState) {
     if state.done {
         return;
     }
+    ensure_started(state, None);
     if let Some(usage) = state.usage.take() {
         state.pending.push_back(Ok(ChatEvent::Usage(usage)));
     }
+    let default_finish = if state.saw_tool_calls {
+        FinishReason::ToolCalls
+    } else {
+        FinishReason::Stop
+    };
     state.pending.push_back(Ok(ChatEvent::Done(
-        state.finish.take().unwrap_or(FinishReason::Stop),
+        state.finish.take().unwrap_or(default_finish),
     )));
     state.done = true;
 }
@@ -396,15 +437,16 @@ fn push_error(state: &mut SseState, error: ChatError) {
     state.pending.push_back(Err(error));
 }
 
+fn first_choice(value: &Value) -> Option<&Value> {
+    let choices = value.get("choices")?.as_array()?;
+    choices
+        .iter()
+        .find(|choice| choice.get("index").and_then(Value::as_u64).unwrap_or(0) == 0)
+        .or_else(|| choices.first())
+}
+
 fn json_events(value: &Value, served_model: String) -> Result<Vec<ChatEvent>, ChatError> {
-    let choices = value
-        .get("choices")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ChatError::new(Kind::Upstream, "freepi response has no choices")
-                .with_code("malformed_response")
-        })?;
-    let choice = choices.first().ok_or_else(|| {
+    let choice = first_choice(value).ok_or_else(|| {
         ChatError::new(Kind::Upstream, "freepi response has no choices")
             .with_code("malformed_response")
     })?;
@@ -412,6 +454,7 @@ fn json_events(value: &Value, served_model: String) -> Result<Vec<ChatEvent>, Ch
     let mut events = vec![ChatEvent::Start { served_model }];
     if let Some(reasoning) = message
         .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
         .and_then(Value::as_str)
         .filter(|reasoning| !reasoning.is_empty())
     {
@@ -422,18 +465,25 @@ fn json_events(value: &Value, served_model: String) -> Result<Vec<ChatEvent>, Ch
     {
         events.push(ChatEvent::Delta(content));
     }
+    let mut saw_tool_calls = false;
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         for (index, call) in calls.iter().enumerate() {
+            saw_tool_calls = true;
             events.push(ChatEvent::ToolCall {
                 index: call
                     .get("index")
                     .and_then(Value::as_u64)
                     .and_then(|index| u32::try_from(index).ok())
                     .unwrap_or(index as u32),
-                id: call.get("id").and_then(Value::as_str).map(str::to_string),
+                id: call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string),
                 name: call
                     .pointer("/function/name")
                     .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
                     .map(str::to_string),
                 arguments: call
                     .pointer("/function/arguments")
@@ -445,12 +495,18 @@ fn json_events(value: &Value, served_model: String) -> Result<Vec<ChatEvent>, Ch
     if let Some(usage) = usage_from(value.get("usage")) {
         events.push(ChatEvent::Usage(usage));
     }
+    let default_finish = if saw_tool_calls {
+        FinishReason::ToolCalls
+    } else {
+        FinishReason::Stop
+    };
     events.push(ChatEvent::Done(
         choice
             .get("finish_reason")
             .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
             .map(finish_reason)
-            .unwrap_or(FinishReason::Stop),
+            .unwrap_or(default_finish),
     ));
     Ok(events)
 }
@@ -472,7 +528,28 @@ fn content_text(value: Option<&Value>) -> Option<String> {
 fn arguments_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
+        Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+fn merge_usage(slot: &mut Option<Usage>, incoming: Usage) {
+    match slot {
+        Some(existing) => {
+            if incoming.input > 0 {
+                existing.input = incoming.input;
+            }
+            if incoming.output > 0 {
+                existing.output = incoming.output;
+            }
+            if incoming.cached > 0 {
+                existing.cached = incoming.cached;
+            }
+            if incoming.reasoning > 0 {
+                existing.reasoning = incoming.reasoning;
+            }
+        }
+        None => *slot = Some(incoming),
     }
 }
 
@@ -480,9 +557,11 @@ fn usage_from(value: Option<&Value>) -> Option<Usage> {
     let usage = value?;
     let number = |path: &str| usage.pointer(path).and_then(Value::as_u64).unwrap_or(0);
     let mapped = Usage {
-        input: number("/prompt_tokens"),
-        output: number("/completion_tokens"),
-        cached: number("/prompt_tokens_details/cached_tokens"),
+        input: number("/prompt_tokens").max(number("/input_tokens")),
+        output: number("/completion_tokens").max(number("/output_tokens")),
+        cached: number("/prompt_tokens_details/cached_tokens")
+            .max(number("/prompt_cache_hit_tokens"))
+            .max(number("/cache_read_input_tokens")),
         reasoning: number("/completion_tokens_details/reasoning_tokens"),
     };
     (mapped != Usage::default()).then_some(mapped)
@@ -490,7 +569,7 @@ fn usage_from(value: Option<&Value>) -> Option<Usage> {
 
 fn finish_reason(reason: &str) -> FinishReason {
     match reason {
-        "length" => FinishReason::Length,
+        "length" | "max_tokens" => FinishReason::Length,
         "tool_calls" | "function_call" => FinishReason::ToolCalls,
         "content_filter" => FinishReason::ContentFilter,
         _ => FinishReason::Stop,
