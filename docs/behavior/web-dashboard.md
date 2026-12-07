@@ -1,5 +1,7 @@
 # Dashboard behaviour
 
+Look: the dashboard follows the Pairdraw design page "v2 — Modern" in `design/onebridge-dashboard.fig` (desktop 1440 and phone 390 frames, the Add account / Add provider / Auto profile dialogs and the model System prompt panel). Settings has an API docs dialog with the loopback base URL and a curl quickstart.
+
 Pages: Providers (`/ui/providers`), Accounts (`/ui/accounts`), Models (`/ui/models`). They read the admin API described in `.briefs/m1-admin-contract.md` through typed clients in `web/src/lib/api.ts` and TanStack Query hooks in `web/src/lib/queries.ts`; live SSE events invalidate the matching queries.
 
 Admin contract behaviour the dashboard implements, each pinned by a test:
@@ -8,7 +10,7 @@ Admin contract behaviour the dashboard implements, each pinned by a test:
 - SSE kinds map to the exact query keys the pages read: `account.status` → `["accounts"]`, `["providers"]`; `provider.health` → `["providers"]`; `catalog.changed` → `["models"]`; `login.state` → `["login"]` (`lib/stream.test.ts`).
 - Add-provider validation: slug id, http(s) URL without credentials, header name for header auth, secret unless auth none, static model list required, `Name: value` header parsing (`features/providers/form.test.ts`).
 - Account search covers name/label/group/secret hint/public details; provider+status combine; sort priority/name/recent/status; 24-per-page clamp (`features/accounts/filter.test.ts`).
-- Provider tabs are built from data; capability filter treats `caps: null` as unknown and never matches; sync summary wording (`features/models/catalog.test.ts`).
+- Provider tabs are built from data; capabilities arrive as `yes`/`no`/`unknown` (`ob_core::Cap`) and only `yes` counts: `unknown` and `caps: null` never match a capability filter and show no chip, an all-unknown row shows a dash; sync summary wording (`features/models/catalog.test.ts`).
 
 ## Overview, Logs, Usage (M3)
 
@@ -21,6 +23,8 @@ Pages `/ui/` (Overview), `/ui/logs`, `/ui/usage` read the contract in `.briefs/m
 - `request.logged` payloads that lack a string `id` are ignored; unsubscribed listeners stop receiving rows (`lib/stream.test.ts`).
 - Request/usage/overview query strings: `requests.list` includes only set filters, cursor and limit; `usage` always sends `days` (`lib/api.test.ts`).
 - Token totals exclude `cached` (already inside input) to avoid double counting (`lib/observe.test.ts`).
+- The Logs status chip shows the row's `http_status` (the HTTP status the client got); a server that does not send it gets the plain `ok`/error-code label, never a guessed code (`features/logs/RequestTable.test.ts`).
+- Without a recorded timeline the request lifecycle lists only what the row carries (received, routed without a time, first token at TTFT, done at the duration); it never invents a step time or an endpoint (`features/logs/RequestDetail.test.ts`).
 
 ## Combos, aliases, system prompts, Settings, peers (M3)
 
