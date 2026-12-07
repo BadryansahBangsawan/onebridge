@@ -171,19 +171,40 @@ pub fn is_tos_violation(body: &[u8]) -> bool {
 fn detail_reason(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
     let details = value.get("error")?.get("details")?.as_array()?;
+    let mut first: Option<String> = None;
+    let mut validation = false;
     for detail in details {
         if let Some(reason) = detail.get("reason").and_then(Value::as_str) {
-            return Some(reason.to_string());
+            if reason == "TOS_VIOLATION" {
+                return Some(reason.to_string());
+            }
+            if reason == "VALIDATION_REQUIRED" {
+                validation = true;
+            }
+            if first.is_none() {
+                first = Some(reason.to_string());
+            }
         }
         if let Some(reasons) = detail.get("violations").and_then(Value::as_array) {
             for violation in reasons {
                 if let Some(reason) = violation.get("type").and_then(Value::as_str) {
-                    return Some(reason.to_string());
+                    if reason == "TOS_VIOLATION" {
+                        return Some(reason.to_string());
+                    }
+                    if reason == "VALIDATION_REQUIRED" {
+                        validation = true;
+                    }
+                    if first.is_none() {
+                        first = Some(reason.to_string());
+                    }
                 }
             }
         }
     }
-    None
+    if validation {
+        return Some("VALIDATION_REQUIRED".to_string());
+    }
+    first
 }
 
 /// The appeal link Google shipped, restricted to the hosts the PRD allows.
@@ -191,28 +212,37 @@ pub fn extract_appeal_url(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
     let error = value.get("error")?;
     let mut candidates = Vec::new();
-    for detail in error.get("details")?.as_array()? {
-        let Some(metadata) = detail.get("metadata") else {
-            continue;
-        };
-        for key in ["appeal_url", "appealUrl", "validation_url", "validationUrl"] {
-            if let Some(url) = metadata.get(key).and_then(Value::as_str) {
-                candidates.push(url.to_string());
+    if let Some(details) = error.get("details").and_then(Value::as_array) {
+        for detail in details {
+            let Some(metadata) = detail.get("metadata") else {
+                continue;
+            };
+            for key in ["appeal_url", "appealUrl", "validation_url", "validationUrl"] {
+                if let Some(url) = metadata.get(key).and_then(Value::as_str) {
+                    candidates.push(url.to_string());
+                }
             }
         }
     }
-    for key in ["appeal_url", "appealUrl"] {
+    for key in ["appeal_url", "appealUrl", "message"] {
         if let Some(url) = error.get(key).and_then(Value::as_str) {
             candidates.push(url.to_string());
         }
     }
     candidates.into_iter().find_map(|raw| {
-        let start = raw.find("https://")?;
-        let url = &raw[start..];
-        let url = url
-            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '\\')
-            .map_or(url, |end| &url[..end]);
-        is_google_appeal_url(url).then(|| url.to_string())
+        let mut rest = raw.as_str();
+        while let Some(start) = rest.find("https://") {
+            let slice = &rest[start..];
+            let end = slice
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '\\')
+                .unwrap_or(slice.len());
+            let url = slice[..end].trim_end_matches(['.', ',', ';', ')', ']']);
+            if is_google_appeal_url(url) {
+                return Some(url.to_string());
+            }
+            rest = &slice["https://".len()..];
+        }
+        None
     })
 }
 
@@ -254,22 +284,63 @@ pub fn redact(text: &str) -> String {
 }
 
 pub fn retry_delay(text: &str) -> Option<Duration> {
-    if let Some(value) = json_string(text, "retryDelay")
-        && let Some(delay) = parse_duration(&value)
-    {
-        return Some(delay);
+    for key in ["retryDelay", "quotaResetDelay"] {
+        if let Some(value) = json_string(text, key)
+            && let Some(delay) = parse_duration(&value)
+        {
+            return Some(delay);
+        }
     }
-    if let Some(value) = json_string(text, "retry_after")
-        && let Ok(seconds) = value.trim().parse::<u64>()
+    if let Some(value) = json_string(text, "quotaResetTimeStamp")
+        && let Some(reset_ms) = crate::time::rfc3339_ms(&value)
     {
-        return Some(Duration::from_secs(seconds));
+        let diff = reset_ms - crate::credential::now_ms();
+        if diff > 0 {
+            return Some(Duration::from_millis(diff as u64));
+        }
+    }
+    if let Some(seconds) = json_retry_after(text) {
+        return Some(seconds);
     }
     if let Some(index) = text.find("reset after ") {
         let tail = &text[index + "reset after ".len()..];
-        let tail = tail.split(['"', '\\']).next().unwrap_or("");
+        let tail = tail
+            .split(['"', '\\', ' ', '\n', '\r'])
+            .next()
+            .unwrap_or("");
         return parse_duration(tail);
     }
     None
+}
+
+fn json_retry_after(text: &str) -> Option<Duration> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    fn find(value: &Value) -> Option<Duration> {
+        match value {
+            Value::Object(map) => {
+                if let Some(found) = map.get("retry_after") {
+                    if let Some(s) = found.as_str()
+                        && let Ok(seconds) = s.trim().parse::<u64>()
+                    {
+                        return Some(Duration::from_secs(seconds));
+                    }
+                    if let Some(seconds) = found.as_u64() {
+                        return Some(Duration::from_secs(seconds));
+                    }
+                    if let Some(seconds) = found.as_f64()
+                        && seconds.is_finite()
+                        && seconds >= 0.0
+                    {
+                        return Some(Duration::from_secs_f64(seconds));
+                    }
+                }
+                map.values().find_map(find)
+            }
+            Value::Array(items) => items.iter().find_map(find),
+            _ => None,
+        }
+    }
+    find(&value)
 }
 
 fn json_string(text: &str, key: &str) -> Option<String> {
@@ -290,46 +361,48 @@ fn json_string(text: &str, key: &str) -> Option<String> {
 }
 
 fn parse_duration(value: &str) -> Option<Duration> {
-    let value = value.trim();
-    if let Some(seconds) = value.strip_suffix('s') {
-        return seconds.apply_fallback(value).and_then(|seconds| {
-            seconds
-                .parse::<f64>()
-                .ok()
-                .map(|seconds| Duration::from_secs_f64(seconds.max(0.0)))
-        });
+    let value = value.trim().trim_end_matches(['.', ',', ';', ')']);
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(ms) = value.strip_suffix("ms")
+        && let Ok(amount) = ms.trim().parse::<f64>()
+        && amount.is_finite()
+        && amount >= 0.0
+    {
+        return Some(Duration::from_secs_f64(amount / 1000.0));
+    }
+    if let Some(seconds) = value.strip_suffix('s')
+        && !seconds.is_empty()
+        && let Ok(amount) = seconds.trim().parse::<f64>()
+        && amount.is_finite()
+        && amount >= 0.0
+    {
+        return Some(Duration::from_secs_f64(amount));
     }
     let mut total = 0.0;
     let mut rest = value;
-    while let Some(unit_index) = rest.find(|c: char| c.is_alphabetic()) {
+    while !rest.is_empty() {
+        let unit_index = rest.find(|c: char| c.is_alphabetic())?;
         let (number, tail) = rest.split_at(unit_index);
         let end = tail
-            .find(|c: char| c.is_ascii_digit())
+            .find(|c: char| !c.is_alphabetic())
             .unwrap_or(tail.len());
         let (unit, next) = tail.split_at(end);
         let amount: f64 = number.trim().parse().ok()?;
+        if !amount.is_finite() || amount < 0.0 {
+            return None;
+        }
         total += match unit {
             "h" => amount * 3600.0,
             "m" => amount * 60.0,
             "s" => amount,
+            "ms" => amount / 1000.0,
             _ => return None,
         };
-        rest = next;
+        rest = next.trim();
     }
-    (total > 0.0).then(|| Duration::from_secs_f64(total))
-}
-
-trait Fallback {
-    fn apply_fallback<'a>(&'a self, value: &'a str) -> Option<&'a str>;
-}
-impl Fallback for str {
-    fn apply_fallback<'a>(&'a self, value: &'a str) -> Option<&'a str> {
-        if self.trim().is_empty() {
-            Some(value)
-        } else {
-            Some(self)
-        }
-    }
+    (total.is_finite() && total > 0.0).then(|| Duration::from_secs_f64(total))
 }
 
 fn message_of(text: &str, fallback: &str) -> String {
@@ -396,5 +469,63 @@ mod tests {
         let error = from_upstream(403, body);
         assert_eq!(error.kind, Kind::Auth);
         assert_eq!(error.code.as_deref(), Some("VALIDATION_REQUIRED"));
+    }
+
+    #[test]
+    fn retry_delay_parses_composite_durations_ms_numeric_and_quota_reset_metadata() {
+        assert_eq!(
+            retry_delay(r#"{"error":{"message":"Quota will reset after 1h2m3s."}}"#),
+            Some(Duration::from_secs(3723))
+        );
+        assert_eq!(
+            retry_delay(r#"{"error":{"details":[{"retryDelay":"2m30s"}]}}"#),
+            Some(Duration::from_secs(150))
+        );
+        assert_eq!(
+            retry_delay(r#"{"error":{"details":[{"retryDelay":"500ms"}]}}"#),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            retry_delay(r#"{"error":{"details":[{"metadata":{"quotaResetDelay":"4m5s"}}]}}"#),
+            Some(Duration::from_secs(245))
+        );
+        assert_eq!(
+            retry_delay(r#"{"retry_after":42}"#),
+            Some(Duration::from_secs(42))
+        );
+        // Must never panic on non-finite floats.
+        assert_eq!(
+            retry_delay(r#"{"error":{"details":[{"retryDelay":"NaNs"}]}}"#),
+            None
+        );
+        assert_eq!(
+            retry_delay(r#"{"error":{"details":[{"retryDelay":"infs"}]}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn appeal_url_extracted_without_details_and_from_message_and_multi_detail_tos() {
+        let top_level = br#"{"error":{"status":"PERMISSION_DENIED","message":"disabled in this account for violation","appeal_url":"https://forms.gle/top123"}}"#;
+        assert_eq!(
+            extract_appeal_url(top_level).as_deref(),
+            Some("https://forms.gle/top123")
+        );
+        let in_message = br#"{"error":{"status":"PERMISSION_DENIED","message":"This service has been disabled in this account for violation of Terms of Service. Appeal at https://docs.google.com/forms/d/e/abc123/viewform."}}"#;
+        assert_eq!(
+            extract_appeal_url(in_message).as_deref(),
+            Some("https://docs.google.com/forms/d/e/abc123/viewform")
+        );
+        let err = from_upstream(403, in_message);
+        assert_eq!(err.kind, Kind::Banned);
+        assert_eq!(
+            err.code.as_deref(),
+            Some("TOS_VIOLATION::[verification-url]")
+        );
+
+        // Second detail carries TOS_VIOLATION after an earlier non-ban detail.
+        let multi = br#"{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"SOME_INFO"},{"reason":"TOS_VIOLATION"}]}}"#;
+        assert!(is_tos_violation(multi));
+        assert_eq!(from_upstream(403, multi).kind, Kind::Banned);
     }
 }

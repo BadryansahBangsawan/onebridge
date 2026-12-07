@@ -29,7 +29,7 @@ pub async fn fetch_project(
     }
     let url = format!("{}/v1internal:loadCodeAssist", config.prod_base);
     let body = json!({"metadata": config.lca_metadata()});
-    let attempt = post_json(
+    let (status, raw, value) = post_json(
         client,
         config,
         &url,
@@ -38,20 +38,8 @@ pub async fn fetch_project(
         config.http.header_timeout,
     )
     .await?;
-    let (status, value) = attempt;
-    if status == 401 || status == 403 {
-        return Err(ChatError::new(
-            Kind::Auth,
-            "Antigravity rejected the token during onboarding",
-        )
-        .with_code("onboarding_auth")
-        .with_status(status));
-    }
     if status != 200 {
-        return Err(error::from_upstream(
-            status,
-            &serde_json::to_vec(&value).unwrap_or_default(),
-        ));
+        return Err(error::from_upstream(status, raw.as_bytes()));
     }
     if let Some(project) = extract_project(value.get("cloudaicompanionProject")) {
         return Ok(ProjectOutcome {
@@ -78,7 +66,7 @@ pub async fn fetch_project(
         }
         let url = format!("{}/v1internal:onboardUser", config.prod_base);
         let body = json!({"tierId": tier, "metadata": config.lca_metadata()});
-        let (status, value) = post_json(
+        let (status, raw, value) = post_json(
             client,
             config,
             &url,
@@ -88,12 +76,7 @@ pub async fn fetch_project(
         )
         .await?;
         if status == 401 || status == 403 {
-            return Err(ChatError::new(
-                Kind::Auth,
-                "Antigravity rejected the token while provisioning",
-            )
-            .with_code("onboarding_auth")
-            .with_status(status));
+            return Err(error::from_upstream(status, raw.as_bytes()));
         }
         if status != 200 {
             continue;
@@ -129,12 +112,14 @@ async fn post_json(
     token: &str,
     body: &Value,
     timeout: std::time::Duration,
-) -> Result<(u16, Value), ChatError> {
+) -> Result<(u16, String, Value), ChatError> {
     let request = client
         .post(url)
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header(reqwest::header::USER_AGENT, config.user_agent())
+        .header("X-Client-Name", "antigravity")
+        .header("X-Client-Version", &config.version)
         .json(body)
         .build()
         .map_err(ob_core::http::from_reqwest_error)?;
@@ -145,7 +130,7 @@ async fn post_json(
         .map_err(|_| ChatError::new(Kind::Upstream, "Antigravity onboarding body timed out"))?
         .map_err(ob_core::http::from_reqwest_error)?;
     let value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    Ok((status, value))
+    Ok((status, text, value))
 }
 
 fn extract_project(value: Option<&Value>) -> Option<String> {

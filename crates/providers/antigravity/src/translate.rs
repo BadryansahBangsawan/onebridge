@@ -69,7 +69,8 @@ pub fn build(req: &ChatRequest, upstream_model: &str, project: &str, now_ms: i64
         .filter(|id| !id.is_empty());
 
     let mut contents: Vec<Value> = Vec::new();
-    let mut system_parts: Vec<Value> = vec![json!({"text": DEFAULT_SYSTEM})];
+    let mut system_parts: Vec<Value> = Vec::new();
+    let mut has_antigravity_identity = false;
     let mut tool_names: HashMap<String, String> = HashMap::new();
     let mut id_map: HashMap<String, VecDeque<String>> = HashMap::new();
     let mut used_ids: HashMap<String, u32> = HashMap::new();
@@ -84,6 +85,9 @@ pub fn build(req: &ChatRequest, upstream_model: &str, project: &str, now_ms: i64
                 if let Some(text) = content_text(&message.content)
                     && !text.trim().is_empty()
                 {
+                    if text.to_ascii_lowercase().contains("you are antigravity") {
+                        has_antigravity_identity = true;
+                    }
                     system_parts.push(json!({"text": text}));
                 }
             }
@@ -162,8 +166,16 @@ pub fn build(req: &ChatRequest, upstream_model: &str, project: &str, now_ms: i64
                 let raw_id = message.tool_call_id.as_deref().unwrap_or("");
                 let clean = clean_tool_id(raw_id, "");
                 let emitted = take_tool_id(&id_map, &mut cursor, raw_id, &clean);
-                let name =
-                    next_tool_name(&tool_names_by_call, &mut cursor, raw_id).unwrap_or(clean);
+                let name = next_tool_name(&tool_names_by_call, &mut cursor, raw_id)
+                    .or_else(|| {
+                        message
+                            .name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|n| !n.is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or(clean);
                 let result = serde_json::from_str::<Value>(&text)
                     .unwrap_or_else(|_| json!({"output": text}));
                 let parts = vec![json!({
@@ -178,6 +190,10 @@ pub fn build(req: &ChatRequest, upstream_model: &str, project: &str, now_ms: i64
         }
     }
 
+    if !has_antigravity_identity {
+        system_parts.insert(0, json!({"text": DEFAULT_SYSTEM}));
+    }
+
     let mut inner = Map::new();
     inner.insert("contents".into(), Value::Array(contents.clone()));
     inner.insert(
@@ -187,11 +203,11 @@ pub fn build(req: &ChatRequest, upstream_model: &str, project: &str, now_ms: i64
     if let Some(session) = session {
         inner.insert("sessionId".into(), Value::String(session));
     }
-    if let Some((tools, mode)) = build_tools(req, &names) {
+    if let Some((tools, calling_config)) = build_tools(req, &names) {
         inner.insert("tools".into(), tools);
         inner.insert(
             "toolConfig".into(),
-            json!({"functionCallingConfig": {"mode": mode}}),
+            json!({"functionCallingConfig": calling_config}),
         );
     }
     if let Some(config) = generation_config(req, upstream_model) {
@@ -201,7 +217,7 @@ pub fn build(req: &ChatRequest, upstream_model: &str, project: &str, now_ms: i64
         inner.remove(*field);
     }
 
-    let step = std::cmp::max(contents.len() * 2 - 1, 1);
+    let step = contents.len().saturating_mul(2).saturating_sub(1).max(1);
     let conversation = uuid_from_seed(&format!(
         "antigravity:conversation:{}",
         req.conversation_key.as_deref().unwrap_or("anonymous")
@@ -354,19 +370,8 @@ fn cloaked_names(
     names
 }
 
-fn build_tools(
-    req: &ChatRequest,
-    names: &HashMap<String, String>,
-) -> Option<(Value, &'static str)> {
+fn build_tools(req: &ChatRequest, names: &HashMap<String, String>) -> Option<(Value, Value)> {
     let tools = req.tools.as_deref()?;
-    let choice = req
-        .tool_choice
-        .as_ref()
-        .and_then(Value::as_str)
-        .unwrap_or("auto");
-    if choice == "none" {
-        return None;
-    }
     let mut declarations = Vec::new();
     for tool in tools {
         let Some(function) = tool.get("function") else {
@@ -375,11 +380,16 @@ fn build_tools(
         let Some(name) = function.get("name").and_then(Value::as_str) else {
             continue;
         };
-        let parameters = function
+        let mut parameters = function
             .get("parameters")
             .cloned()
-            .map(|schema| clean_schema(schema, true))
+            .map(clean_schema)
             .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+        if let Some(obj) = parameters.as_object_mut()
+            && !obj.contains_key("type")
+        {
+            obj.insert("type".into(), json!("object"));
+        }
         declarations.push(json!({
             "name": names.get(name).cloned().unwrap_or_else(|| name.to_string()),
             "description": function.get("description").cloned().unwrap_or(Value::Null),
@@ -389,12 +399,28 @@ fn build_tools(
     if declarations.is_empty() {
         return None;
     }
-    let mode = if choice == "required" {
-        "ANY"
-    } else {
-        "VALIDATED"
+    let calling_config = match req.tool_choice.as_ref() {
+        Some(Value::String(choice)) if choice == "none" => json!({"mode": "NONE"}),
+        Some(Value::String(choice)) if choice == "required" => json!({"mode": "ANY"}),
+        Some(Value::Object(obj)) => {
+            if let Some(name) = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+            {
+                let cloaked = names.get(name).cloned().unwrap_or_else(|| name.to_string());
+                json!({"mode": "ANY", "allowedFunctionNames": [cloaked]})
+            } else {
+                json!({"mode": "VALIDATED"})
+            }
+        }
+        _ => json!({"mode": "VALIDATED"}),
     };
-    Some((json!([{"functionDeclarations": declarations}]), mode))
+    Some((
+        json!([{"functionDeclarations": declarations}]),
+        calling_config,
+    ))
 }
 
 fn generation_config(req: &ChatRequest, upstream_model: &str) -> Option<Value> {
@@ -411,6 +437,21 @@ fn generation_config(req: &ChatRequest, upstream_model: &str) -> Option<Value> {
             config.insert("topK".into(), json!(top_k));
         }
     }
+    if let Some(stop) = req.stop.as_ref() {
+        let sequences: Vec<String> = match stop {
+            Value::String(s) if !s.is_empty() => vec![s.clone()],
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !sequences.is_empty() {
+            config.insert("stopSequences".into(), json!(sequences));
+        }
+    }
     let mut max_tokens = req.max_tokens.map(u64::from).or_else(|| {
         req.extra
             .get("max_completion_tokens")
@@ -424,9 +465,12 @@ fn generation_config(req: &ChatRequest, upstream_model: &str) -> Option<Value> {
     if let Some(tokens) = max_tokens.as_mut() {
         *tokens = (*tokens).min(cap);
     }
-    if let Some(budget) = req.extra.get("thinking_budget").and_then(Value::as_u64)
-        && budget > 0
-    {
+    let thinking_budget = req
+        .extra
+        .get("thinking_budget")
+        .and_then(Value::as_u64)
+        .filter(|&budget| budget > 0);
+    if let Some(budget) = thinking_budget {
         let needed = (budget + 8192).min(cap);
         if max_tokens.is_none_or(|current| current <= budget) {
             max_tokens = Some(needed);
@@ -435,31 +479,38 @@ fn generation_config(req: &ChatRequest, upstream_model: &str) -> Option<Value> {
     if let Some(tokens) = max_tokens {
         config.insert("maxOutputTokens".into(), json!(tokens));
     }
+    let include_thoughts = req
+        .extra
+        .get("include_thoughts")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     if let Some(effort) = req.reasoning_effort.as_deref() {
-        let include = req
-            .extra
-            .get("include_thoughts")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let level = match effort.to_ascii_lowercase().as_str() {
-            "minimal" => "LOW",
-            "low" => "LOW",
-            "medium" => "MEDIUM",
-            "high" | "xhigh" | "max" => "HIGH",
-            other if !other.is_empty() => "HIGH",
-            _ => "MEDIUM",
+        let level = match effort.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "off" | "disabled" => None,
+            "minimal" | "low" => Some("LOW"),
+            "medium" => Some("MEDIUM"),
+            "high" | "xhigh" | "max" => Some("HIGH"),
+            _ => Some("HIGH"),
         };
+        if let Some(level) = level {
+            config.insert(
+                "thinkingConfig".into(),
+                json!({"thinkingLevel": level, "includeThoughts": include_thoughts}),
+            );
+        }
+    } else if let Some(budget) = thinking_budget {
         config.insert(
             "thinkingConfig".into(),
-            json!({"thinkingLevel": level, "includeThoughts": include}),
+            json!({"thinkingBudget": budget, "includeThoughts": include_thoughts}),
         );
     }
     if let Some(format) = req.response_format.as_ref() {
         let kind = format.get("type").and_then(Value::as_str).unwrap_or("");
         if kind == "json_object" || kind == "json_schema" {
             config.insert("responseMimeType".into(), json!("application/json"));
-            if let Some(schema) = format.get("json_schema").cloned() {
-                config.insert("responseJsonSchema".into(), clean_schema(schema, false));
+            if let Some(json_schema) = format.get("json_schema") {
+                let inner_schema = json_schema.get("schema").unwrap_or(json_schema).clone();
+                config.insert("responseJsonSchema".into(), clean_schema(inner_schema));
             }
         }
     }
@@ -467,37 +518,42 @@ fn generation_config(req: &ChatRequest, upstream_model: &str) -> Option<Value> {
 }
 
 /// Drops JSON-Schema keys Gemini's function declarations reject.
-fn clean_schema(value: Value, declaration: bool) -> Value {
+fn clean_schema(value: Value) -> Value {
     match value {
         Value::Object(map) => {
             let mut out = Map::new();
             for (key, child) in map {
                 if matches!(
                     key.as_str(),
-                    "$schema" | "additionalProperties" | "strict" | "definitions" | "$defs"
+                    "$schema"
+                        | "additionalProperties"
+                        | "strict"
+                        | "definitions"
+                        | "$defs"
+                        | "nullable"
                 ) {
                     continue;
                 }
-                let child = if key == "required" && declaration {
-                    child
-                } else if key == "nullable" {
-                    continue;
+                let child = if key == "properties" {
+                    match child {
+                        Value::Object(props) => Value::Object(
+                            props
+                                .into_iter()
+                                .map(|(prop_name, prop_schema)| {
+                                    (prop_name, clean_schema(prop_schema))
+                                })
+                                .collect(),
+                        ),
+                        other => clean_schema(other),
+                    }
                 } else {
-                    clean_schema(child, declaration)
+                    clean_schema(child)
                 };
                 out.insert(key, child);
             }
-            if declaration && !out.contains_key("type") {
-                out.insert("type".into(), json!("object"));
-            }
             Value::Object(out)
         }
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(|item| clean_schema(item, declaration))
-                .collect(),
-        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(clean_schema).collect()),
         other => other,
     }
 }
@@ -659,8 +715,13 @@ pub fn uncloak(name: &str, map: &HashMap<String, String>) -> String {
 
 /// Maps an OpenAI model id to the id Cloud Code serves for it.
 pub fn upstream_model(requested: &str, effort: Option<&str>) -> String {
-    let bare = model::strip_suffix(requested);
-    if let Some(tier) = effort.map(model::tier).filter(|tier| !tier.is_empty())
+    let (bare, inline_effort) = model::split_suffix(requested);
+    let chosen_effort = effort
+        .filter(|e| !e.trim().is_empty())
+        .or(inline_effort.as_deref());
+    if let Some(tier) = chosen_effort
+        .map(model::tier)
+        .filter(|tier| !tier.is_empty())
         && let Some(resolved) = model::tier_variant(&bare, tier.as_str())
     {
         return resolved;

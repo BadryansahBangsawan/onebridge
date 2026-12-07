@@ -64,10 +64,13 @@ where
         use std::task::Poll;
         let this = self.get_mut();
         loop {
+            if this.failed {
+                return Poll::Ready(None);
+            }
             if let Some(event) = this.pending.pop_front() {
                 return Poll::Ready(Some(Ok(event)));
             }
-            if this.failed || this.done {
+            if this.done {
                 return Poll::Ready(None);
             }
             if !this.started {
@@ -87,22 +90,30 @@ where
                         }
                     }
                     if this.failed {
+                        this.pending.clear();
                         return Poll::Ready(Some(Err(this.take_error())));
                     }
                 }
                 Poll::Ready(Some(Err(error))) => {
                     this.failed = true;
+                    this.pending.clear();
                     return Poll::Ready(Some(Err(error)));
                 }
                 Poll::Ready(None) => {
                     for event in this.parser.finish() {
                         this.handle(event);
+                        if this.failed {
+                            break;
+                        }
                     }
-                    this.failed = this.error.is_some();
-                    this.finish_stream();
+                    if this.error.is_some() {
+                        this.failed = true;
+                    }
                     if this.failed {
+                        this.pending.clear();
                         return Poll::Ready(Some(Err(this.take_error())));
                     }
+                    this.finish_stream();
                 }
             }
         }
@@ -139,13 +150,7 @@ impl<S> StreamWithState<S> {
             .pointer("/candidates/0/finishReason")
             .and_then(Value::as_str)
         {
-            self.finish = Some(match reason {
-                "MAX_TOKENS" => FinishReason::Length,
-                "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" => {
-                    FinishReason::ContentFilter
-                }
-                _ => FinishReason::Stop,
-            });
+            self.finish = Some(parse_finish_reason(reason));
         }
         if let Some(parts) = chunk
             .pointer("/candidates/0/content/parts")
@@ -184,28 +189,7 @@ impl<S> StreamWithState<S> {
             }
         }
         if let Some(metadata) = chunk.get("usageMetadata") {
-            let number = |key: &str| metadata.get(key).and_then(Value::as_u64).unwrap_or(0);
-            let mut reasoning = number("thoughtsTokenCount");
-            if reasoning == 0 {
-                reasoning = metadata
-                    .get("candidatesTokenDetails")
-                    .and_then(Value::as_array)
-                    .map(|details| {
-                        details
-                            .iter()
-                            .filter_map(|detail| {
-                                detail.get("reasoningTokens").and_then(Value::as_u64)
-                            })
-                            .sum()
-                    })
-                    .unwrap_or(0);
-            }
-            self.usage = Some(Usage {
-                input: number("promptTokenCount"),
-                output: number("candidatesTokenCount"),
-                cached: number("cachedContentTokenCount"),
-                reasoning,
-            });
+            self.usage = Some(parse_usage(metadata));
         }
     }
 
@@ -238,11 +222,14 @@ pub fn events_from_response(
     tool_names: &HashMap<String, String>,
 ) -> Vec<ChatEvent> {
     let mut events = Vec::new();
-    if let Some(parts) = response
-        .pointer("/candidates/0/content/parts")
+    let Some(candidate) = response.pointer("/candidates/0") else {
+        return events;
+    };
+    let mut calls = 0u32;
+    if let Some(parts) = candidate
+        .pointer("/content/parts")
         .and_then(Value::as_array)
     {
-        let mut calls = 0u32;
         for part in parts {
             if let Some(text) = part.get("text").and_then(Value::as_str) {
                 if part.get("thought").and_then(Value::as_bool) == Some(true) {
@@ -272,27 +259,52 @@ pub fn events_from_response(
                 calls += 1;
             }
         }
-        if let Some(metadata) = response.get("usageMetadata") {
-            let number = |key: &str| metadata.get(key).and_then(Value::as_u64).unwrap_or(0);
-            events.push(ChatEvent::Usage(Usage {
-                input: number("promptTokenCount"),
-                output: number("candidatesTokenCount"),
-                cached: number("cachedContentTokenCount"),
-                reasoning: number("thoughtsTokenCount"),
-            }));
-        }
-        let finish = match response
-            .pointer("/candidates/0/finishReason")
-            .and_then(Value::as_str)
-        {
-            Some("MAX_TOKENS") => FinishReason::Length,
-            Some("SAFETY") => FinishReason::ContentFilter,
-            _ if calls > 0 => FinishReason::ToolCalls,
-            _ => FinishReason::Stop,
-        };
-        events.push(ChatEvent::Done(finish));
     }
+    if let Some(metadata) = response.get("usageMetadata") {
+        events.push(ChatEvent::Usage(parse_usage(metadata)));
+    }
+    let finish = if calls > 0 {
+        FinishReason::ToolCalls
+    } else {
+        candidate
+            .get("finishReason")
+            .and_then(Value::as_str)
+            .map(parse_finish_reason)
+            .unwrap_or(FinishReason::Stop)
+    };
+    events.push(ChatEvent::Done(finish));
     events
+}
+
+fn parse_finish_reason(reason: &str) -> FinishReason {
+    match reason {
+        "MAX_TOKENS" => FinishReason::Length,
+        "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" => FinishReason::ContentFilter,
+        _ => FinishReason::Stop,
+    }
+}
+
+fn parse_usage(metadata: &Value) -> Usage {
+    let number = |key: &str| metadata.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let mut reasoning = number("thoughtsTokenCount");
+    if reasoning == 0 {
+        reasoning = metadata
+            .get("candidatesTokenDetails")
+            .and_then(Value::as_array)
+            .map(|details| {
+                details
+                    .iter()
+                    .filter_map(|detail| detail.get("reasoningTokens").and_then(Value::as_u64))
+                    .sum()
+            })
+            .unwrap_or(0);
+    }
+    Usage {
+        input: number("promptTokenCount"),
+        output: number("candidatesTokenCount"),
+        cached: number("cachedContentTokenCount"),
+        reasoning,
+    }
 }
 
 /// A stream over already-built events.
