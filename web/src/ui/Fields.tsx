@@ -1,4 +1,4 @@
-import type { InputHTMLAttributes, ReactNode, SelectHTMLAttributes, TextareaHTMLAttributes } from "react";
+import type { ComponentPropsWithRef, ReactNode, SelectHTMLAttributes } from "react";
 import { useId } from "react";
 
 const CONTROL =
@@ -43,7 +43,7 @@ export function TextInput({
   described,
   className = "",
   ...rest
-}: InputHTMLAttributes<HTMLInputElement> & { invalid?: boolean; described?: string }) {
+}: ComponentPropsWithRef<"input"> & { invalid?: boolean; described?: string }) {
   return (
     <input
       aria-invalid={invalid || undefined}
@@ -59,7 +59,7 @@ export function TextArea({
   described,
   className = "",
   ...rest
-}: TextareaHTMLAttributes<HTMLTextAreaElement> & { invalid?: boolean; described?: string }) {
+}: ComponentPropsWithRef<"textarea"> & { invalid?: boolean; described?: string }) {
   return (
     <textarea
       aria-invalid={invalid || undefined}

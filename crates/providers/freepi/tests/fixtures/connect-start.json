@@ -1,6 +1,7 @@
 {
   "_source": "inferred from PRD §5.6.3; the dashboard only needs connect_url and confirm_code",
   "poll_secret": "poll-secret-1",
+  "session_id": "session-1",
   "confirm_code": "ABCD-1234",
   "connect_url": "https://freepi.ai/connect/one-time-code",
   "expires_in": 600

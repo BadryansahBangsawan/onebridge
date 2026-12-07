@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Pause, Play, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect } from "react";
 import { type Account, api } from "../../lib/api";
 import { accountTitle, kindLabel } from "../../lib/entities";
 import { Button } from "../../ui/Button";
@@ -21,6 +21,8 @@ export function AccountActionsDialog({
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ["accounts"] });
     void qc.invalidateQueries({ queryKey: ["providers"] });
+    void qc.invalidateQueries({ queryKey: ["models"] });
+    void qc.invalidateQueries({ queryKey: ["overview"] });
   };
 
   const patch = useMutation({
@@ -38,6 +40,15 @@ export function AccountActionsDialog({
     mutationFn: () => api.accounts.resetSession(a?.id ?? ""),
     onSuccess: refresh,
   });
+
+  const accountId = a?.id;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset mutations only when the target account changes
+  useEffect(() => {
+    patch.reset();
+    probe.reset();
+    reset.reset();
+  }, [accountId]);
+
   const pending = patch.isPending || probe.isPending || reset.isPending;
   const paused = a?.status === "paused";
 
@@ -66,7 +77,11 @@ export function AccountActionsDialog({
             {kindLabel(a.provider)}
             {a.group ? ` · ${a.group}` : ""} · priority <span className="num">{a.priority}</span>
           </p>
-          {action("Refresh quota", <RefreshCw size={15} />, () => probe.mutate())}
+          {action(
+            probe.isPending ? "Refreshing quota…" : "Refresh quota",
+            <RefreshCw size={15} className={probe.isPending ? "animate-spin" : ""} />,
+            () => probe.mutate(),
+          )}
           {action(paused ? "Resume" : "Pause", paused ? <Play size={15} /> : <Pause size={15} />, () =>
             patch.mutate({ status: paused ? "active" : "paused" }),
           )}

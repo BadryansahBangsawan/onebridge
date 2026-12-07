@@ -95,6 +95,17 @@ async fn poll_pending_then_done_and_new_login_after_success() {
         loginer.poll(&attempt.id).await,
         LoginState::Pending
     ));
+    // The live endpoint rejects a poll that carries only `poll_secret`: both fields are
+    // required, and the session id comes from connect/start.
+    let poll = upstream
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/auth/connect/poll")
+        .expect("a poll request");
+    let body: serde_json::Value = serde_json::from_slice(&poll.body).unwrap();
+    assert_eq!(body["poll_secret"], "poll-secret-1");
+    assert_eq!(body["session_id"], "session-1");
+
     let done = loginer.poll(&attempt.id).await;
     let credential = match done {
         LoginState::Done(credential) => credential,
@@ -247,7 +258,7 @@ async fn a_non_https_connect_url_never_reaches_the_dashboard() {
         "POST",
         "/auth/connect/start",
         200,
-        r#"{"poll_secret":"s","confirm_code":"ABCD","connect_url":"http://evil.example/x"}"#,
+        r#"{"poll_secret":"s","session_id":"sid","confirm_code":"ABCD","connect_url":"http://evil.example/x"}"#,
     )])
     .await
     .unwrap();

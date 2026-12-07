@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { Button } from "./Button";
 import { Dialog } from "./Dialog";
 import { errorText } from "./States";
@@ -26,6 +26,10 @@ export function ConfirmDialog({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
+
+  useEffect(() => {
+    if (open) setError(null);
+  }, [open]);
 
   async function run() {
     if (busy) return;

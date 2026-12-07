@@ -279,6 +279,8 @@ Menambah akun harus semudah login biasa. Format file lama tetap bisa diimpor seb
 - Dashboard remote (`onebridge.badry.engineer`): `GET /api/admin/capabilities` melaporkan `browser_login: false`, jadi dialog Gemini/Antigravity menampilkan "Buka dari dashboard Mac" atau `onebridge login gemini --peer bbserver`, plus tempel cookie dari jendela Incognito sebagai cadangan. FreePi berjalan penuh dari dashboard remote.
 - Percobaan login punya batas waktu; batal, panic, atau tab ditutup membersihkan folder sementara dan proses Chrome.
 
+**Status implementasi (2026-12-07, v0.1.4).** Sudah jalan: FreePi Sign in with GitHub (Mac dan bbserver), freecode device code (Mac; bbserver diblokir upstream karena IP cloud), Login with Google untuk Gemini dan Antigravity di dashboard Mac, tempel cookie Gemini dan API key Command Code di semua instance. Belum ada: `target_peer`, `POST /api/admin/accounts/import`, pilihan host di dialog Add account, dan perintah `onebridge login`. Jadi hasil login di Mac belum bisa diteruskan otomatis ke bbserver; akun bbserver ditambah dari dashboard bbserver (FreePi, tempel cookie, API key) atau lewat `POST /api/admin/peers/{id}/accounts`. Dashboard remote mendapat `409 browser_login_unavailable` bila memulai alur popup.
+
 ### 5.7 Modul agy (`ob-agy`)
 
 `agyp` wajib ikut penuh. Logikanya di-port dari TypeScript ke Rust, lalu disesuaikan supaya datanya ada di OneBridge dan tampil di dashboard.

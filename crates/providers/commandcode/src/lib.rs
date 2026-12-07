@@ -23,6 +23,10 @@ use ob_core::{
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 
 pub use catalog::CATALOG_PATH;
+
+/// The OpenAI-compatible endpoint. An empty body is rejected for any key before a
+/// completion runs, but a bad key answers 401, so it is a free credential check.
+pub const CHECK_PATH: &str = "/provider/v1/chat/completions";
 pub use credential::plan_priority;
 pub use credential::{Credential, CredentialModel, MAX_PRIORITY_OVERRIDE, MIN_PRIORITY_OVERRIDE};
 pub use request::{Built, utc_date};
@@ -33,6 +37,7 @@ pub use request::{Built, utc_date};
 pub struct CommandcodeConfig {
     pub generate_url: String,
     pub catalog_url: String,
+    pub check_url: String,
     pub cli_version: String,
     /// Sent as `config.environment` in the generate envelope (`<os>-<arch>`).
     pub environment: String,
@@ -44,6 +49,7 @@ impl Default for CommandcodeConfig {
         Self {
             generate_url: "https://api.commandcode.ai/alpha/generate".to_string(),
             catalog_url: "https://api.commandcode.ai/provider/v1/models".to_string(),
+            check_url: format!("https://api.commandcode.ai{CHECK_PATH}"),
             cli_version: "1.26.0".to_string(),
             environment: default_environment(),
             http: HttpOpts::default(),
@@ -134,6 +140,40 @@ impl CommandcodeProvider {
 impl Provider for CommandcodeProvider {
     fn id(&self) -> &str {
         "commandcode"
+    }
+
+    /// The full upstream catalog, regardless of the models selected on the account. A plain
+    /// key pasted from the dashboard has no selection yet, so this is how that selection
+    /// starts (PRD §5.6.2). The catalog endpoint itself is public, so it proves nothing
+    /// about the key; [`check_credential`](Provider::check_credential) does that.
+    async fn catalog(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
+        let credential = Credential::from_account(account)?;
+        self.fetch_catalog(credential.api_key(), account.proxy_url.as_deref())
+            .await
+    }
+
+    async fn check_credential(&self, account: &Account) -> Result<(), ChatError> {
+        let credential = Credential::from_account(account)?;
+        let client = self.client(account.proxy_url.as_deref())?;
+        let request = client
+            .post(&self.config.check_url)
+            .header(CONTENT_TYPE, "application/json")
+            .header(AUTHORIZATION, bearer(credential.api_key()))
+            .header("x-cli-environment", &self.config.environment)
+            .header("x-command-code-version", &self.config.cli_version)
+            .body("{}")
+            .build()
+            .map_err(http::from_reqwest_error)?;
+        let response =
+            http::send_with_header_timeout(&client, request, self.config.http.header_timeout)
+                .await?;
+        let status = response.status().as_u16();
+        match status {
+            // An invalid key never reaches body validation; a valid key fails on the empty
+            // body with 400/422 (or a quota check with 429), which proves it was accepted.
+            401 | 403 | 500..=599 => Err(status_error(status)),
+            _ => Ok(()),
+        }
     }
 
     async fn models(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
