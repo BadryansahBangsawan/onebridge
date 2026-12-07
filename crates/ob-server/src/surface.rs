@@ -2714,13 +2714,17 @@ impl Surface {
                     .unwrap_or_else(|| json!({}));
                 let mut out = serde_json::Map::new();
                 if let Value::Object(map) = stored {
-                    for (provider, value) in map {
-                        let url = value.get("proxy_url").and_then(Value::as_str).unwrap_or("");
+                    for provider in map.keys() {
+                        // The URL itself lives in the sealed settings row, never in `egress`.
+                        let secret = self
+                            .inner
+                            .store
+                            .secret_setting(&format!("egress.{provider}"))?;
                         out.insert(
-                            provider,
+                            provider.clone(),
                             json!({
-                                "proxy_url_set": !url.is_empty(),
-                                "proxy_url_hint": (!url.is_empty()).then(|| last4(url)),
+                                "proxy_url_set": secret.is_some(),
+                                "proxy_url_hint": secret.as_ref().and_then(secret_hint),
                             }),
                         );
                     }
@@ -2879,7 +2883,12 @@ impl Surface {
                 for (provider, value) in input {
                     match value.get("proxy_url") {
                         Some(Value::Null) => {
-                            stored[&provider] = Value::Null;
+                            self.inner
+                                .store
+                                .delete_secret_setting(&format!("egress.{provider}"))?;
+                            if let Some(map) = stored.as_object_mut() {
+                                map.remove(&provider);
+                            }
                         }
                         Some(Value::String(url)) => {
                             let url = url.trim();
@@ -2892,7 +2901,11 @@ impl Surface {
                                     "proxy_url for `{provider}` must be an http(s) or socks5 URL"
                                 )));
                             }
-                            stored[&provider] = json!({"proxy_url": url});
+                            self.inner.store.set_secret_setting(
+                                &format!("egress.{provider}"),
+                                &Secret::new(url.as_bytes().to_vec()),
+                            )?;
+                            stored[&provider] = json!({});
                         }
                         _ => {
                             return Err(ApiError::invalid(format!(

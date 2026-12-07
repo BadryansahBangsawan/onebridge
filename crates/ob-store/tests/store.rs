@@ -910,3 +910,31 @@ fn usage_days_follow_the_configured_zone_offset() {
     assert_eq!(rows[0].day, expected);
     assert_eq!(rows[0].requests, 1);
 }
+
+#[test]
+fn a_plain_egress_proxy_is_sealed_when_the_store_opens() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    store
+        .set_setting(
+            "egress",
+            &serde_json::json!({
+                "freepi": {"proxy_url": "http://user:pass@proxy.example:8080"},
+            }),
+        )
+        .expect("plain egress");
+    store.close().expect("close");
+
+    let (store, _) = open_store(dir.path());
+    let plain = store.setting("egress").expect("egress").expect("set");
+    assert_eq!(plain["freepi"], serde_json::json!({}), "{plain}");
+    assert!(!plain.to_string().contains("user:pass"), "{plain}");
+    let sealed = store
+        .secret_setting("egress.freepi")
+        .expect("secret")
+        .expect("sealed");
+    assert_eq!(
+        sealed.expose_str(),
+        Some("http://user:pass@proxy.example:8080")
+    );
+}

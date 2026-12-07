@@ -407,7 +407,7 @@ impl Store {
             .spawn(move || writer::run(receiver, conn))?;
         let writer = WriterHandle { sender, join };
         let readers = db::ReaderPool::new(path, READER_CONNECTIONS)?;
-        Ok(Self {
+        let store = Self {
             inner: Arc::new(Inner {
                 sealer,
                 master,
@@ -416,7 +416,38 @@ impl Store {
                 dropped: AtomicU64::new(0),
                 path: path.to_path_buf(),
             }),
-        })
+        };
+        // Settings written by older builds kept egress proxy URLs in plain JSON; seal them
+        // once, at the same place every other secret is read (PRD §8).
+        store.seal_legacy_egress()?;
+        Ok(store)
+    }
+
+    /// Moves `egress.<provider>.proxy_url` values from plain settings into sealed settings.
+    /// Idempotent: already-sealed rows carry no `proxy_url` string.
+    fn seal_legacy_egress(&self) -> Result<()> {
+        let Some(serde_json::Value::Object(map)) = self.setting("egress")? else {
+            return Ok(());
+        };
+        let mut clean = map.clone();
+        let mut changed = false;
+        for (provider, value) in &map {
+            let Some(serde_json::Value::String(url)) = value.get("proxy_url") else {
+                continue;
+            };
+            if !url.is_empty() {
+                self.set_secret_setting(
+                    &format!("egress.{provider}"),
+                    &Secret::new(url.as_bytes().to_vec()),
+                )?;
+            }
+            clean.insert(provider.clone(), serde_json::json!({}));
+            changed = true;
+        }
+        if changed {
+            self.set_setting("egress", &serde_json::Value::Object(clean))?;
+        }
+        Ok(())
     }
 
     /// A 32-byte key derived from the master key for one named purpose (media URL signatures).
@@ -797,6 +828,15 @@ impl Store {
                     updated_at = excluded.updated_at",
                 params![key, sealed, db::now_ms()],
             )?;
+            Ok(())
+        })
+    }
+
+    /// Removes a sealed setting (the dashboard clearing an egress proxy).
+    pub fn delete_secret_setting(&self, key: &str) -> Result<()> {
+        let key = key.to_owned();
+        self.write(move |conn| {
+            conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
             Ok(())
         })
     }

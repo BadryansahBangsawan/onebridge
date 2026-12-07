@@ -2711,6 +2711,28 @@ async fn settings_sections_system_and_peers_serve_the_manage_contract() {
     let (_, egress) = admin_call(&harness, Method::GET, "/api/admin/settings/egress", None).await;
     assert_eq!(egress["fake"]["proxy_url_set"], true);
     assert!(egress["fake"].get("proxy_url").is_none());
+    let plain = harness.store.setting("egress").unwrap().unwrap().to_string();
+    assert!(!plain.contains("127.0.0.1:9"), "the proxy URL is sealed: {plain}");
+    assert_eq!(
+        harness
+            .store
+            .secret_setting("egress.fake")
+            .unwrap()
+            .expect("sealed egress")
+            .expose_str(),
+        Some("http://127.0.0.1:9")
+    );
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/egress",
+        Some(&json!({"fake": {"proxy_url": null}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, egress) = admin_call(&harness, Method::GET, "/api/admin/settings/egress", None).await;
+    assert!(egress.get("fake").is_none(), "{egress}");
+    assert!(harness.store.secret_setting("egress.fake").unwrap().is_none());
 
     let (status, _) = admin_call(
         &harness,
