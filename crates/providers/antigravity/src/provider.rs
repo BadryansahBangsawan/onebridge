@@ -431,19 +431,32 @@ impl AntigravityProvider {
                     self.config.http.header_timeout,
                 )
                 .await?;
-                if retry.status().as_u16() == 200 {
+                let retry_status = retry.status().as_u16();
+                let retry_header_after = retry
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .map(std::time::Duration::from_secs);
+                if retry_status == 200 {
                     return Ok(retry);
                 }
-                let diag = retry
-                    .bytes()
+                let diag = tokio::time::timeout(self.config.http.idle_timeout, retry.bytes())
                     .await
-                    .map(|bytes| bytes.slice(..bytes.len().min(64 * 1024)))
-                    .unwrap_or_default();
-                if error::mentions_thought_signature(&diag) {
+                    .map_err(|_| {
+                        ChatError::new(Kind::Upstream, "Antigravity error body timed out")
+                    })?
+                    .map_err(http::from_reqwest_error)?;
+                let diag = diag.slice(..diag.len().min(64 * 1024));
+                if retry_status == 400 && error::mentions_thought_signature(&diag) {
                     current = translate::strip_thought_signatures(&replaced);
                     continue;
                 }
-                return Err(error::from_upstream(status, &bytes));
+                let mut mapped = error::from_upstream(retry_status, &diag);
+                if mapped.retry_after.is_none() {
+                    mapped.retry_after = retry_header_after;
+                }
+                return Err(mapped);
             }
             let mut mapped = error::from_upstream(status, &bytes);
             if mapped.retry_after.is_none() {

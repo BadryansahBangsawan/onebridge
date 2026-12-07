@@ -24,19 +24,9 @@ pub async fn fetch_available(
     if !project.is_empty() {
         body.insert("project".into(), Value::String(project.to_string()));
     }
-    let (status, value) = post(client, config, &url, token, Value::Object(body)).await?;
-    if status == 401 || status == 403 {
-        return Err(ChatError::new(
-            Kind::Auth,
-            "Antigravity rejected the token while listing models",
-        )
-        .with_status(status));
-    }
+    let (status, raw, value) = post(client, config, &url, token, Value::Object(body)).await?;
     if status != 200 {
-        return Err(crate::error::from_upstream(
-            status,
-            &serde_json::to_vec(&value).unwrap_or_default(),
-        ));
+        return Err(crate::error::from_upstream(status, raw.as_bytes()));
     }
 
     let mut available = Available::default();
@@ -79,10 +69,18 @@ pub async fn fetch_available(
         .models
         .sort_by(|left, right| left.id.cmp(&right.id));
 
-    if quota_seen == 0
-        && let Ok(weekly) = weekly_quota(client, config, token, project).await
-    {
-        available.quota.extend(weekly);
+    if quota_seen == 0 {
+        match weekly_quota(client, config, token, project).await {
+            Ok(weekly) => available.quota.extend(weekly),
+            Err(error)
+                if error.kind == Kind::Banned
+                    || error.upstream_status == Some(401)
+                    || error.code.as_deref() == Some("VALIDATION_REQUIRED") =>
+            {
+                return Err(error);
+            }
+            Err(_) => {}
+        }
     }
     Ok(available)
 }
@@ -98,8 +96,17 @@ pub async fn weekly_quota(
     if !project.is_empty() {
         body.insert("project".into(), Value::String(project.to_string()));
     }
-    let (status, value) = post(client, config, &url, token, Value::Object(body)).await?;
+    let (status, raw, value) = post(client, config, &url, token, Value::Object(body)).await?;
     if status != 200 {
+        if status == 401 || status == 403 {
+            let mapped = crate::error::from_upstream(status, raw.as_bytes());
+            if mapped.kind == Kind::Banned
+                || status == 401
+                || mapped.code.as_deref() == Some("VALIDATION_REQUIRED")
+            {
+                return Err(mapped);
+            }
+        }
         return Ok(Vec::new());
     }
     let groups = value.get("groups").and_then(Value::as_array).or_else(|| {
@@ -215,7 +222,7 @@ async fn post(
     url: &str,
     token: &str,
     body: Value,
-) -> Result<(u16, Value), ChatError> {
+) -> Result<(u16, String, Value), ChatError> {
     let request = client
         .post(url)
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
@@ -235,5 +242,5 @@ async fn post(
         .map_err(|_| ChatError::new(Kind::Upstream, "Antigravity catalog body timed out"))?
         .map_err(ob_core::http::from_reqwest_error)?;
     let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "body": text }));
-    Ok((status, value))
+    Ok((status, text, value))
 }

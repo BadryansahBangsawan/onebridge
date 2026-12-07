@@ -1057,3 +1057,82 @@ async fn eof_flushed_stream_error_does_not_leak_done_event() {
     assert!(matches!(events[0], Ok(ChatEvent::Start { .. })));
     assert!(events[1].is_err());
 }
+
+#[tokio::test]
+async fn tos_violation_during_catalog_weekly_quota_or_onboarding_returns_banned() {
+    let tos_body = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com","metadata":{"appeal_url":"https://forms.gle/secret-token"}}]}}"#;
+
+    // 1. fetchAvailableModels 403 TOS_VIOLATION -> Kind::Banned
+    let up1 = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 403).chunk(tos_body, 0),
+    ])
+    .await
+    .unwrap();
+    let p1 = make_provider(&up1).await;
+    let err1 = p1
+        .models(&make_account(&credential("tok", 3_600_000)))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err1.kind, Kind::Banned);
+    assert_eq!(
+        err1.code.as_deref(),
+        Some("TOS_VIOLATION::[verification-url]")
+    );
+
+    // 2. loadCodeAssist 403 TOS_VIOLATION -> Kind::Banned
+    let up2 = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 403).chunk(tos_body, 0),
+    ])
+    .await
+    .unwrap();
+    let p2 = make_provider(&up2).await;
+    let mut secret: Value = serde_json::from_str(&credential("tok", 3_600_000)).unwrap();
+    secret.as_object_mut().unwrap().remove("project_id");
+    let mut acc2 = make_account(&secret.to_string());
+    acc2.meta = json!({});
+    let err2 = p2.chat(&acc2, chat_request("m")).await.err().unwrap();
+    assert_eq!(err2.kind, Kind::Banned);
+
+    // 3. retrieveUserQuotaSummary 403 TOS_VIOLATION -> Kind::Banned (not silently Ok(empty))
+    let up3 = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(r#"{"models":{}}"#, 0),
+        Fixture::new("POST", "/v1internal:retrieveUserQuotaSummary", 403).chunk(tos_body, 0),
+    ])
+    .await
+    .unwrap();
+    let p3 = make_provider(&up3).await;
+    let err3 = p3
+        .quota(&make_account(&credential("tok", 3_600_000)))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err3.kind, Kind::Banned);
+}
+
+#[tokio::test]
+async fn thought_signature_retry_returns_retry_error_instead_of_stale_400() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 400).chunk(
+            r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Corrupted thought signature"}}"#,
+            0,
+        ),
+        Fixture::new("POST", STREAM, 403).chunk(
+            r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"TOS_VIOLATION"}]}}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let err = provider
+        .chat(
+            &make_account(&credential("tok", 3_600_000)),
+            chat_request("m"),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind, Kind::Banned);
+    assert_eq!(err.upstream_status, Some(403));
+}
