@@ -3157,3 +3157,46 @@ async fn an_unreachable_peer_fails_the_login() {
     assert_eq!(done["error"]["code"], "peer_unreachable", "{done}");
     assert!(host.store.list_accounts().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn check_credential_rejects_a_bad_token_on_add_and_import() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            importers: vec![("fake".to_string(), Arc::new(EmailImporter))],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    harness.provider.set_check(Err(
+        ChatError::new(Kind::Auth, "the key was rejected").with_code("invalid_credentials")
+    ));
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "fake", "name": "bad", "secret": "bad-token"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "credential_rejected", "{value}");
+    assert!(harness.store.list_accounts().unwrap().is_empty());
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts/import",
+        Some(&json!({
+            "provider": "fake",
+            "name": "bad-import",
+            "secret": "bad-token",
+            "meta": {"identity": "bad"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "credential_rejected", "{value}");
+    assert!(harness.store.list_accounts().unwrap().is_empty());
+}

@@ -384,6 +384,18 @@ impl Provider for FreepiProvider {
             .collect())
     }
 
+    async fn check_credential(&self, acc: &Account) -> Result<(), ChatError> {
+        let token = acc
+            .secret
+            .expose_str()
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| {
+                ChatError::new(ob_core::Kind::Auth, "FreePi account has no token")
+                    .with_code("missing_token")
+            })?;
+        self.verify_token(token, acc.proxy_url.as_deref()).await
+    }
+
     async fn chat(&self, acc: &Account, request: ChatRequest) -> Result<EventStream, ChatError> {
         self.inner.start_chat(acc, request).await
     }

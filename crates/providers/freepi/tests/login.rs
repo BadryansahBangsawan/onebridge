@@ -268,3 +268,32 @@ async fn a_non_https_connect_url_never_reaches_the_dashboard() {
     assert_eq!(error.kind, Kind::Upstream);
     assert_eq!(error.code.as_deref(), Some("login_malformed"));
 }
+
+#[tokio::test]
+async fn check_credential_proves_the_token_against_me() {
+    let upstream = FakeUpstream::start(vec![
+        json_fixture("GET", "/me", 200, &fixture_text("me.json"))
+            .request_header("authorization", "Bearer good-token"),
+        json_fixture("GET", "/me", 200, r#"{"ok":false}"#)
+            .request_header("authorization", "Bearer dead-token"),
+        json_fixture("GET", "/me", 401, r#"{"error":"unauthorized"}"#)
+            .request_header("authorization", "Bearer bad-token"),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+
+    assert!(
+        freepi
+            .check_credential(&account("good", "good-token", json!({})))
+            .await
+            .is_ok()
+    );
+    for token in ["dead-token", "bad-token"] {
+        let error = freepi
+            .check_credential(&account("bad", token, json!({})))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, Kind::Auth, "{token}");
+    }
+}

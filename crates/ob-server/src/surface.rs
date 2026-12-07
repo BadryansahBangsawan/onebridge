@@ -1428,9 +1428,11 @@ impl Surface {
         // asks an endpoint that answers 401 before body validation; the catalog then seeds
         // the initial selection so a dashboard-added key is usable at once.
         let checked = tokio::time::timeout(verify.timeout, async {
+            // Every provider gets its own credential proof first (FreePi /me, FreeCode
+            // funded-models, Command Code key check); the default is Ok for providers
+            // whose models call is the proof.
+            provider.check_credential(&account).await?;
             if is_commandcode {
-                // The public catalog proves nothing about the key; check it first.
-                provider.check_credential(&account).await?;
                 provider.catalog(&account).await
             } else {
                 provider.models(&account).await

@@ -576,6 +576,12 @@ impl Provider for FreecodeProvider {
         Ok(self.catalog.snapshot())
     }
 
+    async fn check_credential(&self, acc: &Account) -> Result<(), ChatError> {
+        let credential = crate::cred::Credential::parse(&acc.secret)?;
+        self.verify_credential(&credential, &acc.id.0, &acc.meta, acc.proxy_url.as_deref())
+            .await
+    }
+
     async fn chat(&self, acc: &Account, req: ChatRequest) -> Result<EventStream, ChatError> {
         let upstream_model = self.catalog.upstream_model(&req.model);
         let body = serde_json::to_vec(&translate::anthropic_request(&req, &upstream_model)?)
