@@ -25,11 +25,13 @@ import { ProviderLogo } from "../../ui/ProviderLogo";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
 import {
   type AutoProfileForm,
+  candidatePercent,
   emptyAutoForm,
   formFromProfile,
   splitList,
   toAutoProfileBody,
   validateAutoForm,
+  weightShares,
 } from "./auto";
 
 export function AutoPanel() {
@@ -110,7 +112,9 @@ export function AutoPanel() {
                   </p>
                   <p className="mt-0.5 text-xs text-fg-3">
                     {requiredCaps(p).length > 0 ? requiredCaps(p).join(" · ") : "no required capability"} ·{" "}
-                    {formatContext(p.required.min_context)} context
+                    {p.required.min_context > 0
+                      ? `${formatContext(p.required.min_context)} context`
+                      : "any context"}
                   </p>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
@@ -140,7 +144,10 @@ export function AutoPanel() {
                 <div className="col-span-2 flex min-w-0 justify-between gap-2">
                   <dt className="text-fg-3">Weights · success / TTFT / bench</dt>
                   <dd className="truncate font-medium num">
-                    {p.weights.success} / {p.weights.ttft} / {p.weights.bench}
+                    {(() => {
+                      const shares = weightShares(p.weights);
+                      return `${shares.success}% / ${shares.ttft}% / ${shares.bench}%`;
+                    })()}
                   </dd>
                 </div>
                 {p.allow_providers.length > 0 && (
@@ -165,23 +172,23 @@ export function AutoPanel() {
                   </p>
                 ) : (
                   <ol className="flex flex-col gap-1.5">
-                    {p.candidates.slice(0, 3).map((c, i) => (
-                      <li key={c.model} className="flex items-center gap-2 text-xs">
-                        <span className="w-3 shrink-0 text-fg-3 num">{i + 1}</span>
-                        <span className="min-w-0 flex-1 truncate num" title={c.model}>
-                          {c.model}
-                        </span>
-                        <div className="h-1 w-16 shrink-0 overflow-hidden rounded-full bg-line-2">
-                          <div
-                            className="h-full rounded-full bg-lime"
-                            style={{ width: `${Math.max(0, Math.min(100, c.score))}%` }}
-                          />
-                        </div>
-                        <span className="w-10 shrink-0 text-right font-semibold num">
-                          {c.score.toFixed(1)}
-                        </span>
-                      </li>
-                    ))}
+                    {p.candidates.slice(0, 3).map((c, i) => {
+                      const pct = candidatePercent(c.score, p.weights);
+                      return (
+                        <li key={c.model} className="flex items-center gap-2 text-xs">
+                          <span className="w-3 shrink-0 text-fg-3 num">{i + 1}</span>
+                          <span className="min-w-0 flex-1 truncate num" title={c.model}>
+                            {c.model}
+                          </span>
+                          <div className="h-1 w-16 shrink-0 overflow-hidden rounded-full bg-line-2">
+                            <div className="h-full rounded-full bg-lime" style={{ width: `${pct}%` }} />
+                          </div>
+                          <span className="w-10 shrink-0 text-right font-semibold num">
+                            {Math.round(pct)}
+                          </span>
+                        </li>
+                      );
+                    })}
                   </ol>
                 )}
               </div>
@@ -238,7 +245,7 @@ function ProfileDialog({
       open={open}
       onClose={onClose}
       title={profile ? "Edit auto profile" : "New auto profile"}
-      subtitle="Clients call auto/<name>; OneBridge picks the model."
+      subtitle={`Clients call ${profile?.name ?? "auto/<name>"}; OneBridge picks the model.`}
       width={600}
       footerLeft={<span className="text-xs text-fg-3">Top 3 become the fallback chain</span>}
       footer={
@@ -323,8 +330,8 @@ function ProfileForm({
   const wSucc = Math.max(0, Number(form.wSuccess) || 0);
   const wTtft = Math.max(0, Number(form.wTtft) || 0);
   const wBench = Math.max(0, Number(form.wBench) || 0);
-  const wTotal = wSucc + wTtft + wBench;
-  const toPct = (v: number) => (wTotal > 0 ? Math.round((v / wTotal) * 100) : 0);
+  const shares = weightShares({ success: wSucc, ttft: wTtft, bench: wBench });
+  const weightErr = errors.wSuccess ?? errors.wTtft ?? errors.wBench;
 
   const usageByModel = new Map((usage.data?.by_model ?? []).map((u) => [u.model, u]));
   const allowSet = new Set(splitList(form.allow));
@@ -347,7 +354,7 @@ function ProfileForm({
             ]
               .filter(Boolean)
               .join(" · "),
-            score: Math.round(c.score),
+            score: Math.round(candidatePercent(c.score, profile.weights)),
           };
         })
       : (models.data ?? [])
@@ -446,34 +453,34 @@ function ProfileForm({
         <span className="text-[13px] font-medium text-fg-2">Rank by</span>
         <div className="flex flex-col gap-2.5 rounded-[14px] border border-line-2 bg-panel-2 p-3.5">
           {[
-            { label: "Success rate", raw: wSucc, key: "wSuccess" as const, err: errors.wSuccess },
-            { label: "Speed (TTFT)", raw: wTtft, key: "wTtft" as const, err: errors.wTtft },
-            { label: "Bench score", raw: wBench, key: "wBench" as const, err: errors.wBench },
+            { label: "Success rate", raw: wSucc, pct: shares.success, key: "wSuccess" as const },
+            { label: "Speed (TTFT)", raw: wTtft, pct: shares.ttft, key: "wTtft" as const },
+            { label: "Bench score", raw: wBench, pct: shares.bench, key: "wBench" as const },
           ].map((w) => {
-            const pct = toPct(w.raw);
+            const sliderVal = Math.min(200, Math.round(w.raw * 100));
             return (
-              <div key={w.key} className="grid grid-cols-[112px_minmax(0,1fr)_36px] items-center gap-3">
+              <div key={w.key} className="grid grid-cols-[112px_minmax(0,1fr)_42px] items-center gap-3">
                 <span className="text-[13px] text-fg-2">{w.label}</span>
-                <div className="relative flex h-4 items-center">
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-line-2">
-                    <div className="h-full rounded-full bg-lime" style={{ width: `${pct}%` }} />
-                  </div>
-                  <input
-                    type="range"
-                    aria-label={w.label}
-                    min={0}
-                    max={100}
-                    step={5}
-                    value={pct}
-                    onChange={(e) => set(w.key, String(Number(e.target.value) / 100))}
-                    className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
-                  />
-                </div>
-                <span className="text-right text-[13px] font-semibold text-fg num">{pct}</span>
+                <input
+                  type="range"
+                  aria-label={w.label}
+                  min={0}
+                  max={200}
+                  step={5}
+                  value={sliderVal}
+                  onChange={(e) => set(w.key, String(Number(e.target.value) / 100))}
+                  className="h-1.5 w-full cursor-pointer accent-[var(--color-lime)]"
+                />
+                <span className="text-right text-[13px] font-semibold text-fg num">{w.pct}%</span>
               </div>
             );
           })}
         </div>
+        {weightErr && (
+          <p role="alert" className="text-xs text-bad">
+            {weightErr}
+          </p>
+        )}
       </div>
 
       <div className="flex flex-col gap-[7px]">

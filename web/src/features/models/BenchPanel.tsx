@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FlaskConical, Play, Search } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { api, type BenchSettings, type Model, type Provider } from "../../lib/api";
 import { formatMs, kindLabel } from "../../lib/entities";
 import { formatDateTime } from "../../lib/format";
@@ -11,7 +11,7 @@ import { Dialog } from "../../ui/Dialog";
 import { Field, Select } from "../../ui/Fields";
 import { Pill } from "../../ui/Pill";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
-import { type BenchBudgetForm, benchForm, parseBenchForm, scoreTone } from "./bench";
+import { type BenchBudgetForm, benchForm, mergeBenchProviders, parseBenchForm, scoreTone } from "./bench";
 
 const PAGE_SIZE = 25;
 
@@ -35,6 +35,10 @@ export function BenchPanel() {
   const current = Math.min(page, pages);
   const rows = filtered.slice((current - 1) * PAGE_SIZE, current * PAGE_SIZE);
   const providerIds = (providers.data ?? []).map((p) => p.id);
+  const providerName = (id: string) => {
+    const found = (providers.data ?? []).find((p) => p.id === id);
+    return found?.display || kindLabel(found?.kind ?? id);
+  };
 
   return (
     <div className="flex flex-col gap-5">
@@ -64,6 +68,7 @@ export function BenchPanel() {
           <BudgetForm
             settings={settings.data}
             providers={providerIds}
+            labelFor={providerName}
             onSaved={() => qc.invalidateQueries({ queryKey: ["settings", "bench"] })}
           />
         )}
@@ -180,7 +185,7 @@ export function BenchPanel() {
                     <td className="max-w-[260px] truncate px-5 py-2.5 font-medium num" title={r.model}>
                       {r.model}
                     </td>
-                    <td className="px-3 py-2.5 text-fg-2">{kindLabel(r.provider)}</td>
+                    <td className="px-3 py-2.5 text-fg-2">{providerName(r.provider)}</td>
                     <td className="px-3 py-2.5 text-xs whitespace-nowrap text-fg-3">
                       {formatDateTime(r.started_ms)}
                     </td>
@@ -189,13 +194,17 @@ export function BenchPanel() {
                         {r.score_total.toFixed(1)}
                       </Pill>
                     </td>
-                    <td className="px-3 py-2.5 text-right text-fg-2 num">{r.scores.tools.toFixed(0)}</td>
-                    <td className="px-3 py-2.5 text-right text-fg-2 num">{r.scores.json.toFixed(0)}</td>
-                    <td className="px-3 py-2.5 text-right text-fg-2 num">{r.scores.code.toFixed(0)}</td>
-                    <td className="px-3 py-2.5 text-right text-fg-2 num">{r.scores.math.toFixed(0)}</td>
-                    <td className="px-3 py-2.5 text-right text-fg-2 num">{r.scores.format.toFixed(0)}</td>
-                    <td className="px-3 py-2.5 text-right text-fg-2 num">{formatMs(r.ttft_ms)}</td>
-                    <td className="px-3 py-2.5 text-right text-fg-2 num">{r.tokens_per_s.toFixed(1)}</td>
+                    <td className="px-3 py-2.5 text-right text-fg-2 num">{scoreCell(r.scores?.tools)}</td>
+                    <td className="px-3 py-2.5 text-right text-fg-2 num">{scoreCell(r.scores?.json)}</td>
+                    <td className="px-3 py-2.5 text-right text-fg-2 num">{scoreCell(r.scores?.code)}</td>
+                    <td className="px-3 py-2.5 text-right text-fg-2 num">{scoreCell(r.scores?.math)}</td>
+                    <td className="px-3 py-2.5 text-right text-fg-2 num">{scoreCell(r.scores?.format)}</td>
+                    <td className="px-3 py-2.5 text-right text-fg-2 num">
+                      {r.ttft_ms != null ? formatMs(r.ttft_ms) : "—"}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-fg-2 num">
+                      {Number.isFinite(r.tokens_per_s) ? r.tokens_per_s.toFixed(1) : "—"}
+                    </td>
                     <td className="px-5 py-2.5 text-right text-fg-2 num">{r.tokens_used}</td>
                   </tr>
                 ))}
@@ -239,18 +248,28 @@ export function BenchPanel() {
   );
 }
 
+function scoreCell(value: number | undefined): string {
+  return typeof value === "number" && Number.isFinite(value) ? value.toFixed(0) : "—";
+}
+
 function BudgetForm({
   settings,
   providers,
+  labelFor,
   onSaved,
 }: {
   settings: BenchSettings;
   providers: string[];
+  labelFor: (id: string) => string;
   onSaved: () => void;
 }) {
   const [form, setForm] = useState<BenchBudgetForm>(() => benchForm(settings, providers));
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    setForm((prev) => mergeBenchProviders(prev, settings, providers));
+  }, [providers, settings]);
 
   const save = useMutation({
     mutationFn: (value: BenchSettings) => api.settings.put("bench", value),
@@ -299,7 +318,7 @@ function BudgetForm({
       ) : (
         <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-4">
           {Object.keys(form.budgets).map((id) => (
-            <Field key={id} label={kindLabel(id)}>
+            <Field key={id} label={labelFor(id)}>
               {(ids) => (
                 <input
                   id={ids.id}
