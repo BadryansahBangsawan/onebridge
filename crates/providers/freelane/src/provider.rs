@@ -13,12 +13,12 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use ob_core::{
     Account, AccountId, AccountStatus, ChatError, ChatEvent, ChatRequest, EventStream, Kind,
-    Message, Model, Provider, Quota, Role, Secret, http::HttpOpts, provider::Loginer,
+    Message, Model, Provider, Quota, Role, Secret, http::HttpOpts,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{catalog, config::FreelaneConfig, eac};
+use crate::{catalog, config::FreelaneConfig};
 
 /// Result of one availability probe for one model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,7 +45,6 @@ struct CatalogCache {
     opencode: Option<Vec<Model>>,
     kilo: Option<Vec<Model>>,
     kilo_etag: Option<String>,
-    eac: Option<Vec<Model>>,
     probes: HashMap<String, ProbeReport>,
 }
 
@@ -53,12 +52,8 @@ pub(crate) struct Inner {
     pub(crate) cfg: FreelaneConfig,
     default_client: reqwest::Client,
     clients: StdMutex<HashMap<String, reqwest::Client>>,
-    eac_default_client: Option<reqwest::Client>,
-    eac_clients: StdMutex<HashMap<String, reqwest::Client>>,
     catalog: StdMutex<CatalogCache>,
     pub(crate) sessions: StdMutex<HashMap<String, String>>,
-    live_user_tokens: StdMutex<Vec<String>>,
-    pub(crate) eac_login: eac::EacLoginStore,
     probe_enabled: AtomicBool,
 }
 
@@ -77,23 +72,14 @@ impl FreelaneProvider {
             )
             .with_code("bad_http_config")
         })?;
-        let eac_default_client = if config.eac.is_some() {
-            Some(eac::build_eac_client(&config.http, config.eac_pin_root_ca)?)
-        } else {
-            None
-        };
         let probe_enabled = AtomicBool::new(config.probe_enabled);
         Ok(Self {
             inner: Arc::new(Inner {
                 cfg: config,
                 default_client,
                 clients: StdMutex::new(HashMap::new()),
-                eac_default_client,
-                eac_clients: StdMutex::new(HashMap::new()),
                 catalog: StdMutex::new(CatalogCache::default()),
                 sessions: StdMutex::new(HashMap::new()),
-                live_user_tokens: StdMutex::new(Vec::new()),
-                eac_login: eac::EacLoginStore::default(),
                 probe_enabled,
             }),
         })
@@ -268,67 +254,6 @@ impl Inner {
         Ok(client)
     }
 
-    /// A pooled EAC client with no-redirect policy and pinned Caddy root CA.
-    pub(crate) fn eac_client_for_proxy(
-        &self,
-        proxy: Option<&str>,
-    ) -> Result<reqwest::Client, ChatError> {
-        let Some(proxy) = proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) else {
-            if let Some(client) = &self.eac_default_client {
-                return Ok(client.clone());
-            }
-            return eac::build_eac_client(&self.cfg.http, self.cfg.eac_pin_root_ca);
-        };
-        if let Some(client) = self
-            .eac_clients
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(proxy)
-            .cloned()
-        {
-            return Ok(client);
-        }
-        let options = HttpOpts {
-            proxy: Some(proxy.to_string()),
-            ..self.cfg.http.clone()
-        };
-        let client = eac::build_eac_client(&options, self.cfg.eac_pin_root_ca)?;
-        self.eac_clients
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(proxy.to_string(), client.clone());
-        Ok(client)
-    }
-
-    pub(crate) fn eac_user_token_for(&self, acc: &Account) -> Option<String> {
-        if let Some(token) = acc
-            .secret
-            .expose_str()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            return Some(token.to_string());
-        }
-        if let Some(token) = self
-            .live_user_tokens
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .first()
-            .cloned()
-        {
-            return Some(token);
-        }
-        if let Some(eac::EacCredential::Worker {
-            user_token: Some(token),
-            ..
-        }) = &self.cfg.eac
-            && !token.trim().is_empty()
-        {
-            return Some(token.trim().to_string());
-        }
-        None
-    }
-
     /// Catalog with the last-good cache: an upstream failure never empties the picker.
     pub(crate) async fn catalog_models(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
         let client = self.client_for(acc)?;
@@ -346,87 +271,44 @@ impl Inner {
                 .and(cache.kilo_etag.as_deref())
                 .map(str::to_string)
         };
-        let eac_cred = self.cfg.eac.as_ref();
-        let eac_client = match eac_cred {
-            Some(_) => Some(self.eac_client_for_proxy(acc.proxy_url.as_deref())?),
-            None => None,
-        };
-        let eac_user_token = self.eac_user_token_for(acc);
-
-        let eac_fut = async {
-            match (eac_cred, eac_client.as_ref()) {
-                (Some(cred), Some(client)) => Some(
-                    eac::fetch_eac(client, cred, eac_user_token.as_deref(), header_timeout).await,
-                ),
-                _ => None,
-            }
-        };
-
-        let (opencode, kilo, eac_res) = tokio::join!(
+        let (opencode, kilo) = tokio::join!(
             catalog::fetch_opencode(&client, &opencode_url, header_timeout),
             catalog::fetch_kilo(&client, &kilo_url, header_timeout, kilo_etag.as_deref()),
-            eac_fut,
         );
 
         let mut error = None;
         let mut models = Vec::new();
-        let mut seen = std::collections::HashSet::new();
         {
             let mut cache = self
                 .catalog
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut extend_unique = |list: Vec<Model>| {
-                for model in list {
-                    if seen.insert(model.id.clone()) {
-                        models.push(model);
-                    }
-                }
-            };
             match opencode {
                 Ok(models_now) => {
                     cache.opencode = Some(models_now.clone());
-                    extend_unique(models_now);
+                    models.extend(models_now);
                 }
                 Err(failure) => {
                     if let Some(cached) = cache.opencode.clone() {
-                        extend_unique(cached);
+                        models.extend(cached);
                     }
                     error = Some(failure);
-                }
-            }
-            if let Some(eac_outcome) = eac_res {
-                match eac_outcome {
-                    Ok(models_now) => {
-                        cache.eac = Some(models_now.clone());
-                        extend_unique(models_now);
-                    }
-                    Err(failure) => {
-                        if failure.kind == Kind::Auth
-                            && failure.code.as_deref() != Some("authorization_required")
-                        {
-                            cache.eac = None;
-                        } else if let Some(cached) = cache.eac.clone() {
-                            extend_unique(cached);
-                        }
-                        error = error.or(Some(failure));
-                    }
                 }
             }
             match kilo {
                 Ok(catalog::KiloFetch::Fresh { models: now, etag }) => {
                     cache.kilo = Some(now.clone());
                     cache.kilo_etag = etag;
-                    extend_unique(now);
+                    models.extend(now);
                 }
                 Ok(catalog::KiloFetch::NotModified) => {
                     if let Some(cached) = cache.kilo.clone() {
-                        extend_unique(cached);
+                        models.extend(cached);
                     }
                 }
                 Err(failure) => {
                     if let Some(cached) = cache.kilo.clone() {
-                        extend_unique(cached);
+                        models.extend(cached);
                     }
                     error = error.or(Some(failure));
                 }
@@ -438,15 +320,6 @@ impl Inner {
             return Err(error);
         }
         Ok(models)
-    }
-
-    pub(crate) fn is_cached_eac(&self, id: &str) -> bool {
-        self.catalog
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .eac
-            .as_ref()
-            .is_some_and(|list| list.iter().any(|model| model.id == id))
     }
 
     pub(crate) fn is_cached_kilo(&self, id: &str) -> bool {
@@ -516,29 +389,6 @@ impl Provider for FreelaneProvider {
     async fn quota(&self, _acc: &Account) -> Result<Quota, ChatError> {
         // The free lane has no quota of its own; upstream throttling arrives as errors.
         Ok(Quota::default())
-    }
-
-    fn retain_accounts(&self, live: &[Account]) {
-        let tokens: Vec<String> = live
-            .iter()
-            .filter_map(|acc| acc.secret.expose_str().map(str::trim))
-            .filter(|token| !token.is_empty())
-            .map(str::to_string)
-            .collect();
-        *self
-            .inner
-            .live_user_tokens
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = tokens;
-    }
-
-    fn login(&self) -> Option<&dyn Loginer> {
-        self.inner
-            .cfg
-            .eac
-            .as_ref()
-            .filter(|cred| cred.is_worker())
-            .map(|_| self as &dyn Loginer)
     }
 
     fn shared_account(&self) -> Option<Account> {
