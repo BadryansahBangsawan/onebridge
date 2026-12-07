@@ -1584,6 +1584,46 @@ async fn a_popup_login_is_refused_when_remote_or_without_a_browser() {
 }
 
 #[tokio::test]
+async fn a_no_auth_instance_can_add_an_account_without_a_secret() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(Arc::clone(&provider), HarnessOptions::default()).await;
+
+    let req = json_request(
+        Method::POST,
+        "/api/admin/providers",
+        &json!({
+            "id": "noauth",
+            "base_url": "http://example.test/v1",
+            "auth": "none",
+            "model_source": "static",
+            "models": ["m1"],
+        }),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let req = json_request(
+        Method::POST,
+        "/api/admin/accounts",
+        &json!({"provider": "noauth", "name": "free", "secret": ""}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["provider"], "noauth", "{value}");
+}
+
+#[tokio::test]
 async fn cancelling_a_pending_login_keeps_the_cancelled_state() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     provider.fail_poll_after_cancel();

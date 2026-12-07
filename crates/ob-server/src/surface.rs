@@ -1215,7 +1215,9 @@ impl Surface {
             ));
         }
         let secret = Secret::new(body.secret.into_bytes());
-        if secret.expose().is_empty() {
+        // An openai-compat instance may use auth "none"; its credential (when it has one)
+        // lives on the provider row, so an account under it needs no secret.
+        if secret.expose().is_empty() && !is_instance {
             return Err(ApiError::invalid("secret is required"));
         }
         let mut imported = match &importer {
