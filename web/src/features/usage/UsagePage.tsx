@@ -1,17 +1,17 @@
 import { useQuery } from "@tanstack/react-query";
-import { ChartSpline } from "lucide-react";
+import { ChartSpline, TrendingDown, TrendingUp } from "lucide-react";
 import { useState } from "react";
 import type { UsageDay } from "../../lib/api";
 import { formatMs, kindColor, kindLabel } from "../../lib/entities";
 import { compact, exact, formatDay, formatPercent, safeShare } from "../../lib/observe";
 import { providersQuery, usageQuery } from "../../lib/queries";
-import { Heatmap } from "../../ui/Chart";
+import { Heatmap, HeatmapLegend } from "../../ui/Chart";
 import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 import { Segmented } from "../../ui/Segmented";
-import { Stat } from "../../ui/Stat";
 import { Empty, ErrorState, Skeleton } from "../../ui/States";
+import { shortModelName } from "../logs/RequestTable";
 
 const SERIES = [
   { key: "tokens_in", label: "In", color: "#7aa2ff" },
@@ -23,6 +23,15 @@ const SERIES = [
 type Days = 7 | 30 | 112;
 
 const dayTotal = (d: UsageDay) => d.tokens_in + d.tokens_out + d.tokens_cached + d.tokens_reasoning;
+
+function halfDelta(values: number[]): number | null {
+  if (values.length < 2) return null;
+  const mid = Math.floor(values.length / 2);
+  const first = values.slice(0, mid).reduce((a, b) => a + b, 0);
+  const second = values.slice(mid).reduce((a, b) => a + b, 0);
+  if (first <= 0) return null;
+  return Math.round(((second - first) / first) * 100);
+}
 
 export function UsagePage() {
   const [days, setDays] = useState<Days>(30);
@@ -128,56 +137,66 @@ export function UsagePage() {
   const rangeLabel = days === 112 ? "16 weeks" : `${days} days`;
 
   const heatmapDays = heatmap.data?.daily ?? u.daily;
+  const tokensDelta = halfDelta(u.daily.map(dayTotal));
+  const reqDelta = halfDelta(u.daily.map((d) => d.requests));
+  const xTicks =
+    trend.length >= 5
+      ? [
+          trend[0],
+          trend[Math.floor(trend.length * 0.25)],
+          trend[Math.floor(trend.length * 0.5)],
+          trend[Math.floor(trend.length * 0.75)],
+          trend.at(-1),
+        ]
+          .filter((d): d is UsageDay => Boolean(d))
+          .map((d) => formatDay(d.day))
+      : trend.map((d) => formatDay(d.day));
 
   return (
     <Page>
       {header}
 
-      <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
-        <Stat
-          label="Tokens"
-          value={compact(tokens)}
-          hint={`${compact(u.totals.tokens_in)} in · ${compact(u.totals.tokens_out)} out`}
-        />
-        <Stat label="Requests" value={exact(u.totals.requests)} hint={`Last ${rangeLabel}`} />
-        <Stat
-          label="Success rate"
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-4 lg:grid-cols-4">
+        <UsageKpi label="Tokens" value={compact(tokens)} delta={tokensDelta} />
+        <UsageKpi label="Requests" value={exact(u.totals.requests)} delta={reqDelta} />
+        <UsageKpi
+          label="Success"
           value={formatPercent(successRate)}
-          tone={successRate < 0.9 ? "bad" : successRate < 0.96 ? "warn" : "ok"}
-          hint={`${formatPercent(u.totals.error_rate)} failed`}
+          delta={u.totals.error_rate > 0 ? -Math.round(u.totals.error_rate * 1000) / 10 : 0}
+          deltaSuffix="%"
         />
-        <Stat
+        <UsageKpi
           label="TTFT p50"
           value={u.totals.ttft_p50_ms == null ? "—" : formatMs(u.totals.ttft_p50_ms)}
-          hint="Median first token"
         />
       </div>
 
-      <div className="mt-4 grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_372px]">
-        <section className="panel p-5 sm:p-[22px]" aria-labelledby="heatmap-title">
-          <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+      <div className="mt-4 grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_372px]">
+        <section className="panel flex h-full flex-col p-4 sm:p-[22px]" aria-labelledby="heatmap-title">
+          <div className="mb-3 flex items-center justify-between gap-3 sm:mb-4 sm:items-end">
             <div>
-              <h2 id="heatmap-title" className="text-[15px] font-semibold">
+              <h2 id="heatmap-title" className="text-[15px] font-semibold sm:text-base">
                 Tokens per day
               </h2>
-              <p className="mt-0.5 text-xs text-fg-3">
-                {heatmapDays.length > 0
-                  ? `${formatDay(heatmapDays[0]?.day ?? "")} — ${formatDay(heatmapDays.at(-1)?.day ?? "")}`
-                  : "Last 16 weeks"}
-              </p>
+              <p className="mt-0.5 hidden text-xs text-fg-3 sm:block">Last 16 weeks</p>
+            </div>
+            <span className="text-xs text-fg-3 sm:hidden">16 weeks</span>
+            <div className="hidden sm:block">
+              <HeatmapLegend />
             </div>
           </div>
           <Heatmap
             days={heatmapDays.map((d) => ({ day: d.day, value: dayTotal(d) }))}
             format={(n) => `${exact(n)} tokens`}
+            showLegend={false}
           />
         </section>
 
-        <section className="panel p-5 sm:p-[22px]" aria-labelledby="share-title">
-          <h2 id="share-title" className="text-[15px] font-semibold">
+        <section className="panel flex h-full flex-col p-4 sm:p-[22px]" aria-labelledby="share-title">
+          <h2 id="share-title" className="text-[15px] font-semibold sm:text-base">
             By provider
           </h2>
-          <p className="mt-0.5 text-xs text-fg-3">
+          <p className="mt-0.5 hidden text-xs text-fg-3 sm:block">
             {shareByTokens ? `${compact(tokens)} tokens · ${rangeLabel}` : `By requests · ${rangeLabel}`}
           </p>
           {u.by_provider.length === 0 ? (
@@ -185,14 +204,14 @@ export function UsagePage() {
           ) : (
             <>
               <div
-                className="mt-4 flex h-2.5 w-full gap-0.5 overflow-hidden rounded-full bg-panel-2"
+                className="mt-3 flex h-2 w-full gap-[3px] sm:mt-4 sm:h-2.5"
                 role="img"
                 aria-label="Provider share"
               >
                 {u.by_provider.map((p) => (
                   <div
                     key={p.provider}
-                    className="h-full rounded-xs"
+                    className="h-full rounded-[5px]"
                     style={{
                       width: `${safeShare(shareByTokens ? p.tokens : p.requests, shareSum)}%`,
                       background: kindColor(p.provider),
@@ -203,13 +222,10 @@ export function UsagePage() {
                   />
                 ))}
               </div>
-              <ul className="mt-4 flex flex-col">
+              <ul className="mt-3 flex flex-col gap-1.5 sm:mt-4 sm:gap-2">
                 {u.by_provider.map((p) => (
-                  <li
-                    key={p.provider}
-                    className="flex items-center gap-2.5 border-t border-line py-2.5 text-[13px] first:border-t-0"
-                  >
-                    <ProviderLogo kind={p.provider} name={kindLabel(p.provider)} size={26} />
+                  <li key={p.provider} className="flex items-center gap-2.5 py-0.5 text-[13px]">
+                    <ProviderLogo kind={p.provider} name={kindLabel(p.provider)} size={24} />
                     <span className="min-w-0 flex-1 truncate font-medium text-fg">
                       {kindLabel(p.provider)}
                     </span>
@@ -227,34 +243,36 @@ export function UsagePage() {
         </section>
       </div>
 
-      <div className="mt-4 grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_440px]">
-        <section className="panel hidden p-5 sm:p-[22px] md:block" aria-labelledby="trend-title">
+      <div className="mt-4 grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_440px]">
+        <section className="panel hidden h-full flex-col p-[22px] md:flex" aria-labelledby="trend-title">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h2 id="trend-title" className="text-[15px] font-semibold">
+              <h2 id="trend-title" className="text-base font-semibold">
                 Daily tokens
               </h2>
               <p className="mt-0.5 text-xs text-fg-3">Stacked token types · last {trend.length} days</p>
             </div>
-            <div className="flex flex-wrap items-center gap-3 text-[11px] text-fg-3">
+            <div className="flex flex-wrap items-center gap-3.5 text-xs text-fg-2">
               {SERIES.map((s) => (
                 <span key={s.key} className="inline-flex items-center gap-1.5">
-                  <span aria-hidden className="size-2 rounded-xs" style={{ background: s.color }} />
+                  <span aria-hidden className="size-2 rounded-[2px]" style={{ background: s.color }} />
                   {s.label}
                 </span>
               ))}
             </div>
           </div>
 
-          <div className="mt-5 flex items-stretch gap-3">
-            <div className="flex flex-col justify-between text-[10.5px] text-fg-3 num">
+          <div className="mt-5 flex flex-1 items-stretch gap-3">
+            <div className="flex flex-col justify-between pb-6 text-[11px] text-fg-3 num">
               <span>{compact(trendMax)}</span>
-              {trendMax > 1 && <span>{compact(Math.round(trendMax / 2))}</span>}
+              {trendMax > 3 && <span>{compact(Math.round(trendMax * 0.75))}</span>}
+              {trendMax > 1 && <span>{compact(Math.round(trendMax * 0.5))}</span>}
+              {trendMax > 3 && <span>{compact(Math.round(trendMax * 0.25))}</span>}
               <span>0</span>
             </div>
-            <div className="flex-1">
+            <div className="flex flex-1 flex-col">
               <div
-                className="flex h-[170px] items-end gap-[3px] border-b border-line"
+                className="flex h-[320px] flex-1 items-end gap-[5px]"
                 role="img"
                 aria-label="Daily token trend"
               >
@@ -263,71 +281,77 @@ export function UsagePage() {
                   return (
                     <div
                       key={d.day}
-                      className="flex h-full flex-1 flex-col-reverse justify-start gap-px"
+                      className="flex h-full flex-1 flex-col-reverse justify-start gap-[2px]"
                       title={`${formatDay(d.day)}: ${exact(total)} tokens (${SERIES.map(
                         (s) => `${s.label} ${exact(d[s.key])}`,
                       ).join(", ")})`}
                     >
-                      {SERIES.map((s) => (
-                        <div
-                          key={s.key}
-                          className="rounded-t-[2px]"
-                          style={{
-                            height: `${(d[s.key] / trendMax) * 100}%`,
-                            background: s.color,
-                            minHeight: d[s.key] > 0 ? 1 : 0,
-                          }}
-                        />
-                      ))}
+                      {SERIES.map((s) =>
+                        d[s.key] > 0 ? (
+                          <div
+                            key={s.key}
+                            className="rounded-[3px]"
+                            style={{
+                              height: `${(d[s.key] / trendMax) * 100}%`,
+                              background: s.color,
+                              opacity: 0.85,
+                              minHeight: 3,
+                            }}
+                          />
+                        ) : null,
+                      )}
                     </div>
                   );
                 })}
               </div>
-              {trend.length > 0 && (
-                <div className="mt-2 flex items-center justify-between text-[11px] text-fg-3 num">
-                  <span>{formatDay(trend[0]?.day ?? "")}</span>
-                  <span>{formatDay(trend[Math.floor(trend.length / 2)]?.day ?? "")}</span>
-                  <span>{formatDay(trend.at(-1)?.day ?? "")}</span>
+              {xTicks.length > 0 && (
+                <div className="mt-2.5 flex items-center justify-between text-[11px] text-fg-3 num">
+                  {xTicks.map((t) => (
+                    <span key={t}>{t}</span>
+                  ))}
                 </div>
               )}
             </div>
           </div>
         </section>
 
-        <section className="panel hidden overflow-hidden md:block" aria-labelledby="models-title">
-          <div className="p-5 pb-3">
-            <h2 id="models-title" className="text-[15px] font-semibold">
+        <section
+          className="panel hidden h-full flex-col overflow-hidden p-[22px] md:flex"
+          aria-labelledby="models-title"
+        >
+          <div className="mb-3">
+            <h2 id="models-title" className="text-base font-semibold">
               Per model
             </h2>
             <p className="mt-0.5 text-xs text-fg-3">Speed and reliability · {rangeLabel}</p>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-[12.5px]">
+            <table className="w-full text-left text-[13px]">
               <thead>
-                <tr className="border-y border-line text-[11px] text-fg-3">
-                  <th className="px-5 py-2 font-medium">Model</th>
-                  <th className="px-2.5 py-2 text-right font-medium">TTFT</th>
-                  <th className="px-2.5 py-2 text-right font-medium">tok/s</th>
-                  <th className="px-5 py-2 text-right font-medium">Success</th>
+                <tr className="text-[11px] text-fg-3">
+                  <th className="py-2 pr-2 font-medium">Model</th>
+                  <th className="w-[60px] px-2 py-2 text-right font-medium">TTFT</th>
+                  <th className="w-[60px] px-2 py-2 text-right font-medium">tok/s</th>
+                  <th className="w-[64px] py-2 pl-2 text-right font-medium">Success</th>
                 </tr>
               </thead>
               <tbody>
                 {u.by_model.slice(0, 10).map((m) => (
-                  <tr key={`${m.provider}-${m.model}`} className="border-b border-line/70 last:border-b-0">
-                    <td className="max-w-[200px] px-5 py-2.5" title={`${m.provider} · ${m.model}`}>
-                      <div className="flex items-center gap-2">
-                        <ProviderLogo kind={m.provider} name={kindLabel(m.provider)} size={22} />
-                        <span className="truncate font-medium text-fg">{m.model}</span>
+                  <tr key={`${m.provider}-${m.model}`}>
+                    <td className="max-w-[200px] py-2 pr-2" title={`${m.provider} · ${m.model}`}>
+                      <div className="flex items-center gap-2.5">
+                        <ProviderLogo kind={m.provider} name={kindLabel(m.provider)} size={24} />
+                        <span className="truncate font-medium text-fg">{shortModelName(m.model)}</span>
                       </div>
                     </td>
-                    <td className="px-2.5 py-2.5 text-right text-fg-2 num">
+                    <td className="px-2 py-2 text-right text-fg-2 num">
                       {m.ttft_p50_ms == null ? "—" : formatMs(m.ttft_p50_ms)}
                     </td>
-                    <td className="px-2.5 py-2.5 text-right text-fg-2 num">
+                    <td className="px-2 py-2 text-right text-fg-2 num">
                       {m.tokens_per_s == null ? "—" : Math.round(m.tokens_per_s * 10) / 10}
                     </td>
                     <td
-                      className={`px-5 py-2.5 text-right font-medium num ${
+                      className={`py-2 pl-2 text-right font-semibold num ${
                         m.success_rate >= 0.95 ? "text-ok" : "text-warn"
                       }`}
                     >
@@ -341,6 +365,41 @@ export function UsagePage() {
         </section>
       </div>
     </Page>
+  );
+}
+
+function UsageKpi({
+  label,
+  value,
+  delta,
+  deltaSuffix = "%",
+}: {
+  label: string;
+  value: string;
+  delta?: number | null;
+  deltaSuffix?: string;
+}) {
+  const showDelta = delta !== undefined && delta !== null;
+  const good = (delta ?? 0) >= 0;
+  return (
+    <div className="panel flex flex-col justify-between gap-2 rounded-[18px] p-3.5 sm:gap-2.5 sm:rounded-[22px] sm:p-5">
+      <p className="text-xs text-fg-2 sm:text-[13px]">{label}</p>
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <p className="text-[22px] leading-none font-semibold tracking-[-0.025em] text-fg sm:text-[30px] num">
+          {value}
+        </p>
+        {showDelta && (
+          <span
+            className={`inline-flex h-6 items-center gap-1 rounded-full px-2 text-xs font-semibold num ${
+              good ? "bg-ok/12 text-ok" : "bg-bad/12 text-bad"
+            }`}
+          >
+            {good ? <TrendingUp size={12} /> : <TrendingDown size={12} />}
+            {good ? `+${delta}${deltaSuffix}` : `${delta}${deltaSuffix}`}
+          </span>
+        )}
+      </div>
+    </div>
   );
 }
 
