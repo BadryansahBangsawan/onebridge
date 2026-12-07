@@ -1404,3 +1404,179 @@ async fn catalog_filters_internal_extracts_caps_weekly_proto3_zero_and_throttles
         "quota refresh must be throttled to at most once per 30 s per account"
     );
 }
+
+#[tokio::test]
+async fn login_loopback_validates_early_handles_callbacks_clears_active_and_verifies() {
+    use ob_core::login::{LoginStart, LoginState};
+    use ob_core::provider::Loginer;
+
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"tok-login","refresh_token":"ref-login","expires_in":3600,"id_token":"h.eyJlbWFpbCI6ImxvZ2luQGV4YW1wbGUuY29tIn0.s"}"#, // gitleaks:allow (synthetic id_token)
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .chunk(r#"{"cloudaicompanionProject":"proj-verified"}"#, 0),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            std::fs::read_to_string("tests/fixtures/available-models.json").unwrap(),
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+
+    // 1. Missing client_secret must fail BEFORE invoking browser_command.
+    let tmp =
+        std::env::temp_dir().join(format!("ob-antigravity-login-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let url_file = tmp.join("consent-url.txt");
+
+    let mut missing_cfg = ob_antigravity::AntigravityConfig {
+        chat_base: upstream.base_url().to_string(),
+        prod_base: upstream.base_url().to_string(),
+        oauth_authorization_url: format!("{}/auth", upstream.base_url()),
+        oauth_token_url: format!("{}/token", upstream.base_url()),
+        client_secret: String::new(),
+        egress: Some("direct".to_string()),
+        allow_direct: true,
+        onboard_delay_ms: 0,
+        browser_command: Some(format!(
+            "sh -c 'printf \"%s\" \"$1\" > \"{}\"' _",
+            url_file.display()
+        )),
+        ..ob_antigravity::AntigravityConfig::default()
+    };
+    let missing_provider = ob_antigravity::AntigravityProvider::new(missing_cfg.clone()).unwrap();
+    let err = missing_provider
+        .start(LoginStart {
+            label: None,
+            group: None,
+            proxy_url: None,
+        })
+        .await
+        .expect_err("missing client secret must fail fast");
+    assert_eq!(err.code.as_deref(), Some("oauth_client_secret_missing"));
+    assert!(
+        !url_file.exists(),
+        "browser_command must not run when client_secret is missing"
+    );
+
+    // 2. Real loopback callback flow with a synthetic browser_command that records the URL.
+    missing_cfg.client_secret = "test-secret".to_string();
+    let provider = ob_antigravity::AntigravityProvider::new(missing_cfg).unwrap();
+    let attempt = provider
+        .start(LoginStart {
+            label: Some("main".to_string()),
+            group: None,
+            proxy_url: None,
+        })
+        .await
+        .unwrap();
+
+    // Concurrent second login must be rejected with 409 login_in_progress.
+    let dup = provider
+        .start(LoginStart {
+            label: None,
+            group: None,
+            proxy_url: None,
+        })
+        .await
+        .expect_err("concurrent login must be rejected");
+    assert_eq!(dup.code.as_deref(), Some("login_in_progress"));
+    assert_eq!(dup.upstream_status, Some(409));
+
+    // Wait briefly for the shell command to write the consent URL.
+    let mut consent_url = String::new();
+    for _ in 0..50 {
+        if let Ok(text) = std::fs::read_to_string(&url_file)
+            && !text.is_empty()
+        {
+            consent_url = text;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        consent_url.contains("access_type=offline") && consent_url.contains("prompt=consent"),
+        "unexpected consent url: {consent_url}"
+    );
+    let query = consent_url.split_once('?').unwrap().1;
+    let mut redirect_uri = String::new();
+    let mut state = String::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "redirect_uri" {
+                redirect_uri = v.replace("%3A", ":").replace("%2F", "/");
+            } else if k == "state" {
+                state = v.to_string();
+            }
+        }
+    }
+    assert!(redirect_uri.starts_with("http://127.0.0.1:"));
+    let base_loopback = redirect_uri.strip_suffix("/callback").unwrap();
+    let http_client = reqwest::Client::new();
+
+    // Wrong path -> 404, still Pending
+    let wrong_path = http_client
+        .get(format!("{base_loopback}/nope"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_path.status().as_u16(), 404);
+    assert!(matches!(
+        provider.poll(&attempt.id).await,
+        LoginState::Pending
+    ));
+
+    // Wrong state -> 400, still Pending
+    let wrong_state = http_client
+        .get(format!("{redirect_uri}?code=abc&state=wrong"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_state.status().as_u16(), 400);
+    assert!(matches!(
+        provider.poll(&attempt.id).await,
+        LoginState::Pending
+    ));
+
+    // Valid callback -> 200, transitions to Done(NewCredential)
+    let ok_cb = http_client
+        .get(format!("{redirect_uri}?code=good-code&state={state}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_cb.status().as_u16(), 200);
+
+    let mut done_cred = None;
+    for _ in 0..50 {
+        match provider.poll(&attempt.id).await {
+            LoginState::Done(cred) => {
+                done_cred = Some(cred);
+                break;
+            }
+            LoginState::Pending => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            LoginState::Failed(err) => panic!("unexpected login failure: {err}"),
+        }
+    }
+    let cred = done_cred.expect("login finished");
+    assert_eq!(cred.identity, "login@example.com");
+
+    // Verify runs onboarding + catalog against target egress.
+    provider.verify(&cred, None).await.expect("verify succeeds");
+
+    // Starting a SECOND login immediately after completion must NOT fail with 409!
+    let _ = std::fs::remove_file(&url_file);
+    let second = provider
+        .start(LoginStart {
+            label: None,
+            group: None,
+            proxy_url: None,
+        })
+        .await
+        .expect("second login after completion must not be blocked by stale active id");
+    provider.cancel(&second.id).await;
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

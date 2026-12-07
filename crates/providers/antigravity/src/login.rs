@@ -86,6 +86,10 @@ impl Loginer for AntigravityProvider {
     }
 
     async fn start(&self, request: LoginStart) -> Result<LoginAttempt, ChatError> {
+        // Fail before a listener or browser exists: without the CLI client secret the
+        // token exchange can never succeed, and opening a consent window would strand
+        // the operator on a page that cannot finish.
+        oauth::require_client_secret(&self.config)?;
         let now = Instant::now();
         {
             let mut attempts = self
@@ -99,8 +103,11 @@ impl Loginer for AntigravityProvider {
                 .active
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(id) = active.as_ref() {
-                if attempts.contains_key(id) {
+            if let Some(id) = active.clone() {
+                let finished = attempts.get(id.as_str()).is_none_or(|attempt| {
+                    attempt.result.is_some() || attempt.failed.is_some() || attempt.expires <= now
+                });
+                if !finished {
                     return Err(ChatError::new(
                         Kind::BadRequest,
                         "another Antigravity login is already running",
@@ -108,6 +115,7 @@ impl Loginer for AntigravityProvider {
                     .with_code("login_in_progress")
                     .with_status(409));
                 }
+                attempts.remove(&id);
                 *active = None;
             }
         }
