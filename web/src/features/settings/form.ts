@@ -94,6 +94,20 @@ export function telegramBody(d: TelegramSettings, token: string): Record<string,
 
 export type R2Errors = Partial<Record<keyof R2Settings, string>>;
 
+/** Real ob-server returns only `{ secret_set: false }` until R2 is saved once; fill safe defaults. */
+export function normalizeR2(raw: Partial<R2Settings> | undefined | null): R2Settings {
+  return {
+    enabled: Boolean(raw?.enabled),
+    account_id: typeof raw?.account_id === "string" ? raw.account_id : "",
+    bucket: typeof raw?.bucket === "string" ? raw.bucket : "",
+    access_key_id: typeof raw?.access_key_id === "string" ? raw.access_key_id : "",
+    secret_set: Boolean(raw?.secret_set),
+    secret_hint: typeof raw?.secret_hint === "string" ? raw.secret_hint : undefined,
+    prefix: typeof raw?.prefix === "string" ? raw.prefix : "",
+    keep_days: typeof raw?.keep_days === "number" && Number.isFinite(raw.keep_days) ? raw.keep_days : 30,
+  };
+}
+
 export function r2Errors(d: R2Settings): R2Errors {
   const errors: R2Errors = {};
   const keep = intError(d.keep_days, 1, 60);

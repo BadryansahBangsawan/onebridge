@@ -6,6 +6,7 @@ import {
   formatBytes,
   formatUptime,
   intError,
+  normalizeR2,
   peerUrlError,
   proxyUrlError,
   r2Body,
@@ -124,6 +125,29 @@ describe("r2", () => {
     });
     expect(r2Body(r2, "")).not.toHaveProperty("secret_access_key");
     expect(r2Body(r2, "sec")).toMatchObject({ secret_access_key: "sec" });
+  });
+
+  it("normalizes a partial unconfigured server payload ({secret_set: false}) with safe defaults", () => {
+    const normalized = normalizeR2({ secret_set: false });
+    expect(normalized).toEqual({
+      enabled: false,
+      account_id: "",
+      bucket: "",
+      access_key_id: "",
+      secret_set: false,
+      secret_hint: undefined,
+      prefix: "",
+      keep_days: 30,
+    });
+    expect(r2Errors(normalized)).toEqual({});
+    expect(r2Body(normalized, "")).toEqual({
+      enabled: false,
+      account_id: "",
+      bucket: "",
+      access_key_id: "",
+      prefix: "",
+      keep_days: 30,
+    });
   });
 });
 

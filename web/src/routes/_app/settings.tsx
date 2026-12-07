@@ -94,10 +94,23 @@ function Settings() {
               <dd className="truncate font-medium text-fg-2 num">/p/:provider/v1/chat/completions</dd>
             </div>
             <div className="flex items-center justify-between gap-3">
+              <dt className="text-fg-3">Responses API</dt>
+              <dd className="truncate font-medium text-fg-2 num">/v1/responses</dd>
+            </div>
+            <div className="flex items-center justify-between gap-3">
               <dt className="text-fg-3">Model catalog</dt>
               <dd className="truncate font-medium text-fg-2 num">/v1/models</dd>
             </div>
+            <div className="flex items-center justify-between gap-3">
+              <dt className="text-fg-3">MCP server (Streamable HTTP)</dt>
+              <dd className="truncate font-medium text-fg-2 num">/mcp</dd>
+            </div>
           </dl>
+          <p className="text-xs leading-relaxed text-fg-3">
+            Keys with <code className="text-fg-2">mcp</code> access read-only MCP tools;{" "}
+            <code className="text-fg-2">mcp:admin</code> adds account actions, catalog sync, combos and bench
+            runs.
+          </p>
 
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between">
