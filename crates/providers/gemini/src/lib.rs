@@ -46,7 +46,7 @@ pub use cookies::{Credential, Jar, Tokens};
 pub use request::parse_model_request;
 
 use crate::{
-    bootstrap::{batch_call, bootstrap, expired},
+    bootstrap::{BatchRequest, batch_call, bootstrap, expired},
     catalog::{ModelInfo, fetch_models, fetch_quota},
     client::{Clients, USER_AGENT},
     error::classify_http_status,
@@ -119,10 +119,21 @@ struct AccountState {
     req_id: AtomicI64,
 }
 
+pub(crate) fn default_initial_req_id() -> i64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    100_000 + nanos.rem_euclid(800_000)
+}
+
 impl AccountState {
-    fn new(account: &Account) -> Result<Self, ChatError> {
+    fn new(account: &Account, initial_req_id: Option<i64>) -> Result<Self, ChatError> {
         let credential = Credential::from_account(account)?;
         credential.jar.require_core()?;
+        let seed = initial_req_id
+            .or(credential.last_req_id)
+            .unwrap_or_else(default_initial_req_id);
         Ok(Self {
             account: RwLock::new(account.clone()),
             credential: RwLock::new(credential),
@@ -130,7 +141,7 @@ impl AccountState {
             tokens_at: Mutex::new(None),
             catalog: RwLock::new(None),
             next_rotate_due: Mutex::new(None),
-            req_id: AtomicI64::new(100_000),
+            req_id: AtomicI64::new(seed),
         })
     }
 
@@ -156,7 +167,7 @@ impl AccountState {
     }
 
     fn next_req_id(&self) -> i64 {
-        self.req_id.fetch_add(1, Ordering::Relaxed) + 1
+        self.req_id.fetch_add(100_000, Ordering::Relaxed) + 100_000
     }
 }
 
@@ -199,7 +210,10 @@ impl GeminiProvider {
             state.sync(account)?;
             return Ok(Arc::clone(state));
         }
-        let state = Arc::new(AccountState::new(account)?);
+        let state = Arc::new(AccountState::new(
+            account,
+            self.inner.config.initial_req_id,
+        )?);
         accounts.insert(account.id.clone(), Arc::clone(&state));
         Ok(state)
     }
@@ -307,7 +321,16 @@ impl GeminiProvider {
             let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
             (credential.jar.clone(), credential.auth_user)
         };
-        let models = match fetch_models(client, &self.inner.config, &jar, tokens, auth_user).await {
+        let models = match fetch_models(
+            client,
+            &self.inner.config,
+            &jar,
+            tokens,
+            auth_user,
+            state.next_req_id(),
+        )
+        .await
+        {
             Ok(models) => models,
             Err(error) if error.kind == Kind::Auth => {
                 // gsb re-bootstraps once on 1016 before giving up.
@@ -317,7 +340,15 @@ impl GeminiProvider {
                     let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
                     (credential.jar.clone(), credential.auth_user)
                 };
-                fetch_models(client, &self.inner.config, &jar, &tokens, auth_user).await?
+                fetch_models(
+                    client,
+                    &self.inner.config,
+                    &jar,
+                    &tokens,
+                    auth_user,
+                    state.next_req_id(),
+                )
+                .await?
             }
             Err(error) => return Err(error),
         };
@@ -584,9 +615,13 @@ impl GeminiProvider {
                         &self.inner.config,
                         &jar,
                         &tokens,
-                        "hNvQHb",
-                        &payload,
-                        auth_user,
+                        BatchRequest {
+                            rpc_id: "hNvQHb",
+                            payload: &payload,
+                            auth_user,
+                            req_id: state.next_req_id(),
+                            source_path: None,
+                        },
                     )
                     .await?;
                     generated = media::from_poll_payload(&value);
@@ -935,28 +970,37 @@ impl Provider for GeminiProvider {
             (credential.jar.clone(), credential.auth_user)
         };
         let before = jar.header();
-        let quota =
-            match fetch_quota(&client, &self.inner.config, &mut jar, &tokens, auth_user).await {
-                Ok(quota) => quota,
-                Err(error) if error.kind == Kind::Auth => {
-                    self.invalidate_tokens(&state);
-                    let tokens = self.tokens(&client, &account.id, &state).await?;
-                    let (next_jar, next_auth_user) = {
-                        let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
-                        (credential.jar.clone(), credential.auth_user)
-                    };
-                    jar = next_jar;
-                    fetch_quota(
-                        &client,
-                        &self.inner.config,
-                        &mut jar,
-                        &tokens,
-                        next_auth_user,
-                    )
-                    .await?
-                }
-                Err(error) => return Err(error),
-            };
+        let quota = match fetch_quota(
+            &client,
+            &self.inner.config,
+            &mut jar,
+            &tokens,
+            auth_user,
+            &state.req_id,
+        )
+        .await
+        {
+            Ok(quota) => quota,
+            Err(error) if error.kind == Kind::Auth => {
+                self.invalidate_tokens(&state);
+                let tokens = self.tokens(&client, &account.id, &state).await?;
+                let (next_jar, next_auth_user) = {
+                    let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
+                    (credential.jar.clone(), credential.auth_user)
+                };
+                jar = next_jar;
+                fetch_quota(
+                    &client,
+                    &self.inner.config,
+                    &mut jar,
+                    &tokens,
+                    next_auth_user,
+                    &state.req_id,
+                )
+                .await?
+            }
+            Err(error) => return Err(error),
+        };
         if jar.header() != before {
             let snapshot = {
                 let mut credential = state.credential.write().unwrap_or_else(|e| e.into_inner());

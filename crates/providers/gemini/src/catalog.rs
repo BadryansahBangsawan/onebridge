@@ -4,14 +4,17 @@
 //! `models.go:142` (thinking policy). Capabilities the registry does not publish stay
 //! `Cap::Unknown`; PRD §5.6.2 forbids guessing them from a model name.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicI64, Ordering},
+    time::Duration,
+};
 
 use ob_core::{Cap, Caps, ChatError, Kind, Model, Quota, QuotaBucket};
 use serde_json::Value;
 use wreq::Client;
 
 use crate::{
-    bootstrap::batch_call,
+    bootstrap::{BatchRequest, batch_call},
     client::{
         ACCEPT_LANGUAGE_VALUE, RequestKind, SEC_CH_UA, SEC_CH_UA_ARCH, SEC_CH_UA_BITNESS,
         SEC_CH_UA_FULL_VERSION_LIST, SEC_CH_UA_PLATFORM, SEC_CH_UA_PLATFORM_VERSION, USER_AGENT,
@@ -116,8 +119,22 @@ pub async fn fetch_models(
     jar: &Jar,
     tokens: &Tokens,
     auth_user: u32,
+    req_id: i64,
 ) -> Result<Vec<ModelInfo>, ChatError> {
-    let payload = batch_call(client, config, jar, tokens, MODELS_RPC, "[]", auth_user).await?;
+    let payload = batch_call(
+        client,
+        config,
+        jar,
+        tokens,
+        BatchRequest {
+            rpc_id: MODELS_RPC,
+            payload: "[]",
+            auth_user,
+            req_id,
+            source_path: None,
+        },
+    )
+    .await?;
     if let Some(error) = classify_account_status(account_status_code(&payload)) {
         return Err(error);
     }
@@ -292,6 +309,7 @@ pub async fn fetch_quota(
     jar: &mut Jar,
     tokens: &Tokens,
     auth_user: u32,
+    req_counter: &AtomicI64,
 ) -> Result<Quota, ChatError> {
     let mut exact_5h = ExactBucket::default();
     let mut exact_week = ExactBucket::default();
@@ -299,7 +317,22 @@ pub async fn fetch_quota(
     let mut last_error = None;
 
     for payload in [QUOTA_PAYLOAD_FLASH, QUOTA_PAYLOAD_ADVANCED] {
-        match batch_call(client, config, jar, tokens, QUOTA_RPC, payload, auth_user).await {
+        let req_id = req_counter.fetch_add(100_000, Ordering::Relaxed) + 100_000;
+        match batch_call(
+            client,
+            config,
+            jar,
+            tokens,
+            BatchRequest {
+                rpc_id: QUOTA_RPC,
+                payload,
+                auth_user,
+                req_id,
+                source_path: None,
+            },
+        )
+        .await
+        {
             Ok(value) => {
                 saw_base = true;
                 absorb_quota_items(&value, &mut exact_5h, &mut exact_week);
@@ -432,15 +465,19 @@ async fn fetch_usage_pools(
     jar: &Jar,
     auth_user: u32,
 ) -> Option<Pools> {
-    let mut url = format!(
-        "{}?query_signature={}&variables={}",
-        config.graphql_url(),
-        crate::request::encode_component(GRAPHQL_SIGNATURE),
-        crate::request::encode_component(GRAPHQL_VARIABLES)
-    );
+    let auth_user_str = auth_user.to_string();
+    let mut params = vec![
+        ("query_signature", GRAPHQL_SIGNATURE),
+        ("variables", GRAPHQL_VARIABLES),
+    ];
     if auth_user > 0 {
-        url.push_str(&format!("&authuser={auth_user}"));
+        params.push(("authuser", &auth_user_str));
     }
+    let url = format!(
+        "{}?{}",
+        config.graphql_url(),
+        crate::request::encode_query(&params)
+    );
     let request = client
         .get(url)
         .orig_headers(orig_headers_for(RequestKind::Cors))

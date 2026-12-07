@@ -18,7 +18,7 @@ use crate::{
     config::GeminiConfig,
     cookies::{Jar, Tokens, sapisid_hash},
     error::classify_http_status,
-    request::encode_component,
+    request::{encode_component, encode_query},
 };
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -157,32 +157,46 @@ pub async fn bootstrap(
     })
 }
 
+/// Parameters for one batchexecute RPC.
+pub struct BatchRequest<'a> {
+    pub rpc_id: &'a str,
+    pub payload: &'a str,
+    pub auth_user: u32,
+    pub req_id: i64,
+    /// Optional `source-path` override (used by `hNvQHb` async video polls to send `/app/<cid>`).
+    pub source_path: Option<&'a str>,
+}
+
 /// One batchexecute RPC. The returned value is the decoded `wrb.fr` payload for `rpc_id`.
 pub async fn batch_call(
     client: &Client,
     config: &GeminiConfig,
     jar: &Jar,
     tokens: &Tokens,
-    rpc_id: &str,
-    payload: &str,
-    auth_user: u32,
+    req: BatchRequest<'_>,
 ) -> Result<Value, ChatError> {
-    let mut query = vec![
-        format!("rpcids={}", encode_component(rpc_id)),
-        format!(
-            "source-path={}",
-            encode_component(&config.source_path(auth_user))
-        ),
-        format!("bl={}", encode_component(&tokens.bl)),
-        format!("f.sid={}", encode_component(&tokens.fsid)),
-        format!("hl={}", encode_component(&config.locale)),
-        "_reqid=100000".to_string(),
-        "rt=c".to_string(),
+    let default_source = config.source_path(req.auth_user);
+    let source_path = req.source_path.unwrap_or(&default_source);
+    let req_id_str = req.req_id.to_string();
+    let auth_user_str = req.auth_user.to_string();
+    let mut params: Vec<(&str, &str)> = vec![
+        ("rpcids", req.rpc_id),
+        ("source-path", source_path),
+        ("hl", &config.locale),
+        ("_reqid", &req_id_str),
+        ("rt", "c"),
     ];
-    if auth_user > 0 {
-        query.push(format!("authuser={auth_user}"));
+    if !tokens.bl.is_empty() {
+        params.push(("bl", &tokens.bl));
     }
-    let f_req = json!([[[rpc_id, payload, null, "generic"]]]).to_string();
+    if !tokens.fsid.is_empty() {
+        params.push(("f.sid", &tokens.fsid));
+    }
+    if req.auth_user > 0 {
+        params.push(("authuser", &auth_user_str));
+    }
+    let query = encode_query(&params);
+    let f_req = json!([[[req.rpc_id, req.payload, null, "generic"]]]).to_string();
     let body = format!(
         "at={}&f.req={}",
         encode_component(&tokens.at),
@@ -210,7 +224,7 @@ pub async fn batch_call(
     .to_string();
 
     let mut request = client
-        .post(format!("{}?{}", config.batch_url(), query.join("&")))
+        .post(format!("{}?{query}", config.batch_url()))
         .orig_headers(crate::client::orig_headers_for(
             crate::client::RequestKind::Cors,
         ))
@@ -225,10 +239,7 @@ pub async fn batch_call(
         .header("user-agent", USER_AGENT)
         .header("accept", "*/*")
         .header("origin", config.base_url.clone())
-        .header(
-            "referer",
-            format!("{}{}", config.base_url, config.source_path(auth_user)),
-        )
+        .header("referer", format!("{}{}", config.base_url, default_source))
         .header("sec-ch-ua", SEC_CH_UA)
         .header("sec-ch-ua-mobile", "?0")
         .header("sec-ch-ua-full-version-list", SEC_CH_UA_FULL_VERSION_LIST)
@@ -274,7 +285,7 @@ pub async fn batch_call(
     if status != 200 {
         return Err(classify_http_status(status, &body));
     }
-    parse_batch_payload(&body, rpc_id)
+    parse_batch_payload(&body, req.rpc_id)
 }
 
 /// Parses batchexecute envelopes and returns the first payload for `rpc_id`.
