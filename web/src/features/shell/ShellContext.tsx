@@ -6,6 +6,7 @@ export interface Shell {
   caps: Capabilities;
   stream: StreamStatus;
   openDrawer: () => void;
+  openCommand: () => void;
 }
 
 export const ShellContext = createContext<Shell | null>(null);

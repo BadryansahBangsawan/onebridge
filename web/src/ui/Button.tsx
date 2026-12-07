@@ -5,15 +5,15 @@ type Size = "md" | "sm" | "icon";
 
 const VARIANT: Record<Variant, string> = {
   primary: "bg-lime text-ink font-semibold hover:bg-lime-hover",
-  secondary: "bg-raise text-fg font-medium border border-line-2 hover:bg-line-2",
+  secondary: "bg-panel text-fg font-medium border border-line hover:bg-panel-2 hover:border-line-2",
   ghost: "text-fg-2 hover:text-fg hover:bg-panel-2",
-  danger: "bg-bad/15 text-bad font-semibold border border-bad/30 hover:bg-bad/25",
+  danger: "bg-bad/12 text-bad font-medium border border-bad/25 hover:bg-bad/20",
 };
 
 const SIZE: Record<Size, string> = {
   md: "h-[38px] px-3.5 gap-2 text-[13px] rounded-xl",
   sm: "h-8 px-3 gap-1.5 text-xs rounded-[10px]",
-  icon: "size-[38px] rounded-xl",
+  icon: "size-[38px] p-0 rounded-xl",
 };
 
 export function Button({
@@ -30,11 +30,16 @@ export function Button({
   busy?: boolean;
   children: ReactNode;
 }) {
+  const startsHidden = /(^|\s)hidden(\s|$)/.test(className);
+  const baseLayout = startsHidden
+    ? "shrink-0 items-center justify-center whitespace-nowrap transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50"
+    : "inline-flex shrink-0 items-center justify-center whitespace-nowrap transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50";
+
   return (
     <button
       type={type}
       aria-busy={busy || undefined}
-      className={`inline-flex shrink-0 items-center justify-center whitespace-nowrap transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${VARIANT[variant]} ${SIZE[size]} ${className}`}
+      className={`${baseLayout} ${VARIANT[variant]} ${SIZE[size]} ${className}`}
       {...rest}
     >
       {children}

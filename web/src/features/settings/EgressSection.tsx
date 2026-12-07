@@ -5,6 +5,7 @@ import { kindLabel } from "../../lib/entities";
 import { providersQuery, settingQuery } from "../../lib/queries";
 import { Button } from "../../ui/Button";
 import { TextInput } from "../../ui/Fields";
+import { ProviderLogo } from "../../ui/ProviderLogo";
 import { Skeleton } from "../../ui/States";
 import { type EgressEdit, egressProviders, egressWrite, proxyUrlError } from "./form";
 import { FormFooter, LoadError, Section } from "./Section";
@@ -15,9 +16,8 @@ export function EgressSection() {
   return (
     <Section
       id="egress"
-      title="Egress"
-      description="Send a provider's upstream traffic through a proxy. Only providers you touch are sent."
-      className="xl:col-span-2"
+      title="Egress per provider"
+      description="Where upstream calls leave from. Send a provider's traffic through a dedicated proxy."
     >
       {egress.isPending ? (
         <Skeleton className="h-24" />
@@ -58,7 +58,7 @@ function EgressForm({ initial, providers }: { initial: EgressSettings; providers
 
   return (
     <>
-      <div className="flex flex-col gap-3">
+      <div className="grid gap-3 md:grid-cols-2">
         {providers.map((p) => {
           const stored = initial[p];
           const e = edits[p];
@@ -68,45 +68,45 @@ function EgressForm({ initial, providers }: { initial: EgressSettings; providers
           const state = clearing
             ? "will be removed"
             : stored?.proxy_url_set
-              ? `•••${stored.proxy_url_hint ?? ""}`
-              : "none";
+              ? `Proxy •••${stored.proxy_url_hint ?? ""}`
+              : "Direct";
           return (
-            <div key={p} className="flex flex-col gap-2 sm:flex-row sm:items-end">
-              <div className="min-w-0 sm:w-[190px] sm:shrink-0">
-                <p className="text-[13px] font-medium">{kindLabel(p)}</p>
-                <p className="text-xs text-fg-3 num" title="Stored proxy">
-                  {state}
-                </p>
-              </div>
-              <div className="min-w-0 flex-1">
-                <TextInput
-                  aria-label={`Proxy URL for ${kindLabel(p)}`}
-                  value={clearing ? "" : value}
-                  onChange={(e2) => edit(p, { value: e2.target.value, clear: false })}
-                  placeholder={
-                    stored?.proxy_url_set ? "Replace the stored proxy (blank keeps it)" : "https://proxy:8080"
-                  }
-                  spellCheck={false}
-                  autoComplete="off"
-                  disabled={clearing}
-                  invalid={!!error}
-                />
-                {error && (
-                  <p role="alert" className="mt-1 text-xs text-bad">
-                    {error}
-                  </p>
+            <div key={p} className="flex flex-col gap-2 rounded-[13px] bg-panel-2 p-3">
+              <div className="flex items-center gap-2.5">
+                <ProviderLogo kind={p} name={kindLabel(p)} size={26} />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-[13px] font-semibold">{kindLabel(p)}</p>
+                  <p className="truncate text-[11.5px] text-fg-3 num">{state}</p>
+                </div>
+                {stored?.proxy_url_set && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() =>
+                      clearing ? edit(p, { value: "", clear: false }) : edit(p, { value: "", clear: true })
+                    }
+                  >
+                    {clearing ? "Undo" : "Clear"}
+                  </Button>
                 )}
               </div>
-              {stored?.proxy_url_set && (
-                <Button
-                  size="md"
-                  variant="ghost"
-                  onClick={() =>
-                    clearing ? edit(p, { value: "", clear: false }) : edit(p, { value: "", clear: true })
-                  }
-                >
-                  {clearing ? "Undo" : "Remove"}
-                </Button>
+              <TextInput
+                aria-label={`Proxy URL for ${kindLabel(p)}`}
+                value={clearing ? "" : value}
+                onChange={(e2) => edit(p, { value: e2.target.value, clear: false })}
+                placeholder={
+                  stored?.proxy_url_set ? "New proxy URL (blank keeps current)" : "socks5://proxy:1080"
+                }
+                spellCheck={false}
+                autoComplete="off"
+                disabled={clearing}
+                invalid={!!error}
+                className="h-9 bg-panel text-xs"
+              />
+              {error && (
+                <p role="alert" className="text-xs text-bad">
+                  {error}
+                </p>
               )}
             </div>
           );

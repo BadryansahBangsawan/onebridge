@@ -1,153 +1,210 @@
 import { useQuery } from "@tanstack/react-query";
-import { Check, Copy } from "lucide-react";
+import { Link } from "@tanstack/react-router";
+import { Check, Copy, UserRound, X } from "lucide-react";
 import type { RequestRow, TimelineEntry } from "../../lib/api";
 import { api } from "../../lib/api";
 import { formatMs } from "../../lib/entities";
-import { formatDateTime } from "../../lib/format";
-import { requestLabel, requestTone } from "../../lib/observe";
+import { compact } from "../../lib/observe";
 import { Dialog } from "../../ui/Dialog";
-import { Pill } from "../../ui/Pill";
 import { ErrorState, Skeleton } from "../../ui/States";
 import { useCopy } from "../shell/clipboard";
 import { timelineOffset } from "./filters";
+import { formatClockSeconds, httpStatusChip, shortModelName } from "./RequestTable";
 
 const TIMELINE_LABEL: Record<TimelineEntry["kind"], string> = {
-  attempt: "Attempt",
+  attempt: "Routed",
   failover: "Failover",
-  commit: "Committed",
-  error: "Error",
+  commit: "First token",
+  error: "Failed",
   done: "Done",
 };
 
 const TIMELINE_DOT: Record<TimelineEntry["kind"], string> = {
-  attempt: "border-fg-3 bg-panel",
-  failover: "border-warn bg-warn",
-  commit: "border-ok bg-ok",
-  error: "border-bad bg-bad",
-  done: "border-fg-3 bg-fg-3",
+  attempt: "bg-[#7aa2ff]",
+  failover: "bg-warn",
+  commit: "bg-lime",
+  error: "bg-bad",
+  done: "bg-ok",
 };
 
-export function RequestDetail({ row, onClose }: { row: RequestRow | null; onClose: () => void }) {
+export function lifecycleSteps(row: RequestRow, timeline: TimelineEntry[]) {
+  if (timeline.length > 0) {
+    return timeline.map((t, i) => ({
+      key: `${t.ts_ms}-${t.kind}-${i}`,
+      title: `${TIMELINE_LABEL[t.kind]}${t.account_name ? ` · ${t.account_name}` : ""}`,
+      subtitle: t.code ? `${t.message} (${t.code})` : t.message,
+      offset: `+${formatMs(timelineOffset(timeline, i))}`,
+      dot: TIMELINE_DOT[t.kind],
+    }));
+  }
+  const steps = [
+    {
+      key: "received",
+      title: "Received",
+      subtitle: row.key_name ? `Key ${row.key_name}` : "Request received",
+      offset: "+0 ms",
+      dot: "bg-fg-3",
+    },
+    {
+      key: "routed",
+      title: "Routed",
+      subtitle: [row.provider, row.account_name].filter(Boolean).join(" · ") || shortModelName(row.model),
+      // The row records no routing time; only the timeline does.
+      offset: "",
+      dot: "bg-[#7aa2ff]",
+    },
+  ];
+  if (row.ttft_ms != null) {
+    steps.push({
+      key: "ttft",
+      title: "First token",
+      subtitle: "Time to first token",
+      offset: `+${formatMs(row.ttft_ms)}`,
+      dot: "bg-lime",
+    });
+  }
+  steps.push({
+    key: "done",
+    title: row.error_code ? "Failed" : "Done",
+    subtitle: row.error_code
+      ? row.error_code
+      : `${compact(row.tokens.in)} in · ${compact(row.tokens.out)} out`,
+    offset: `+${formatMs(row.duration_ms)}`,
+    dot: row.error_code ? "bg-bad" : "bg-ok",
+  });
+  return steps;
+}
+
+export function RequestDetailBody({ row, onClose }: { row: RequestRow; onClose?: () => void }) {
   const detail = useQuery({
-    queryKey: ["request", row?.id],
-    queryFn: () => api.requests.get(row?.id ?? ""),
-    enabled: row !== null,
+    queryKey: ["request", row.id],
+    queryFn: () => api.requests.get(row.id),
     staleTime: 60_000,
   });
   const { state, copy } = useCopy();
   const d = detail.data;
+  const chip = httpStatusChip(row);
+  const steps = d ? lifecycleSteps(row, d.timeline) : [];
 
   return (
-    <Dialog open={row !== null} onClose={onClose} title="Request" width={620}>
-      {row && (
-        <div className="flex flex-col gap-5">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <Pill tone={requestTone(row)}>{requestLabel(row)}</Pill>
-              <span className="text-[12px] text-fg-3 num">{formatDateTime(row.ts_ms)}</span>
-            </div>
+    <div className="flex h-full flex-col gap-4">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <p className="truncate text-[15px] font-semibold text-fg num" title={row.id}>
+            {row.id}
+          </p>
+          <p className="mt-0.5 text-xs text-fg-3 num">
+            {formatClockSeconds(row.ts_ms)}
+            {row.provider ? ` · ${row.provider}` : ""}
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <span
+            className={`inline-flex h-[22px] items-center rounded-[7px] px-2 text-xs font-semibold num ${chip.cls}`}
+          >
+            {chip.label}
+          </span>
+          {onClose && (
             <button
               type="button"
-              onClick={() => copy(row.id)}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-fg-3 hover:bg-panel-2 hover:text-fg num"
+              onClick={onClose}
+              aria-label="Close request details"
+              className="grid size-8 place-items-center rounded-[10px] border border-line bg-panel text-fg-3 transition-colors hover:bg-panel-2 hover:text-fg"
             >
-              {state === "copied" ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
-              {row.id}
+              <X size={15} />
             </button>
-          </div>
-
-          <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-[13px]">
-            <Field label="Model" value={row.model} />
-            <Field
-              label="Served as"
-              value={row.served_model && row.served_model !== row.model ? row.served_model : "—"}
-            />
-            <Field label="Provider" value={row.provider ?? "—"} />
-            <Field label="Account" value={row.account_name ?? "—"} />
-            <Field label="Key" value={row.key_name ?? "—"} />
-            <Field label="Failovers" value={String(row.failovers)} />
-            <Field label="TTFT" value={formatMs(row.ttft_ms ?? undefined)} />
-            <Field label="Duration" value={formatMs(row.duration_ms)} />
-          </dl>
-
-          <div className="rounded-xl bg-panel-2 px-3.5 py-3">
-            <p className="text-[11px] text-fg-3 uppercase">Tokens</p>
-            <div className="mt-1.5 grid grid-cols-4 gap-2 text-center">
-              {[
-                ["In", row.tokens.in],
-                ["Out", row.tokens.out],
-                ["Cached", row.tokens.cached],
-                ["Reasoning", row.tokens.reasoning],
-              ].map(([label, n]) => (
-                <div key={label}>
-                  <p className="text-[15px] font-semibold num">{n}</p>
-                  <p className="text-[10px] text-fg-3">{label}</p>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <section aria-labelledby="timeline-title">
-            <h3 id="timeline-title" className="text-[13px] font-semibold">
-              Failover timeline
-            </h3>
-            {detail.isPending && <Skeleton className="mt-3 h-24" />}
-            {detail.isError && (
-              <ErrorState
-                error={detail.error}
-                onRetry={() => detail.refetch()}
-                retrying={detail.isFetching}
-              />
-            )}
-            {d && d.timeline.length === 0 && (
-              <p className="mt-2 rounded-xl border border-dashed border-line-2 px-3.5 py-5 text-center text-[12px] text-fg-3">
-                No retries or failovers — the first attempt served this request.
-              </p>
-            )}
-            {d && d.timeline.length > 0 && (
-              <ol className="mt-3">
-                {d.timeline.map((t, i) => (
-                  <li
-                    key={`${t.ts_ms}-${t.kind}-${t.message}`}
-                    className="relative flex gap-3 pb-4 last:pb-0"
-                  >
-                    {i < d.timeline.length - 1 && (
-                      <span aria-hidden className="absolute top-3.5 left-[5px] h-full w-px bg-line-2" />
-                    )}
-                    <span
-                      aria-hidden
-                      className={`relative z-10 mt-1 size-2.5 shrink-0 rounded-full border-2 ${TIMELINE_DOT[t.kind]}`}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                        <span className="text-[11px] font-semibold tracking-[0.04em] text-fg-3 uppercase">
-                          {TIMELINE_LABEL[t.kind]}
-                        </span>
-                        <span className="text-[11px] text-fg-3 num">
-                          +{formatMs(timelineOffset(d.timeline, i))}
-                        </span>
-                        {t.provider && <span className="text-[11px] text-fg-2">{t.provider}</span>}
-                        {t.account_name && <span className="text-[11px] text-fg-3">· {t.account_name}</span>}
-                      </div>
-                      <p className="mt-0.5 text-[12.5px] leading-snug">{t.message}</p>
-                      {t.code && <p className="mt-0.5 text-[11px] text-bad num">{t.code}</p>}
-                    </div>
-                  </li>
-                ))}
-              </ol>
-            )}
-          </section>
+          )}
         </div>
-      )}
+      </div>
+
+      <div className="grid grid-cols-3 gap-2">
+        <Metric label="TTFT" value={formatMs(row.ttft_ms ?? undefined)} />
+        <Metric label="Duration" value={formatMs(row.duration_ms)} />
+        <Metric label="Tokens" value={compact(row.tokens.in + row.tokens.out)} />
+      </div>
+
+      <section aria-label="Request lifecycle">
+        {detail.isPending && <Skeleton className="h-36" />}
+        {detail.isError && (
+          <ErrorState error={detail.error} onRetry={() => detail.refetch()} retrying={detail.isFetching} />
+        )}
+        {d && (
+          <ol className="flex flex-col">
+            {steps.map((s, i) => (
+              <li key={s.key} className="relative flex gap-3 pb-3.5 last:pb-0">
+                {i < steps.length - 1 && (
+                  <span aria-hidden className="absolute top-3 left-[4px] h-full w-[2px] bg-line" />
+                )}
+                <span aria-hidden className={`relative z-10 mt-1 size-2.5 shrink-0 rounded-full ${s.dot}`} />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="truncate text-[13px] font-medium text-fg">{s.title}</span>
+                    <span className="shrink-0 text-xs text-fg-3 num">{s.offset}</span>
+                  </div>
+                  <p className="mt-0.5 truncate text-xs text-fg-3">{s.subtitle}</p>
+                </div>
+              </li>
+            ))}
+          </ol>
+        )}
+      </section>
+
+      <div className="h-px bg-line" />
+
+      <dl className="flex flex-col gap-2.5 text-xs">
+        <KvRow label="Model" value={shortModelName(row.model)} />
+        <KvRow label="Provider" value={row.provider ?? "—"} />
+        <KvRow label="Account" value={row.account_name ?? "—"} />
+        <KvRow label="Tokens" value={`${compact(row.tokens.in)} in · ${compact(row.tokens.out)} out`} />
+        <KvRow label="Client" value={row.key_name ?? "—"} />
+      </dl>
+
+      <div className="mt-auto flex items-center gap-2 pt-2">
+        <button
+          type="button"
+          onClick={() => copy(row.id)}
+          className="inline-flex h-[34px] items-center justify-center gap-2 rounded-[10px] border border-line bg-panel px-3.5 text-[13px] font-medium text-fg transition-colors hover:border-line-2 hover:bg-panel-2"
+        >
+          {state === "copied" ? <Check size={14} className="text-ok" /> : <Copy size={14} />}
+          {state === "copied" ? "Copied" : "Copy ID"}
+        </button>
+        {row.account_id ? (
+          <Link
+            to="/accounts"
+            className="inline-flex h-[34px] items-center justify-center gap-2 rounded-[10px] border border-line bg-panel px-3.5 text-[13px] font-medium text-fg transition-colors hover:border-line-2 hover:bg-panel-2"
+          >
+            <UserRound size={14} />
+            Open account
+          </Link>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/** Mobile modal wrapper; on desktop `RequestDetailBody` renders inline inside the right inspector. */
+export function RequestDetail({ row, onClose }: { row: RequestRow | null; onClose: () => void }) {
+  return (
+    <Dialog open={row !== null} onClose={onClose} title="Request" width={540}>
+      {row && <RequestDetailBody row={row} />}
     </Dialog>
   );
 }
 
-function Field({ label, value }: { label: string; value: string }) {
+function Metric({ label, value }: { label: string; value: string }) {
   return (
-    <div className="min-w-0">
-      <dt className="text-[11px] text-fg-3">{label}</dt>
-      <dd className="truncate font-medium" title={value}>
+    <div className="rounded-[12px] bg-panel-2 p-3">
+      <p className="text-[11px] text-fg-3">{label}</p>
+      <p className="mt-1 truncate text-base leading-none font-semibold text-fg num">{value}</p>
+    </div>
+  );
+}
+
+function KvRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-center justify-between gap-3">
+      <dt className="shrink-0 text-fg-3">{label}</dt>
+      <dd className="truncate text-right font-medium text-fg-2 num" title={value}>
         {value}
       </dd>
     </div>

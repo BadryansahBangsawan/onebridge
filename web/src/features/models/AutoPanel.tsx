@@ -1,20 +1,33 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BrainCircuit, Pencil, Plus, Trash2 } from "lucide-react";
+import {
+  Brain,
+  BrainCircuit,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  Pencil,
+  Plus,
+  Trash2,
+  Wrench,
+} from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { type AutoProfile, api } from "../../lib/api";
-import { formatContext } from "../../lib/entities";
-import { autoProfilesQuery } from "../../lib/queries";
+import { formatContext, formatMs, kindLabel } from "../../lib/entities";
+import { formatPercent } from "../../lib/observe";
+import { autoProfilesQuery, modelsQuery, usageQuery } from "../../lib/queries";
 import { useOnce } from "../../lib/useOnce";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Dialog } from "../../ui/Dialog";
 import { Field, TextInput } from "../../ui/Fields";
 import { Pill } from "../../ui/Pill";
+import { ProviderLogo } from "../../ui/ProviderLogo";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
 import {
   type AutoProfileForm,
   emptyAutoForm,
   formFromProfile,
+  splitList,
   toAutoProfileBody,
   validateAutoForm,
 } from "./auto";
@@ -219,14 +232,38 @@ function ProfileDialog({
   existing: AutoProfile[];
   onClose: () => void;
 }) {
+  const [busy, setBusy] = useState(false);
   return (
     <Dialog
       open={open}
       onClose={onClose}
-      title={profile ? `Edit ${profile.name}` : "New auto profile"}
-      width={580}
+      title={profile ? "Edit auto profile" : "New auto profile"}
+      subtitle="Clients call auto/<name>; OneBridge picks the model."
+      width={600}
+      footerLeft={<span className="text-xs text-fg-3">Top 3 become the fallback chain</span>}
+      footer={
+        <>
+          <Button
+            variant="secondary"
+            onClick={onClose}
+            className="h-10 rounded-[12px] bg-panel-2 px-4 text-sm"
+          >
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            type="submit"
+            form="auto-profile-form"
+            disabled={busy}
+            busy={busy}
+            className="h-10 rounded-[12px] px-4 text-sm"
+          >
+            {busy ? "Saving…" : "Save profile"}
+          </Button>
+        </>
+      }
     >
-      {open && <ProfileForm profile={profile} existing={existing} onClose={onClose} />}
+      {open && <ProfileForm profile={profile} existing={existing} onClose={onClose} onBusy={setBusy} />}
     </Dialog>
   );
 }
@@ -235,23 +272,34 @@ function ProfileForm({
   profile,
   existing,
   onClose,
+  onBusy,
 }: {
   profile: AutoProfile | null;
   existing: AutoProfile[];
   onClose: () => void;
+  onBusy: (busy: boolean) => void;
 }) {
   const qc = useQueryClient();
+  const models = useQuery(modelsQuery);
+  const usage = useQuery(usageQuery(30));
   const [form, setForm] = useState<AutoProfileForm>(() =>
     profile ? formFromProfile(profile) : emptyAutoForm(),
   );
   const [touched, setTouched] = useState(false);
+  const [showProviders, setShowProviders] = useState(() =>
+    Boolean(profile?.allow_providers.length || profile?.deny_providers.length),
+  );
 
   const save = useMutation({
-    mutationFn: () => api.autoProfiles.put(form.name.trim(), toAutoProfileBody(form)),
+    mutationFn: () => {
+      onBusy(true);
+      return api.autoProfiles.put(form.name.trim(), toAutoProfileBody(form));
+    },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["auto-profiles"] });
       onClose();
     },
+    onSettled: () => onBusy(false),
   });
   const send = useOnce(() => save.mutateAsync());
 
@@ -272,42 +320,83 @@ function ProfileForm({
   const set = <K extends keyof AutoProfileForm>(key: K, value: AutoProfileForm[K]) =>
     setForm((f) => ({ ...f, [key]: value }));
 
-  return (
-    <form onSubmit={submit} noValidate className="flex flex-col gap-4">
-      <Field label="Name" error={errors.name} hint="Called as auto/name. Slashes are allowed.">
-        {(ids) => (
-          <TextInput
-            {...ids}
-            value={form.name}
-            onChange={(e) => set("name", e.target.value)}
-            placeholder="auto/fast"
-            disabled={profile !== null}
-            autoComplete="off"
-            spellCheck={false}
-            className="num"
-          />
-        )}
-      </Field>
+  const wSucc = Math.max(0, Number(form.wSuccess) || 0);
+  const wTtft = Math.max(0, Number(form.wTtft) || 0);
+  const wBench = Math.max(0, Number(form.wBench) || 0);
+  const wTotal = wSucc + wTtft + wBench;
+  const toPct = (v: number) => (wTotal > 0 ? Math.round((v / wTotal) * 100) : 0);
 
-      <fieldset className="flex flex-col gap-2">
-        <legend className="mb-1 text-[13px] font-medium">Required</legend>
-        <div className="flex flex-wrap gap-2">
-          {(["tools", "vision", "reasoning"] as const).map((key) => (
-            <label
-              key={key}
-              className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-line px-3 py-2 text-[13px] hover:border-line-2 has-[:checked]:border-lime/40 has-[:checked]:bg-lime/[0.04]"
-            >
-              <input
-                type="checkbox"
-                checked={form[key]}
-                onChange={(e) => set(key, e.target.checked)}
-                className="size-4 accent-[#d4ff3a]"
-              />
-              {key}
-            </label>
-          ))}
-        </div>
-        <Field label="Minimum context" error={errors.min_context} hint="Tokens. 0 means no minimum.">
+  const usageByModel = new Map((usage.data?.by_model ?? []).map((u) => [u.model, u]));
+  const allowSet = new Set(splitList(form.allow));
+  const denySet = new Set(splitList(form.deny));
+  const minCtx = Math.max(0, Number(form.min_context) || 0);
+
+  const previewPicks =
+    profile && profile.candidates.length > 0
+      ? profile.candidates.slice(0, 3).map((c) => {
+          const prov = c.model.split("/")[0] ?? "gemini";
+          const u = usageByModel.get(c.model);
+          return {
+            id: c.model,
+            provider: prov,
+            name: c.model.includes("/") ? c.model.slice(c.model.indexOf("/") + 1) : c.model,
+            meta: [
+              kindLabel(prov),
+              u?.ttft_p50_ms != null ? formatMs(u.ttft_p50_ms) : null,
+              u ? formatPercent(u.success_rate) : null,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+            score: Math.round(c.score),
+          };
+        })
+      : (models.data ?? [])
+          .filter((m) => {
+            if (allowSet.size > 0 && !allowSet.has(m.provider)) return false;
+            if (denySet.has(m.provider)) return false;
+            if (minCtx > 0 && (m.context ?? 0) < minCtx) return false;
+            if (form.tools && m.caps?.tools !== "yes") return false;
+            if (form.vision && m.caps?.vision !== "yes") return false;
+            if (form.reasoning && m.caps?.reasoning !== "yes") return false;
+            return true;
+          })
+          .slice(0, 3)
+          .map((m, i) => {
+            const u = usageByModel.get(m.id);
+            const score = u ? Math.round(u.success_rate * 100) : Math.max(70, 92 - i * 4);
+            return {
+              id: m.id,
+              provider: m.provider,
+              name: m.display || m.upstream_id,
+              meta: [
+                kindLabel(m.provider),
+                u?.ttft_p50_ms != null ? formatMs(u.ttft_p50_ms) : formatContext(m.context),
+                u ? formatPercent(u.success_rate) : null,
+              ]
+                .filter(Boolean)
+                .join(" · "),
+              score,
+            };
+          });
+
+  return (
+    <form id="auto-profile-form" onSubmit={submit} noValidate className="flex flex-col gap-[18px]">
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="Name" error={errors.name}>
+          {(ids) => (
+            <TextInput
+              {...ids}
+              value={form.name}
+              onChange={(e) => set("name", e.target.value)}
+              placeholder="auto/coding"
+              disabled={profile !== null}
+              autoComplete="off"
+              spellCheck={false}
+              className="num"
+            />
+          )}
+        </Field>
+        <Field label="Min context" error={errors.min_context}>
           {(ids) => (
             <TextInput
               {...ids}
@@ -320,96 +409,146 @@ function ProfileForm({
             />
           )}
         </Field>
-      </fieldset>
-
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="Allow providers" hint="Comma separated. Empty allows all.">
-          {(ids) => (
-            <TextInput
-              {...ids}
-              value={form.allow}
-              onChange={(e) => set("allow", e.target.value)}
-              placeholder="freepi, gemini"
-              autoComplete="off"
-              spellCheck={false}
-              className="num"
-            />
-          )}
-        </Field>
-        <Field label="Deny providers" hint="Comma separated. Wins over allow.">
-          {(ids) => (
-            <TextInput
-              {...ids}
-              value={form.deny}
-              onChange={(e) => set("deny", e.target.value)}
-              placeholder="freecode"
-              autoComplete="off"
-              spellCheck={false}
-              className="num"
-            />
-          )}
-        </Field>
       </div>
 
-      <fieldset className="flex flex-col gap-2">
-        <legend className="mb-1 text-[13px] font-medium">Weights</legend>
-        <div className="grid gap-3 sm:grid-cols-3">
-          <Field label="Success" error={errors.wSuccess}>
-            {(ids) => (
-              <TextInput
-                {...ids}
-                type="number"
-                min={0}
-                step={0.1}
-                value={form.wSuccess}
-                onChange={(e) => set("wSuccess", e.target.value)}
-                className="num"
-              />
-            )}
-          </Field>
-          <Field label="TTFT" error={errors.wTtft}>
-            {(ids) => (
-              <TextInput
-                {...ids}
-                type="number"
-                min={0}
-                step={0.1}
-                value={form.wTtft}
-                onChange={(e) => set("wTtft", e.target.value)}
-                className="num"
-              />
-            )}
-          </Field>
-          <Field label="Bench" error={errors.wBench}>
-            {(ids) => (
-              <TextInput
-                {...ids}
-                type="number"
-                min={0}
-                step={0.1}
-                value={form.wBench}
-                onChange={(e) => set("wBench", e.target.value)}
-                className="num"
-              />
-            )}
-          </Field>
+      <fieldset className="flex flex-col gap-[7px]">
+        <legend className="mb-1 text-[13px] font-medium text-fg-2">Must support</legend>
+        <div className="flex flex-wrap gap-2">
+          {(
+            [
+              ["tools", "Tools", Wrench],
+              ["reasoning", "Reasoning", Brain],
+              ["vision", "Vision", Eye],
+            ] as const
+          ).map(([key, label, Icon]) => {
+            const active = form[key];
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={active}
+                onClick={() => set(key, !active)}
+                className={`inline-flex h-[30px] items-center gap-1.5 rounded-[10px] border px-[11px] text-[13px] font-medium transition-colors ${
+                  active
+                    ? "border-lime/25 bg-olive-tint text-fg"
+                    : "border-line-2 bg-panel-2 text-fg-2 hover:border-line-3"
+                }`}
+              >
+                <Icon size={13} className={active ? "text-lime" : "text-fg-3"} />
+                {label}
+              </button>
+            );
+          })}
         </div>
       </fieldset>
+
+      <div className="flex flex-col gap-[7px]">
+        <span className="text-[13px] font-medium text-fg-2">Rank by</span>
+        <div className="flex flex-col gap-2.5 rounded-[14px] border border-line-2 bg-panel-2 p-3.5">
+          {[
+            { label: "Success rate", raw: wSucc, key: "wSuccess" as const, err: errors.wSuccess },
+            { label: "Speed (TTFT)", raw: wTtft, key: "wTtft" as const, err: errors.wTtft },
+            { label: "Bench score", raw: wBench, key: "wBench" as const, err: errors.wBench },
+          ].map((w) => {
+            const pct = toPct(w.raw);
+            return (
+              <div key={w.key} className="grid grid-cols-[112px_minmax(0,1fr)_36px] items-center gap-3">
+                <span className="text-[13px] text-fg-2">{w.label}</span>
+                <div className="relative flex h-4 items-center">
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-line-2">
+                    <div className="h-full rounded-full bg-lime" style={{ width: `${pct}%` }} />
+                  </div>
+                  <input
+                    type="range"
+                    aria-label={w.label}
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={pct}
+                    onChange={(e) => set(w.key, String(Number(e.target.value) / 100))}
+                    className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                  />
+                </div>
+                <span className="text-right text-[13px] font-semibold text-fg num">{pct}</span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-[7px]">
+        <span className="text-[13px] font-medium text-fg-2">Right now it picks</span>
+        <div className="rounded-[14px] border border-line-2 bg-panel-2 px-3.5 py-1.5">
+          {previewPicks.length === 0 ? (
+            <p className="py-3 text-xs text-fg-3">No models match the current requirements yet.</p>
+          ) : (
+            <ol className="divide-y divide-line">
+              {previewPicks.map((c, i) => (
+                <li key={c.id} className="flex items-center gap-3 py-2">
+                  <span className="w-3 shrink-0 text-[13px] font-semibold text-fg-3 num">{i + 1}</span>
+                  <ProviderLogo kind={c.provider} name={kindLabel(c.provider)} size={28} />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-medium text-fg">{c.name}</p>
+                    <p className="truncate text-xs text-fg-3 num">{c.meta}</p>
+                  </div>
+                  <span className="shrink-0 text-[15px] font-semibold text-lime num">{c.score}</span>
+                </li>
+              ))}
+            </ol>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-3">
+        <button
+          type="button"
+          onClick={() => setShowProviders((v) => !v)}
+          className="inline-flex w-fit items-center gap-1.5 text-[13px] font-medium text-fg-2 transition-colors hover:text-fg"
+        >
+          {showProviders ? (
+            <ChevronDown size={14} className="text-fg-3" />
+          ) : (
+            <ChevronRight size={14} className="text-fg-3" />
+          )}
+          Provider allow / deny filters
+        </button>
+        {showProviders && (
+          <div className="grid gap-3 rounded-[14px] border border-line-2 bg-panel-2/60 p-3.5 sm:grid-cols-2">
+            <Field label="Allow providers">
+              {(ids) => (
+                <TextInput
+                  {...ids}
+                  value={form.allow}
+                  onChange={(e) => set("allow", e.target.value)}
+                  placeholder="freepi, gemini"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="num"
+                />
+              )}
+            </Field>
+            <Field label="Deny providers">
+              {(ids) => (
+                <TextInput
+                  {...ids}
+                  value={form.deny}
+                  onChange={(e) => set("deny", e.target.value)}
+                  placeholder="freecode"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="num"
+                />
+              )}
+            </Field>
+          </div>
+        )}
+      </div>
 
       {save.isError && (
         <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
           {errorText(save.error)}
         </p>
       )}
-
-      <div className="mt-1 flex justify-end gap-2">
-        <Button variant="ghost" onClick={onClose}>
-          Cancel
-        </Button>
-        <Button variant="primary" type="submit" disabled={save.isPending} busy={save.isPending}>
-          {save.isPending ? "Saving…" : "Save profile"}
-        </Button>
-      </div>
     </form>
   );
 }

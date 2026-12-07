@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { KeyRound, Plus } from "lucide-react";
+import { KeyRound, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import type { ApiKey } from "../../lib/api";
 import { formatAgo, formatDate, formatDateTime } from "../../lib/format";
@@ -25,23 +25,39 @@ export function KeysPanel() {
   const [revoking, setRevoking] = useState<ApiKey | null>(null);
 
   const newKey = (
-    <Button variant="primary" size="sm" onClick={() => setCreating(true)}>
+    <Button
+      variant="primary"
+      size="sm"
+      onClick={() => setCreating(true)}
+      className="h-[30px] rounded-[9px] px-3 text-xs sm:h-[34px] sm:rounded-[10px] sm:px-3.5 sm:text-[13px]"
+    >
       <Plus size={14} />
-      New key
+      <span className="sm:hidden">Create</span>
+      <span className="hidden sm:inline">Create key</span>
     </Button>
   );
 
   return (
-    <section className="panel" aria-labelledby="keys-title">
-      <div className="flex items-center justify-between gap-3 px-[22px] pt-5 pb-3">
-        <h2 id="keys-title" className="text-[15px] font-semibold">
-          API keys
-        </h2>
-        {keys.data && keys.data.length > 0 && newKey}
+    <section className="panel overflow-hidden" aria-labelledby="keys-title">
+      <div className="flex items-center justify-between gap-3 px-4 pt-4 pb-3 sm:items-start sm:px-[22px] sm:pt-[22px] sm:pb-3.5">
+        <div className="min-w-0">
+          <h2 id="keys-title" className="text-[15px] font-semibold sm:text-base">
+            API keys
+          </h2>
+          <p className="mt-0.5 hidden text-xs text-fg-3 sm:block">
+            Clients use these on <code className="text-fg-2">/v1</code> and{" "}
+            <code className="text-fg-2">/p/:provider/v1</code>.
+          </p>
+        </div>
+        {keys.data && keys.data.length > 0 && <div className="shrink-0">{newKey}</div>}
       </div>
 
       {keys.isPending && (
-        <div className="flex flex-col gap-2 px-[22px] pb-5" role="status" aria-label="Loading API keys">
+        <div
+          className="flex flex-col gap-2 px-5 pb-5 sm:px-[22px]"
+          role="status"
+          aria-label="Loading API keys"
+        >
           <Skeleton className="h-14" />
           <Skeleton className="h-14" />
           <Skeleton className="h-14" />
@@ -59,58 +75,81 @@ export function KeysPanel() {
       )}
 
       {keys.data && keys.data.length > 0 && (
-        <ul className="flex flex-col gap-0.5 px-2 pb-2">
-          {sortKeys(keys.data).map((k) => {
-            const revoked = k.revoked_at_ms !== null;
-            return (
-              <li
-                key={k.id}
-                className={`flex flex-wrap items-center gap-x-4 gap-y-2 rounded-2xl px-3.5 py-3 hover:bg-panel-2 ${revoked ? "opacity-60" : ""}`}
-              >
-                <div className="min-w-0 flex-1 basis-48 overflow-hidden">
-                  <p className="truncate text-sm font-semibold">{k.name}</p>
-                  <p className="mt-0.5 text-xs text-fg-3">
-                    Created {formatDate(k.created_at_ms)} ·{" "}
-                    {k.last_used_at_ms ? (
+        <div className="px-2 pb-2 sm:px-3 sm:pb-3">
+          <div className="hidden grid-cols-[minmax(0,1.4fr)_140px_110px_48px] gap-3 px-3 py-2 text-xs text-fg-3 sm:grid">
+            <span>Name</span>
+            <span>Scope</span>
+            <span>Last used</span>
+            <span className="sr-only">Action</span>
+          </div>
+          <ul className="flex flex-col gap-0.5">
+            {sortKeys(keys.data).map((k) => {
+              const revoked = k.revoked_at_ms !== null;
+              const lastUsed = revoked
+                ? "Revoked"
+                : k.last_used_at_ms
+                  ? formatAgo(k.last_used_at_ms)
+                  : "Never used";
+              return (
+                <li
+                  key={k.id}
+                  className={`flex items-center justify-between gap-3 rounded-[14px] px-2.5 py-2 transition-colors hover:bg-panel-2/70 sm:grid sm:grid-cols-[minmax(0,1.4fr)_140px_110px_48px] sm:px-3 sm:py-2.5 ${
+                    revoked ? "opacity-55" : ""
+                  }`}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <span className="grid size-[30px] shrink-0 place-items-center rounded-[9px] bg-raise text-lime">
+                      <KeyRound size={14} />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[13.5px] font-semibold text-fg">{k.name}</p>
+                      <p
+                        className="truncate text-xs text-fg-3 num"
+                        title={`Created ${formatDate(k.created_at_ms)}`}
+                      >
+                        ob_••••{k.id.slice(-4)}
+                        <span className="sm:hidden"> · {lastUsed}</span>
+                      </p>
+                    </div>
+                  </div>
+
+                  <p className="hidden truncate text-[13px] text-fg-2 sm:block">
+                    {k.scopes.map(scopeLabel).join(", ")}
+                  </p>
+
+                  <div className="hidden text-xs text-fg-3 sm:block">
+                    {revoked ? (
+                      <Pill tone="neutral">Revoked</Pill>
+                    ) : k.last_used_at_ms ? (
                       <time
                         dateTime={new Date(k.last_used_at_ms).toISOString()}
                         title={formatDateTime(k.last_used_at_ms)}
                       >
-                        used {formatAgo(k.last_used_at_ms)}
+                        {formatAgo(k.last_used_at_ms)}
                       </time>
                     ) : (
-                      "never used"
+                      "Never used"
                     )}
-                  </p>
-                </div>
-                <ul className="flex flex-wrap gap-1.5" aria-label="Scopes">
-                  {k.scopes.map((s) => (
-                    <li
-                      key={scopeLabel(s)}
-                      className="rounded-lg border border-line-2 bg-panel-2 px-2 py-0.5 text-[11px] font-medium text-fg-2"
-                    >
-                      {scopeLabel(s)}
-                    </li>
-                  ))}
-                </ul>
-                <div className="flex w-[104px] justify-end">
-                  {revoked ? (
-                    <Pill tone="neutral">Revoked</Pill>
-                  ) : (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => setRevoking(k)}
-                      aria-label={`Revoke ${k.name}`}
-                    >
-                      Revoke
-                    </Button>
-                  )}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
+                  </div>
+
+                  <div className="flex shrink-0 justify-end">
+                    {!revoked && (
+                      <button
+                        type="button"
+                        onClick={() => setRevoking(k)}
+                        aria-label={`Revoke ${k.name}`}
+                        title="Revoke key"
+                        className="grid size-8 place-items-center rounded-[10px] border border-line bg-panel text-bad transition-colors hover:border-bad/30 hover:bg-bad/12"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
       )}
 
       <CreateKeyDialog open={creating} onClose={() => setCreating(false)} />

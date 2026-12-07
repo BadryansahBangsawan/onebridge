@@ -13,11 +13,11 @@ const KIND_LABEL: Record<string, string> = {
 
 const KIND_COLOR: Record<string, string> = {
   gemini: "#7aa2ff",
-  freecode: "#f59e0b",
+  freecode: "#f472b6",
   freepi: "#2dd4bf",
-  free: "#a3e635",
+  free: "#a78bfa",
   commandcode: "#fb923c",
-  antigravity: "#c084fc",
+  antigravity: "#e4e4e7",
   "openai-compat": "#94a3b8",
 };
 
@@ -78,7 +78,7 @@ export const STATUS_LABEL: Record<AccountStatus, string> = {
 export const STATUS_TONE: Record<AccountStatus, Tone> = {
   active: "ok",
   cooling: "warn",
-  expired: "warn",
+  expired: "bad",
   exhausted: "bad",
   degraded: "warn",
   quarantined: "bad",
@@ -141,7 +141,7 @@ const modelCapsKeys: (keyof ModelCaps)[] = ["tools", "vision", "reasoning"];
 /** Capability chips for a model; `null` caps means the provider didn't say. */
 export function capLabels(caps: Model["caps"]): string[] {
   if (caps === null) return [];
-  return modelCapsKeys.filter((k) => caps[k]);
+  return modelCapsKeys.filter((k) => caps[k] === "yes");
 }
 
 export const CAP_LABEL: Record<string, string> = {

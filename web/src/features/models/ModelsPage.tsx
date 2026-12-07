@@ -1,28 +1,20 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  Boxes,
-  BrainCircuit,
-  FileText,
-  FilterX,
-  FlaskConical,
-  ListOrdered,
-  MessageSquareText,
-  RefreshCw,
-  Route,
-  Search,
-} from "lucide-react";
-import { type ReactNode, useState } from "react";
-import { api, type Model } from "../../lib/api";
-import { CAP_LABEL, capLabels, formatContext, kindLabel } from "../../lib/entities";
-import { modelsQuery } from "../../lib/queries";
+import { Boxes, FilterX, Play, Plus, RefreshCw, Search } from "lucide-react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { api, type Model, type TestResult } from "../../lib/api";
+import { CAP_LABEL, capLabels, formatContext, formatMs, kindLabel } from "../../lib/entities";
+import { autoProfilesQuery, combosQuery, modelsQuery, usageQuery } from "../../lib/queries";
 import { Button } from "../../ui/Button";
+import { Dialog } from "../../ui/Dialog";
 import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
+import { Pager } from "../../ui/Pager";
 import type { Tone } from "../../ui/Pill";
 import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
+import { Segmented } from "../../ui/Segmented";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
-import { TestPanel } from "../../ui/TestPanel";
+import { paginate } from "../accounts/filter";
 import { AliasesPanel } from "./AliasesPanel";
 import { AutoPanel } from "./AutoPanel";
 import { BenchPanel } from "./BenchPanel";
@@ -35,7 +27,7 @@ import {
   providerTabs,
   syncSummary,
 } from "./catalog";
-import { ModelPrompt } from "./ModelPrompt";
+import { type InspectorMode, ModelInspector } from "./ModelInspector";
 import { PromptsPanel } from "./PromptsPanel";
 
 const STATUS_TONE: Record<Model["status"], Tone> = {
@@ -45,29 +37,41 @@ const STATUS_TONE: Record<Model["status"], Tone> = {
   unknown: "neutral",
 };
 
+const STATUS_DOT: Record<Model["status"], string> = {
+  ok: "bg-ok",
+  limited: "bg-warn",
+  down: "bg-bad",
+  unknown: "bg-fg-3",
+};
+
 const STATUS_LABEL: Record<Model["status"], string> = {
-  ok: "OK",
-  limited: "Limited",
-  down: "Down",
+  ok: "Ready",
+  limited: "Rate-limited",
+  down: "Not answering",
   unknown: "Unknown",
 };
 
-type TopTab = "catalog" | "auto" | "bench" | "combos" | "aliases" | "prompts";
+type SectionTab = "catalog" | "auto" | "combos" | "bench" | "aliases" | "prompts";
 
-const TOP_TABS: { value: TopTab; label: string; icon: typeof Boxes }[] = [
-  { value: "catalog", label: "Catalog", icon: Boxes },
-  { value: "auto", label: "Auto", icon: BrainCircuit },
-  { value: "bench", label: "Bench", icon: FlaskConical },
-  { value: "combos", label: "Combos", icon: ListOrdered },
-  { value: "aliases", label: "Aliases", icon: Route },
-  { value: "prompts", label: "System prompts", icon: FileText },
-];
+const MODELS_PAGE_SIZE = 12;
 
 export function ModelsPage() {
   const models = useQuery(modelsQuery);
+  const autoProfiles = useQuery(autoProfilesQuery);
+  const combos = useQuery(combosQuery);
+  const usage = useQuery(usageQuery(30));
   const qc = useQueryClient();
+
+  const [section, setSection] = useState<SectionTab>("catalog");
   const [view, setView] = useState<ModelView>(EMPTY_MODEL_VIEW);
-  const [tab, setTab] = useState<TopTab>("catalog");
+  const [page, setPage] = useState(1);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [mobileSheet, setMobileSheet] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const [inspectorMode, setInspectorMode] = useState<InspectorMode>("test");
+  const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
+  const [testingModel, setTestingModel] = useState<string | null>(null);
+  const [testError, setTestError] = useState<unknown>(null);
 
   const sync = useMutation({
     mutationFn: () => api.models.sync(),
@@ -77,58 +81,195 @@ export function ModelsPage() {
     },
   });
 
+  const testMutation = useMutation({
+    mutationFn: async (modelId: string) => {
+      setTestingModel(modelId);
+      setTestError(null);
+      return api.models.test(modelId);
+    },
+    onSuccess: (res, modelId) => {
+      setTestResults((prev) => ({ ...prev, [modelId]: res }));
+    },
+    onError: (err) => setTestError(err),
+    onSettled: () => setTestingModel(null),
+  });
+
   const all = models.data ?? [];
   const filtered = filterModels(all, view);
+  const current = paginate(filtered, page, MODELS_PAGE_SIZE);
   const tabs = providerTabs(all);
+
+  const usageByModel = useMemo(
+    () => new Map((usage.data?.by_model ?? []).map((u) => [u.model, u])),
+    [usage.data],
+  );
+
+  useEffect(() => {
+    if (section !== "catalog") return;
+    if (current.items.length > 0 && !current.items.some((m) => m.id === selectedId)) {
+      setSelectedId(current.items[0]?.id ?? null);
+    }
+  }, [current.items, section, selectedId]);
+
+  const selectedModel = current.items.find((m) => m.id === selectedId) ?? current.items[0] ?? null;
+
+  const filterTabValue = section === "catalog" ? `prov:${view.provider}` : `sec:${section}`;
+  const visibleProviderTabs = tabs.slice(0, 4);
+  const filterOptions = [
+    { value: "prov:", label: "All", badge: all.length },
+    ...visibleProviderTabs.map((t) => ({
+      value: `prov:${t.provider}`,
+      label: kindLabel(t.provider),
+      badge: t.count,
+    })),
+    { value: "sec:auto", label: "Auto", badge: autoProfiles.data?.length },
+    { value: "sec:combos", label: "Combos", badge: combos.data?.length },
+    { value: "sec:bench", label: "Bench" },
+    { value: "sec:aliases", label: "Aliases" },
+    { value: "sec:prompts", label: "Prompts" },
+  ];
+
+  function handleTabChange(val: string) {
+    if (val.startsWith("prov:")) {
+      setSection("catalog");
+      setView((v) => ({ ...v, provider: val.slice(5) }));
+      setPage(1);
+    } else if (val.startsWith("sec:")) {
+      setSection(val.slice(4) as SectionTab);
+    }
+  }
+
+  function runTest(modelId: string) {
+    setSelectedId(modelId);
+    setInspectorMode("test");
+    testMutation.mutate(modelId);
+  }
+
+  const headerActions = (
+    <>
+      <Button
+        variant="secondary"
+        onClick={() => sync.mutate()}
+        disabled={sync.isPending}
+        busy={sync.isPending}
+        className="hidden sm:inline-flex"
+      >
+        <RefreshCw size={14} className={sync.isPending ? "animate-spin" : ""} />
+        {sync.isPending ? "Syncing…" : "Sync catalog"}
+      </Button>
+      <Button
+        variant="secondary"
+        size="icon"
+        onClick={() => setMobileSearchOpen((v) => !v)}
+        aria-label="Search models"
+        aria-expanded={mobileSearchOpen}
+        className="sm:hidden"
+      >
+        <Search size={17} />
+      </Button>
+      <Button variant="primary" onClick={() => setSection("combos")} className="hidden sm:inline-flex">
+        <Plus size={15} />
+        New combo
+      </Button>
+      <Button
+        variant="primary"
+        size="icon"
+        onClick={() => setSection("combos")}
+        aria-label="New combo"
+        className="sm:hidden"
+      >
+        <Plus size={17} />
+      </Button>
+    </>
+  );
 
   return (
     <Page>
-      <PageHeader
-        title="Models"
-        badge={
-          tab === "catalog" && models.data ? (
-            <span className="text-[15px] text-fg-3 num">{all.length}</span>
-          ) : undefined
-        }
-        actions={
-          tab === "catalog" ? (
-            <Button size="sm" onClick={() => sync.mutate()} disabled={sync.isPending} busy={sync.isPending}>
-              <RefreshCw size={14} className={sync.isPending ? "animate-spin" : ""} />
-              {sync.isPending ? "Syncing…" : "Sync catalog"}
-            </Button>
-          ) : undefined
-        }
-      />
+      <PageHeader title="Models" count={models.data ? all.length : undefined} actions={headerActions} />
 
-      <div
-        className="mb-5 flex items-center gap-1 overflow-x-auto rounded-[13px] border border-line bg-panel p-1"
-        role="tablist"
-        aria-label="Models sections"
-      >
-        {TOP_TABS.map((t) => (
-          <button
-            key={t.value}
-            type="button"
-            role="tab"
-            aria-selected={tab === t.value}
-            onClick={() => setTab(t.value)}
-            className={`inline-flex h-[34px] shrink-0 items-center gap-1.5 rounded-[9px] px-3 text-[13px] whitespace-nowrap transition-colors ${
-              tab === t.value ? "bg-raise font-semibold text-fg" : "font-medium text-fg-3 hover:text-fg"
-            }`}
+      <div className="mb-4 flex min-w-0 flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
+        <div className="hidden min-w-0 sm:block">
+          <Segmented
+            options={filterOptions}
+            value={filterTabValue}
+            onChange={handleTabChange}
+            ariaLabel="Models views"
+          />
+        </div>
+
+        <div
+          className="flex w-full min-w-0 items-center gap-2 overflow-x-auto pb-1 sm:hidden"
+          role="tablist"
+          aria-label="Models views"
+        >
+          {filterOptions.map((opt) => {
+            const active = opt.value === filterTabValue;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => handleTabChange(opt.value)}
+                className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-xs whitespace-nowrap transition-colors ${
+                  active ? "border-line-3 bg-line-2 font-semibold text-fg" : "border-line bg-panel text-fg-3"
+                }`}
+              >
+                <span>{opt.label}</span>
+                {opt.badge !== undefined && <span className="text-[11px] text-fg-3 num">{opt.badge}</span>}
+              </button>
+            );
+          })}
+        </div>
+
+        {section === "catalog" && all.length > 0 && (
+          <div
+            className={`${
+              mobileSearchOpen || view.search || view.capability ? "flex" : "hidden"
+            } shrink-0 flex-col gap-2 sm:flex sm:flex-row sm:items-center`}
           >
-            <t.icon size={14} />
-            {t.label}
-          </button>
-        ))}
+            <label className="relative flex min-w-0 flex-1 items-center sm:w-[220px] sm:flex-none">
+              <Search size={14} className="pointer-events-none absolute left-3 text-fg-3" />
+              <span className="sr-only">Search models</span>
+              <input
+                type="search"
+                value={view.search}
+                onChange={(e) => {
+                  setView((v) => ({ ...v, search: e.target.value }));
+                  setPage(1);
+                }}
+                placeholder="Search models"
+                className="h-[38px] w-full rounded-xl border border-line bg-panel pr-3 pl-9 text-[13px] placeholder:text-fg-3 focus:border-lime/50 focus:outline-none"
+              />
+            </label>
+            <label className="sr-only" htmlFor="model-capability">
+              Capability
+            </label>
+            <select
+              id="model-capability"
+              value={view.capability}
+              onChange={(e) => {
+                setView((v) => ({ ...v, capability: e.target.value as "" | Capability }));
+                setPage(1);
+              }}
+              className="h-[38px] self-start rounded-xl border border-line bg-panel pl-3.5 pr-8 text-[13px] focus:border-lime/50 focus:outline-none"
+            >
+              <option value="">Any capability</option>
+              <option value="tools">Tools</option>
+              <option value="vision">Vision</option>
+              <option value="reasoning">Reasoning</option>
+            </select>
+          </div>
+        )}
       </div>
 
-      {tab === "auto" && <AutoPanel />}
-      {tab === "bench" && <BenchPanel />}
-      {tab === "combos" && <CombosPanel />}
-      {tab === "aliases" && <AliasesPanel />}
-      {tab === "prompts" && <PromptsPanel />}
+      {section === "auto" && <AutoPanel />}
+      {section === "combos" && <CombosPanel />}
+      {section === "bench" && <BenchPanel />}
+      {section === "aliases" && <AliasesPanel />}
+      {section === "prompts" && <PromptsPanel />}
 
-      {tab === "catalog" && (
+      {section === "catalog" && (
         <>
           {sync.isSuccess && (
             <p role="status" className="mb-4 rounded-xl bg-ok/10 px-3 py-2 text-[13px] text-ok">
@@ -175,191 +316,201 @@ export function ModelsPage() {
             </section>
           )}
 
-          {all.length > 0 && (
-            <>
-              <div className="mb-4 flex flex-col gap-3">
-                <div
-                  className="flex items-center gap-2 overflow-x-auto pb-1"
-                  role="tablist"
-                  aria-label="Provider"
+          {all.length > 0 &&
+            (filtered.length === 0 ? (
+              <section className="panel">
+                <Empty
+                  icon={<FilterX size={20} />}
+                  title="No models match"
+                  action={
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        setView(EMPTY_MODEL_VIEW);
+                        setPage(1);
+                      }}
+                    >
+                      Clear filters
+                    </Button>
+                  }
                 >
-                  <Tab
-                    active={view.provider === ""}
-                    onClick={() => setView((v) => ({ ...v, provider: "" }))}
-                    label="All"
-                    count={all.length}
+                  Try another provider, capability or search term.
+                </Empty>
+              </section>
+            ) : (
+              <div className="grid min-w-0 items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
+                <section
+                  className="panel flex min-w-0 flex-col gap-1.5 p-2 sm:p-3"
+                  aria-label="Model catalog"
+                >
+                  <div className="hidden grid-cols-[minmax(0,1fr)_76px] gap-3 px-3.5 py-2 text-xs text-fg-3 md:grid">
+                    <div className="grid grid-cols-[minmax(0,2.2fr)_56px_132px_58px_110px] gap-3">
+                      <span>Model</span>
+                      <span>Context</span>
+                      <span>Capabilities</span>
+                      <span>TTFT</span>
+                      <span>Status</span>
+                    </div>
+                    <span className="sr-only">Action</span>
+                  </div>
+                  <ul className="flex min-w-0 flex-col gap-1">
+                    {current.items.map((m) => {
+                      const active = selectedModel?.id === m.id;
+                      const caps = capLabels(m.caps);
+                      const modelUsage = usageByModel.get(m.id);
+                      const isTesting = testingModel === m.id;
+
+                      return (
+                        <li
+                          key={m.id}
+                          aria-current={active ? "true" : undefined}
+                          className={`flex min-w-0 items-center justify-between gap-2.5 rounded-[14px] border px-2.5 py-2 transition-colors md:grid md:grid-cols-[minmax(0,1fr)_76px] md:gap-3 md:px-3 ${
+                            active
+                              ? "border-transparent md:border-lime/25 md:bg-lime/[0.04]"
+                              : "border-transparent hover:bg-panel-2/70"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedId(m.id);
+                              if (window.innerWidth < 1280) setMobileSheet(true);
+                            }}
+                            className="flex min-w-0 flex-1 items-center gap-3 text-left md:grid md:grid-cols-[minmax(0,2.2fr)_56px_132px_58px_110px] md:gap-3"
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-3">
+                              <ProviderLogo kind={m.provider} name={kindLabel(m.provider)} size={32} />
+                              <div className="min-w-0 flex-1">
+                                <p className="flex items-center gap-1.5">
+                                  <span className="truncate text-[14px] font-semibold text-fg">
+                                    {m.display || m.upstream_id}
+                                  </span>
+                                  {m.new && <Badge tone="ok">New</Badge>}
+                                  {m.gone && <Badge tone="bad">Gone</Badge>}
+                                </p>
+                                <p
+                                  className="hidden truncate text-[11.5px] text-fg-3 md:block num"
+                                  title={m.id}
+                                >
+                                  {m.id}
+                                </p>
+                                <p className="mt-0.5 flex items-center gap-1.5 text-xs text-fg-3 md:hidden">
+                                  <span
+                                    aria-hidden
+                                    className={`size-1.5 shrink-0 rounded-full ${STATUS_DOT[m.status]}`}
+                                  />
+                                  <span>{STATUS_LABEL[m.status]}</span>
+                                  {modelUsage?.ttft_p50_ms != null && (
+                                    <span className="num">· {formatMs(modelUsage.ttft_p50_ms)}</span>
+                                  )}
+                                </p>
+                              </div>
+                            </div>
+
+                            <span className="hidden text-[12.5px] text-fg-2 num md:block">
+                              {formatContext(m.context)}
+                            </span>
+
+                            <div className="hidden flex-wrap items-center gap-1 md:flex">
+                              {m.caps === null ||
+                              (m.caps.tools === "unknown" &&
+                                m.caps.vision === "unknown" &&
+                                m.caps.reasoning === "unknown") ? (
+                                <span className="text-xs text-fg-4">—</span>
+                              ) : caps.length === 0 ? (
+                                <span className="text-xs text-fg-3">text</span>
+                              ) : (
+                                caps.map((cap) => (
+                                  <span
+                                    key={cap}
+                                    className="rounded-[7px] bg-raise px-1.5 py-0.5 text-[11px] font-medium text-fg-2"
+                                  >
+                                    {CAP_LABEL[cap] ?? cap}
+                                  </span>
+                                ))
+                              )}
+                            </div>
+
+                            <span className="hidden text-xs text-fg-2 num md:block">
+                              {modelUsage?.ttft_p50_ms != null ? formatMs(modelUsage.ttft_p50_ms) : "—"}
+                            </span>
+
+                            <div className="hidden md:block">
+                              <Pill tone={STATUS_TONE[m.status]}>{STATUS_LABEL[m.status]}</Pill>
+                            </div>
+                          </button>
+
+                          <div className="flex shrink-0 items-center justify-end">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                runTest(m.id);
+                                if (window.innerWidth < 1280) setMobileSheet(true);
+                              }}
+                              disabled={isTesting}
+                              className={`inline-flex h-[30px] items-center gap-1.5 rounded-[9px] px-2.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                                active
+                                  ? "bg-raise text-fg hover:bg-line-2 md:bg-lime md:text-ink md:hover:bg-lime-hover"
+                                  : "bg-raise text-fg hover:bg-line-2"
+                              }`}
+                            >
+                              <Play size={11} />
+                              {isTesting ? "…" : "Test"}
+                            </button>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  <div className="mt-auto border-t border-line px-2 pt-2">
+                    <Pager
+                      page={current.page}
+                      pages={current.pages}
+                      total={current.total}
+                      pageSize={MODELS_PAGE_SIZE}
+                      onPage={setPage}
+                    />
+                  </div>
+                </section>
+
+                <div className="hidden xl:flex xl:flex-col">
+                  <ModelInspector
+                    model={selectedModel}
+                    usage={selectedModel ? usageByModel.get(selectedModel.id) : undefined}
+                    models={all}
+                    mode={inspectorMode}
+                    onMode={setInspectorMode}
+                    testResult={selectedModel ? (testResults[selectedModel.id] ?? null) : null}
+                    testError={testError}
+                    testing={selectedModel ? testingModel === selectedModel.id : false}
+                    onRunTest={runTest}
+                    onClose={inspectorMode === "prompt" ? () => setInspectorMode("test") : undefined}
                   />
-                  {tabs.map((t) => (
-                    <Tab
-                      key={t.provider}
-                      active={view.provider === t.provider}
-                      onClick={() => setView((v) => ({ ...v, provider: t.provider }))}
-                      label={kindLabel(t.provider)}
-                      count={t.count}
-                    />
-                  ))}
-                </div>
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                  <label className="relative flex min-w-0 flex-1 items-center sm:max-w-[300px]">
-                    <Search size={15} className="pointer-events-none absolute left-3 text-fg-3" />
-                    <span className="sr-only">Search models</span>
-                    <input
-                      type="search"
-                      value={view.search}
-                      onChange={(e) => setView((v) => ({ ...v, search: e.target.value }))}
-                      placeholder="Search models"
-                      className="h-[38px] w-full rounded-xl border border-line bg-panel pr-3 pl-9 text-[13px] placeholder:text-fg-3 focus:border-lime/50 focus:outline-none"
-                    />
-                  </label>
-                  <label className="sr-only" htmlFor="model-capability">
-                    Capability
-                  </label>
-                  <select
-                    id="model-capability"
-                    value={view.capability}
-                    onChange={(e) =>
-                      setView((v) => ({ ...v, capability: e.target.value as "" | Capability }))
-                    }
-                    className="h-[38px] self-start rounded-xl border border-line bg-panel px-3 text-[13px] focus:border-lime/50 focus:outline-none"
-                  >
-                    <option value="">Any capability</option>
-                    <option value="tools">Tools</option>
-                    <option value="vision">Vision</option>
-                    <option value="reasoning">Reasoning</option>
-                  </select>
                 </div>
               </div>
-
-              {filtered.length === 0 ? (
-                <section className="panel">
-                  <Empty
-                    icon={<FilterX size={20} />}
-                    title="No models match"
-                    action={
-                      <Button size="sm" onClick={() => setView(EMPTY_MODEL_VIEW)}>
-                        Clear filters
-                      </Button>
-                    }
-                  >
-                    Try another provider, capability or search term.
-                  </Empty>
-                </section>
-              ) : (
-                <section className="panel overflow-hidden" aria-label="Model catalog">
-                  <div className="hidden grid-cols-[minmax(0,2fr)_70px_170px_70px_100px_74px] gap-3 border-b border-line px-5 py-3 text-xs text-fg-3 md:grid">
-                    <span>Model</span>
-                    <span>Context</span>
-                    <span>Capabilities</span>
-                    <span>Status</span>
-                    <span>Last seen</span>
-                    <span className="text-right">Test</span>
-                  </div>
-                  <ul>
-                    {filtered.map((m) => (
-                      <ModelRow key={m.id} model={m} />
-                    ))}
-                  </ul>
-                </section>
-              )}
-            </>
-          )}
+            ))}
         </>
       )}
+
+      <Dialog
+        open={mobileSheet && selectedModel !== null}
+        onClose={() => setMobileSheet(false)}
+        title={selectedModel?.display || selectedModel?.upstream_id || "Model"}
+        width={480}
+      >
+        <ModelInspector
+          model={selectedModel}
+          usage={selectedModel ? usageByModel.get(selectedModel.id) : undefined}
+          models={all}
+          mode={inspectorMode}
+          onMode={setInspectorMode}
+          testResult={selectedModel ? (testResults[selectedModel.id] ?? null) : null}
+          testError={testError}
+          testing={selectedModel ? testingModel === selectedModel.id : false}
+          onRunTest={runTest}
+        />
+      </Dialog>
     </Page>
-  );
-}
-
-function ModelRow({ model: m }: { model: Model }) {
-  const [panel, setPanel] = useState<"test" | "prompt" | null>(null);
-  const test = useMutation({
-    mutationFn: () => api.models.test(m.id),
-    onSuccess: () => setPanel("test"),
-  });
-  const caps = capLabels(m.caps);
-
-  return (
-    <li className="border-b border-line/70 px-5 py-3 last:border-b-0 hover:bg-panel-2/60">
-      <div className="grid gap-3 md:grid-cols-[minmax(0,2fr)_70px_170px_70px_100px_74px] md:items-center">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <ProviderLogo kind={m.provider} name={kindLabel(m.provider)} size={30} />
-          <div className="min-w-0">
-            <p className="flex items-center gap-2">
-              <span className="truncate text-sm font-semibold">{m.display || m.upstream_id}</span>
-              {m.new && <Badge tone="ok">New</Badge>}
-              {m.gone && <Badge tone="bad">Gone</Badge>}
-            </p>
-            <p className="truncate text-xs text-fg-3 num" title={m.id}>
-              {m.id}
-            </p>
-          </div>
-        </div>
-        <span className="text-[13px] text-fg-2 num md:text-left">
-          <span className="mr-1.5 text-fg-3 md:hidden">Context</span>
-          {formatContext(m.context)}
-        </span>
-        <div className="flex flex-wrap items-center gap-1">
-          {m.caps === null ? (
-            <span className="text-xs text-fg-3 italic">unknown</span>
-          ) : caps.length === 0 ? (
-            <span className="text-xs text-fg-3">text only</span>
-          ) : (
-            caps.map((cap) => (
-              <span
-                key={cap}
-                className="rounded-[7px] bg-raise px-2 py-0.5 text-[11px] font-medium text-fg-2"
-              >
-                {CAP_LABEL[cap] ?? cap}
-              </span>
-            ))
-          )}
-        </div>
-        <div>
-          <Pill tone={STATUS_TONE[m.status]}>{STATUS_LABEL[m.status]}</Pill>
-        </div>
-        <span className="text-xs text-fg-3 num">
-          <span className="mr-1.5 md:hidden">Last seen</span>
-          {new Date(m.last_seen_ms).toLocaleDateString()}
-        </span>
-        <div className="flex items-center gap-1.5 md:justify-end">
-          <Button
-            size="sm"
-            onClick={() => {
-              setPanel("test");
-              test.mutate();
-            }}
-            disabled={test.isPending}
-            busy={test.isPending}
-          >
-            {test.isPending ? "Testing…" : "Test"}
-          </Button>
-          <Button
-            size="sm"
-            variant={panel === "prompt" ? "secondary" : "ghost"}
-            aria-label={`System prompt for ${m.id}`}
-            aria-pressed={panel === "prompt"}
-            title="System prompt"
-            onClick={() => setPanel(panel === "prompt" ? null : "prompt")}
-          >
-            <MessageSquareText size={14} />
-          </Button>
-        </div>
-      </div>
-      {test.isError && (
-        <p role="alert" className="mt-2 rounded-xl bg-bad/10 px-3 py-2 text-xs text-bad">
-          {errorText(test.error)}
-        </p>
-      )}
-      {panel === "test" && (test.data || test.isError) && (
-        <div className="mt-2">
-          <TestPanel result={test.data ?? null} />
-        </div>
-      )}
-      {panel === "prompt" && (
-        <div className="mt-2">
-          <ModelPrompt modelId={m.id} />
-        </div>
-      )}
-    </li>
   );
 }
 
@@ -372,32 +523,5 @@ function Badge({ tone, children }: { tone: "ok" | "bad"; children: ReactNode }) 
     >
       {children}
     </span>
-  );
-}
-
-function Tab({
-  active,
-  onClick,
-  label,
-  count,
-}: {
-  active: boolean;
-  onClick: () => void;
-  label: string;
-  count: number;
-}) {
-  return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={active}
-      onClick={onClick}
-      className={`inline-flex h-[34px] shrink-0 items-center gap-1.5 rounded-[9px] px-3 text-[13px] whitespace-nowrap ${
-        active ? "bg-raise font-semibold text-fg" : "font-medium text-fg-3 hover:text-fg"
-      }`}
-    >
-      {label}
-      <span className="text-xs text-fg-3 num">{count}</span>
-    </button>
   );
 }

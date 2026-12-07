@@ -19,7 +19,7 @@ export function providerTabs(models: Model[]): { provider: string; count: number
 }
 
 export function matchesCapability(m: Model, cap: Capability): boolean {
-  return !!m.caps?.[cap];
+  return m.caps?.[cap] === "yes";
 }
 
 export function filterModels(models: Model[], view: ModelView): Model[] {

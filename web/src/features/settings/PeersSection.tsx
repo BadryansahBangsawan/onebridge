@@ -37,7 +37,6 @@ export function PeersSection() {
       id="peers"
       title="Peers"
       description="Other OneBridge hosts this dashboard can switch to. The admin key is sealed and shown only by its last four characters."
-      className="xl:col-span-2"
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <p className="text-[13px] text-fg-2">

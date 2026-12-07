@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Outlet, redirect, useRouterState } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { CommandPalette } from "../features/shell/CommandPalette";
 import { OfflineBanner } from "../features/shell/OfflineBanner";
 import { ShellContext } from "../features/shell/ShellContext";
 import { Sidebar } from "../features/shell/Sidebar";
@@ -53,15 +54,31 @@ function AppShell() {
   const [stream, setStream] = useState<StreamStatus>("connecting");
   const { collapsed, toggle } = useCollapsed();
   const [drawer, setDrawer] = useState(false);
+  const [command, setCommand] = useState(false);
   const drawerRef = useRef<HTMLDialogElement>(null);
+  const drawerInnerRef = useRef<HTMLDivElement>(null);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
 
   useEffect(() => connectStream(qc, setStream), [qc]);
 
   useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommand((c) => !c);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  useEffect(() => {
     const el = drawerRef.current;
     if (!el) return;
-    if (drawer && !el.open) el.showModal();
+    if (drawer && !el.open) {
+      el.showModal();
+      drawerInnerRef.current?.focus({ preventScroll: true });
+    }
     if (!drawer && el.open) el.close();
   }, [drawer]);
 
@@ -76,10 +93,12 @@ function AppShell() {
   }, []);
 
   const openDrawer = useCallback(() => setDrawer(true), []);
+  const openCommand = useCallback(() => setCommand(true), []);
   if (!caps) return <Booting />;
 
   return (
-    <ShellContext.Provider value={{ caps, stream, openDrawer }}>
+    <ShellContext.Provider value={{ caps, stream, openDrawer, openCommand }}>
+      <CommandPalette open={command} onClose={() => setCommand(false)} />
       <div className="relative isolate flex min-h-dvh">
         <div
           aria-hidden
@@ -101,9 +120,13 @@ function AppShell() {
           onClick={(e) => {
             if (e.target === e.currentTarget) setDrawer(false);
           }}
-          className="m-0 h-dvh max-h-none w-[min(320px,86vw)] max-w-none bg-transparent p-2.5 text-fg backdrop:bg-black/60 open:animate-[drawer-in_220ms_var(--ease-out-expo)] lg:hidden"
+          className="m-0 h-dvh max-h-none w-[min(308px,86vw)] max-w-none bg-transparent p-2.5 text-fg backdrop:bg-black/45 backdrop:backdrop-blur-none open:animate-[drawer-in_220ms_var(--ease-out-expo)] lg:hidden"
         >
-          <div className="h-full overflow-y-auto rounded-[22px] border border-line bg-[#0e0e10]">
+          <div
+            ref={drawerInnerRef}
+            tabIndex={-1}
+            className="h-full overflow-y-auto rounded-[28px] border border-[#2a2a2f] bg-panel shadow-[0_24px_60px_rgba(0,0,0,0.69)] outline-none"
+          >
             <Sidebar collapsed={false} onClose={() => setDrawer(false)} onNavigate={() => setDrawer(false)} />
           </div>
         </dialog>

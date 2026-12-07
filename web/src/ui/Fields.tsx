@@ -2,7 +2,7 @@ import type { InputHTMLAttributes, ReactNode, SelectHTMLAttributes, TextareaHTML
 import { useId } from "react";
 
 const CONTROL =
-  "w-full rounded-xl border border-line-2 bg-panel-2 text-sm placeholder:text-fg-3 focus:border-lime/50 focus:outline-none aria-[invalid=true]:border-bad/60";
+  "w-full rounded-[12px] border border-line-2 bg-panel-2 text-sm text-fg placeholder:text-fg-3 focus:border-lime focus:outline-none aria-[invalid=true]:border-bad/60";
 
 export function Field({
   label,
@@ -20,8 +20,8 @@ export function Field({
   const hintId = useId();
   const described = error ? errId : hint ? hintId : undefined;
   return (
-    <div className="flex flex-col gap-1.5">
-      <label htmlFor={id} className="text-[13px] font-medium">
+    <div className="flex flex-col gap-[7px]">
+      <label htmlFor={id} className="text-[13px] font-medium text-fg-2">
         {label}
       </label>
       {children({ id, described, invalid: !!error })}
@@ -48,7 +48,7 @@ export function TextInput({
     <input
       aria-invalid={invalid || undefined}
       aria-describedby={described}
-      className={`h-10 px-3 ${CONTROL} ${className}`}
+      className={`h-[42px] px-3.5 ${CONTROL} ${className}`}
       {...rest}
     />
   );
@@ -81,7 +81,7 @@ export function Select({
     <select
       aria-invalid={invalid || undefined}
       aria-describedby={described}
-      className={`h-10 px-3 ${CONTROL} ${className}`}
+      className={`h-[42px] pl-3.5 pr-8 ${CONTROL} ${className}`}
       {...rest}
     >
       {children}
