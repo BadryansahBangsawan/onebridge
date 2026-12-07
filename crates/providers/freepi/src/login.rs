@@ -183,7 +183,10 @@ impl Loginer for FreepiProvider {
         };
 
         let outcome = match &attempt.kind {
-            AttemptKind::Connect { poll_secret } => self.poll_connect(&client, poll_secret).await,
+            AttemptKind::Connect {
+                poll_secret,
+                session_id,
+            } => self.poll_connect(&client, poll_secret, session_id).await,
             AttemptKind::Device {
                 session_id,
                 consent_sent,
