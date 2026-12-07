@@ -257,7 +257,7 @@ pub async fn verify_cookies(
     let models = crate::catalog::fetch_models(
         client,
         config,
-        &jar,
+        &mut jar,
         &boot.tokens,
         credential.auth_user,
         models_req_id,

@@ -860,13 +860,26 @@ impl wreq::dns::Resolve for PublicOnlyResolver {
 }
 
 /// Uploads one image to Google's content-push endpoint and returns the opaque path the
-/// StreamGenerate `inner[0][3]` slot references. The resumable fallback follows gsb.
+/// StreamGenerate `inner[0][3]` slot references. The resumable fallback follows gsb, including
+/// the page-extracted `push_id` and `x-client-pctx` when available.
 pub async fn upload_image(
     client: &Client,
     config: &GeminiConfig,
     jar: &Jar,
     image: &ImageInput,
 ) -> Result<UploadedFile, ChatError> {
+    upload_image_with_context(client, config, jar, image, None, None).await
+}
+
+pub async fn upload_image_with_context(
+    client: &Client,
+    config: &GeminiConfig,
+    jar: &Jar,
+    image: &ImageInput,
+    push_id: Option<&str>,
+    pctx: Option<&str>,
+) -> Result<UploadedFile, ChatError> {
+    let push_id = push_id.filter(|v| !v.is_empty()).unwrap_or(DEFAULT_PUSH_ID);
     let boundary = format!("----OneBridgeUpload{}", uuid::Uuid::new_v4().simple());
     let mut body = Vec::new();
     body.extend_from_slice(
@@ -881,12 +894,15 @@ pub async fn upload_image(
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let response = client
         .post(&config.upload_url)
+        .orig_headers(crate::client::orig_headers_for(
+            crate::client::RequestKind::Cors,
+        ))
         .header("cookie", jar.header())
         .header("origin", config.base_url.clone())
         .header("referer", format!("{}/", config.base_url))
         .header("sec-fetch-site", "cross-site")
         .header("x-tenant-id", DEFAULT_TENANT)
-        .header("push-id", DEFAULT_PUSH_ID)
+        .header("push-id", push_id)
         .header(
             "content-type",
             format!("multipart/form-data; boundary={boundary}"),
@@ -912,14 +928,17 @@ pub async fn upload_image(
         );
     }
     // Resumable fallback (`push.clients6.google.com/upload/`).
-    let init = client
+    let mut init_req = client
         .post(&config.upload_resumable_url)
+        .orig_headers(crate::client::orig_headers_for(
+            crate::client::RequestKind::Cors,
+        ))
         .header("cookie", jar.header())
         .header("origin", config.base_url.clone())
         .header("referer", format!("{}/", config.base_url))
         .header("sec-fetch-site", "same-site")
         .header("x-tenant-id", DEFAULT_TENANT)
-        .header("push-id", DEFAULT_PUSH_ID)
+        .header("push-id", push_id)
         .header("x-goog-upload-command", "start")
         .header("x-goog-upload-protocol", "resumable")
         .header(
@@ -929,7 +948,11 @@ pub async fn upload_image(
         .header(
             "content-type",
             "application/x-www-form-urlencoded;charset=UTF-8",
-        )
+        );
+    if let Some(pctx) = pctx.filter(|v| !v.is_empty()) {
+        init_req = init_req.header("x-client-pctx", pctx);
+    }
+    let init = init_req
         .body(format!("File name: {}", image.filename))
         .send()
         .await
@@ -941,18 +964,27 @@ pub async fn upload_image(
         .unwrap_or_default()
         .to_string();
     if init.status().as_u16() == 200 && !upload_url.is_empty() {
-        let put = client
+        let mut put_req = client
             .post(&upload_url)
+            .orig_headers(crate::client::orig_headers_for(
+                crate::client::RequestKind::Cors,
+            ))
             .header("cookie", jar.header())
             .header("origin", config.base_url.clone())
+            .header("referer", format!("{}/", config.base_url))
+            .header("sec-fetch-site", "same-site")
             .header("x-tenant-id", DEFAULT_TENANT)
-            .header("push-id", DEFAULT_PUSH_ID)
+            .header("push-id", push_id)
             .header("x-goog-upload-command", "upload, finalize")
             .header("x-goog-upload-offset", "0")
             .header(
                 "content-type",
                 "application/x-www-form-urlencoded;charset=UTF-8",
-            )
+            );
+        if let Some(pctx) = pctx.filter(|v| !v.is_empty()) {
+            put_req = put_req.header("x-client-pctx", pctx);
+        }
+        let put = put_req
             .body(image.data.clone())
             .send()
             .await

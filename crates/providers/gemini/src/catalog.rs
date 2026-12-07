@@ -116,7 +116,7 @@ impl ModelInfo {
 pub async fn fetch_models(
     client: &Client,
     config: &GeminiConfig,
-    jar: &Jar,
+    jar: &mut Jar,
     tokens: &Tokens,
     auth_user: u32,
     req_id: i64,
@@ -462,7 +462,7 @@ struct Pools {
 async fn fetch_usage_pools(
     client: &Client,
     config: &GeminiConfig,
-    jar: &Jar,
+    jar: &mut Jar,
     auth_user: u32,
 ) -> Option<Pools> {
     let auth_user_str = auth_user.to_string();
@@ -507,6 +507,15 @@ async fn fetch_usage_pools(
         .header("priority", "u=1, i")
         .timeout(Duration::from_secs(10));
     let response = request.send().await.ok()?;
+    let set_cookies: Vec<String> = response
+        .headers()
+        .get_all(wreq::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok().map(str::to_string))
+        .collect();
+    if !set_cookies.is_empty() {
+        jar.absorb_set_cookie(&set_cookies, std::time::SystemTime::now());
+    }
     if response.status().as_u16() != 200 {
         return None;
     }

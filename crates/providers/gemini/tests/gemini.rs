@@ -1418,3 +1418,256 @@ async fn stream_generate_request_matches_gsb_wire_format_field_by_field() {
     expected_slots[80] = json!(2);
     assert_eq!(slots, &expected_slots);
 }
+
+#[tokio::test]
+async fn bootstrap_rotates_once_when_app_has_no_at_token() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", "/app", 401).chunk("expired", 0),
+        Fixture::new("POST", "/RotateCookies", 200)
+            .header("set-cookie", "__Secure-1PSIDTS=rotated-new"),
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            300_000,
+            &answer_inner("Hello", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let events = collect(
+        provider
+            .chat(&account, normal_request("gemini-4-hydrogen"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Done(_)))
+    );
+    assert_eq!(rotations(&upstream), 1, "bootstrap did not rotate once");
+    assert_eq!(
+        upstream
+            .requests()
+            .iter()
+            .filter(|request| request.method == "GET" && request.path == "/app")
+            .count(),
+        2,
+        "bootstrap did not retry /app after the rotation"
+    );
+}
+
+#[tokio::test]
+async fn stream_auth_clears_the_cached_at_so_the_next_turn_rebootstraps() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", stream_path(300_000), 200).chunk(r#"[["er",1016,null,null]]"#, 0),
+        app_fixture(),
+        stream_fixture(
+            400_000,
+            &answer_inner("back", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let first = collect(
+        provider
+            .chat(&account, normal_request("gemini-4-hydrogen"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        matches!(first.into_iter().next().unwrap(), Err(error) if error.kind == Kind::Auth),
+        "the first turn must surface the expired account"
+    );
+
+    let second = collect(
+        provider
+            .chat(&account, normal_request("gemini-4-hydrogen"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let events: Vec<ChatEvent> = second.into_iter().map(Result::unwrap).collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Done(_)))
+    );
+    assert_eq!(
+        upstream
+            .requests()
+            .iter()
+            .filter(|request| request.method == "GET" && request.path == "/app")
+            .count(),
+        2,
+        "a cached at token survived the 1016 and skipped the re-bootstrap"
+    );
+}
+
+#[tokio::test]
+async fn image_upload_uses_the_push_id_and_pctx_advertised_by_app() {
+    let png = [
+        0x89u8, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 1, 2, 3, 4,
+    ];
+    let encoded = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(png)
+    };
+    let app_html =
+        format!("{APP_HTML}\n{{\"qKIAYe\":\"feeds/abc123def\",\"Ylro7b\":\"pctx-token-1\"}}");
+    let put_upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", "/upload/put", 200)
+            .request_header("push-id", "feeds/abc123def")
+            .request_header("x-client-pctx", "pctx-token-1")
+            .chunk("/uploaded/from_resumable.png", 0),
+    ])
+    .await
+    .unwrap();
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", "/app", 200).chunk(app_html, 0),
+        models_fixture(),
+        Fixture::new("POST", "/upload", 500).chunk("nope", 0),
+        Fixture::new("POST", "/upload/resumable", 200)
+            .request_header("push-id", "feeds/abc123def")
+            .request_header("x-client-pctx", "pctx-token-1")
+            .header(
+                "x-goog-upload-url",
+                format!("{}/upload/put", put_upstream.base_url()),
+            )
+            .chunk("", 0),
+        stream_fixture(
+            300_000,
+            &answer_inner("I see it", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        upload_url: format!("{}/upload", upstream.base_url()),
+        upload_resumable_url: format!("{}/upload/resumable", upstream.base_url()),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        header_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(5),
+        no_frame_timeout: Duration::from_secs(5),
+        initial_req_id: Some(100_000),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    let mut request = normal_request("gemini-4-hydrogen");
+    request.messages[0].content = json!([
+        {"type": "text", "text": "look at this"},
+        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{encoded}")}}
+    ]);
+    let events = collect(provider.chat(&account, request).await.unwrap()).await;
+    let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ChatEvent::Done(_)))
+    );
+
+    let requests = upstream.requests();
+    let stream = requests
+        .iter()
+        .find(|request| request.path.starts_with(STREAM_PATH))
+        .unwrap();
+    let body = String::from_utf8(stream.body.clone()).unwrap();
+    let wrapper: Value = serde_json::from_str(&form_value(&body, "f.req")).unwrap();
+    let inner: Value = serde_json::from_str(wrapper[1].as_str().unwrap()).unwrap();
+    assert_eq!(inner[0][3][0][0][0], "/uploaded/from_resumable.png");
+}
+
+#[tokio::test]
+async fn video_poll_posts_the_cid_source_path_and_downloads_the_video() {
+    let mut slot = vec![Value::Null; 60];
+    slot[59] = json!([
+        null,
+        null,
+        "poll.mp4",
+        null,
+        null,
+        null,
+        null,
+        [
+            "https://lh3.googleusercontent.com/t=s512",
+            "https://contribution.usercontent.google.com/download/poll.mp4"
+        ],
+        null,
+        null,
+        null,
+        "video/mp4"
+    ]);
+    let mut candidate = vec![Value::Null; 13];
+    candidate[8] = json!([2]);
+    candidate[12] = Value::Array(slot);
+    let poll_payload = json!([[[["c_1", "r_1"], null, null, [[candidate]]]]]);
+    let poll_path = format!(
+        "{BATCH_PATH}?_reqid=400000&bl=build&f.sid=fs&hl=en&rpcids=hNvQHb&rt=c&source-path=%2Fapp%2F123"
+    );
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            300_000,
+            &answer_inner("generating", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+        Fixture::new("POST", &poll_path, 200).chunk(batch_body("hNvQHb", &poll_payload), 0),
+        Fixture::new("GET", "/media/download/poll.mp4", 200)
+            .header("content-type", "video/mp4")
+            .chunk("mp4-bytes", 0),
+    ])
+    .await
+    .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        media_base_url: Some(format!("{}/media", upstream.base_url())),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        header_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(5),
+        no_frame_timeout: Duration::from_secs(5),
+        initial_req_id: Some(100_000),
+        video_poll_attempts: 2,
+        video_poll_interval: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    use ob_core::provider::MediaKind;
+    let maker = provider.media().expect("gemini is a MediaMaker");
+    let outputs = maker
+        .generate(
+            &account,
+            MediaKind::Video,
+            "a cat",
+            json!({"aspect_ratio": "16:9"}),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("video generation failed: {error}"));
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].mime, "video/mp4");
+    assert_eq!(&outputs[0].bytes[..], b"mp4-bytes");
+    assert!(
+        upstream
+            .requests()
+            .iter()
+            .any(|request| request.path == poll_path),
+        "asynchronous video poll did not send /app/<cid without c_>"
+    );
+}
