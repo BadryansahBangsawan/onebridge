@@ -2282,21 +2282,19 @@ impl Surface {
                 )));
             }
         }
-        if let Some(display) = input.get("display") {
-            if !display.is_null() && !display.is_string() {
-                return Err(ApiError::invalid("display must be a string or null"));
-            }
+        if let Some(display) = input.get("display")
+            && !display.is_null()
+            && !display.is_string()
+        {
+            return Err(ApiError::invalid("display must be a string or null"));
         }
-        if let Some(context) = input.get("context") {
-            if !context.is_null()
-                && !context
-                    .as_u64()
-                    .is_some_and(|value| value <= u64::from(u32::MAX))
-            {
-                return Err(ApiError::invalid(
-                    "context must be a whole number or null",
-                ));
-            }
+        if let Some(context) = input.get("context")
+            && !context.is_null()
+            && !context
+                .as_u64()
+                .is_some_and(|value| value <= u64::from(u32::MAX))
+        {
+            return Err(ApiError::invalid("context must be a whole number or null"));
         }
         if let Some(caps) = input.get("caps") {
             let Some(caps) = caps.as_object() else {
@@ -2308,7 +2306,8 @@ impl Surface {
                         "unknown capability `{key}`; use tools, vision or reasoning"
                     )));
                 }
-                if !value.is_null() && serde_json::from_value::<ob_core::Cap>(value.clone()).is_err()
+                if !value.is_null()
+                    && serde_json::from_value::<ob_core::Cap>(value.clone()).is_err()
                 {
                     return Err(ApiError::invalid(format!(
                         "capability `{key}` must be yes, no, unknown or null"
@@ -3159,10 +3158,12 @@ impl Surface {
                 let mut out = serde_json::Map::new();
                 out.insert(
                     "enabled".to_string(),
-                    json!(stored
-                        .get("enabled")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)),
+                    json!(
+                        stored
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                    ),
                 );
                 for field in ["account_id", "bucket", "access_key_id"] {
                     out.insert(
@@ -3172,14 +3173,21 @@ impl Surface {
                 }
                 out.insert(
                     "prefix".to_string(),
-                    json!(stored
-                        .get("prefix")
-                        .and_then(Value::as_str)
-                        .unwrap_or("onebridge/")),
+                    json!(
+                        stored
+                            .get("prefix")
+                            .and_then(Value::as_str)
+                            .unwrap_or("onebridge/")
+                    ),
                 );
                 out.insert(
                     "keep_days".to_string(),
-                    json!(stored.get("keep_days").and_then(Value::as_u64).unwrap_or(30)),
+                    json!(
+                        stored
+                            .get("keep_days")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(30)
+                    ),
                 );
                 out.insert("secret_set".to_string(), json!(secret.is_some()));
                 if let Some(hint) = secret.as_ref().and_then(secret_hint) {
@@ -3585,10 +3593,7 @@ impl Surface {
             .importer
             .as_ref()
             .ok_or_else(|| ApiError::unsupported("legacy import is not available here"))?;
-        importer
-            .sources()
-            .await
-            .map_err(|error| ApiError::internal(error))
+        importer.sources().await.map_err(ApiError::internal)
     }
 
     pub async fn run_import(&self, sources: Option<Vec<String>>) -> Result<Value, ApiError> {
@@ -3597,10 +3602,7 @@ impl Surface {
             .importer
             .as_ref()
             .ok_or_else(|| ApiError::unsupported("legacy import is not available here"))?;
-        importer
-            .run(sources)
-            .await
-            .map_err(|error| ApiError::internal(error))
+        importer.run(sources).await.map_err(ApiError::internal)
     }
 
     pub fn system_json(&self) -> Value {

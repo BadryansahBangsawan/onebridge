@@ -870,9 +870,10 @@ mod http_tests {
     }
 
     fn store(dir: &std::path::Path) -> Store {
-        let key =
-            ob_store::MasterKey::load_or_create(ob_store::MasterKeySource::File(&dir.join("master.key")))
-                .expect("master key");
+        let key = ob_store::MasterKey::load_or_create(ob_store::MasterKeySource::File(
+            &dir.join("master.key"),
+        ))
+        .expect("master key");
         Store::open(&dir.join("onebridge.db"), key).expect("store")
     }
 
@@ -933,6 +934,9 @@ mod http_tests {
             .run(Some(vec!["nope".to_string()]))
             .await
             .expect("unknown source");
-        assert_eq!(unknown["skipped"][0]["reason"], "unknown source", "{unknown}");
+        assert_eq!(
+            unknown["skipped"][0]["reason"], "unknown source",
+            "{unknown}"
+        );
     }
 }

@@ -16,13 +16,11 @@ const PROVIDER: &str = "freecode";
 
 /// The file the dashboard's import page names for this source.
 pub fn survey_path(options: &Options) -> PathBuf {
-    options
-        .explicit_file(Source::Freecode)
-        .unwrap_or_else(|| {
-            options
-                .state_dir(Source::Freecode, "FREECODE_BRIDGE_HOME", ".freecode-bridge")
-                .join("credentials.json")
-        })
+    options.explicit_file(Source::Freecode).unwrap_or_else(|| {
+        options
+            .state_dir(Source::Freecode, "FREECODE_BRIDGE_HOME", ".freecode-bridge")
+            .join("credentials.json")
+    })
 }
 
 pub fn plan(options: &Options) -> Vec<Planned> {

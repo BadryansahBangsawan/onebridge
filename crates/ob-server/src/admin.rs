@@ -214,7 +214,10 @@ pub(crate) async fn patch_model(
     Path((provider, model)): Path<(String, String)>,
     AdminJson(body): AdminJson<Value>,
 ) -> Response {
-    result(ctx.surface.patch_model_override(&provider, &model, body), false)
+    result(
+        ctx.surface.patch_model_override(&provider, &model, body),
+        false,
+    )
 }
 
 pub(crate) async fn delete_model_override(

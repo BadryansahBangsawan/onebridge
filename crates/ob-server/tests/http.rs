@@ -545,9 +545,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
             admin_key_set: true,
             admin_key_origin: "config".to_string(),
             master_key_source: "file".to_string(),
-            master_key_file: Some(
-                dir.path().join("master.key").display().to_string(),
-            ),
+            master_key_file: Some(dir.path().join("master.key").display().to_string()),
         },
     })
     .await
@@ -3755,7 +3753,10 @@ async fn system_reports_the_server_bind_and_key_sources_without_values() {
         "{server}"
     );
     let text = value.to_string();
-    assert!(!text.contains("admin-test-key"), "the key value never leaves: {text}");
+    assert!(
+        !text.contains("admin-test-key"),
+        "the key value never leaves: {text}"
+    );
 }
 
 #[tokio::test]
@@ -3799,7 +3800,12 @@ async fn rotating_a_key_keeps_its_name_and_scopes_and_kills_the_old_token() {
         &harness.token,
     );
     let (status, _, body) = call(&harness.router, req).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
     let req = authorized(
         json_request(
             Method::POST,
@@ -3825,7 +3831,8 @@ async fn import_over_http_lists_sources_and_runs_the_shared_importer() {
     )
     .await;
 
-    let (status, value) = admin_call(&harness, Method::GET, "/api/admin/import/sources", None).await;
+    let (status, value) =
+        admin_call(&harness, Method::GET, "/api/admin/import/sources", None).await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_eq!(value["sources"][0]["id"], "gsb", "{value}");
     assert_eq!(value["sources"][0]["accounts"], 2, "{value}");
