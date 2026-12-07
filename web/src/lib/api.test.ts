@@ -132,17 +132,28 @@ describe("api", () => {
     expect(err).toMatchObject({ status: 400, code: "invalid_request" });
   });
 
-  it("builds the request log query with cursor, filters and limit", async () => {
+  it("builds the request log query with cursor, filters, error_code and facets", async () => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
       reply(200, { items: [], next_cursor: null }),
     );
     vi.stubGlobal("fetch", fetchMock);
-    await api.requests.list({ provider: "gemini", status: "error", q: "slow", limit: 100, cursor: "c2" });
+    await api.requests.list({
+      provider: "gemini",
+      status: "error",
+      error_code: "rate_limited",
+      account_id: "acc-1",
+      key_id: "key-1",
+      q: "slow",
+      limit: 100,
+      cursor: "c2",
+    });
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      "/api/admin/requests?provider=gemini&status=error&q=slow&cursor=c2&limit=100",
+      "/api/admin/requests?provider=gemini&account_id=acc-1&key_id=key-1&status=error&error_code=rate_limited&q=slow&cursor=c2&limit=100",
     );
     await api.requests.get("req/1");
     expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/requests/req%2F1");
+    await api.requests.facets();
+    expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/admin/requests/facets");
   });
 
   it("asks usage for the selected window and provider", async () => {

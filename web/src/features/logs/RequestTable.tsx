@@ -212,7 +212,7 @@ export function RequestTable({
         </div>
       </section>
 
-      {footer && <div className="hidden border-t border-line px-3.5 pt-2.5 pb-1 sm:block">{footer}</div>}
+      {footer && <div className="border-t border-line px-3.5 pt-2.5 pb-1">{footer}</div>}
     </div>
   );
 }

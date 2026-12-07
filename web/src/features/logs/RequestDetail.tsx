@@ -155,7 +155,18 @@ export function RequestDetailBody({ row, onClose }: { row: RequestRow; onClose?:
         <KvRow label="Model" value={shortModelName(row.model)} />
         <KvRow label="Provider" value={row.provider ?? "—"} />
         <KvRow label="Account" value={row.account_name ?? "—"} />
-        <KvRow label="Tokens" value={`${compact(row.tokens.in)} in · ${compact(row.tokens.out)} out`} />
+        {row.error_code && <KvRow label="Error code" value={row.error_code} />}
+        <KvRow
+          label="Tokens"
+          value={[
+            `${compact(row.tokens.in)} in`,
+            `${compact(row.tokens.out)} out`,
+            row.tokens.cached > 0 ? `${compact(row.tokens.cached)} cached` : null,
+            row.tokens.reasoning > 0 ? `${compact(row.tokens.reasoning)} reasoning` : null,
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+        />
         <KvRow label="Client" value={row.key_name ?? "—"} />
       </dl>
 

@@ -105,3 +105,10 @@ export function requestsQuery(filters: RequestFilters) {
     staleTime: 5_000,
   });
 }
+
+/** Last-30-day accounts, keys and error codes for the Logs filter dropdowns. */
+export const requestFacetsQuery = queryOptions({
+  queryKey: ["request-facets"],
+  queryFn: api.requests.facets,
+  staleTime: 30_000,
+});

@@ -286,9 +286,27 @@ export interface RequestFilters {
   account_id?: string;
   key_id?: string;
   status?: string;
+  error_code?: string;
   q?: string;
   cursor?: string;
   limit?: number;
+}
+
+export interface RequestFacetAccount {
+  id: string;
+  name: string;
+  provider: string;
+}
+
+export interface RequestFacetKey {
+  id: string;
+  name: string;
+}
+
+export interface RequestFacets {
+  accounts: RequestFacetAccount[];
+  keys: RequestFacetKey[];
+  error_codes: string[];
 }
 
 export interface RequestPage {
@@ -729,12 +747,14 @@ export const api = {
           account_id: filters.account_id,
           key_id: filters.key_id,
           status: filters.status,
+          error_code: filters.error_code,
           q: filters.q,
           cursor: filters.cursor,
           limit: filters.limit?.toString(),
         })}`,
       ),
     get: (id: string) => request<RequestDetail>("GET", `/api/admin/requests/${enc(id)}`),
+    facets: () => request<RequestFacets>("GET", "/api/admin/requests/facets"),
   },
   usage: (days: 7 | 30 | 112, provider?: string) =>
     request<UsageReport>("GET", `/api/admin/usage${query({ days: String(days), provider })}`),
