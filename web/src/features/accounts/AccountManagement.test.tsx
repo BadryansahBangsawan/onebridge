@@ -187,8 +187,13 @@ describe("AccountsPage", () => {
     expect(screen.getByText("1 selected")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Actions for Alpha" }));
-    fireEvent.click(screen.getAllByRole("button", { name: "Delete account" })[0]!);
-    fireEvent.click(screen.getAllByRole("button", { name: "Delete account" }).at(-1)!);
+    const deleteBtns = screen.getAllByRole("button", { name: "Delete account" });
+    const firstDelete = deleteBtns[0];
+    expect(firstDelete).toBeDefined();
+    if (firstDelete) fireEvent.click(firstDelete);
+    const confirmDelete = screen.getAllByRole("button", { name: "Delete account" }).at(-1);
+    expect(confirmDelete).toBeDefined();
+    if (confirmDelete) fireEvent.click(confirmDelete);
 
     await waitFor(() => expect(screen.queryByText("1 selected")).toBeNull());
   });

@@ -185,6 +185,7 @@ export function AddAccountDialog({
         proxy_url: proxy.trim() || undefined,
       }),
     onSuccess: (s) => {
+      qc.removeQueries({ queryKey: ["login", s.id] });
       setLoginNotice(null);
       setSession(s);
     },
@@ -200,12 +201,7 @@ export function AddAccountDialog({
   });
   const saveAccount = useOnce((body: NewAccount) => createAccount.mutateAsync(body));
 
-  // Reset form cleanly only on the closed -> open transition (never mid-session when capabilities refetch).
-  useEffect(() => {
-    const justOpened = open && !prevOpen.current;
-    prevOpen.current = open;
-    if (!justOpened) return;
-    const target = initialProvider || builtinChoices[0]?.id || "gemini";
+  function resetForm(target: string) {
     setProvider(target);
     setMethod(defaultMethodFor(target, caps.browser_login));
     setName("");
@@ -222,7 +218,16 @@ export function AddAccountDialog({
     setLoginNotice(null);
     startLogin.reset();
     createAccount.reset();
-  }, [open, initialProvider, builtinChoices, caps.browser_login, startLogin, createAccount]);
+  }
+
+  // Reset form cleanly only on the closed -> open transition (never mid-session when capabilities refetch).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: resetForm only runs on the closed -> open transition
+  useEffect(() => {
+    const justOpened = open && !prevOpen.current;
+    prevOpen.current = open;
+    if (!justOpened) return;
+    resetForm(initialProvider || builtinChoices[0]?.id || "gemini");
+  }, [open, initialProvider, builtinChoices, caps.browser_login]);
 
   // If browser_login flips to false while the form is on the browser method, switch to paste without wiping state.
   useEffect(() => {
@@ -255,10 +260,7 @@ export function AddAccountDialog({
   }
 
   function finishAndClose() {
-    setSession(null);
-    setLoginNotice(null);
-    startLogin.reset();
-    createAccount.reset();
+    resetForm(builtinChoices[0]?.id || "gemini");
     onClose();
   }
 
