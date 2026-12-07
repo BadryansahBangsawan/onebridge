@@ -530,19 +530,82 @@ pub(crate) fn cap_from_bool(value: bool) -> Cap {
     if value { Cap::Yes } else { Cap::No }
 }
 
+/// The top-level listing fields the extractors read; everything else (descriptions,
+/// pricing, endpoints) is skipped while parsing, so a sync never holds the whole listing as
+/// a `Value` tree (about 0.8 MB of JSON grew the heap by ~13 MB that was never returned).
+#[derive(serde::Deserialize)]
+struct ListingEntry {
+    id: Option<Value>,
+    #[serde(rename = "isFree")]
+    is_free: Option<Value>,
+    name: Option<Value>,
+    display_name: Option<Value>,
+    reasoning: Option<Value>,
+    supported_parameters: Option<Value>,
+    context_window: Option<Value>,
+    context_length: Option<Value>,
+    max_context_length: Option<Value>,
+    max_output: Option<Value>,
+    max_completion_tokens: Option<Value>,
+    top_provider: Option<Value>,
+    limit: Option<Value>,
+    modalities: Option<Value>,
+    metadata: Option<Value>,
+    architecture: Option<Value>,
+}
+
+impl ListingEntry {
+    fn into_value(self) -> Value {
+        let mut map = serde_json::Map::new();
+        for (key, value) in [
+            ("id", self.id),
+            ("isFree", self.is_free),
+            ("name", self.name),
+            ("display_name", self.display_name),
+            ("reasoning", self.reasoning),
+            ("supported_parameters", self.supported_parameters),
+            ("context_window", self.context_window),
+            ("context_length", self.context_length),
+            ("max_context_length", self.max_context_length),
+            ("max_output", self.max_output),
+            ("max_completion_tokens", self.max_completion_tokens),
+            ("top_provider", self.top_provider),
+            ("limit", self.limit),
+            ("modalities", self.modalities),
+            ("metadata", self.metadata),
+            ("architecture", self.architecture),
+        ] {
+            if let Some(value) = value {
+                map.insert(key.to_string(), value);
+            }
+        }
+        Value::Object(map)
+    }
+}
+
+/// `{"data": [...]}`, `{"models": [...]}` or a bare array; any other shape is an empty list.
+#[derive(serde::Deserialize)]
+struct WrappedListing {
+    data: Option<Vec<ListingEntry>>,
+    models: Option<Vec<ListingEntry>>,
+}
+
 pub(crate) fn parse_listing_entries(raw: &[u8]) -> Result<Vec<Value>, ChatError> {
-    let value: Value = serde_json::from_slice(raw).map_err(|error| {
+    let malformed = |error: serde_json::Error| {
         ChatError::new(
             Kind::Upstream,
             format!("free lane catalog returned malformed JSON: {error}"),
         )
         .with_code("malformed_response")
-    })?;
-    let entries = value
-        .get("data")
-        .or_else(|| value.get("models"))
-        .unwrap_or(&value);
-    Ok(entries.as_array().cloned().unwrap_or_default())
+    };
+    let first = raw.iter().find(|byte| !byte.is_ascii_whitespace());
+    let entries = if first == Some(&b'[') {
+        serde_json::from_slice::<Vec<ListingEntry>>(raw).map_err(malformed)?
+    } else {
+        let listing: WrappedListing = serde_json::from_slice(raw).map_err(malformed)?;
+        listing.data.or(listing.models).unwrap_or_default()
+    };
+    Ok(entries.into_iter().map(ListingEntry::into_value).collect())
 }
 
 async fn fetch_listing(
@@ -574,6 +637,33 @@ async fn fetch_listing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Listings carry long descriptions and pricing the catalog never reads; parsing keeps
+    /// only the fields the extractors use, so a sync does not balloon the heap.
+    #[test]
+    fn listing_entries_keep_only_the_fields_the_catalog_reads() {
+        let raw = br#"{"data":[{"id":"m-free","isFree":true,"name":"M","description":"long text","pricing":{"prompt":"0"},"top_provider":{"context_length":8192},"architecture":{"input_modalities":["text","image"]}}],"meta":{"count":1}}"#;
+        let entries = parse_listing_entries(raw).expect("wrapped listing parses");
+        assert_eq!(entries.len(), 1);
+        let entry = entries[0].as_object().expect("entry is an object");
+        assert!(!entry.contains_key("description"), "{entry:?}");
+        assert!(!entry.contains_key("pricing"), "{entry:?}");
+        assert_eq!(entry["id"], "m-free");
+        assert_eq!(entry["isFree"], true);
+        assert_eq!(extract_context(&entries[0]), Some(8192));
+        assert_eq!(extract_vision(&entries[0]), Some(true));
+
+        let bare = br#"[{"id":"a","context_length":4096,"summary":"x"}]"#;
+        let entries = parse_listing_entries(bare).expect("bare listing parses");
+        assert_eq!(extract_context(&entries[0]), Some(4096));
+        assert!(entries[0].get("summary").is_none());
+        assert!(
+            parse_listing_entries(br#"{"other":[]}"#)
+                .expect("unknown wrapper parses")
+                .is_empty()
+        );
+        assert!(parse_listing_entries(b"not json").is_err());
+    }
 
     #[test]
     fn effort_suffix_is_split_cleanly() {
