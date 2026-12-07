@@ -48,6 +48,12 @@ pub trait Provider: Send + Sync {
         .with_code("unsupported"))
     }
 
+    /// The accounts the server routes for this provider, sent after every account change
+    /// (add, pause, resume, delete, import) and at start. A provider that keeps per-account
+    /// background work, such as Gemini cookie rotation, drops every account not in `live`, so
+    /// a paused, disabled or deleted account is never touched again.
+    fn retain_accounts(&self, _live: &[Account]) {}
+
     /// Applies dashboard provider settings that do not rebuild the router (for example
     /// FreePi `auto_ad` or the free-lane probe toggle), so they take effect without a restart.
     fn apply_settings(&self, _settings: &serde_json::Value) {}

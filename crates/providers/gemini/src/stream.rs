@@ -22,6 +22,7 @@ use serde_json::Value;
 use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::{
+    canned,
     catalog::ModelInfo,
     error::classify_rpc_code,
     grounding::{self, GroundingSource},
@@ -465,6 +466,8 @@ pub fn events(
         json_object,
         buffered,
         gate_buffer: String::new(),
+        text_hold: String::new(),
+        text_released: false,
         gate_emitted: 0,
         gate_released: false,
         done_emitted: false,
@@ -504,6 +507,10 @@ struct Events {
     buffered: bool,
     gate_buffer: String,
     gate_emitted: usize,
+    /// Unbuffered text held back while it reads as one of Gemini's canned apologies
+    /// (`canned::error_reply`); released at the first byte that is not.
+    text_hold: String,
+    text_released: bool,
     gate_released: bool,
     done_emitted: bool,
     continuation: Continuation,
@@ -593,8 +600,8 @@ impl Events {
                     self.gate_buffer.push_str(&self.pending_text);
                     self.emit_gate();
                 } else {
-                    self.pending
-                        .push_back(Ok(ChatEvent::Delta(self.pending_text.clone())));
+                    let text = self.pending_text.clone();
+                    self.push_text(text);
                 }
             }
         }
@@ -631,7 +638,7 @@ impl Events {
                     self.gate_buffer.push_str(&suffix);
                     self.emit_gate();
                 } else {
-                    self.pending.push_back(Ok(ChatEvent::Delta(suffix)));
+                    self.push_text(suffix);
                 }
             }
         }
@@ -639,6 +646,23 @@ impl Events {
             self.saw_done = true;
         }
         Ok(())
+    }
+
+    /// Forward unbuffered text, holding it back only while the whole answer so far is one of
+    /// Gemini's canned apologies (gsb `chat.go:557-560`): an emitted byte commits the attempt.
+    fn push_text(&mut self, suffix: String) {
+        if self.text_released {
+            self.pending.push_back(Ok(ChatEvent::Delta(suffix)));
+            return;
+        }
+        self.text_hold.push_str(&suffix);
+        if canned::error_reply(&self.text_hold).is_none()
+            && !canned::may_become_error_reply(&self.text_hold)
+        {
+            self.text_released = true;
+            let held = std::mem::take(&mut self.text_hold);
+            self.pending.push_back(Ok(ChatEvent::Delta(held)));
+        }
     }
 
     /// Forward the safe prefix of buffered text. Before the 2000-byte gate is released,
@@ -746,6 +770,23 @@ impl Events {
             return;
         }
         self.done_emitted = true;
+        if self.started
+            && !self.buffered
+            && !self.text_released
+            && let Some(apology) = canned::error_reply(&self.text_hold)
+        {
+            // gsb `chat.go:1417`: the turn ended on a stock apology, so it is an error before
+            // any delta and the router fails over.
+            self.fail_session();
+            self.pending.push_back(Err(ChatError::new(
+                Kind::Upstream,
+                format!("gemini returned an error message instead of a reply: {apology:?}"),
+            )
+            .with_code("upstream_error_reply")
+            .with_status(502)));
+            self.finished = true;
+            return;
+        }
         if self.started {
             if let Some(out) = &self.grounding_out {
                 *out.lock().unwrap_or_else(|e| e.into_inner()) = self.grounding.clone();
@@ -1174,6 +1215,147 @@ mod tests {
                 ChatEvent::Done(FinishReason::Stop),
             ]
         );
+    }
+
+    /// gsb `chat.go:1417`: Google's HTTP-200 apology is an error, raised before any delta so
+    /// the router fails over instead of returning it as the answer.
+    #[tokio::test]
+    async fn a_canned_apology_fails_before_any_delta() {
+        let apology = "Sorry, something went wrong. Please try your request again.";
+        let only = format!(
+            "{}\n",
+            line(&inner("954c0abcba24364", "4 Hydrogen", apology, "", true))
+        );
+        let events = collect(events(
+            body(vec![only]),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            None,
+            false,
+            None,
+            None,
+            true,
+            None,
+            None,
+        ))
+        .await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(ChatEvent::Delta(_)))),
+            "{events:?}"
+        );
+        let error = events
+            .iter()
+            .find_map(|event| event.as_ref().err())
+            .expect("an error");
+        assert_eq!(error.code.as_deref(), Some("upstream_error_reply"));
+        assert_eq!(error.kind, Kind::Upstream);
+    }
+
+    /// Gemini's text is cumulative and may arrive in pieces: an apology split over two frames
+    /// is still held and turned into an error.
+    #[tokio::test]
+    async fn an_apology_split_over_frames_still_fails() {
+        let first = format!(
+            "{}\n",
+            line(&inner(
+                "954c0abcba24364",
+                "4 Hydrogen",
+                "Sorry, some",
+                "",
+                false
+            ))
+        );
+        let second = format!(
+            "{}\n",
+            line(&inner(
+                "954c0abcba24364",
+                "4 Hydrogen",
+                "Sorry, something went wrong. Please try your request again.",
+                "",
+                true
+            ))
+        );
+        let events = collect(events(
+            body(vec![first, second]),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            None,
+            false,
+            None,
+            None,
+            true,
+            None,
+            None,
+        ))
+        .await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(ChatEvent::Delta(_)))),
+            "{events:?}"
+        );
+        let error = events
+            .iter()
+            .find_map(|event| event.as_ref().err())
+            .expect("an error");
+        assert_eq!(error.code.as_deref(), Some("upstream_error_reply"));
+    }
+
+    /// A real answer still streams as it arrives; only a text that is (so far) an apology is
+    /// held back.
+    #[tokio::test]
+    async fn a_real_answer_after_a_held_prefix_streams_normally() {
+        let first = format!(
+            "{}\n",
+            line(&inner(
+                "954c0abcba24364",
+                "4 Hydrogen",
+                "Sorry, something went wrong.",
+                "",
+                false
+            ))
+        );
+        let second = format!(
+            "{}\n",
+            line(&inner(
+                "954c0abcba24364",
+                "4 Hydrogen",
+                "Sorry, something went wrong. Here is how to fix it: restart.",
+                "",
+                true
+            ))
+        );
+        let events = collect(events(
+            body(vec![first, second]),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            None,
+            false,
+            None,
+            None,
+            true,
+            None,
+            None,
+        ))
+        .await;
+        let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::Delta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            text,
+            "Sorry, something went wrong. Here is how to fix it: restart."
+        );
+        assert_eq!(events.last(), Some(&ChatEvent::Done(FinishReason::Stop)));
     }
 
     #[tokio::test]

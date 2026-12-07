@@ -137,3 +137,7 @@ Every item below has a test that fails without it (`crates/ob-server/tests/http.
 - FreePi scheduled ad job (`Provider::scheduled_account_task`): every 10 min with jitter, for accounts with `auto_ad` used in the last 30 min, through the same throttled `report_ad`.
 - Command Code keeps the upstream refusal text (capped at 500 characters, the key redacted) in the error, so a request row says why (for example "insufficient credits").
 
+
+## Paused accounts leave the provider (2026-12-07, v0.1.7)
+
+- Every router rebuild calls `Provider::retain_accounts(live)` on each provider with its enabled accounts (`Store::load_accounts`, which leaves out `disabled`). A provider that keeps per-account state in its own jobs drops the accounts that are not in the list. The default does nothing; Gemini uses it so its rotate job stops touching a paused or deleted jar. Test `pausing_or_deleting_an_account_drops_it_from_the_providers_live_set`.
