@@ -3,6 +3,7 @@ import { BookOpen, Check, Copy } from "lucide-react";
 import { useState } from "react";
 import { KeysPanel } from "../../features/keys/KeysPanel";
 import { EgressSection } from "../../features/settings/EgressSection";
+import { ImportSection } from "../../features/settings/ImportSection";
 import { R2Section, TelegramSection } from "../../features/settings/NotificationsSection";
 import { PeersSection } from "../../features/settings/PeersSection";
 import { AgySection, RetentionSection } from "../../features/settings/RetentionSection";
@@ -60,10 +61,10 @@ function Settings() {
           <div className="order-5 xl:order-none">
             <EgressSection />
           </div>
-          <div className="order-6 xl:order-none">
+          <div className="order-7 xl:order-none">
             <PeersSection />
           </div>
-          <div className="order-8 xl:order-none">
+          <div className="order-9 xl:order-none">
             <R2Section />
           </div>
         </div>
@@ -72,12 +73,15 @@ function Settings() {
             <RetentionSection />
           </div>
           <div className="order-4 xl:order-none">
+            <ImportSection />
+          </div>
+          <div className="order-6 xl:order-none">
             <SystemSection />
           </div>
-          <div className="order-7 xl:order-none">
+          <div className="order-8 xl:order-none">
             <TelegramSection />
           </div>
-          <div className="order-9 xl:order-none">
+          <div className="order-10 xl:order-none">
             <AgySection />
           </div>
         </div>
