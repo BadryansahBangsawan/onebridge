@@ -1,4 +1,4 @@
-import type { AutoProfile, AutoProfileBody } from "../../lib/api";
+import type { AutoProfile, AutoProfileBody, AutoProfileWeights } from "../../lib/api";
 
 export interface AutoProfileForm {
   name: string;
@@ -105,4 +105,28 @@ export function toAutoProfileBody(f: AutoProfileForm): AutoProfileBody {
     deny_providers: splitList(f.deny),
     weights: { success: Number(f.wSuccess), ttft: Number(f.wTtft), bench: Number(f.wBench) },
   };
+}
+
+/**
+ * ob-router scores candidates on 0..sum(weights) (e.g. 0..2.7); normalize to 0..100 for display
+ * while preserving already-scaled 0..100 scores.
+ */
+export function candidatePercent(score: number, weights: AutoProfileWeights): number {
+  if (!Number.isFinite(score) || score <= 0) return 0;
+  const total = Math.max(0, weights.success) + Math.max(0, weights.ttft) + Math.max(0, weights.bench);
+  if (total > 0 && score <= total + 1e-6) return Math.max(0, Math.min(100, (score / total) * 100));
+  return Math.max(0, Math.min(100, score));
+}
+
+/** Normalized integer weight shares (0–100) matching the edit dialog's display. */
+export function weightShares(weights: AutoProfileWeights): { success: number; ttft: number; bench: number } {
+  const s = Math.max(0, weights.success);
+  const t = Math.max(0, weights.ttft);
+  const b = Math.max(0, weights.bench);
+  const total = s + t + b;
+  if (total <= 0) return { success: 0, ttft: 0, bench: 0 };
+  const success = Math.round((s / total) * 100);
+  const ttft = Math.round((t / total) * 100);
+  const bench = Math.max(0, 100 - success - ttft);
+  return { success, ttft, bench };
 }

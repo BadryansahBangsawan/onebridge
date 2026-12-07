@@ -1,12 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { type FormEvent, useState } from "react";
 import { api, type R2Settings, type TelegramSettings } from "../../lib/api";
 import { settingQuery } from "../../lib/queries";
+import { useOnce } from "../../lib/useOnce";
 import { Button } from "../../ui/Button";
 import { Field, TextInput } from "../../ui/Fields";
 import { errorText, Skeleton } from "../../ui/States";
 import { Toggle } from "../../ui/Toggle";
-import { r2Body, r2Errors, telegramBody } from "./form";
+import { normalizeR2, r2Body, r2Errors, telegramBody } from "./form";
 import { FormFooter, LoadError, SecretField, Section } from "./Section";
 
 export function TelegramSection() {
@@ -39,10 +40,16 @@ function TelegramForm({ initial }: { initial: TelegramSettings }) {
       void qc.invalidateQueries({ queryKey: ["settings", "telegram"] });
     },
   });
+  const sendSave = useOnce(() => save.mutateAsync());
   const test = useMutation({ mutationFn: api.settings.telegramTest });
 
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    void sendSave();
+  }
+
   return (
-    <>
+    <form onSubmit={submit} noValidate>
       <div className="flex flex-col gap-4">
         <div className="flex items-center justify-between gap-4 rounded-xl border border-line-2 bg-panel-2 px-3 py-2.5">
           <div>
@@ -68,16 +75,16 @@ function TelegramForm({ initial }: { initial: TelegramSettings }) {
                 setDraft({ ...draft, chat_id: e.target.value });
                 save.reset();
               }}
-              placeholder="-1001234567890"
-              inputMode="numeric"
+              placeholder="-1001234567890 or @channel"
               autoComplete="off"
+              spellCheck={false}
             />
           )}
         </Field>
         <SecretField
           label="Bot token"
-          set={draft.bot_token_set}
-          hint={draft.bot_token_hint}
+          set={initial.bot_token_set}
+          hint={initial.bot_token_hint}
           value={token}
           onChange={(v) => {
             setToken(v);
@@ -108,22 +115,21 @@ function TelegramForm({ initial }: { initial: TelegramSettings }) {
         >
           {test.isPending ? "Testing…" : "Send test"}
         </Button>
-        <Button
-          variant="primary"
-          onClick={() => save.mutate()}
-          disabled={save.isPending}
-          busy={save.isPending}
-        >
+        <Button variant="primary" type="submit" disabled={save.isPending} busy={save.isPending}>
           {save.isPending ? "Saving…" : "Save"}
         </Button>
-        {save.isSuccess && <span className="text-xs text-ok">Saved</span>}
+        {save.isSuccess && (
+          <span role="status" className="text-xs text-ok">
+            Saved
+          </span>
+        )}
       </div>
       {save.isError && (
         <p role="alert" className="mt-2 text-xs text-bad">
           Couldn't save Telegram settings. {errorText(save.error)}
         </p>
       )}
-    </>
+    </form>
   );
 }
 
@@ -146,9 +152,10 @@ export function R2Section() {
   );
 }
 
-function R2Form({ initial }: { initial: R2Settings }) {
+function R2Form({ initial }: { initial: Partial<R2Settings> }) {
   const qc = useQueryClient();
-  const [draft, setDraft] = useState(initial);
+  const safeInitial = normalizeR2(initial);
+  const [draft, setDraft] = useState<R2Settings>(() => safeInitial);
   const [secret, setSecret] = useState("");
   const [attempted, setAttempted] = useState(false);
   const errors = r2Errors(draft);
@@ -159,14 +166,21 @@ function R2Form({ initial }: { initial: R2Settings }) {
       void qc.invalidateQueries({ queryKey: ["settings", "r2"] });
     },
   });
+  const sendSave = useOnce(() => save.mutateAsync());
 
   const update = (patch: Partial<R2Settings>) => {
     setDraft({ ...draft, ...patch });
     save.reset();
   };
 
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    setAttempted(true);
+    if (Object.keys(errors).length === 0) void sendSave();
+  }
+
   return (
-    <>
+    <form onSubmit={submit} noValidate>
       <div className="flex flex-col gap-4">
         <div className="flex items-center justify-between gap-4 rounded-xl border border-line-2 bg-panel-2 px-3 py-2.5">
           <div>
@@ -180,10 +194,12 @@ function R2Form({ initial }: { initial: R2Settings }) {
           />
         </div>
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Account id">
-            {({ id }) => (
+          <Field label="Account id" error={attempted ? errors.account_id : undefined}>
+            {({ id, described, invalid }) => (
               <TextInput
                 id={id}
+                described={described}
+                invalid={invalid}
                 value={draft.account_id}
                 onChange={(e) => update({ account_id: e.target.value })}
                 autoComplete="off"
@@ -243,8 +259,8 @@ function R2Form({ initial }: { initial: R2Settings }) {
         </div>
         <SecretField
           label="Secret access key"
-          set={draft.secret_set}
-          hint={draft.secret_hint}
+          set={safeInitial.secret_set}
+          hint={safeInitial.secret_hint}
           value={secret}
           onChange={(v) => {
             setSecret(v);
@@ -252,15 +268,7 @@ function R2Form({ initial }: { initial: R2Settings }) {
           }}
         />
       </div>
-      <FormFooter
-        saved={save.isSuccess}
-        error={save.error}
-        pending={save.isPending}
-        onSave={() => {
-          setAttempted(true);
-          if (Object.keys(errors).length === 0) save.mutate();
-        }}
-      />
-    </>
+      <FormFooter saved={save.isSuccess} error={save.error} pending={save.isPending} submit />
+    </form>
   );
 }

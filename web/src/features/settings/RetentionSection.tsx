@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { type FormEvent, useState } from "react";
 import { type AgySettings, api, type RetentionSettings } from "../../lib/api";
 import { settingQuery } from "../../lib/queries";
+import { useOnce } from "../../lib/useOnce";
 import { Field, TextInput } from "../../ui/Fields";
 import { Segmented } from "../../ui/Segmented";
 import { Skeleton } from "../../ui/States";
@@ -60,14 +61,21 @@ function RetentionForm({ initial }: { initial: RetentionSettings }) {
     mutationFn: () => api.settings.put("retention", draft),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["settings", "retention"] }),
   });
+  const sendSave = useOnce(() => save.mutateAsync());
 
   const update = (patch: Partial<RetentionSettings>) => {
     setDraft({ ...draft, ...patch });
     save.reset();
   };
 
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    setAttempted(true);
+    if (Object.keys(errors).length === 0) void sendSave();
+  }
+
   return (
-    <>
+    <form onSubmit={submit} noValidate>
       <div className="flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-[13px] font-medium text-fg-2">Request logs</span>
@@ -110,16 +118,8 @@ function RetentionForm({ initial }: { initial: RetentionSettings }) {
         </p>
       )}
 
-      <FormFooter
-        saved={save.isSuccess}
-        error={save.error}
-        pending={save.isPending}
-        onSave={() => {
-          setAttempted(true);
-          if (Object.keys(errors).length === 0) save.mutate();
-        }}
-      />
-    </>
+      <FormFooter saved={save.isSuccess} error={save.error} pending={save.isPending} submit />
+    </form>
   );
 }
 
@@ -151,9 +151,16 @@ function AgyForm({ initial }: { initial: AgySettings }) {
     mutationFn: () => api.settings.put("agy", draft),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["settings", "agy"] }),
   });
+  const sendSave = useOnce(() => save.mutateAsync());
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    setAttempted(true);
+    if (Object.keys(errors).length === 0) void sendSave();
+  }
 
   return (
-    <>
+    <form onSubmit={submit} noValidate>
       <Field
         label="Reserve (%)"
         error={attempted ? errors.reserve_percent : undefined}
@@ -176,15 +183,7 @@ function AgyForm({ initial }: { initial: AgySettings }) {
           />
         )}
       </Field>
-      <FormFooter
-        saved={save.isSuccess}
-        error={save.error}
-        pending={save.isPending}
-        onSave={() => {
-          setAttempted(true);
-          if (Object.keys(errors).length === 0) save.mutate();
-        }}
-      />
-    </>
+      <FormFooter saved={save.isSuccess} error={save.error} pending={save.isPending} submit />
+    </form>
   );
 }

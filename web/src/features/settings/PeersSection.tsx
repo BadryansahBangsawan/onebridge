@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Server, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { type FormEvent, useState } from "react";
 import { api, type NewPeer, type Peer, type PeerTest } from "../../lib/api";
 import { maskHint } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
 import { peersQuery } from "../../lib/queries";
+import { useOnce } from "../../lib/useOnce";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Dialog } from "../../ui/Dialog";
@@ -104,7 +105,11 @@ export function PeersSection() {
 }
 
 function PeerRow({ peer, onDelete }: { peer: Peer; onDelete: () => void }) {
-  const test = useMutation<PeerTest>({ mutationFn: () => api.peers.test(peer.id) });
+  const qc = useQueryClient();
+  const test = useMutation<PeerTest>({
+    mutationFn: () => api.peers.test(peer.id),
+    onSettled: () => void qc.invalidateQueries({ queryKey: ["peers"] }),
+  });
   return (
     <li className="rounded-xl border border-line-2 bg-panel-2 px-4 py-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -176,8 +181,10 @@ function AddPeerDialog({
     mutationFn: (body: NewPeer) => api.peers.create(body),
     onSuccess: onSaved,
   });
+  const send = useOnce((body: NewPeer) => create.mutateAsync(body));
 
-  const save = () => {
+  const save = (e?: FormEvent) => {
+    e?.preventDefault();
     setAttempted(true);
     if (invalid) return;
     const body: NewPeer = {
@@ -187,7 +194,7 @@ function AddPeerDialog({
     };
     if (draft.cf_client_id.trim()) body.cf_client_id = draft.cf_client_id.trim();
     if (draft.cf_client_secret.trim()) body.cf_client_secret = draft.cf_client_secret.trim();
-    create.mutate(body);
+    void send(body);
   };
 
   return (
@@ -201,14 +208,20 @@ function AddPeerDialog({
           <Button variant="ghost" onClick={onClose} disabled={create.isPending}>
             Cancel
           </Button>
-          <Button variant="primary" onClick={save} disabled={create.isPending} busy={create.isPending}>
+          <Button
+            variant="primary"
+            type="submit"
+            form="add-peer-form"
+            disabled={create.isPending}
+            busy={create.isPending}
+          >
             {create.isPending ? "Adding…" : "Add peer"}
           </Button>
         </>
       }
     >
-      <div className="flex flex-col gap-4">
-        <Field label="Name">
+      <form id="add-peer-form" onSubmit={save} noValidate className="flex flex-col gap-4">
+        <Field label="Name" error={attempted ? (nameError ?? undefined) : undefined}>
           {({ id, described, invalid: bad }) => (
             <TextInput
               id={id}
@@ -289,7 +302,7 @@ function AddPeerDialog({
             Couldn't add the peer. {errorText(create.error)}
           </p>
         )}
-      </div>
+      </form>
     </Dialog>
   );
 }

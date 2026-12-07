@@ -19,6 +19,24 @@ export function benchForm(settings: BenchSettings | undefined, providers: string
   return { hour: settings?.hour ?? "02:00", budgets };
 }
 
+/** Adds newly loaded registry providers without overwriting any budget the user already edited. */
+export function mergeBenchProviders(
+  current: BenchBudgetForm,
+  settings: BenchSettings | undefined,
+  providers: string[],
+): BenchBudgetForm {
+  const stored = settings?.nightly_budget ?? {};
+  let changed = false;
+  const budgets = { ...current.budgets };
+  for (const id of providers) {
+    if (!(id in budgets)) {
+      budgets[id] = String(stored[id] ?? DEFAULT_BUDGET);
+      changed = true;
+    }
+  }
+  return changed ? { ...current, budgets } : current;
+}
+
 export type BenchParse = { value: BenchSettings } | { error: string };
 
 export function parseBenchForm(f: BenchBudgetForm): BenchParse {

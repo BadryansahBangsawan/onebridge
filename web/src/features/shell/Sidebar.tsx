@@ -256,7 +256,7 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
         </span>
       </div>
       <div className="flex items-center justify-between gap-1 py-0.5">
-        {list.slice(0, 6).map((p) => (
+        {list.slice(0, list.length > 6 ? 5 : 6).map((p) => (
           <Link
             key={p.id}
             to="/providers"
@@ -271,6 +271,16 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
             />
           </Link>
         ))}
+        {list.length > 6 && (
+          <Link
+            to="/providers"
+            onClick={onNavigate}
+            title={`View all ${list.length} upstreams`}
+            className="grid size-8 shrink-0 place-items-center rounded-[8px] border border-line bg-panel-2 text-[11px] font-semibold text-fg-2 num transition-colors hover:border-line-2 hover:text-fg"
+          >
+            +{list.length - 5}
+          </Link>
+        )}
       </div>
     </div>
   );
@@ -307,12 +317,12 @@ function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
   }
 
   return (
-    <div className="flex items-center gap-1 rounded-[14px] border border-line bg-panel p-1">
+    <div className="flex flex-wrap items-center gap-1 rounded-[14px] border border-line bg-panel p-1">
       <span className="inline-flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[10px] bg-raise px-2 text-xs font-medium text-fg">
         <span className="size-1.5 shrink-0 rounded-full bg-ok" />
         <span className="truncate">{localLabel}</span>
       </span>
-      {peerList.slice(0, 1).map((peer) => (
+      {peerList.map((peer) => (
         <a
           key={peer.id}
           href={peer.url}

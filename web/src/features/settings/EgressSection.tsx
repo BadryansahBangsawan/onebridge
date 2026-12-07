@@ -1,8 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { type FormEvent, useState } from "react";
 import { api, type EgressSettings } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
 import { providersQuery, settingQuery } from "../../lib/queries";
+import { useOnce } from "../../lib/useOnce";
 import { Button } from "../../ui/Button";
 import { TextInput } from "../../ui/Fields";
 import { ProviderLogo } from "../../ui/ProviderLogo";
@@ -43,6 +44,7 @@ function EgressForm({ initial, providers }: { initial: EgressSettings; providers
       void qc.invalidateQueries({ queryKey: ["settings", "egress"] });
     },
   });
+  const sendSave = useOnce(() => save.mutateAsync());
 
   const edit = (provider: string, patch: EgressEdit) => {
     setEdits((v) => ({ ...v, [provider]: patch }));
@@ -56,9 +58,15 @@ function EgressForm({ initial, providers }: { initial: EgressSettings; providers
     return <p className="text-[13px] text-fg-3">No providers are configured yet.</p>;
   }
 
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    if (Object.keys(body).length === 0 || invalid) return;
+    void sendSave();
+  }
+
   return (
-    <>
-      <div className="grid gap-3 md:grid-cols-2">
+    <form onSubmit={submit} noValidate>
+      <div className="flex flex-col gap-2">
         {providers.map((p) => {
           const stored = initial[p];
           const e = edits[p];
@@ -71,38 +79,43 @@ function EgressForm({ initial, providers }: { initial: EgressSettings; providers
               ? `Proxy •••${stored.proxy_url_hint ?? ""}`
               : "Direct";
           return (
-            <div key={p} className="flex flex-col gap-2 rounded-[13px] bg-panel-2 p-3">
-              <div className="flex items-center gap-2.5">
-                <ProviderLogo kind={p} name={kindLabel(p)} size={26} />
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-[13px] font-semibold">{kindLabel(p)}</p>
-                  <p className="truncate text-[11.5px] text-fg-3 num">{state}</p>
+            <div key={p} className="flex flex-col gap-1.5 rounded-[12px] bg-panel-2 px-3 py-2">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
+                <div className="flex min-w-0 items-center gap-2.5 sm:w-[176px] sm:shrink-0">
+                  <ProviderLogo kind={p} name={kindLabel(p)} size={24} />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[13px] font-semibold leading-tight">{kindLabel(p)}</p>
+                    <p className="truncate text-[11px] text-fg-3 num">{state}</p>
+                  </div>
                 </div>
-                {stored?.proxy_url_set && (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() =>
-                      clearing ? edit(p, { value: "", clear: false }) : edit(p, { value: "", clear: true })
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <TextInput
+                    aria-label={`Proxy URL for ${kindLabel(p)}`}
+                    value={clearing ? "" : value}
+                    onChange={(e2) => edit(p, { value: e2.target.value, clear: false })}
+                    placeholder={
+                      stored?.proxy_url_set ? "New proxy URL (blank keeps current)" : "Direct (or socks5://…)"
                     }
-                  >
-                    {clearing ? "Undo" : "Clear"}
-                  </Button>
-                )}
+                    spellCheck={false}
+                    autoComplete="off"
+                    disabled={clearing}
+                    invalid={!!error}
+                    className="h-8 min-w-0 flex-1 bg-panel text-xs"
+                  />
+                  {stored?.proxy_url_set && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-8 px-2"
+                      onClick={() =>
+                        clearing ? edit(p, { value: "", clear: false }) : edit(p, { value: "", clear: true })
+                      }
+                    >
+                      {clearing ? "Undo" : "Clear"}
+                    </Button>
+                  )}
+                </div>
               </div>
-              <TextInput
-                aria-label={`Proxy URL for ${kindLabel(p)}`}
-                value={clearing ? "" : value}
-                onChange={(e2) => edit(p, { value: e2.target.value, clear: false })}
-                placeholder={
-                  stored?.proxy_url_set ? "New proxy URL (blank keeps current)" : "socks5://proxy:1080"
-                }
-                spellCheck={false}
-                autoComplete="off"
-                disabled={clearing}
-                invalid={!!error}
-                className="h-9 bg-panel text-xs"
-              />
               {error && (
                 <p role="alert" className="text-xs text-bad">
                   {error}
@@ -117,8 +130,8 @@ function EgressForm({ initial, providers }: { initial: EgressSettings; providers
         error={save.error}
         pending={save.isPending}
         disabled={Object.keys(body).length === 0 || invalid}
-        onSave={() => save.mutate()}
+        submit
       />
-    </>
+    </form>
   );
 }

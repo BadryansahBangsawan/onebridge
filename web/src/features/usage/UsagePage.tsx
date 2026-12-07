@@ -3,7 +3,7 @@ import { ChartSpline, TrendingDown, TrendingUp } from "lucide-react";
 import { useState } from "react";
 import type { UsageDay } from "../../lib/api";
 import { formatMs, kindColor, kindLabel } from "../../lib/entities";
-import { compact, exact, formatDay, formatPercent, safeShare } from "../../lib/observe";
+import { compact, exact, formatDay, formatPercent, safeShare, totalTokens } from "../../lib/observe";
 import { providersQuery, usageQuery } from "../../lib/queries";
 import { Heatmap, HeatmapLegend } from "../../ui/Chart";
 import { Page } from "../../ui/Page";
@@ -22,7 +22,13 @@ const SERIES = [
 
 type Days = 7 | 30 | 112;
 
-const dayTotal = (d: UsageDay) => d.tokens_in + d.tokens_out + d.tokens_cached + d.tokens_reasoning;
+const dayTotal = (d: UsageDay) =>
+  totalTokens({
+    in: d.tokens_in,
+    out: d.tokens_out,
+    cached: d.tokens_cached,
+    reasoning: d.tokens_reasoning,
+  });
 
 function halfDelta(values: number[]): number | null {
   if (values.length < 2) return null;
@@ -126,8 +132,18 @@ export function UsagePage() {
     );
   }
 
-  const tokens =
-    u.totals.tokens_in + u.totals.tokens_out + u.totals.tokens_cached + u.totals.tokens_reasoning;
+  const providerName = (id: string) => {
+    const found = (providers.data ?? []).find((p) => p.id === id);
+    return found?.display || kindLabel(found?.kind ?? id);
+  };
+  const providerKind = (id: string) => (providers.data ?? []).find((p) => p.id === id)?.kind ?? id;
+
+  const tokens = totalTokens({
+    in: u.totals.tokens_in,
+    out: u.totals.tokens_out,
+    cached: u.totals.tokens_cached,
+    reasoning: u.totals.tokens_reasoning,
+  });
   const successRate = Math.max(0, 1 - u.totals.error_rate);
   const trend = u.daily.slice(-30);
   const trendMax = Math.max(1, ...trend.map(dayTotal));
@@ -139,7 +155,7 @@ export function UsagePage() {
   const heatmapDays = heatmap.data?.daily ?? u.daily;
   const tokensDelta = halfDelta(u.daily.map(dayTotal));
   const reqDelta = halfDelta(u.daily.map((d) => d.requests));
-  const xTicks =
+  const xTicks = (
     trend.length >= 5
       ? [
           trend[0],
@@ -147,24 +163,39 @@ export function UsagePage() {
           trend[Math.floor(trend.length * 0.5)],
           trend[Math.floor(trend.length * 0.75)],
           trend.at(-1),
-        ]
-          .filter((d): d is UsageDay => Boolean(d))
-          .map((d) => formatDay(d.day))
-      : trend.map((d) => formatDay(d.day));
+        ].filter((d): d is UsageDay => Boolean(d))
+      : trend
+  )
+    .filter((d, i, arr) => arr.findIndex((x) => x.day === d.day) === i)
+    .map((d) => ({ day: d.day, label: formatDay(d.day) }));
 
   return (
     <Page>
       {header}
 
+      <div className="mb-3 sm:hidden">
+        <label className="flex items-center gap-2 text-xs text-fg-3">
+          <span className="sr-only">Provider</span>
+          <select
+            aria-label="Filter by provider (mobile)"
+            value={provider}
+            onChange={(e) => setProvider(e.target.value)}
+            className="h-[36px] w-full rounded-xl border border-line bg-panel pl-3 pr-8 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none"
+          >
+            <option value="">All providers</option>
+            {(providers.data ?? []).map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.display || p.id}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
       <div className="grid grid-cols-2 gap-2.5 sm:gap-4 lg:grid-cols-4">
         <UsageKpi label="Tokens" value={compact(tokens)} delta={tokensDelta} />
         <UsageKpi label="Requests" value={exact(u.totals.requests)} delta={reqDelta} />
-        <UsageKpi
-          label="Success"
-          value={formatPercent(successRate)}
-          delta={u.totals.error_rate > 0 ? -Math.round(u.totals.error_rate * 1000) / 10 : 0}
-          deltaSuffix="%"
-        />
+        <UsageKpi label="Success rate" value={formatPercent(successRate)} />
         <UsageKpi
           label="TTFT p50"
           value={u.totals.ttft_p50_ms == null ? "—" : formatMs(u.totals.ttft_p50_ms)}
@@ -214,9 +245,9 @@ export function UsagePage() {
                     className="h-full rounded-[5px]"
                     style={{
                       width: `${safeShare(shareByTokens ? p.tokens : p.requests, shareSum)}%`,
-                      background: kindColor(p.provider),
+                      background: kindColor(providerKind(p.provider)),
                     }}
-                    title={`${p.provider}: ${formatPercent(
+                    title={`${providerName(p.provider)}: ${formatPercent(
                       shareSum > 0 ? (shareByTokens ? p.tokens : p.requests) / shareSum : 0,
                     )}`}
                   />
@@ -225,9 +256,9 @@ export function UsagePage() {
               <ul className="mt-3 flex flex-col gap-1.5 sm:mt-4 sm:gap-2">
                 {u.by_provider.map((p) => (
                   <li key={p.provider} className="flex items-center gap-2.5 py-0.5 text-[13px]">
-                    <ProviderLogo kind={p.provider} name={kindLabel(p.provider)} size={24} />
+                    <ProviderLogo kind={providerKind(p.provider)} name={providerName(p.provider)} size={24} />
                     <span className="min-w-0 flex-1 truncate font-medium text-fg">
-                      {kindLabel(p.provider)}
+                      {providerName(p.provider)}
                     </span>
                     <span className="text-xs text-fg-3 num">
                       {shareByTokens ? compact(p.tokens) : `${compact(p.requests)} req`}
@@ -307,7 +338,7 @@ export function UsagePage() {
               {xTicks.length > 0 && (
                 <div className="mt-2.5 flex items-center justify-between text-[11px] text-fg-3 num">
                   {xTicks.map((t) => (
-                    <span key={t}>{t}</span>
+                    <span key={t.day}>{t.label}</span>
                   ))}
                 </div>
               )}
@@ -316,11 +347,11 @@ export function UsagePage() {
         </section>
 
         <section
-          className="panel hidden h-full flex-col overflow-hidden p-[22px] md:flex"
+          className="panel flex h-full flex-col overflow-hidden p-4 sm:p-[22px]"
           aria-labelledby="models-title"
         >
           <div className="mb-3">
-            <h2 id="models-title" className="text-base font-semibold">
+            <h2 id="models-title" className="text-[15px] font-semibold sm:text-base">
               Per model
             </h2>
             <p className="mt-0.5 text-xs text-fg-3">Speed and reliability · {rangeLabel}</p>
@@ -338,9 +369,16 @@ export function UsagePage() {
               <tbody>
                 {u.by_model.slice(0, 10).map((m) => (
                   <tr key={`${m.provider}-${m.model}`}>
-                    <td className="max-w-[180px] py-2 pr-2" title={`${m.provider} · ${m.model}`}>
+                    <td
+                      className="max-w-[220px] py-2 pr-2"
+                      title={`${providerName(m.provider)} · ${m.model}`}
+                    >
                       <div className="flex items-center gap-2.5">
-                        <ProviderLogo kind={m.provider} name={kindLabel(m.provider)} size={24} />
+                        <ProviderLogo
+                          kind={providerKind(m.provider)}
+                          name={providerName(m.provider)}
+                          size={24}
+                        />
                         <span className="truncate font-medium text-fg">{shortModelName(m.model)}</span>
                       </div>
                     </td>
@@ -348,11 +386,11 @@ export function UsagePage() {
                       {m.ttft_p50_ms == null ? "—" : formatMs(m.ttft_p50_ms)}
                     </td>
                     <td className="px-2 py-2 text-right whitespace-nowrap text-fg-2 num">
-                      {m.tokens_per_s == null ? "—" : Math.round(m.tokens_per_s * 10) / 10}
+                      {m.tokens_per_s == null ? "—" : Math.round(m.tokens_per_s)}
                     </td>
                     <td
                       className={`py-2 pl-2 text-right font-semibold whitespace-nowrap num ${
-                        m.success_rate >= 0.95 ? "text-ok" : "text-warn"
+                        m.success_rate >= 0.95 ? "text-ok" : m.success_rate >= 0.8 ? "text-warn" : "text-bad"
                       }`}
                     >
                       {formatPercent(m.success_rate)}
@@ -382,16 +420,16 @@ function UsageKpi({
   const showDelta = delta !== undefined && delta !== null;
   const good = (delta ?? 0) >= 0;
   return (
-    <div className="panel flex flex-col justify-between gap-2 rounded-[18px] p-3.5 sm:gap-2.5 sm:rounded-[22px] sm:p-5">
+    <div className="panel flex flex-col justify-start gap-2 rounded-[18px] p-3.5 sm:justify-between sm:gap-2.5 sm:rounded-[22px] sm:p-5">
       <p className="text-xs text-fg-2 sm:text-[13px]">{label}</p>
-      <div className="flex flex-col items-start gap-1.5 sm:flex-row sm:items-end sm:justify-between sm:gap-2">
+      <div className="flex flex-col items-start gap-1 sm:flex-row sm:items-end sm:justify-between sm:gap-2">
         <p className="text-[22px] leading-none font-semibold tracking-[-0.025em] text-fg sm:text-[30px] num">
           {value}
         </p>
         {showDelta && (
           <span
-            className={`inline-flex h-6 items-center gap-1 rounded-full px-2 text-xs font-semibold num ${
-              good ? "bg-ok/12 text-ok" : "bg-bad/12 text-bad"
+            className={`inline-flex items-center gap-1 text-xs font-semibold num sm:h-6 sm:rounded-full sm:px-2 ${
+              good ? "text-ok sm:bg-ok/12" : "text-bad sm:bg-bad/12"
             }`}
           >
             {good ? <TrendingUp size={12} /> : <TrendingDown size={12} />}

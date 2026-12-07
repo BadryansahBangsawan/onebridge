@@ -82,7 +82,8 @@ export function AreaChart({
   hideTicksOnMobile?: boolean;
   name: string;
 }) {
-  const id = useId();
+  const rawId = useId();
+  const id = rawId.replace(/[^a-zA-Z0-9_-]/g, "");
   const [hover, setHover] = useState<number | null>(null);
   const W = 1000;
   const H = 240;
@@ -137,7 +138,7 @@ export function AreaChart({
         >
           <defs>
             <linearGradient id={`fill-${id}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--color-lime)" stopOpacity="0.25" />
+              <stop offset="0%" stopColor="var(--color-lime)" stopOpacity="0.32" />
               <stop offset="100%" stopColor="var(--color-lime)" stopOpacity="0" />
             </linearGradient>
           </defs>
@@ -151,19 +152,20 @@ export function AreaChart({
               stroke="rgba(255, 255, 255, 0.05)"
               strokeWidth="1"
               vectorEffect="non-scaling-stroke"
+              className="hidden sm:block"
             />
           ))}
           {smoothArea && <path d={smoothArea} fill={`url(#fill-${id})`} />}
           {errorBars.map((b) => (
             <rect
               key={`bar-${b.x}`}
-              x={Math.max(0, b.x)}
+              x={Math.max(0, b.x - 2)}
               y={H - b.barH}
-              width={4}
+              width={8}
               height={b.barH}
-              rx={2}
+              rx={3}
               fill="var(--color-bad)"
-              fillOpacity={0.4}
+              fillOpacity={0.7}
             />
           ))}
           {smoothLine && (
@@ -298,16 +300,17 @@ export function Heatmap({
         </div>
         <div className="min-w-0 flex-1">
           <div
-            className="grid gap-1"
-            style={{ gridTemplateColumns: `repeat(${Math.max(1, columns.length)}, minmax(0, 1fr))` }}
+            data-heatmap-grid=""
+            className="grid justify-between gap-1"
+            style={{ gridTemplateColumns: `repeat(${Math.max(1, columns.length)}, minmax(0, 22px))` }}
           >
-            {columns.map((col) => (
-              <div key={col[0]?.day ?? "week"} className="flex flex-col gap-1">
+            {columns.map((col, ci) => (
+              <div key={col[0]?.day ?? `week-${ci}`} className="flex flex-col gap-1">
                 {col.map((d) => (
                   <span
                     key={d.day}
                     title={`${d.day}: ${format(d.value)}`}
-                    className={`aspect-square w-full max-h-[22px] rounded-[4px] ${HEAT_CLASS[heatLevel(d.value, max)]}`}
+                    className={`aspect-square w-full max-w-[22px] max-h-[22px] rounded-[4px] ${HEAT_CLASS[heatLevel(d.value, max)]}`}
                   />
                 ))}
               </div>

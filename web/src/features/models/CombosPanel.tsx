@@ -1,9 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, ListOrdered, Plus, Trash2, X } from "lucide-react";
-import { useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { ApiError, api, type Combo, type ComboMode, type Model } from "../../lib/api";
 import { formatAgo } from "../../lib/format";
 import { combosQuery, modelsQuery } from "../../lib/queries";
+import { useOnce } from "../../lib/useOnce";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Dialog } from "../../ui/Dialog";
@@ -21,12 +22,16 @@ import {
   stepState,
 } from "./combo";
 
-export function CombosPanel() {
+export function CombosPanel({ openNewSignal = 0 }: { openNewSignal?: number } = {}) {
   const combos = useQuery(combosQuery);
   const models = useQuery(modelsQuery);
   const qc = useQueryClient();
   const [editor, setEditor] = useState<Combo | "new" | null>(null);
   const [deleting, setDeleting] = useState<Combo | null>(null);
+
+  useEffect(() => {
+    if (openNewSignal > 0) setEditor("new");
+  }, [openNewSignal]);
 
   const known = new Set((models.data ?? []).map((m) => m.id));
 
@@ -179,6 +184,7 @@ function ComboDialog({
   const [steps, setSteps] = useState<string[]>(initial ? comboStepModels(initial) : []);
   const [pick, setPick] = useState("");
   const [force, setForce] = useState(false);
+  const [touched, setTouched] = useState(false);
   const known = new Set(models.map((m) => m.id));
   const missing = missingFromCatalog(steps, known);
   const nameError = comboNameError(name);
@@ -196,8 +202,16 @@ function ComboDialog({
       onClose();
     },
   });
+  const send = useOnce(() => save.mutateAsync());
 
   const blocked = !!nameError || steps.length === 0 || (missing.length > 0 && !force);
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    setTouched(true);
+    if (blocked) return;
+    void send();
+  }
 
   return (
     <Dialog
@@ -212,8 +226,9 @@ function ComboDialog({
           </Button>
           <Button
             variant="primary"
-            onClick={() => save.mutate()}
-            disabled={blocked || save.isPending}
+            type="submit"
+            form="combo-editor-form"
+            disabled={(touched && blocked) || steps.length === 0 || save.isPending}
             busy={save.isPending}
           >
             {save.isPending ? "Saving…" : "Save combo"}
@@ -221,10 +236,10 @@ function ComboDialog({
         </>
       }
     >
-      <div className="flex flex-col gap-4">
+      <form id="combo-editor-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
         <Field
           label="Name"
-          error={initial ? undefined : (nameError ?? undefined)}
+          error={initial || !touched ? undefined : (nameError ?? undefined)}
           hint={
             initial
               ? "A combo's name can't change; delete it and create a new one."
@@ -238,6 +253,7 @@ function ComboDialog({
               invalid={invalid}
               value={name}
               onChange={(e) => setName(e.target.value)}
+              onBlur={() => setTouched(true)}
               disabled={!!initial}
               placeholder="fast-coding"
               autoComplete="off"
@@ -358,7 +374,14 @@ function ComboDialog({
                   ))}
               </select>
             </label>
-            <Button size="md" onClick={() => setSteps((v) => addStep(v, pick))} disabled={!pick}>
+            <Button
+              size="md"
+              onClick={() => {
+                setSteps((v) => addStep(v, pick));
+                setPick("");
+              }}
+              disabled={!pick}
+            >
               <Plus size={14} />
               Add step
             </Button>
@@ -390,7 +413,7 @@ function ComboDialog({
               : `Couldn't save the combo. ${errorText(save.error)}`}
           </p>
         )}
-      </div>
+      </form>
     </Dialog>
   );
 }

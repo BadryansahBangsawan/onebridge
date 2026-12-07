@@ -89,6 +89,7 @@ function Login() {
             // biome-ignore lint/a11y/noAutofocus: the page has one field and nothing else to do
             autoFocus
             spellCheck={false}
+            placeholder="Paste admin key…"
             aria-invalid={!!message}
             aria-describedby={message ? errId : undefined}
             className="h-11 w-full rounded-xl border border-line-2 bg-panel-2 pr-11 pl-3.5 text-sm num placeholder:text-fg-3 focus:border-lime/50 focus:outline-none aria-[invalid=true]:border-bad/60"
@@ -117,9 +118,9 @@ function Login() {
         >
           {login.isPending ? "Signing in…" : "Sign in"}
         </Button>
-        <p className="mt-5 text-xs leading-relaxed text-fg-3">
-          The admin key is <code className="text-fg-2">ONEBRIDGE_ADMIN_KEY</code> in the host's{" "}
-          <code className="text-fg-2">~/.onebridge/config.env</code>.
+        <p className="mt-5 text-xs leading-relaxed text-fg-2">
+          The admin key is <code className="text-fg">ONEBRIDGE_ADMIN_KEY</code> in the host's{" "}
+          <code className="text-fg">~/.onebridge/config.env</code>.
         </p>
       </form>
     </main>
