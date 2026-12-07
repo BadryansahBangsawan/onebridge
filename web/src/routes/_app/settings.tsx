@@ -6,6 +6,7 @@ import { EgressSection } from "../../features/settings/EgressSection";
 import { R2Section, TelegramSection } from "../../features/settings/NotificationsSection";
 import { PeersSection } from "../../features/settings/PeersSection";
 import { AgySection, RetentionSection } from "../../features/settings/RetentionSection";
+import { ServerSection } from "../../features/settings/ServerSection";
 import { SystemSection } from "../../features/settings/SystemSection";
 import { useCopy } from "../../features/shell/clipboard";
 import { useShell } from "../../features/shell/ShellContext";
@@ -53,27 +54,30 @@ function Settings() {
           <div className="order-1 xl:order-none">
             <KeysPanel />
           </div>
-          <div className="order-4 xl:order-none">
-            <EgressSection />
+          <div className="order-2 xl:order-none">
+            <ServerSection />
           </div>
           <div className="order-5 xl:order-none">
+            <EgressSection />
+          </div>
+          <div className="order-6 xl:order-none">
             <PeersSection />
           </div>
-          <div className="order-7 xl:order-none">
+          <div className="order-8 xl:order-none">
             <R2Section />
           </div>
         </div>
         <div className="contents xl:flex xl:flex-col xl:gap-4">
-          <div className="order-2 xl:order-none">
+          <div className="order-3 xl:order-none">
             <RetentionSection />
           </div>
-          <div className="order-3 xl:order-none">
+          <div className="order-4 xl:order-none">
             <SystemSection />
           </div>
-          <div className="order-6 xl:order-none">
+          <div className="order-7 xl:order-none">
             <TelegramSection />
           </div>
-          <div className="order-8 xl:order-none">
+          <div className="order-9 xl:order-none">
             <AgySection />
           </div>
         </div>
