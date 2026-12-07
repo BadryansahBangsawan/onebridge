@@ -1341,9 +1341,13 @@ impl Router {
         Some(pause)
     }
 
-    /// Records the account-limit code's scope (PRD §5.6.1). Returns true when the whole
-    /// provider must stop, so the caller returns the error instead of trying a sibling.
+    /// Records the account-limit code's scope (PRD §5.6.1, FreePi only: the free lane's
+    /// `region_unavailable` is about one model). Returns true when the whole provider must
+    /// stop, so the caller returns the error instead of trying a sibling.
     fn record_scope_pause(&self, provider: &str, account: &Account, error: &ChatError) -> bool {
+        if provider != FREEPI {
+            return false;
+        }
         let Some(code) = error.code.as_deref() else {
             return false;
         };

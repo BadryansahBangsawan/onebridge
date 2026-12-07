@@ -297,3 +297,35 @@ async fn freepi_ip_blocked_pauses_same_egress_but_keeps_other_proxy_active() {
         "direct-2 shares the blocked egress and must be skipped"
     );
 }
+
+/// PRD §5.6.1 scopes these pauses to FreePi. The free lane also says `region_unavailable`,
+/// but there it is about one model, so its other accounts and models keep running.
+#[tokio::test]
+async fn region_and_global_codes_from_other_providers_do_not_pause_siblings() {
+    for code in ["region_unavailable", "ip_blocked", "global_cap"] {
+        let provider = Arc::new(Scripted::new("free"));
+        provider.error(
+            "a",
+            ob_core::ChatError::new(Kind::RateLimit, "refused")
+                .with_code(code)
+                .with_retry_after(std::time::Duration::from_secs(60)),
+        );
+        provider.ok("b");
+        let (router, _) = support::router_with(
+            RouterConfig::default(),
+            vec![provider.clone()],
+            vec![support::account("a", "free"), support::account("b", "free")],
+        );
+        router.set_catalog("free", vec![model("m", serde_json::json!({}))]);
+        let target = Target {
+            provider: "free".to_string(),
+            model: "m".to_string(),
+        };
+
+        let routed = router
+            .chat(&target, &AccountFilter::Any, request("m"))
+            .await
+            .unwrap_or_else(|error| panic!("{code}: {error:?}"));
+        assert_eq!(routed.account.0, "b", "{code}");
+    }
+}
