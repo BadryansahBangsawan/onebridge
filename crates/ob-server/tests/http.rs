@@ -80,6 +80,7 @@ struct TestProvider {
     /// Fail this many `models()` calls first, to exercise import verification and its retry.
     model_failures: AtomicUsize,
     quota: Mutex<Quota>,
+    rotations: AtomicUsize,
 }
 
 impl TestProvider {
@@ -106,7 +107,12 @@ impl TestProvider {
             check_result: Mutex::new(None),
             model_failures: AtomicUsize::new(0),
             quota: Mutex::new(Quota::default()),
+            rotations: AtomicUsize::new(0),
         }
+    }
+
+    fn rotations(&self) -> usize {
+        self.rotations.load(Ordering::SeqCst)
     }
 
     fn set_quota(&self, quota: Quota) {
@@ -217,6 +223,14 @@ fn stream_of(events: Vec<Result<ChatEvent, ChatError>>) -> EventStream {
 impl Provider for TestProvider {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    async fn rotate_credential(&self, _acc: &Account) -> Result<(), ChatError> {
+        if self.id != "fake" {
+            return Err(ChatError::new(Kind::Unsupported, "no rotation").with_code("unsupported"));
+        }
+        self.rotations.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     async fn models(&self, _account: &Account) -> Result<Vec<Model>, ChatError> {
@@ -3986,4 +4000,148 @@ async fn account_patch_sets_commandcode_models_and_freepi_auto_ad() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_eq!(value["details"]["auto_ad"], false, "{value}");
+}
+
+#[tokio::test]
+async fn account_rotate_runs_the_provider_hook_and_refuses_others() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![
+                account("fake", "a", 0, None),
+                account("idle", "idle-a", 0, None),
+            ],
+            extra_providers: vec![("idle".to_string(), Vec::new())],
+            settings: vec![("provider.idle.enabled", json!(true))],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let accounts = admin_call(&harness, Method::GET, "/api/admin/accounts", None)
+        .await
+        .1;
+    let id_for = |provider: &str| {
+        accounts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["provider"] == provider)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let fake_id = id_for("fake");
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        &format!("/api/admin/accounts/{fake_id}/rotate"),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["id"], fake_id, "{value}");
+    assert_eq!(harness.provider.rotations(), 1, "the provider hook ran");
+
+    let idle_id = id_for("idle");
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        &format!("/api/admin/accounts/{idle_id}/rotate"),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+}
+
+#[tokio::test]
+async fn logging_in_again_replaces_the_chosen_account_credential() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.set_login(vec![LoginStep::Done], true);
+    let mut target = account("fake", "a", 0, None);
+    target.identity = Some("tester@example.test".to_string());
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![target],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let id = harness.store.list_accounts().unwrap()[0].id.0.clone();
+
+    let req = json_request(
+        Method::POST,
+        "/api/admin/login/start",
+        &json!({"provider": "fake", "account_id": id}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let start: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(start["account_id"], id, "{start}");
+    let login_id = start["id"].as_str().unwrap().to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let req = request(Method::GET, &format!("/api/admin/login/{login_id}"));
+        let (_, _, body) = call(&harness.router, req).await;
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        if value["state"] == "done" {
+            assert_eq!(value["account_id"], id, "{value}");
+            break;
+        }
+        assert_eq!(value["state"], "pending", "{value}");
+        assert!(Instant::now() < deadline, "login never finished");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let accounts = harness.store.list_accounts().unwrap();
+    assert_eq!(accounts.len(), 1, "re-login must not add a row");
+    let account = harness
+        .store
+        .load_account(&ob_core::AccountId(id.clone()))
+        .unwrap();
+    assert_eq!(account.secret.expose_str(), Some("login-secret-5678"));
+}
+
+#[tokio::test]
+async fn logging_in_again_refuses_a_different_upstream_identity() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.set_login(vec![LoginStep::Done], true);
+    let mut target = account("fake", "a", 0, None);
+    target.identity = Some("other@example.test".to_string());
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![target],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let id = harness.store.list_accounts().unwrap()[0].id.0.clone();
+
+    let req = json_request(
+        Method::POST,
+        "/api/admin/login/start",
+        &json!({"provider": "fake", "account_id": id}),
+    );
+    let (_, _, body) = call(&harness.router, req).await;
+    let login_id = serde_json::from_slice::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let req = request(Method::GET, &format!("/api/admin/login/{login_id}"));
+        let (_, _, body) = call(&harness.router, req).await;
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        if value["state"] == "failed" {
+            assert_eq!(value["error"]["code"], "identity_mismatch", "{value}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "login never failed: {value}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let account = harness.store.load_account(&ob_core::AccountId(id)).unwrap();
+    assert_eq!(account.secret.expose_str(), Some("secret-a"));
 }

@@ -147,6 +147,10 @@ pub(crate) async fn delete_account(State(ctx): State<Ctx>, Path(id): Path<String
     empty(ctx.surface.delete_account(&id))
 }
 
+pub(crate) async fn rotate_account(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
+    result(ctx.surface.rotate_account(&id).await, false)
+}
+
 pub(crate) async fn probe_account(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
     match ctx.surface.probe_account(&id).await {
         Ok(value) => ok(value),

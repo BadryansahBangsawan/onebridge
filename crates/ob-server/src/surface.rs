@@ -242,6 +242,8 @@ pub struct LoginEntry {
     pub proxy_url: Option<String>,
     /// The peer that receives the credential; `None` saves locally (PRD §5.6.3).
     pub target_peer: Option<String>,
+    /// Re-login target: the finished credential replaces this account's credential.
+    pub target_account_id: Option<String>,
 }
 
 struct InstanceEntry {
@@ -1782,6 +1784,26 @@ impl Surface {
         Ok(())
     }
 
+    /// A manual credential rotation through the provider (Gemini cookies). Other providers
+    /// answer 400 `unsupported` through the default `Provider::rotate_credential`.
+    pub async fn rotate_account(&self, id: &str) -> Result<Value, ApiError> {
+        let account_id = AccountId(id.to_string());
+        let account = self.inner.store.load_account(&account_id)?;
+        let provider = self
+            .provider(&account.provider)
+            .ok_or_else(|| ApiError::invalid(format!("unknown provider `{}`", account.provider)))?;
+        provider.rotate_credential(&account).await?;
+        let quotas: HashMap<AccountId, Quota> = self.inner.store.quotas()?.into_iter().collect();
+        let row = self
+            .inner
+            .store
+            .list_accounts()?
+            .into_iter()
+            .find(|row| row.id == account_id)
+            .ok_or_else(|| ApiError::not_found(id))?;
+        Ok(self.account_value(&row, quotas.get(&account_id)))
+    }
+
     pub async fn probe_account(&self, id: &str) -> Result<Value, ApiError> {
         let account_id = AccountId(id.to_string());
         let account = self.inner.store.load_account(&account_id)?;
@@ -1888,6 +1910,29 @@ impl Surface {
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(str::to_string);
+        let target_account = body
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        if let Some(target_id) = &target_account {
+            let account = self
+                .inner
+                .store
+                .load_account(&AccountId(target_id.clone()))?;
+            if account.provider != provider_id {
+                return Err(ApiError::invalid(format!(
+                    "account `{target_id}` belongs to `{}`, not `{provider_id}`",
+                    account.provider
+                )));
+            }
+            if target_peer.is_some() {
+                return Err(ApiError::invalid(
+                    "target_peer cannot be combined with account_id",
+                ));
+            }
+        }
         if let Some(peer_id) = &target_peer {
             match self.inner.store.peer(peer_id) {
                 Ok(Some(_)) => {}
@@ -1948,6 +1993,7 @@ impl Surface {
                     group: body.group.clone(),
                     proxy_url: body.proxy_url.clone(),
                     target_peer: target_peer.clone(),
+                    target_account_id: target_account.clone(),
                 },
             );
         }
@@ -1976,6 +2022,7 @@ impl Surface {
             "expires_at_ms": attempt.expires_at_ms,
             "interval_ms": LOGIN_INTERVAL_MS,
             "target_peer": target_peer,
+            "account_id": target_account,
         }))
     }
 
@@ -2025,7 +2072,7 @@ impl Surface {
                     return;
                 }
                 ob_core::login::LoginState::Done(credential) => {
-                    let (proxy, label, group, target_peer) = {
+                    let (proxy, label, group, target_peer, target_account) = {
                         let logins = lock(&self.inner.logins);
                         let Some(entry) = logins.get(&id) else {
                             return;
@@ -2035,12 +2082,102 @@ impl Surface {
                             entry.label.clone(),
                             entry.group.clone(),
                             entry.target_peer.clone(),
+                            entry.target_account_id.clone(),
                         )
                     };
                     let name = label
                         .clone()
                         .filter(|label| !label.trim().is_empty())
                         .unwrap_or_else(|| credential.identity.clone());
+                    // Re-login of an existing account: same provider and identity, then the
+                    // credential replaces the row instead of creating another (PRD §7).
+                    if let Some(target_id) = target_account {
+                        let account_id = AccountId(target_id.clone());
+                        let account = match self.inner.store.load_account(&account_id) {
+                            Ok(account) => account,
+                            Err(_) => {
+                                self.finish_login(
+                                    &id,
+                                    "failed",
+                                    None,
+                                    Some((
+                                        "not_found".into(),
+                                        format!("account `{target_id}` no longer exists"),
+                                    )),
+                                );
+                                return;
+                            }
+                        };
+                        if account.provider != provider_id {
+                            self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some((
+                                    "account_mismatch".into(),
+                                    format!(
+                                        "account `{target_id}` belongs to `{}`",
+                                        account.provider
+                                    ),
+                                )),
+                            );
+                            return;
+                        }
+                        let known = self
+                            .inner
+                            .store
+                            .account_identity(&account_id)
+                            .ok()
+                            .flatten();
+                        if let Some(known) = known
+                            && !known
+                                .trim()
+                                .eq_ignore_ascii_case(credential.identity.trim())
+                        {
+                            self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some((
+                                    "identity_mismatch".into(),
+                                    format!(
+                                        "the account belongs to {known}, but the upstream signed in as {}",
+                                        credential.identity
+                                    ),
+                                )),
+                            );
+                            return;
+                        }
+                        if let Err(error) = loginer.verify(&credential, proxy.as_deref()).await {
+                            self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some((error.envelope_code(), error.message)),
+                            );
+                            return;
+                        }
+                        if let Err(error) = self.inner.store.replace_account_credential(
+                            &account_id,
+                            &credential.secret,
+                            &credential.meta,
+                            Some(credential.identity.as_str()),
+                        ) {
+                            self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some(("internal_error".into(), error.to_string())),
+                            );
+                            return;
+                        }
+                        if let Err(error) = self.rebuild() {
+                            warn!(error = %error.message, "router rebuild after re-login failed");
+                        }
+                        let _ = self.sync_catalog(Some(&provider_id)).await;
+                        self.finish_login(&id, "done", Some(target_id), None);
+                        return;
+                    }
                     // A peer-targeted login is verified on the receiving host, from its own
                     // egress; this host only relays the in-memory credential and keeps no
                     // copy (PRD §5.6.3, §8).
@@ -2264,7 +2401,11 @@ impl Surface {
         let logins = lock(&self.inner.logins);
         let entry = logins.get(id).ok_or_else(|| ApiError::not_found(id))?;
         let mut out = json!({"id": id, "state": entry.state, "target_peer": entry.target_peer});
-        if let Some(account_id) = &entry.account_id {
+        if let Some(account_id) = entry
+            .account_id
+            .as_ref()
+            .or(entry.target_account_id.as_ref())
+        {
             out["account_id"] = json!(account_id);
         }
         if let Some((code, message)) = &entry.error {
@@ -4284,6 +4425,9 @@ struct StartLogin {
     /// Peer id that receives the finished credential; empty saves locally.
     #[serde(default)]
     target_peer: Option<String>,
+    /// Log in again: replace this account's credential instead of adding a row.
+    #[serde(default)]
+    account_id: Option<String>,
 }
 
 /// Query parameters of `GET /api/admin/accounts`.

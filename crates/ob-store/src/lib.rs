@@ -693,6 +693,49 @@ impl Store {
         })
     }
 
+    /// The upstream identity stored with an account, for the re-login check.
+    pub fn account_identity(&self, id: &AccountId) -> Result<Option<String>> {
+        let id = id.0.clone();
+        self.inner.readers.with(|conn| {
+            Ok(conn
+                .query_row("SELECT identity FROM accounts WHERE id = ?1", [id], |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .optional()?
+                .flatten())
+        })
+    }
+
+    /// Re-login: replaces the credential in place, keeps the row and its label/group, and
+    /// reactivates an account that had expired. Never creates a second row.
+    pub fn replace_account_credential(
+        &self,
+        id: &AccountId,
+        secret: &Secret,
+        meta: &serde_json::Value,
+        identity: Option<&str>,
+    ) -> Result<()> {
+        let sealed = self
+            .inner
+            .sealer
+            .seal(&format!("account:{}", id.0), secret.expose())?;
+        let id = id.0.clone();
+        let meta = meta.to_string();
+        let identity = identity.map(str::to_string);
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE accounts SET secret = ?1, meta = ?2, identity = COALESCE(?3, identity),
+                    status = 'active', status_reason = NULL, updated_at = ?4
+                 WHERE id = ?5",
+                params![sealed, meta, identity, db::now_ms(), id],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(id));
+            }
+            Ok(())
+        })
+    }
+
     pub fn delete_account(&self, id: &AccountId) -> Result<()> {
         let id = id.0.clone();
         self.write(move |conn| {

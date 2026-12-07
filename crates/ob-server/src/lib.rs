@@ -333,6 +333,10 @@ fn build(ctx: Ctx) -> Router {
         )
         .route("/api/admin/accounts/{id}/probe", post(admin::probe_account))
         .route(
+            "/api/admin/accounts/{id}/rotate",
+            post(admin::rotate_account),
+        )
+        .route(
             "/api/admin/accounts/{id}/reset-session",
             post(admin::reset_session),
         )
