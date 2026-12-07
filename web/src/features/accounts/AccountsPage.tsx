@@ -376,7 +376,7 @@ export function AccountsPage() {
             </section>
           ) : (
             <>
-              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+              <div className="grid min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-4">
                 {current.items.map((a) => (
                   <AccountCard
                     key={a.id}

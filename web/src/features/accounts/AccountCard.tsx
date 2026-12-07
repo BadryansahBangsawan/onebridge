@@ -76,7 +76,7 @@ export function AccountCard({
 
   return (
     <article
-      className={`panel flex flex-col gap-3.5 rounded-[20px] p-4 transition-colors ${
+      className={`panel flex min-w-0 flex-col gap-3.5 rounded-[20px] p-4 transition-colors ${
         selected ? "border-lime/35 bg-gradient-to-b from-lime/[0.06] to-panel" : "hover:border-line-2"
       }`}
     >
