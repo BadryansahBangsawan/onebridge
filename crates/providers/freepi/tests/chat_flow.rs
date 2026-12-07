@@ -750,3 +750,55 @@ async fn per_account_max_inflight_override_updates_live() {
     assert!(finishes(&events));
     drop(held2);
 }
+
+#[tokio::test]
+async fn quota_syncs_credit_metadata_when_changed_and_parses_string_numbers() {
+    let stats_body = json!({
+        "tier": "free",
+        "lane": "primary",
+        "spent_usd_today": "0.25",
+        "cap_usd_today": "1.0",
+        "credit_credits": 50,
+        "remaining_credits_today": 200,
+        "allowance_credits": 400,
+        "refill_at": "2026-11-09T00:00:00.000Z"
+    })
+    .to_string();
+    let upstream = FakeUpstream::start(vec![
+        json_fixture("GET", "/me/stats", 200, &stats_body),
+        json_fixture("GET", "/me/stats", 200, &stats_body),
+    ])
+    .await
+    .unwrap();
+    let sink = Arc::new(TestSink::new());
+    let freepi = provider(upstream.base_url(), Arc::clone(&sink), |_| {});
+
+    let acc = account("acc-qsync", "t", json!({"session_id": "s"}));
+    let quota = freepi.quota(&acc).await.unwrap();
+    let day = quota.buckets.iter().find(|b| b.bucket == "day").unwrap();
+    assert!((day.remaining - 0.75).abs() < 1e-9);
+    assert_eq!(sink.patches().len(), 1);
+    let patch = &sink.patches()[0];
+    assert_eq!(patch["tier"], "free");
+    assert_eq!(patch["lane"], "primary");
+    assert_eq!(patch["credit_credits"], 50);
+    assert_eq!(patch["remaining_credits_today"], 200);
+    assert_eq!(patch["allowance_credits"], 400);
+
+    // Calling quota again once acc.meta already holds those values does not write redundantly.
+    let updated = account(
+        "acc-qsync",
+        "t",
+        json!({
+            "session_id": "s",
+            "tier": "free",
+            "lane": "primary",
+            "credit_credits": 50,
+            "remaining_credits_today": 200,
+            "allowance_credits": 400,
+            "refill_at": "2026-11-09T00:00:00.000Z"
+        }),
+    );
+    let _ = freepi.quota(&updated).await.unwrap();
+    assert_eq!(sink.patches().len(), 1);
+}

@@ -341,13 +341,53 @@ impl Inner {
             )
             .with_code("malformed_response")
         })?;
+        if let Some(patch) = stats_meta_patch(&value, &acc.meta)
+            && let Err(error) = self
+                .sink
+                .save(&acc.id, acc.secret.clone(), Some(patch))
+                .await
+        {
+            tracing::warn!(
+                provider = "freepi",
+                account = %acc.id.0,
+                "saving freepi quota metadata failed: {error}"
+            );
+        }
         Ok(quota_from(&value, error::now_ms()))
     }
 }
 
+fn stats_meta_patch(stats: &Value, current_meta: &Value) -> Option<Value> {
+    let mut patch = serde_json::Map::new();
+    for field in ["tier", "lane", "refill_at"] {
+        if let Some(value) = stats.get(field).and_then(Value::as_str) {
+            let candidate = json!(value);
+            if current_meta.get(field) != Some(&candidate) {
+                patch.insert(field.to_string(), candidate);
+            }
+        }
+    }
+    for field in [
+        "credit_credits",
+        "remaining_credits_today",
+        "allowance_credits",
+    ] {
+        if let Some(value) = stats.get(field).filter(|value| value.is_number())
+            && current_meta.get(field) != Some(value)
+        {
+            patch.insert(field.to_string(), value.clone());
+        }
+    }
+    (!patch.is_empty()).then_some(Value::Object(patch))
+}
+
 fn quota_from(value: &Value, now_ms: i64) -> Quota {
     let mut buckets = Vec::new();
-    let number = |field: &str| value.get(field).and_then(Value::as_f64);
+    let number = |field: &str| match value.get(field) {
+        Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite()),
+        Some(Value::String(text)) => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    };
 
     if let (Some(spent), Some(cap)) = (number("spent_usd_today"), number("cap_usd_today"))
         && cap > 0.0
