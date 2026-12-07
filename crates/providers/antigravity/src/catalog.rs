@@ -24,32 +24,34 @@ pub async fn fetch_available(
     if !project.is_empty() {
         body.insert("project".into(), Value::String(project.to_string()));
     }
-    let (status, value) = post(client, config, &url, token, Value::Object(body)).await?;
-    if status == 401 || status == 403 {
-        return Err(ChatError::new(
-            Kind::Auth,
-            "Antigravity rejected the token while listing models",
-        )
-        .with_status(status));
-    }
+    let (status, raw, value) = post(client, config, &url, token, Value::Object(body)).await?;
     if status != 200 {
-        return Err(crate::error::from_upstream(
-            status,
-            &serde_json::to_vec(&value).unwrap_or_default(),
-        ));
+        return Err(crate::error::from_upstream(status, raw.as_bytes()));
     }
 
     let mut available = Available::default();
     let mut quota_seen = 0usize;
     if let Some(models) = value.get("models").and_then(Value::as_object) {
         for (id, entry) in models {
-            if !model::discoverable(id) {
+            if !model::discoverable(id)
+                || entry.get("isInternal").and_then(Value::as_bool) == Some(true)
+            {
                 continue;
             }
             let display = entry
                 .get("displayName")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let vision = match entry.get("supportsImages").and_then(Value::as_bool) {
+                Some(true) => Cap::Yes,
+                Some(false) => Cap::No,
+                None => Cap::Unknown,
+            };
+            let reasoning = match entry.get("supportsThinking").and_then(Value::as_bool) {
+                Some(true) => Cap::Yes,
+                Some(false) => Cap::No,
+                None => Cap::Unknown,
+            };
             available.models.push(Model {
                 id: id.clone(),
                 display,
@@ -59,19 +61,16 @@ pub async fn fetch_available(
                     .and_then(|tokens| u32::try_from(tokens).ok()),
                 caps: Caps {
                     tools: Cap::Yes,
-                    reasoning: Cap::Unknown,
-                    vision: Cap::Unknown,
+                    reasoning,
+                    vision,
                     flags: Default::default(),
                 },
             });
-            if let Some(quota) = entry.get("quotaInfo") {
-                if entry.get("isInternal").and_then(Value::as_bool) == Some(true) {
-                    continue;
-                }
-                if let Some(bucket) = quota_bucket(id, quota, crate::credential::now_ms()) {
-                    available.quota.push(bucket);
-                    quota_seen += 1;
-                }
+            if let Some(quota) = entry.get("quotaInfo")
+                && let Some(bucket) = quota_bucket(id, quota, crate::credential::now_ms())
+            {
+                available.quota.push(bucket);
+                quota_seen += 1;
             }
         }
     }
@@ -79,10 +78,18 @@ pub async fn fetch_available(
         .models
         .sort_by(|left, right| left.id.cmp(&right.id));
 
-    if quota_seen == 0
-        && let Ok(weekly) = weekly_quota(client, config, token, project).await
-    {
-        available.quota.extend(weekly);
+    if quota_seen == 0 {
+        match weekly_quota(client, config, token, project).await {
+            Ok(weekly) => available.quota.extend(weekly),
+            Err(error)
+                if error.kind == Kind::Banned
+                    || error.upstream_status == Some(401)
+                    || error.code.as_deref() == Some("VALIDATION_REQUIRED") =>
+            {
+                return Err(error);
+            }
+            Err(_) => {}
+        }
     }
     Ok(available)
 }
@@ -98,8 +105,17 @@ pub async fn weekly_quota(
     if !project.is_empty() {
         body.insert("project".into(), Value::String(project.to_string()));
     }
-    let (status, value) = post(client, config, &url, token, Value::Object(body)).await?;
+    let (status, raw, value) = post(client, config, &url, token, Value::Object(body)).await?;
     if status != 200 {
+        if status == 401 || status == 403 {
+            let mapped = crate::error::from_upstream(status, raw.as_bytes());
+            if mapped.kind == Kind::Banned
+                || status == 401
+                || mapped.code.as_deref() == Some("VALIDATION_REQUIRED")
+            {
+                return Err(mapped);
+            }
+        }
         return Ok(Vec::new());
     }
     let groups = value.get("groups").and_then(Value::as_array).or_else(|| {
@@ -111,10 +127,12 @@ pub async fn weekly_quota(
     let Some(groups) = groups else {
         return Ok(Vec::new());
     };
+    let now_ms = crate::credential::now_ms();
     let mut buckets = Vec::new();
     for group in groups {
         let group_name = group
             .get("displayName")
+            .or_else(|| group.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
@@ -131,9 +149,14 @@ pub async fn weekly_quota(
                 .to_ascii_lowercase();
             let label = format!(
                 "{} {}",
-                bucket.get("bucketId").and_then(Value::as_str).unwrap_or(""),
+                bucket
+                    .get("bucketId")
+                    .or_else(|| bucket.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
                 bucket
                     .get("displayName")
+                    .or_else(|| bucket.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
             )
@@ -154,23 +177,34 @@ pub async fn weekly_quota(
             if disabled && weekly {
                 continue;
             }
+            let reset_at_ms = bucket
+                .get("resetTime")
+                .or_else(|| bucket.get("reset_time"))
+                .and_then(Value::as_str)
+                .and_then(crate::time::rfc3339_ms);
             let remaining = if disabled {
                 0.0
             } else {
-                bucket
+                match bucket
                     .get("remainingFraction")
+                    .or_else(|| bucket.get("remaining_fraction"))
                     .and_then(Value::as_f64)
-                    .unwrap_or(1.0)
+                {
+                    Some(value) => value.clamp(0.0, 1.0),
+                    None => match reset_at_ms {
+                        // Proto3 JSON omits 0.0 float values: missing fraction with a future
+                        // reset means exhausted, whereas neither means unmetered.
+                        Some(reset) if reset > now_ms => 0.0,
+                        _ => continue,
+                    },
+                }
             };
             buckets.push(QuotaBucket {
                 bucket: if weekly { "week" } else { "5h" }.to_string(),
                 group: (!group_name.is_empty()).then(|| group_name.clone()),
-                remaining: remaining.clamp(0.0, 1.0),
+                remaining,
                 total: None,
-                reset_at_ms: bucket
-                    .get("resetTime")
-                    .and_then(Value::as_str)
-                    .and_then(crate::time::rfc3339_ms),
+                reset_at_ms,
                 synthetic: false,
             });
         }
@@ -215,7 +249,7 @@ async fn post(
     url: &str,
     token: &str,
     body: Value,
-) -> Result<(u16, Value), ChatError> {
+) -> Result<(u16, String, Value), ChatError> {
     let request = client
         .post(url)
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
@@ -235,5 +269,5 @@ async fn post(
         .map_err(|_| ChatError::new(Kind::Upstream, "Antigravity catalog body timed out"))?
         .map_err(ob_core::http::from_reqwest_error)?;
     let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "body": text }));
-    Ok((status, value))
+    Ok((status, text, value))
 }

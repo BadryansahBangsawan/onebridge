@@ -36,7 +36,22 @@ pub(crate) struct Cooldown {
     pub step: usize,
     /// Upstream error code that opened the cooldown, for the dashboard.
     pub reason: Option<String>,
+    /// FreePi `daily_cap`: only paid models stop; `free_unlimited` models keep running
+    /// (PRD §5.6.1).
+    pub bypass_free_unlimited: bool,
 }
+
+/// Upstream codes whose cooldown covers the whole account, not just the requested model.
+const HOURLY_ACCOUNT_CODES: &[&str] = &["hourly_ceiling", "rolling_cap"];
+/// Daily caps: the account is out of paid quota until reset, but free models still run.
+const DAILY_ACCOUNT_CODES: &[&str] = &[
+    "daily_cap",
+    "creditlimitexceeded",
+    "insufficient_quota",
+    "billing_error",
+    "budgetlimiterror",
+    "gousagelimiterror",
+];
 
 pub(crate) struct State {
     pub account: Arc<Account>,
@@ -45,6 +60,8 @@ pub(crate) struct State {
     /// Burn-rate readings per bucket, for the smooth-drain forecast (PRD §5.16).
     pub quota_samples: HashMap<String, Vec<Sample>>,
     pub cooldowns: HashMap<String, Cooldown>,
+    /// Cooldown that covers every model of the account.
+    pub account_cooldown: Option<Cooldown>,
     pub tokens: f64,
     pub tokens_at: Instant,
     pub last_admit: Option<Instant>,
@@ -116,6 +133,7 @@ impl Runtime {
                 quota: Quota::default(),
                 quota_samples: HashMap::new(),
                 cooldowns: HashMap::new(),
+                account_cooldown: None,
                 tokens,
                 tokens_at: now,
                 last_admit: None,
@@ -199,11 +217,21 @@ impl Runtime {
         now: Instant,
     ) -> View {
         let state = lock(&self.state);
-        let cooldown_until = state
+        let model_until = state
             .cooldowns
             .get(model)
             .map(|c| c.until)
             .filter(|until| *until > now);
+        let account_until = state
+            .account_cooldown
+            .as_ref()
+            .filter(|cooldown| cooldown.until > now)
+            .filter(|cooldown| !(free_unlimited && cooldown.bypass_free_unlimited))
+            .map(|cooldown| cooldown.until);
+        let cooldown_until = match (model_until, account_until) {
+            (Some(model), Some(account)) => Some(model.max(account)),
+            (model, account) => model.or(account),
+        };
         let startable = self.permits.available_permits() > 0
             && state
                 .last_admit
@@ -283,8 +311,34 @@ impl Runtime {
                     until: now + duration,
                     step,
                     reason: err.code.clone(),
+                    bypass_free_unlimited: false,
                 },
             );
+            // FreePi hourly caps cover every model of the account; a daily cap covers paid
+            // models only (PRD §5.6.1). Other providers' quota codes stay per account+model. Both keep the model cooldown above as well, so the
+            // account-limit ladder still advances on each failure.
+            let code = err
+                .code
+                .as_deref()
+                .filter(|_| self.provider == crate::router::FREEPI)
+                .map(str::to_ascii_lowercase);
+            let account_scope = code.as_deref().and_then(|code| {
+                if HOURLY_ACCOUNT_CODES.contains(&code) {
+                    Some(false)
+                } else if DAILY_ACCOUNT_CODES.contains(&code) {
+                    Some(true)
+                } else {
+                    None
+                }
+            });
+            if let Some(bypass_free_unlimited) = account_scope {
+                state.account_cooldown = Some(Cooldown {
+                    until: now + duration,
+                    step,
+                    reason: err.code.clone(),
+                    bypass_free_unlimited,
+                });
+            }
             Some(FailureSnapshot {
                 runtime: Arc::clone(self),
                 model: model.to_string(),
@@ -310,6 +364,7 @@ impl Runtime {
         let latest = state
             .cooldowns
             .values()
+            .chain(state.account_cooldown.iter())
             .filter(|cooldown| cooldown.until > now)
             .max_by(|a, b| a.until.cmp(&b.until))?;
         let until_ms = now_ms() + latest.until.duration_since(now).as_millis() as i64;

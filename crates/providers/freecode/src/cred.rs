@@ -124,6 +124,13 @@ pub fn unix_now() -> i64 {
         .unwrap_or_default()
 }
 
+pub fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
 /// Parses the `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)` form the auth server emits,
 /// without pulling a date library into the hot crate.
 pub fn parse_rfc3339(text: &str) -> Option<i64> {
@@ -188,6 +195,22 @@ pub fn rfc3339_from_unix(unix: i64) -> String {
     )
 }
 
+/// Formats a Unix millisecond timestamp as `YYYY-MM-DDTHH:MM:SS.mmmZ`, matching
+/// `time.Now().UTC().Format("2006-01-02T15:04:05.000Z")` in the old bridge.
+pub fn rfc3339_millis_from_unix_ms(unix_ms: i64) -> String {
+    let secs = unix_ms.div_euclid(1_000);
+    let millis = unix_ms.rem_euclid(1_000);
+    let days = secs.div_euclid(86_400);
+    let seconds = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        seconds / 3600,
+        (seconds % 3600) / 60,
+        seconds % 60
+    )
+}
+
 /// Howard Hinnant's days-from-civil, valid for the proleptic Gregorian calendar.
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = year - i64::from(month <= 2);
@@ -239,6 +262,11 @@ mod tests {
             let text = rfc3339_from_unix(unix);
             assert_eq!(parse_rfc3339(&text), Some(unix), "{text}");
         }
+        assert_eq!(
+            rfc3339_millis_from_unix_ms(1_795_255_200_045),
+            "2026-11-21T10:00:00.045Z"
+        );
+        assert_eq!(rfc3339_millis_from_unix_ms(0), "1970-01-01T00:00:00.000Z");
     }
 
     #[test]

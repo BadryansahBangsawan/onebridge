@@ -17,7 +17,7 @@ use crate::{config::AntigravityConfig, credential::Credential};
 
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn require_client_secret(config: &AntigravityConfig) -> Result<(), ChatError> {
+pub(crate) fn require_client_secret(config: &AntigravityConfig) -> Result<(), ChatError> {
     if config.client_secret.trim().is_empty() {
         return Err(ChatError::new(
             Kind::Auth,
@@ -55,20 +55,27 @@ pub async fn exchange_code(
         .await
         .map_err(ob_core::http::from_reqwest_error)?;
     let status = response.status().as_u16();
-    let value: Value = response
-        .json()
+    let text = response
+        .text()
         .await
         .map_err(ob_core::http::from_reqwest_error)?;
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if status != 200 {
         let code = value
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("token_exchange_failed");
-        return Err(
-            ChatError::new(Kind::Auth, "Antigravity token exchange failed")
-                .with_code(code.to_string())
-                .with_status(status),
-        );
+        let kind = if status >= 500 {
+            Kind::Upstream
+        } else {
+            Kind::Auth
+        };
+        return Err(ChatError::new(
+            kind,
+            format!("Antigravity token exchange failed ({status})"),
+        )
+        .with_code(code.to_string())
+        .with_status(status));
     }
     credential_from_token_response(&value, None)
 }
@@ -106,10 +113,11 @@ pub async fn refresh(
         .await
         .map_err(ob_core::http::from_reqwest_error)?;
     let status = response.status().as_u16();
-    let value: Value = response
-        .json()
+    let text = response
+        .text()
         .await
         .map_err(ob_core::http::from_reqwest_error)?;
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if status != 200 {
         let code = value
             .get("error")
@@ -236,5 +244,32 @@ mod secret_tests {
             exchanged.code.as_deref(),
             Some("oauth_client_secret_missing")
         );
+    }
+
+    #[tokio::test]
+    async fn non_json_oauth_503_preserves_upstream_status() {
+        let upstream = ob_core::testkit::FakeUpstream::start(vec![
+            ob_core::testkit::Fixture::new("POST", "/token", 503).chunk("<html>busy</html>", 0),
+        ])
+        .await
+        .expect("fake upstream starts");
+        let config = AntigravityConfig {
+            oauth_token_url: format!("{}/token", upstream.base_url()),
+            client_secret: "test-secret".to_string(),
+            ..AntigravityConfig::default()
+        };
+        let client = reqwest::Client::new();
+        let current = Credential {
+            access_token: "a".to_string(),
+            refresh_token: Some("r".to_string()),
+            expires_at_ms: 0,
+            email: None,
+            project_id: None,
+        };
+        let err = refresh(&client, &config, &current)
+            .await
+            .expect_err("503 refresh must fail");
+        assert_eq!(err.kind, Kind::Upstream);
+        assert_eq!(err.upstream_status, Some(503));
     }
 }

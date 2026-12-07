@@ -470,6 +470,18 @@ pub fn encode_component(value: &str) -> String {
     out
 }
 
+/// Encodes query parameters identically to Go's `url.Values.Encode()`: keys sorted in ASCII
+/// order, with spaces encoded as `+` and reserved bytes as `%XX`.
+pub fn encode_query(params: &[(&str, &str)]) -> String {
+    let mut sorted: Vec<(&str, &str)> = params.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    sorted
+        .into_iter()
+        .map(|(key, value)| format!("{}={}", encode_component(key), encode_component(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// The `f.req` value: `[null, "<inner JSON string>"]`, exactly what gsb sends.
 pub fn f_req(inner: &Value) -> String {
     json!([null, inner.to_string()]).to_string()
@@ -484,22 +496,22 @@ pub fn form_body(at: &str, inner: &Value) -> String {
     )
 }
 
-/// The stream query string. `_reqid` is a monotonically increasing integer per account.
+/// The stream query string, sorted like Go's `url.Values.Encode()`. `_reqid` advances by
+/// `+100_000` per RPC per account.
 pub fn stream_query(locale: &str, req_id: i64, auth_user: u32, bl: &str, fsid: &str) -> String {
-    let mut parts = vec![
-        format!("hl={}", encode_component(locale)),
-        format!("_reqid={req_id}"),
-    ];
+    let req_id_str = req_id.to_string();
+    let auth_user_str = auth_user.to_string();
+    let mut params: Vec<(&str, &str)> = vec![("hl", locale), ("_reqid", &req_id_str)];
     if auth_user > 0 {
-        parts.push(format!("authuser={auth_user}"));
+        params.push(("authuser", &auth_user_str));
     }
     if !bl.is_empty() {
-        parts.push(format!("bl={}", encode_component(bl)));
+        params.push(("bl", bl));
     }
     if !fsid.is_empty() {
-        parts.push(format!("f.sid={}", encode_component(fsid)));
+        params.push(("f.sid", fsid));
     }
-    parts.join("&")
+    encode_query(&params)
 }
 
 #[cfg(test)]
@@ -514,6 +526,7 @@ mod tests {
             id: "954c0abcba24364".to_string(),
             name: "gemini-4-hydrogen".to_string(),
             display: "4 Hydrogen".to_string(),
+            description: "4 Hydrogen".to_string(),
             aliases: vec!["gemini-hydrogen".to_string()],
             model_number: 4,
             capacity: 2,
@@ -655,11 +668,25 @@ mod tests {
     fn model_header_carries_id_capacity_and_fsid() {
         let header = model_header(&model(), 2, "fsid_123");
         let parsed: Value = serde_json::from_str(&header).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 17);
         assert_eq!(parsed[4], "954c0abcba24364");
         assert_eq!(parsed[11], 2);
         assert_eq!(parsed[14], 4);
         assert_eq!(parsed[15], 2);
         assert_eq!(parsed[16], "fsid_123");
+
+        let mut field13 = model();
+        field13.capacity = 2;
+        field13.capacity_field = 13;
+        let header13 = model_header(&field13, 4, "fsid_123");
+        let parsed13: Value = serde_json::from_str(&header13).unwrap();
+        assert_eq!(parsed13.as_array().unwrap().len(), 18);
+        assert_eq!(parsed13[4], "954c0abcba24364");
+        assert!(parsed13[11].is_null());
+        assert_eq!(parsed13[12], 2);
+        assert_eq!(parsed13[15], 4);
+        assert_eq!(parsed13[16], 4);
+        assert_eq!(parsed13[17], "fsid_123");
     }
 
     #[test]
@@ -669,6 +696,6 @@ mod tests {
         let body = form_body("at tok", &inner);
         assert!(body.starts_with("at=at+tok&f.req=%5Bnull%2C"));
         let query = stream_query("en", 42, 2, "bl", "fs");
-        assert_eq!(query, "hl=en&_reqid=42&authuser=2&bl=bl&f.sid=fs");
+        assert_eq!(query, "_reqid=42&authuser=2&bl=bl&f.sid=fs&hl=en");
     }
 }

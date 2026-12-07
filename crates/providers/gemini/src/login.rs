@@ -247,9 +247,22 @@ pub async fn verify_cookies(
     let mut jar = credential.jar.clone();
     let boot =
         crate::bootstrap::bootstrap(client, config, &mut jar, credential.auth_user, None).await?;
-    let models =
-        crate::catalog::fetch_models(client, config, &jar, &boot.tokens, credential.auth_user)
-            .await?;
+    let req_counter = std::sync::atomic::AtomicI64::new(
+        config
+            .initial_req_id
+            .unwrap_or_else(crate::default_initial_req_id),
+    );
+    let models_req_id =
+        req_counter.fetch_add(100_000, std::sync::atomic::Ordering::Relaxed) + 100_000;
+    let models = crate::catalog::fetch_models(
+        client,
+        config,
+        &mut jar,
+        &boot.tokens,
+        credential.auth_user,
+        models_req_id,
+    )
+    .await?;
     if models.is_empty() {
         return Err(ChatError::new(
             Kind::Upstream,
@@ -258,9 +271,15 @@ pub async fn verify_cookies(
         .with_code("empty_catalog")
         .with_status(502));
     }
-    let quota =
-        crate::catalog::fetch_quota(client, config, &mut jar, &boot.tokens, credential.auth_user)
-            .await?;
+    let quota = crate::catalog::fetch_quota(
+        client,
+        config,
+        &mut jar,
+        &boot.tokens,
+        credential.auth_user,
+        &req_counter,
+    )
+    .await?;
     let _ = quota;
     let email = boot.email.or(credential.email.clone()).ok_or_else(|| {
         ChatError::new(

@@ -49,6 +49,8 @@ pub struct AntigravityConfig {
     pub allow_direct: bool,
     /// Delay between the two `onboardUser` attempts (12 s in 9router-go); tests use 0.
     pub onboard_delay_ms: u64,
+    /// Minimum interval between quota refreshes for the same account (PRD §5.6.1: 30 s).
+    pub quota_cache_ttl: std::time::Duration,
     /// Browser command to open the consent page. `None` discovers Chrome and launches it
     /// `--guest`; tests set one that does nothing.
     pub browser_command: Option<String>,
@@ -71,6 +73,7 @@ impl Default for AntigravityConfig {
             egress: None,
             allow_direct: false,
             onboard_delay_ms: 12_000,
+            quota_cache_ttl: std::time::Duration::from_secs(30),
             browser_command: None,
             http: HttpOpts::default(),
         }
@@ -82,27 +85,49 @@ impl AntigravityConfig {
     /// egress; the OAuth client id defaults to the public CLI id; the client secret must come from
     /// `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`.
     pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub(crate) fn from_lookup<F>(get: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let mut config = Self::default();
-        if let Ok(egress) = std::env::var("ONEBRIDGE_EGRESS_ANTIGRAVITY") {
+        if let Some(egress) = get("ONEBRIDGE_EGRESS_ANTIGRAVITY") {
             let egress = egress.trim().to_string();
             if !egress.is_empty() {
                 config.egress = Some(egress);
             }
         }
-        if let Ok(value) = std::env::var("ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID")
+        if let Some(value) = get("ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID")
             && !value.trim().is_empty()
         {
             config.client_id = value.trim().to_string();
         }
-        if let Ok(value) = std::env::var("ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET")
+        if let Some(value) = get("ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET")
             && !value.trim().is_empty()
         {
             config.client_secret = value.trim().to_string();
         }
-        if let Ok(value) = std::env::var("ONEBRIDGE_ANTIGRAVITY_VERSION")
+        if let Some(value) = get("ONEBRIDGE_ANTIGRAVITY_VERSION")
             && !value.trim().is_empty()
         {
             config.version = value.trim().to_string();
+        }
+        if let Some(value) = get("ONEBRIDGE_ANTIGRAVITY_CL")
+            && !value.trim().is_empty()
+        {
+            config.cl = value.trim().to_string();
+        }
+        if let Some(value) = get("ONEBRIDGE_ANTIGRAVITY_OS")
+            && !value.trim().is_empty()
+        {
+            config.os_type = value.trim().to_string();
+        }
+        if let Some(value) = get("ONEBRIDGE_ANTIGRAVITY_ARCH")
+            && !value.trim().is_empty()
+        {
+            config.arch = value.trim().to_string();
         }
         config
     }
@@ -157,5 +182,30 @@ fn platform_enum(os: &str, arch: &str) -> i64 {
         ("linux", "arm64") => 4,
         ("windows", "amd64") | ("windows", "x86_64") => 5,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_lookup_reads_cl_and_platform_and_keeps_ua_and_metadata_consistent() {
+        let config = AntigravityConfig::from_lookup(|key| match key {
+            "ONEBRIDGE_ANTIGRAVITY_VERSION" => Some("2.0.1".to_string()),
+            "ONEBRIDGE_ANTIGRAVITY_CL" => Some("999888777".to_string()),
+            "ONEBRIDGE_ANTIGRAVITY_OS" => Some("darwin".to_string()),
+            "ONEBRIDGE_ANTIGRAVITY_ARCH" => Some("arm64".to_string()),
+            _ => None,
+        });
+        assert_eq!(config.version, "2.0.1");
+        assert_eq!(config.cl, "999888777");
+        assert_eq!(config.platform(), 2);
+        assert!(
+            config
+                .user_agent()
+                .contains("os_type=darwin; arch=arm64; cl=999888777")
+        );
+        assert_eq!(config.lca_metadata()["platform"], 2);
     }
 }

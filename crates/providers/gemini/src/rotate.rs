@@ -22,7 +22,11 @@ use ob_core::{ChatError, Kind};
 use wreq::Client;
 
 use crate::{
-    client::{ACCEPT_LANGUAGE_VALUE, SEC_CH_UA, SEC_CH_UA_PLATFORM, USER_AGENT},
+    client::{
+        ACCEPT_LANGUAGE_VALUE, RequestKind, SEC_CH_UA, SEC_CH_UA_ARCH, SEC_CH_UA_BITNESS,
+        SEC_CH_UA_FULL_VERSION_LIST, SEC_CH_UA_PLATFORM, SEC_CH_UA_PLATFORM_VERSION, USER_AGENT,
+        orig_headers_for,
+    },
     cookies::Jar,
 };
 
@@ -111,6 +115,8 @@ impl Rotator {
 
         let sentinel = client
             .post(post_url)
+            .orig_headers(orig_headers_for(RequestKind::Cors))
+            .header("x-same-domain", "1")
             .header("content-type", "application/json")
             .header("origin", "https://accounts.google.com")
             .header("referer", "https://accounts.google.com/")
@@ -121,6 +127,12 @@ impl Rotator {
             .header("user-agent", USER_AGENT)
             .header("sec-ch-ua", SEC_CH_UA)
             .header("sec-ch-ua-mobile", "?0")
+            .header("sec-ch-ua-full-version-list", SEC_CH_UA_FULL_VERSION_LIST)
+            .header("sec-ch-ua-arch", SEC_CH_UA_ARCH)
+            .header("sec-ch-ua-platform-version", SEC_CH_UA_PLATFORM_VERSION)
+            .header("sec-ch-ua-model", "\"\"")
+            .header("sec-ch-ua-bitness", SEC_CH_UA_BITNESS)
+            .header("sec-ch-ua-wow64", "?0")
             .header("sec-ch-ua-platform", SEC_CH_UA_PLATFORM)
             .header("accept", "*/*")
             .header("accept-language", ACCEPT_LANGUAGE_VALUE)
@@ -162,6 +174,7 @@ impl Rotator {
         // Fallback path: the iframe page hands out the short-lived SIDCC rotation id.
         let page = client
             .get(page_url)
+            .orig_headers(orig_headers_for(RequestKind::Iframe))
             .header("cookie", cookie.clone())
             .header("user-agent", USER_AGENT)
             .header("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7")
@@ -220,6 +233,8 @@ impl Rotator {
             let body = format!("[658,{rot_id:?}]");
             let post = client
                 .post(post_url)
+                .orig_headers(orig_headers_for(RequestKind::Cors))
+                .header("x-same-domain", "1")
                 .header("content-type", "application/json")
                 .header("origin", "https://accounts.google.com")
                 .header("referer", page_url)
@@ -230,6 +245,12 @@ impl Rotator {
                 .header("user-agent", USER_AGENT)
                 .header("sec-ch-ua", SEC_CH_UA)
                 .header("sec-ch-ua-mobile", "?0")
+                .header("sec-ch-ua-full-version-list", SEC_CH_UA_FULL_VERSION_LIST)
+                .header("sec-ch-ua-arch", SEC_CH_UA_ARCH)
+                .header("sec-ch-ua-platform-version", SEC_CH_UA_PLATFORM_VERSION)
+                .header("sec-ch-ua-model", "\"\"")
+                .header("sec-ch-ua-bitness", SEC_CH_UA_BITNESS)
+                .header("sec-ch-ua-wow64", "?0")
                 .header("sec-ch-ua-platform", SEC_CH_UA_PLATFORM)
                 .header("accept", "*/*")
                 .header("accept-language", ACCEPT_LANGUAGE_VALUE)

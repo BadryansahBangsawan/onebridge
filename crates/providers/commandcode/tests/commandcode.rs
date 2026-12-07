@@ -186,6 +186,34 @@ async fn reasoning_fixture_keeps_reasoning_separate_from_content() {
 }
 
 #[tokio::test]
+async fn text_fixture_emits_usage_even_without_stream_options() {
+    let upstream = FakeUpstream::start(vec![ndjson_fixture("m", TEXT)])
+        .await
+        .unwrap();
+    let provider = provider(&upstream);
+    let account = account(&[("m", None)]);
+    // Non-stream JSON responses and request logs both read ChatEvent::Usage;
+    // ob-server handles stream_options.include_usage filtering on SSE output.
+    assert_eq!(
+        events(&provider, &account, request("m")).await,
+        vec![
+            ChatEvent::Start {
+                served_model: "m".into()
+            },
+            ChatEvent::Delta("Hel".into()),
+            ChatEvent::Delta("lo".into()),
+            ChatEvent::Usage(Usage {
+                input: 10,
+                output: 5,
+                cached: 2,
+                reasoning: 0,
+            }),
+            ChatEvent::Done(FinishReason::Stop),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn tool_fixture_deduplicates_the_final_tool_call() {
     let upstream = FakeUpstream::start(vec![ndjson_fixture("m", TOOL)])
         .await
@@ -216,9 +244,75 @@ async fn tool_fixture_deduplicates_the_final_tool_call() {
                 name: None,
                 arguments: "\"x\"}".into(),
             },
+            ChatEvent::Usage(Usage {
+                input: 2,
+                output: 3,
+                cached: 0,
+                reasoning: 0,
+            }),
             ChatEvent::Done(FinishReason::ToolCalls),
         ]
     );
+}
+
+#[tokio::test]
+async fn incremental_tool_call_backfills_missing_name_from_final_tool_call() {
+    let body = concat!(
+        r#"{"type":"tool-input-start","id":"call_1","toolName":""}"#,
+        "\n",
+        r#"{"type":"tool-input-delta","id":"call_1","delta":"{\"q\":\"x\"}"}"#,
+        "\n",
+        r#"{"type":"tool-call","toolCallId":"call_1","toolName":"lookup","input":{"q":"x"}}"#,
+        "\n",
+        r#"{"type":"finish","finishReason":"tool-calls"}"#,
+        "\n",
+    );
+    let upstream = FakeUpstream::start(vec![ndjson_fixture("m", body)])
+        .await
+        .unwrap();
+    let provider = provider(&upstream);
+    let account = account(&[("m", None)]);
+    assert_eq!(
+        events(&provider, &account, request("m")).await,
+        vec![
+            ChatEvent::Start {
+                served_model: "m".into()
+            },
+            ChatEvent::ToolCall {
+                index: 0,
+                id: Some("call_1".into()),
+                name: Some(String::new()),
+                arguments: String::new(),
+            },
+            ChatEvent::ToolCall {
+                index: 0,
+                id: None,
+                name: None,
+                arguments: "{\"q\":\"x\"}".into(),
+            },
+            ChatEvent::ToolCall {
+                index: 0,
+                id: None,
+                name: Some("lookup".into()),
+                arguments: String::new(),
+            },
+            ChatEvent::Done(FinishReason::ToolCalls),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stream_error_redacts_api_key_and_classifies_credit_exhaustion() {
+    let body = r#"{"type":"error","error":{"code":"BAD_REQUEST","message":"You have insufficient credits for user_test"}}"#;
+    let upstream = FakeUpstream::start(vec![ndjson_fixture("m", &format!("{body}\n"))])
+        .await
+        .unwrap();
+    let provider = provider(&upstream);
+    let error = stream_error(&provider, &account(&[("m", None)]), request("m")).await;
+    assert_eq!(error.kind, Kind::Quota);
+    assert_eq!(error.code.as_deref(), Some("insufficient_credits"));
+    assert!(error.message.contains("<redacted>"), "{}", error.message);
+    assert!(!error.message.contains("user_test"), "{}", error.message);
 }
 
 #[tokio::test]
@@ -433,6 +527,11 @@ async fn check_credential_reads_401_as_a_bad_key_and_a_body_error_as_accepted() 
     let error = provider.check_credential(&account).await.expect_err("401");
     assert_eq!(error.kind, Kind::Auth);
     assert_eq!(error.code.as_deref(), Some("invalid_credentials"));
+    assert!(
+        error.message.contains("UNAUTHORIZED"),
+        "expected upstream refusal in check error: {}",
+        error.message
+    );
 
     // A valid key gets past auth and fails on the intentionally empty body.
     provider
@@ -447,6 +546,10 @@ async fn check_credential_reads_401_as_a_bad_key_and_a_body_error_as_accepted() 
     assert_eq!(
         check.headers.get("authorization").map(String::as_str),
         Some("Bearer user_test")
+    );
+    assert_eq!(
+        check.headers.get("x-cli-environment").map(String::as_str),
+        Some("production")
     );
 }
 
@@ -589,7 +692,8 @@ async fn an_invalid_account_proxy_never_falls_back_to_direct() {
 
 #[tokio::test]
 async fn upstream_error_message_is_kept_and_redacted() {
-    // The real refusal for a key without credits is a 400 whose reason was previously lost.
+    // Insufficient credits on a paid model is a 400 upstream, but must classify as Quota
+    // so ob-router cools down only (account, model) and fails over while :free keeps working.
     let body = r#"{"success":false,"error":{"code":"BAD_REQUEST","status":400,"message":"You have insufficient credits to make this request. key=user_test"}}"#;
     let upstream = FakeUpstream::start(vec![
         Fixture::new("POST", GENERATE_PATH, 400)
@@ -604,9 +708,12 @@ async fn upstream_error_message_is_kept_and_redacted() {
         .await
         .err()
         .expect("the status is an error");
-    assert_eq!(error.kind, Kind::BadRequest);
-    assert_eq!(error.code.as_deref(), Some("invalid_request"));
+    assert_eq!(error.kind, Kind::Quota);
+    assert_eq!(error.code.as_deref(), Some("insufficient_credits"));
     assert_eq!(error.upstream_status, Some(400));
+    assert!(error.fails_over_account());
+    assert!(error.fails_over_step());
+    assert_eq!(error.http_status(), 429);
     assert!(
         error.message.contains("insufficient credits"),
         "{}",
@@ -614,6 +721,52 @@ async fn upstream_error_message_is_kept_and_redacted() {
     );
     assert!(error.message.contains("<redacted>"), "{}", error.message);
     assert!(!error.message.contains("user_test"), "{}", error.message);
+
+    // A plain 400 (not credit exhaustion) remains BadRequest so malformed client input
+    // never fails over or cools down the account.
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE_PATH, 400)
+            .header("content-type", "application/json")
+            .chunk(
+                r#"{"success":false,"error":{"code":"BAD_REQUEST","status":400,"message":"invalid temperature for key user_test"}}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let bad_req_provider = provider(&upstream);
+    let error = bad_req_provider
+        .chat(&account(&[("m", None)]), request("m"))
+        .await
+        .err()
+        .expect("400 bad request");
+    assert_eq!(error.kind, Kind::BadRequest);
+    assert_eq!(error.code.as_deref(), Some("invalid_request"));
+    assert!(!error.fails_over_account());
+    assert!(
+        error.message.contains("invalid temperature"),
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains("user_test"), "{}", error.message);
+
+    // HTTP 402 Payment Required maps to Quota / insufficient_credits too.
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE_PATH, 402)
+            .header("content-type", "application/json")
+            .chunk(r#"{"error":"payment required"}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let pay_provider = provider(&upstream);
+    let error = pay_provider
+        .chat(&account(&[("m", None)]), request("m"))
+        .await
+        .err()
+        .expect("402");
+    assert_eq!(error.kind, Kind::Quota);
+    assert_eq!(error.code.as_deref(), Some("insufficient_credits"));
+    assert_eq!(error.upstream_status, Some(402));
 
     // A plan refusal keeps its own reason too.
     let upstream = FakeUpstream::start(vec![
@@ -639,4 +792,65 @@ async fn upstream_error_message_is_kept_and_redacted() {
         "{}",
         error.message
     );
+}
+
+#[tokio::test]
+async fn rate_limit_honours_retry_after_header() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE_PATH, 429)
+            .header("retry-after", "45")
+            .header("content-type", "application/json")
+            .chunk(r#"{"error":{"message":"slow down"}}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(&upstream);
+    let error = provider
+        .chat(&account(&[("m", None)]), request("m"))
+        .await
+        .err()
+        .expect("429");
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert_eq!(error.code.as_deref(), Some("upstream_rate_limited"));
+    assert_eq!(error.retry_after, Some(Duration::from_secs(45)));
+    assert!(error.message.contains("slow down"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn account_supports_model_and_priority_reflect_allowlist_and_plan() {
+    let upstream = FakeUpstream::start(vec![]).await.unwrap();
+    let provider = provider(&upstream);
+
+    let acc = account(&[("deepseek/deepseek-v4-pro", Some("cc-pro"))]);
+    assert!(provider.account_supports_model(&acc, "deepseek/deepseek-v4-pro"));
+    assert!(provider.account_supports_model(&acc, "cc-pro"));
+    assert!(!provider.account_supports_model(&acc, "gpt-5.5"));
+    assert_eq!(provider.account_priority(&acc), 7);
+
+    let mut bare_pro = Account {
+        id: AccountId("acc-pro".into()),
+        provider: "commandcode".into(),
+        name: "pro".into(),
+        label: None,
+        group: None,
+        plan: Some("pro".into()),
+        priority: 0,
+        status: AccountStatus::Active,
+        proxy_url: None,
+        secret: Secret::new(b"user_pro".to_vec()),
+        meta: json!({"models": ["thinkingmachines/inkling-2-small:free"]}),
+    };
+    assert!(provider.account_supports_model(&bare_pro, "thinkingmachines/inkling-2-small:free"));
+    assert!(!provider.account_supports_model(&bare_pro, "deepseek/deepseek-v4-pro"));
+    assert_eq!(provider.account_priority(&bare_pro), 5);
+
+    bare_pro.priority = 9;
+    assert_eq!(provider.account_priority(&bare_pro), 9);
+
+    // Invalid credential stays selectable so chat surfaces the real auth/routing error.
+    let broken = Account {
+        secret: Secret::new(b"bad-key".to_vec()),
+        ..bare_pro
+    };
+    assert!(provider.account_supports_model(&broken, "anything"));
 }

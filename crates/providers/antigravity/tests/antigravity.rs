@@ -774,3 +774,809 @@ async fn login_exchanges_code_and_reads_email() {
     assert!(body.contains("code=code-1"));
     assert!(body.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A1234%2Fcallback"));
 }
+
+#[tokio::test]
+async fn request_translation_preserves_schema_stop_format_thinking_and_dedupes_identity() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        stream_fixture(),
+        stream_fixture(),
+        stream_fixture(),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("tok", 3_600_000));
+
+    // 1. Existing Antigravity identity is not duplicated; schema `properties` gets no bogus
+    //    `type` field; named `tool_choice` maps to ANY + allowedFunctionNames (cloaked);
+    //    `stop` maps to stopSequences; `response_format.json_schema.schema` is unwrapped;
+    //    `thinking_budget` populates thinkingConfig.thinkingBudget.
+    let mut req = chat_request("gemini-3.8-flash");
+    req.messages.insert(
+        0,
+        Message {
+            role: Role::System,
+            content: json!(format!("{}\nExtra rule.", ob_antigravity::DEFAULT_SYSTEM)),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+    );
+    req.tools = Some(vec![json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "weather",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "nullable": true}
+                },
+                "required": ["city"],
+                "additionalProperties": false
+            }
+        }
+    })]);
+    req.tool_choice = Some(json!({
+        "type": "function",
+        "function": {"name": "get_weather"}
+    }));
+    req.stop = Some(json!(["END", "STOP"]));
+    req.response_format = Some(json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "weather_out",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "properties": {"temp": {"type": "number"}},
+                "additionalProperties": false
+            }
+        }
+    }));
+    req.extra.insert("thinking_budget".into(), json!(4096));
+    collect(provider.chat(&account, req).await.unwrap()).await;
+
+    // 2. `tool_choice: "none"` emits mode "NONE" and `reasoning_effort: "none"` does not enable HIGH thinking.
+    let mut req2 = chat_request("gemini-4-hydrogen");
+    req2.tools = Some(vec![json!({
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}
+    })]);
+    req2.tool_choice = Some(json!("none"));
+    req2.reasoning_effort = Some("none".to_string());
+    req2.stop = Some(json!("HALT"));
+    collect(provider.chat(&account, req2).await.unwrap()).await;
+
+    // 3. Empty `contents` (system-only message) does not panic with underflow.
+    let mut req3 = chat_request("gemini-4-hydrogen");
+    req3.messages = vec![Message {
+        role: Role::System,
+        content: json!("only system"),
+        name: None,
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+    }];
+    collect(provider.chat(&account, req3).await.unwrap()).await;
+
+    // 4. `Role::Tool` with `name` fallback when call id is absent from earlier turns.
+    let mut req4 = chat_request("gemini-4-hydrogen");
+    req4.tools = Some(vec![json!({
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}
+    })]);
+    req4.messages.push(Message {
+        role: Role::Tool,
+        content: json!("{\"ok\":true}"),
+        name: Some("get_weather".to_string()),
+        tool_calls: None,
+        tool_call_id: Some("call_orphan".to_string()),
+        reasoning_content: None,
+    });
+    collect(provider.chat(&account, req4).await.unwrap()).await;
+
+    let requests = upstream.requests();
+    let body1: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let sys_parts = body1["request"]["systemInstruction"]["parts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        sys_parts.len(),
+        1,
+        "Antigravity identity should not be prepended twice: {sys_parts:?}"
+    );
+    let props = body1["request"]["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]
+        .as_object()
+        .unwrap();
+    assert!(
+        !props.contains_key("type"),
+        "clean_schema must not inject a phantom `type` property into `properties`: {props:?}"
+    );
+    assert_eq!(
+        body1["request"]["toolConfig"]["functionCallingConfig"],
+        json!({"mode": "ANY", "allowedFunctionNames": ["get_weather_ide"]})
+    );
+    assert_eq!(
+        body1["request"]["generationConfig"]["stopSequences"],
+        json!(["END", "STOP"])
+    );
+    assert_eq!(
+        body1["request"]["generationConfig"]["responseMimeType"],
+        "application/json"
+    );
+    assert_eq!(
+        body1["request"]["generationConfig"]["responseJsonSchema"]["properties"]["temp"]["type"],
+        "number"
+    );
+    assert!(
+        body1["request"]["generationConfig"]["responseJsonSchema"]
+            .get("name")
+            .is_none(),
+        "json_schema wrapper should be unwrapped"
+    );
+    assert_eq!(
+        body1["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        4096
+    );
+    assert_eq!(
+        body1["request"]["generationConfig"]["maxOutputTokens"],
+        4096 + 8192
+    );
+
+    let body2: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(
+        body2["request"]["toolConfig"]["functionCallingConfig"]["mode"],
+        "NONE"
+    );
+    assert!(
+        body2["request"]["generationConfig"]
+            .get("thinkingConfig")
+            .is_none(),
+        "reasoning_effort=none must not set HIGH thinkingConfig: {}",
+        body2["request"]["generationConfig"]
+    );
+    assert_eq!(
+        body2["request"]["generationConfig"]["stopSequences"],
+        json!(["HALT"])
+    );
+
+    let body3: Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert!(body3["requestId"].as_str().unwrap().ends_with("/1"));
+
+    let body4: Value = serde_json::from_slice(&requests[3].body).unwrap();
+    assert_eq!(
+        body4["request"]["contents"][0]["parts"][1]["functionResponse"]["name"],
+        "get_weather_ide"
+    );
+}
+
+#[test]
+fn upstream_model_resolves_reasoning_tiers_and_parenthesized_suffixes() {
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-4-hydrogen", None),
+        "gemini-4-hydrogen-high"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-4-hydrogen", Some("low")),
+        "gemini-4-hydrogen-low"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-4-hydrogen", Some("medium")),
+        "gemini-4-hydrogen-medium"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-4-hydrogen", Some("xhigh")),
+        "gemini-4-hydrogen-high"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-3.8-flash", Some("high")),
+        "gemini-3.8-flash-high"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-4-hydrogen(low)", None),
+        "gemini-4-hydrogen-low"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-4-hydrogen(low)", Some("medium")),
+        "gemini-4-hydrogen-medium"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-3.7-flash", Some("low")),
+        "gemini-3.7-flash-tiered"
+    );
+}
+
+#[tokio::test]
+async fn non_stream_handles_empty_parts_safety_block_and_reasoning_token_details() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE, 200).chunk(
+            r#"{"response":{"candidates":[{"finishReason":"PROHIBITED_CONTENT"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":0,"candidatesTokenDetails":[{"reasoningTokens":4}]}}}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut request = chat_request("gemini-4-hydrogen");
+    request.extra.insert("stream".into(), json!(false));
+    let events = collect(
+        provider
+            .chat(&make_account(&credential("tok", 3_600_000)), request)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ChatEvent::Usage(ob_core::Usage {
+            input: 5,
+            output: 0,
+            cached: 0,
+            reasoning: 4,
+        })
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(ChatEvent::Done(ob_core::FinishReason::ContentFilter))
+    ));
+}
+
+#[tokio::test]
+async fn eof_flushed_stream_error_does_not_leak_done_event() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 200)
+            .header("content-type", "text/event-stream")
+            // No trailing blank line: flushed only when the stream hits EOF.
+            .chunk(
+                sse("data: {\"error\":{\"code\":500,\"message\":\"eof boom\"}}"),
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut stream = provider
+        .chat(
+            &make_account(&credential("tok", 3_600_000)),
+            chat_request("m"),
+        )
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    while let Some(item) = stream.next().await {
+        events.push(item);
+    }
+    assert_eq!(
+        events.len(),
+        2,
+        "must end right after the error: {events:?}"
+    );
+    assert!(matches!(events[0], Ok(ChatEvent::Start { .. })));
+    assert!(events[1].is_err());
+}
+
+#[tokio::test]
+async fn tos_violation_during_catalog_weekly_quota_or_onboarding_returns_banned() {
+    let tos_body = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com","metadata":{"appeal_url":"https://forms.gle/secret-token"}}]}}"#;
+
+    // 1. fetchAvailableModels 403 TOS_VIOLATION -> Kind::Banned
+    let up1 = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 403).chunk(tos_body, 0),
+    ])
+    .await
+    .unwrap();
+    let p1 = make_provider(&up1).await;
+    let err1 = p1
+        .models(&make_account(&credential("tok", 3_600_000)))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err1.kind, Kind::Banned);
+    assert_eq!(
+        err1.code.as_deref(),
+        Some("TOS_VIOLATION::[verification-url]")
+    );
+
+    // 2. loadCodeAssist 403 TOS_VIOLATION -> Kind::Banned
+    let up2 = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 403).chunk(tos_body, 0),
+    ])
+    .await
+    .unwrap();
+    let p2 = make_provider(&up2).await;
+    let mut secret: Value = serde_json::from_str(&credential("tok", 3_600_000)).unwrap();
+    secret.as_object_mut().unwrap().remove("project_id");
+    let mut acc2 = make_account(&secret.to_string());
+    acc2.meta = json!({});
+    let err2 = p2.chat(&acc2, chat_request("m")).await.err().unwrap();
+    assert_eq!(err2.kind, Kind::Banned);
+
+    // 3. retrieveUserQuotaSummary 403 TOS_VIOLATION -> Kind::Banned (not silently Ok(empty))
+    let up3 = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(r#"{"models":{}}"#, 0),
+        Fixture::new("POST", "/v1internal:retrieveUserQuotaSummary", 403).chunk(tos_body, 0),
+    ])
+    .await
+    .unwrap();
+    let p3 = make_provider(&up3).await;
+    let err3 = p3
+        .quota(&make_account(&credential("tok", 3_600_000)))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err3.kind, Kind::Banned);
+}
+
+#[tokio::test]
+async fn thought_signature_retry_returns_retry_error_instead_of_stale_400() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 400).chunk(
+            r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Corrupted thought signature"}}"#,
+            0,
+        ),
+        Fixture::new("POST", STREAM, 403).chunk(
+            r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"TOS_VIOLATION"}]}}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let err = provider
+        .chat(
+            &make_account(&credential("tok", 3_600_000)),
+            chat_request("m"),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind, Kind::Banned);
+    assert_eq!(err.upstream_status, Some(403));
+}
+
+#[tokio::test]
+async fn agy_blob_credential_is_parsed_and_refreshed_when_expired() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh-from-agy","refresh_token":"rot-agy","expires_in":3600}"#,
+            0,
+        ),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    // Exact shape `agy` / `agy-profiler` writes to keyring/file.
+    let agy_blob = json!({
+        "token": {
+            "access_token": "expired-agy",
+            "token_type": "Bearer",
+            "refresh_token": "ref-agy",
+            "expiry": "2020-01-01T00:00:00Z"
+        },
+        "auth_method": "consumer"
+    })
+    .to_string();
+    let parsed = ob_antigravity::Credential::from_secret(
+        &ob_core::Secret::new(agy_blob.as_bytes().to_vec()),
+        &json!({"project_id": "proj-test"}),
+    )
+    .expect("agy blob must parse");
+    assert_eq!(parsed.refresh_token.as_deref(), Some("ref-agy"));
+    assert_eq!(parsed.project_id.as_deref(), Some("proj-test"));
+
+    let account = make_account(&agy_blob);
+    collect(provider.chat(&account, chat_request("m")).await.unwrap()).await;
+    assert_eq!(upstream.requests()[0].path, "/token");
+    assert_eq!(
+        upstream.requests()[1].headers.get("authorization").unwrap(),
+        "Bearer fresh-from-agy"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_reactive_401_requests_share_one_refresh() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 401).chunk(r#"{"error":{"code":401}}"#, 0),
+        Fixture::new("POST", STREAM, 401).chunk(r#"{"error":{"code":401}}"#, 0),
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh-401","refresh_token":"rot-401","expires_in":3600}"#,
+            0,
+        ),
+        Fixture::new("POST", "/token", 400).chunk(r#"{"error":"refresh_token_reused"}"#, 0),
+        stream_fixture(),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    // Token looks unexpired locally, so both requests hit 401 concurrently.
+    let account = make_account(&credential("revoked-tok", 3_600_000));
+    let (first, second) = tokio::join!(
+        provider.chat(&account, chat_request("m")),
+        provider.chat(&account, chat_request("m")),
+    );
+    collect(first.expect("first succeeds after single refresh")).await;
+    collect(second.expect("second reuses single refresh without refresh_token_reused")).await;
+    let refreshes = upstream
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/token")
+        .count();
+    assert_eq!(
+        refreshes, 1,
+        "concurrent 401s must share one refresh POST to avoid refresh_token_reused"
+    );
+}
+
+#[tokio::test]
+async fn models_quota_and_onboarding_refresh_reactively_on_401_and_rotate_honors_lease() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 401)
+            .chunk(r#"{"error":{"code":401}}"#, 0),
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh-onboard","refresh_token":"rot-1","expires_in":3600}"#,
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .chunk(r#"{"cloudaicompanionProject":"proj-refreshed"}"#, 0),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            std::fs::read_to_string("tests/fixtures/available-models.json").unwrap(),
+            0,
+        ),
+        // Manual rotate_credential call
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"manual-rot","refresh_token":"rot-2","expires_in":3600}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let sink = shared_sink();
+    let provider = make_provider(&upstream)
+        .await
+        .with_credential_sink(sink.clone());
+    let mut secret: Value = serde_json::from_str(&credential("revoked", 3_600_000)).unwrap();
+    secret.as_object_mut().unwrap().remove("project_id");
+    let mut account = make_account(&secret.to_string());
+    account.meta = json!({});
+
+    let models = provider
+        .models(&account)
+        .await
+        .expect("401 during onboarding refreshed");
+    assert_eq!(models.len(), 2);
+
+    // Manual rotate works for active accounts.
+    provider
+        .rotate_credential(&account)
+        .await
+        .expect("rotate succeeds");
+    assert!(
+        sink.saved
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, s, _)| s.contains("manual-rot"))
+    );
+
+    // Manual rotate refuses leased accounts without calling upstream.
+    let leased = make_provider(&upstream)
+        .await
+        .with_lease(Arc::new(Lease(AccountId("acc-1".to_string()))));
+    let err = leased.rotate_credential(&account).await.err().unwrap();
+    assert_eq!(err.kind, Kind::Capacity);
+
+    // retain_accounts drops removed accounts cleanly.
+    provider.retain_accounts(&[]);
+}
+
+#[tokio::test]
+async fn onboarding_sends_client_headers_persists_project_and_skips_pending_cache() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .chunk(r#"{"cloudaicompanionProject":"proj-persisted"}"#, 0),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            std::fs::read_to_string("tests/fixtures/available-models.json").unwrap(),
+            0,
+        ),
+        // Two separate "pending" import accounts must not share project_cache.
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .chunk(r#"{"cloudaicompanionProject":"proj-pending-a"}"#, 0),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(r#"{"models":{}}"#, 0),
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .chunk(r#"{"cloudaicompanionProject":"proj-pending-b"}"#, 0),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(r#"{"models":{}}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let sink = shared_sink();
+    let provider = make_provider(&upstream)
+        .await
+        .with_credential_sink(sink.clone());
+
+    let mut secret: Value = serde_json::from_str(&credential("tok", 3_600_000)).unwrap();
+    secret.as_object_mut().unwrap().remove("project_id");
+    let mut account = make_account(&secret.to_string());
+    account.meta = json!({});
+    provider.models(&account).await.unwrap();
+
+    let lca = &upstream.requests()[0];
+    assert_eq!(
+        lca.headers.get("x-client-name").map(String::as_str),
+        Some("antigravity")
+    );
+    assert_eq!(
+        lca.headers.get("x-client-version").map(String::as_str),
+        Some("1.5.9")
+    );
+
+    {
+        let saved = sink.saved.lock().unwrap();
+        assert_eq!(saved.len(), 1, "discovered project_id must be persisted");
+        assert_eq!(
+            saved[0]
+                .2
+                .as_ref()
+                .and_then(|m| m.get("project_id"))
+                .and_then(Value::as_str),
+            Some("proj-persisted")
+        );
+    }
+
+    let mut pending_a = account.clone();
+    pending_a.id = AccountId("pending".to_string());
+    let mut pending_b = account.clone();
+    pending_b.id = AccountId("pending".to_string());
+    provider.models(&pending_a).await.unwrap();
+    provider.models(&pending_b).await.unwrap();
+
+    let fetch_bodies: Vec<Value> = upstream
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1internal:fetchAvailableModels")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(fetch_bodies[1]["project"], "proj-pending-a");
+    assert_eq!(fetch_bodies[2]["project"], "proj-pending-b");
+}
+
+#[tokio::test]
+async fn catalog_filters_internal_extracts_caps_weekly_proto3_zero_and_throttles_quota() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        // 1. models(): filters isInternal:true and extracts supportsImages / supportsThinking
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            r#"{"models":{
+                "gemini-4-neon":{"displayName":"Neon","maxInputTokens":128000,"supportsImages":true,"supportsThinking":true},
+                "internal-hidden":{"displayName":"Hidden","isInternal":true,"quotaInfo":{"remainingFraction":0.9}}
+            }}"#,
+            0,
+        ),
+        // 2. quota(): weekly fallback with Proto3 omitted remainingFraction + future resetTime -> 0.0,
+        //    and unmetered bucket (no fraction, no future reset) skipped.
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(r#"{"models":{}}"#, 0),
+        Fixture::new("POST", "/v1internal:retrieveUserQuotaSummary", 200).chunk(
+            r#"{"groups":[{"displayName":"Gemini","buckets":[
+                {"bucketId":"weekly","displayName":"Weekly","window":"weekly","resetTime":"2099-01-01T00:00:00Z"},
+                {"bucketId":"5h","displayName":"Five Hour","window":"5h"}
+            ]}]}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("tok", 3_600_000));
+
+    let models = provider.models(&account).await.unwrap();
+    assert_eq!(
+        models.len(),
+        1,
+        "isInternal model must be filtered out: {models:?}"
+    );
+    assert_eq!(models[0].id, "gemini-4-neon");
+    assert_eq!(models[0].caps.vision, ob_core::Cap::Yes);
+    assert_eq!(models[0].caps.reasoning, ob_core::Cap::Yes);
+
+    let quota1 = provider.quota(&account).await.unwrap();
+    assert_eq!(
+        quota1.buckets.len(),
+        1,
+        "unmetered bucket without fraction or future reset must be skipped: {:?}",
+        quota1.buckets
+    );
+    assert_eq!(quota1.buckets[0].bucket, "week");
+    assert_eq!(
+        quota1.buckets[0].remaining, 0.0,
+        "proto3 omitted remainingFraction with future resetTime means 0%"
+    );
+
+    // Calling quota() again immediately reuses the 30 s cache instead of hitting upstream again.
+    let before = upstream.requests().len();
+    let quota2 = provider.quota(&account).await.unwrap();
+    assert_eq!(quota2.buckets.len(), 1);
+    assert_eq!(
+        upstream.requests().len(),
+        before,
+        "quota refresh must be throttled to at most once per 30 s per account"
+    );
+}
+
+#[tokio::test]
+async fn login_loopback_validates_early_handles_callbacks_clears_active_and_verifies() {
+    use ob_core::login::{LoginStart, LoginState};
+    use ob_core::provider::Loginer;
+
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"tok-login","refresh_token":"ref-login","expires_in":3600,"id_token":"h.eyJlbWFpbCI6ImxvZ2luQGV4YW1wbGUuY29tIn0.s"}"#, // gitleaks:allow (synthetic id_token)
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .chunk(r#"{"cloudaicompanionProject":"proj-verified"}"#, 0),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            std::fs::read_to_string("tests/fixtures/available-models.json").unwrap(),
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+
+    // 1. Missing client_secret must fail BEFORE invoking browser_command.
+    let tmp =
+        std::env::temp_dir().join(format!("ob-antigravity-login-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let url_file = tmp.join("consent-url.txt");
+
+    let mut missing_cfg = ob_antigravity::AntigravityConfig {
+        chat_base: upstream.base_url().to_string(),
+        prod_base: upstream.base_url().to_string(),
+        oauth_authorization_url: format!("{}/auth", upstream.base_url()),
+        oauth_token_url: format!("{}/token", upstream.base_url()),
+        client_secret: String::new(),
+        egress: Some("direct".to_string()),
+        allow_direct: true,
+        onboard_delay_ms: 0,
+        browser_command: Some(format!(
+            "sh -c 'printf \"%s\" \"$1\" > \"{}\"' _",
+            url_file.display()
+        )),
+        ..ob_antigravity::AntigravityConfig::default()
+    };
+    let missing_provider = ob_antigravity::AntigravityProvider::new(missing_cfg.clone()).unwrap();
+    let err = missing_provider
+        .start(LoginStart {
+            label: None,
+            group: None,
+            proxy_url: None,
+        })
+        .await
+        .expect_err("missing client secret must fail fast");
+    assert_eq!(err.code.as_deref(), Some("oauth_client_secret_missing"));
+    assert!(
+        !url_file.exists(),
+        "browser_command must not run when client_secret is missing"
+    );
+
+    // 2. Real loopback callback flow with a synthetic browser_command that records the URL.
+    missing_cfg.client_secret = "test-secret".to_string();
+    let provider = ob_antigravity::AntigravityProvider::new(missing_cfg).unwrap();
+    let attempt = provider
+        .start(LoginStart {
+            label: Some("main".to_string()),
+            group: None,
+            proxy_url: None,
+        })
+        .await
+        .unwrap();
+
+    // Concurrent second login must be rejected with 409 login_in_progress.
+    let dup = provider
+        .start(LoginStart {
+            label: None,
+            group: None,
+            proxy_url: None,
+        })
+        .await
+        .expect_err("concurrent login must be rejected");
+    assert_eq!(dup.code.as_deref(), Some("login_in_progress"));
+    assert_eq!(dup.upstream_status, Some(409));
+
+    // Wait briefly for the shell command to write the consent URL.
+    let mut consent_url = String::new();
+    for _ in 0..50 {
+        if let Ok(text) = std::fs::read_to_string(&url_file)
+            && !text.is_empty()
+        {
+            consent_url = text;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        consent_url.contains("access_type=offline") && consent_url.contains("prompt=consent"),
+        "unexpected consent url: {consent_url}"
+    );
+    let query = consent_url.split_once('?').unwrap().1;
+    let mut redirect_uri = String::new();
+    let mut state = String::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "redirect_uri" {
+                redirect_uri = v.replace("%3A", ":").replace("%2F", "/");
+            } else if k == "state" {
+                state = v.to_string();
+            }
+        }
+    }
+    assert!(redirect_uri.starts_with("http://127.0.0.1:"));
+    let base_loopback = redirect_uri.strip_suffix("/callback").unwrap();
+    let http_client = reqwest::Client::new();
+
+    // Wrong path -> 404, still Pending
+    let wrong_path = http_client
+        .get(format!("{base_loopback}/nope"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_path.status().as_u16(), 404);
+    assert!(matches!(
+        provider.poll(&attempt.id).await,
+        LoginState::Pending
+    ));
+
+    // Wrong state -> 400, still Pending
+    let wrong_state = http_client
+        .get(format!("{redirect_uri}?code=abc&state=wrong"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_state.status().as_u16(), 400);
+    assert!(matches!(
+        provider.poll(&attempt.id).await,
+        LoginState::Pending
+    ));
+
+    // Valid callback -> 200, transitions to Done(NewCredential)
+    let ok_cb = http_client
+        .get(format!("{redirect_uri}?code=good-code&state={state}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_cb.status().as_u16(), 200);
+
+    let mut done_cred = None;
+    for _ in 0..50 {
+        match provider.poll(&attempt.id).await {
+            LoginState::Done(cred) => {
+                done_cred = Some(cred);
+                break;
+            }
+            LoginState::Pending => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            LoginState::Failed(err) => panic!("unexpected login failure: {err}"),
+        }
+    }
+    let cred = done_cred.expect("login finished");
+    assert_eq!(cred.identity, "login@example.com");
+
+    // Verify runs onboarding + catalog against target egress.
+    provider.verify(&cred, None).await.expect("verify succeeds");
+
+    // Starting a SECOND login immediately after completion must NOT fail with 409!
+    let _ = std::fs::remove_file(&url_file);
+    let second = provider
+        .start(LoginStart {
+            label: None,
+            group: None,
+            proxy_url: None,
+        })
+        .await
+        .expect("second login after completion must not be blocked by stale active id");
+    provider.cancel(&second.id).await;
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

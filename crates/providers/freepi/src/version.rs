@@ -3,15 +3,16 @@
 //! paths may.
 
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
-use ob_core::{
-    Cap, Caps, ChatError, Kind, Model,
-    http::{from_reqwest_error, send_with_header_timeout},
-};
+use ob_core::{Cap, Caps, ChatError, Kind, Model, http::send_with_header_timeout};
 use serde_json::Value;
+
+const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_VERSION_BODY: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Catalog {
@@ -89,7 +90,7 @@ impl VersionCache {
         tokio::spawn(async move {
             // Not `force`: a refresh that finished while this task waited already satisfied
             // the staleness, and re-fetching would flip the version back.
-            if let Err(error) = cache.refresh(false).await {
+            if let Err(error) = cache.refresh(false, None).await {
                 tracing::warn!(
                     provider = "freepi",
                     "client-version refresh failed: {error}"
@@ -100,24 +101,24 @@ impl VersionCache {
 
     /// Returns a fresh catalog, refreshing when needed. A failed refresh keeps serving the
     /// last snapshot; only a caller with no snapshot at all gets the error.
-    pub(crate) async fn ensure(&self) -> Result<Catalog, ChatError> {
+    pub(crate) async fn ensure(&self, token: Option<&str>) -> Result<Catalog, ChatError> {
         if !is_stale(&self.lock(), self.ttl)
             && let Some(catalog) = self.lock().catalog.clone()
         {
             return Ok(catalog);
         }
-        match self.refresh(false).await {
+        match self.refresh(false, token).await {
             Ok(catalog) => Ok(catalog),
             Err(error) => self.lock().catalog.clone().ok_or(error),
         }
     }
 
     /// Forces a fetch, ignoring the TTL. Used by the `upgrade_required` retry.
-    pub(crate) async fn force_refresh(&self) -> Result<Catalog, ChatError> {
-        self.refresh(true).await
+    pub(crate) async fn force_refresh(&self, token: Option<&str>) -> Result<Catalog, ChatError> {
+        self.refresh(true, token).await
     }
 
-    async fn refresh(&self, force: bool) -> Result<Catalog, ChatError> {
+    async fn refresh(&self, force: bool, token: Option<&str>) -> Result<Catalog, ChatError> {
         let _single_flight = self.refresh_lock.lock().await;
         if !force {
             let mut state = self.lock();
@@ -129,7 +130,7 @@ impl VersionCache {
             }
         }
 
-        let result = self.fetch().await;
+        let result = self.fetch(token).await;
         let mut state = self.lock();
         state.refreshing = false;
         match result {
@@ -142,12 +143,21 @@ impl VersionCache {
         }
     }
 
-    async fn fetch(&self) -> Result<Catalog, ChatError> {
+    async fn fetch(&self, token: Option<&str>) -> Result<Catalog, ChatError> {
         let url = format!("{}/client-version", self.base_url.trim_end_matches('/'));
-        let request = self.client.get(url).build().map_err(|error| {
+        let mut builder = self.client.get(url);
+        if let Some(token) = token.filter(|token| !token.is_empty()) {
+            builder = builder.bearer_auth(token);
+        }
+        let request = builder.build().map_err(|error| {
             ChatError::new(Kind::Upstream, format!("client-version request: {error}"))
         })?;
-        let response = send_with_header_timeout(&self.client, request, self.header_timeout).await?;
+        let response = send_with_header_timeout(
+            &self.client,
+            request,
+            VERSION_TIMEOUT.min(self.header_timeout),
+        )
+        .await?;
         let status = response.status();
         if !status.is_success() {
             return Err(ChatError::new(
@@ -157,7 +167,7 @@ impl VersionCache {
             .with_status(status.as_u16())
             .with_code("client_version_failed"));
         }
-        let body = response.bytes().await.map_err(from_reqwest_error)?;
+        let body = crate::chat::read_limited(response, MAX_VERSION_BODY).await?;
         let value: Value = serde_json::from_slice(&body).map_err(|error| {
             ChatError::new(
                 Kind::Upstream,
@@ -182,26 +192,35 @@ fn is_stale(state: &State, ttl: Duration) -> bool {
     }
 }
 
-fn parse_catalog(value: &Value, fallback: &str) -> Catalog {
-    let version = value
-        .get("latest")
+fn non_empty_str<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
+    value
+        .get(field)
         .and_then(Value::as_str)
-        .filter(|version| !version.is_empty())
-        .or_else(|| value.get("min").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_catalog(value: &Value, fallback: &str) -> Catalog {
+    let version = non_empty_str(value, "latest")
+        .or_else(|| non_empty_str(value, "min"))
         .unwrap_or(fallback)
         .to_string();
 
+    let mut seen = HashSet::new();
     let models: Vec<Model> = value
         .get("models")
         .and_then(Value::as_array)
-        .map(|entries| entries.iter().filter_map(parse_model).collect())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(parse_model)
+                .filter(|model| seen.insert(model.id.clone()))
+                .collect()
+        })
         .unwrap_or_default();
 
-    let default_model = value
-        .get("default_model")
-        .and_then(Value::as_str)
-        .filter(|model| !model.is_empty())
-        .or_else(|| value.get("model").and_then(Value::as_str))
+    let default_model = non_empty_str(value, "default_model")
+        .or_else(|| non_empty_str(value, "model"))
         .or_else(|| models.first().map(|model| model.id.as_str()))
         .map(str::to_string);
 
@@ -213,6 +232,14 @@ fn parse_catalog(value: &Value, fallback: &str) -> Catalog {
 }
 
 fn parse_model(entry: &Value) -> Option<Model> {
+    if let Some(id) = entry.as_str().map(str::trim).filter(|id| !id.is_empty()) {
+        return Some(Model {
+            id: id.to_string(),
+            display: None,
+            context: None,
+            caps: Caps::default(),
+        });
+    }
     let id = entry.get("id")?.as_str()?.trim();
     if id.is_empty() {
         return None;
@@ -302,5 +329,28 @@ mod tests {
         let catalog = parse_catalog(&json!({"models": []}), "0.6.28");
         assert_eq!(catalog.version, "0.6.28");
         assert_eq!(catalog.models.len(), 0);
+    }
+
+    #[test]
+    fn empty_version_or_model_fields_fall_back_and_string_models_dedupe() {
+        let value = json!({
+            "latest": "",
+            "min": "",
+            "default_model": "",
+            "model": "",
+            "models": [
+                "deepseek-v4.1-flash",
+                {"id": "deepseek-v4.1-flash", "name": "dup"},
+                {"id": "qwen3.7-flash"}
+            ]
+        });
+        let catalog = parse_catalog(&value, "0.6.28");
+        assert_eq!(catalog.version, "0.6.28");
+        assert_eq!(
+            catalog.default_model.as_deref(),
+            Some("deepseek-v4.1-flash")
+        );
+        let ids: Vec<&str> = catalog.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["deepseek-v4.1-flash", "qwen3.7-flash"]);
     }
 }

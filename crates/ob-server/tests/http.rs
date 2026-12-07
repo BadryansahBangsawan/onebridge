@@ -261,6 +261,16 @@ impl Provider for TestProvider {
         self.check_result.lock().unwrap().clone().unwrap_or(Ok(()))
     }
 
+    fn account_priority(&self, account: &Account) -> i32 {
+        if account.priority > 0 {
+            account.priority
+        } else if self.id == "commandcode" && account.plan.as_deref() == Some("go") {
+            7
+        } else {
+            account.priority
+        }
+    }
+
     async fn chat(
         &self,
         account: &Account,
@@ -2172,6 +2182,38 @@ async fn a_command_code_key_is_checked_and_gets_an_initial_model_set() {
         rows[0].meta["models"][0]["name"], "cc-one",
         "the pasted key must start with the catalog as its model set: {:?}",
         rows[0].meta
+    );
+
+    // Pasting a CPA JSON credential with its own model set and plan keeps its selection
+    // instead of overwriting meta.models. The plan preset is derived at routing time, so the
+    // stored priority stays the owner's override (none here) and a later plan change counts.
+    let req = json_request(
+        Method::POST,
+        "/api/admin/accounts",
+        &json!({
+            "provider": "commandcode",
+            "name": "cpa-go",
+            "plan": "go",
+            "secret": r#"{"api_key":"user_cpa_key","plan":"go","models":[{"name":"cc-custom","alias":"cc"}]}"#,
+        }),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let rows = harness.store.list_accounts().unwrap();
+    let cpa = rows.iter().find(|row| row.name == "cpa-go").unwrap();
+    assert_eq!(
+        cpa.priority, 0,
+        "the plan preset must not be stored as an override"
+    );
+    assert!(
+        cpa.meta.get("models").is_none(),
+        "custom models in secret JSON must not be clobbered by catalog seeding: {:?}",
+        cpa.meta
     );
 }
 

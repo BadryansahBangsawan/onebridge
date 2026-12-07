@@ -28,7 +28,7 @@ Copied from `freecode-bridge` (Go, `remake-to-one-bridge/freecode-bridge`) into 
 - `quota()` is empty (unknown): the upstream has no quota endpoint.
 - The provider always emits one `Usage` event; ob-server decides whether the client sees a usage chunk (`stream_options.include_usage`).
 - Only the streaming path is ported: `Provider::chat` is always a stream and ob-server collects it for non-stream clients.
-- Machine identity reads DMI/sysfs/procfs and never spawns a subprocess on the login path. On a macOS host without `/etc/machine-id` the payload reports `weak`/`medium` quality instead of `strong` (known fidelity gap).
+- Machine identity reads DMI/sysfs/procfs on Linux. On macOS it runs the same probes as `freecode-bridge/identity.go:276-372` (`system_profiler`, `sw_vers`, `sysctl`, `hostname`, `ifconfig`), each with a timeout and killed when dropped, so a Mac can report `strong` quality (v0.1.8; before that it reported `weak`/`medium`).
 - The model catalogue cache is per provider (shared by its accounts); tokens, refresh locks and proxies are per account.
 
 Not tested against the live upstream; every test is fixture-driven on a loopback `FakeUpstream`.
@@ -42,3 +42,15 @@ Not tested against the live upstream; every test is fixture-driven on a loopback
 ## Token check (2026-12-07)
 
 `check_credential` calls `GET /api/workspace/funded-models` (the call `Loginer::verify` makes): a 401 rejects the token before an account is saved and does not trigger a refresh.
+
+## Parity pass (2026-12-08, v0.1.8)
+
+- Null JSON optionals (`n`, `max_completion_tokens`, ...) behave like absent fields.
+- A malformed `response_format` (not an object, or a non-string `type`) is a 400 `invalid_request_error`.
+- Tool results merge into the preceding user turn; an empty tool `type`/`description` counts as absent.
+- A stream error ends the translator (`finish()` emits nothing more); `insufficient_quota` maps to `Kind::Quota`.
+- DPoP `htu` and the nonce cache keep an explicit port; a 400 that is not a nonce challenge is handed back intact; body reads are bounded.
+- `x-freecode-conversation-created-at` is `YYYY-MM-DDTHH:MM:SS.mmmZ` from the real milliseconds (before v0.1.8 it was `…T12:34:56Z.000Z`).
+- The model list refreshes the token once on 401 and exposes the live catalog; removed gates are evicted.
+- Device-code polling matches the old bridge's form encoding, nonce and token checks.
+- Tests: `crates/providers/freecode/tests/parity.rs` and the crate's unit tests; each fix was shown to fail without it.

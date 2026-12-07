@@ -44,3 +44,11 @@ Direct Cloud Code path copied from 9router-go into `crates/providers/antigravity
 - Stream row: an in-stream `{"error":…}` frame terminates the stream immediately; later frames in the same chunk and trailing keepalives are not processed.
 
 Open: the raw appeal link has no owner-only channel yet (`ChatError` has no field for it); the owner sees the redacted marker.
+
+## Parity pass (2026-12-08, v0.1.8)
+
+- Request translation: empty contents, identity de-duplication, schema `type` keys, `tool_choice`, stop sequences and thinking budget, `json_schema` unwrap, `reasoning_effort: none`, model tier and `(suffix)` resolution.
+- Non-stream SAFETY/PROHIBITED candidates finish normally instead of a 502; no `Done` follows an error frame at stream EOF.
+- ToS bans and validation errors are classified on every RPC (catalog, weekly quota, onboarding); appeal URLs stay allow-listed and redacted.
+- A reactive 401 refresh is single-flight per account; the onboarded project is persisted through `CredentialSink`; a weekly bucket without `remainingFraction` but with a future reset is 0% (proto3 drops zeros); quota refresh is throttled; internal models are filtered from the catalog.
+- Login checks the OAuth client secret before it opens a listener or a browser, and a finished attempt no longer blocks the next one with 409. Still no live login in tests.

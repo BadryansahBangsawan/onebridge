@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use ob_core::{ChatError, ChatEvent, FinishReason, Kind, Usage};
+use ob_core::{ChatError, ChatEvent, FinishReason, Kind, Secret, Usage};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -17,7 +17,7 @@ pub const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Default)]
 pub struct Decoder {
     buffer: Vec<u8>,
-    include_usage: bool,
+    api_key: Option<Secret>,
     /// A `finish-step` or `finish` was seen; the stream may now end.
     terminal_seen: bool,
     /// A terminal event (Done or an error) was emitted.
@@ -65,9 +65,14 @@ struct UpstreamEvent {
 }
 
 impl Decoder {
-    pub fn new(include_usage: bool) -> Self {
+    #[cfg(test)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_api_key(api_key: &[u8]) -> Self {
         Self {
-            include_usage,
+            api_key: Some(Secret::new(api_key.to_vec())),
             ..Self::default()
         }
     }
@@ -224,8 +229,15 @@ impl Decoder {
                 let name = event.tool_name.unwrap_or_default();
                 if self.tools.get(&id).is_some_and(|tool| tool.incremental) {
                     let tool = self.tools.get_mut(&id).expect("checked above");
-                    if tool.name.is_empty() {
-                        tool.name = name;
+                    if tool.name.is_empty() && !name.is_empty() {
+                        tool.name = name.clone();
+                        let index = tool.index;
+                        events.push(Ok(ChatEvent::ToolCall {
+                            index,
+                            id: None,
+                            name: Some(name),
+                            arguments: String::new(),
+                        }));
                     }
                     return;
                 }
@@ -255,17 +267,25 @@ impl Decoder {
                 self.emit_terminal(events);
             }
             "error" => {
-                let message = upstream_error_message(&event);
+                let code = upstream_error_code(&event);
+                let raw_message = upstream_error_message(&event);
+                let message = match &self.api_key {
+                    Some(secret) => crate::redact(&raw_message, secret.expose()),
+                    None => raw_message,
+                };
                 self.terminal_seen = true;
                 self.terminal_sent = true;
-                self.failed = Some(
+                let error = if crate::is_insufficient_credits(code.as_deref(), Some(&message)) {
+                    ChatError::new(Kind::Quota, message)
+                        .with_code("insufficient_credits")
+                        .with_status(400)
+                } else {
                     ChatError::new(Kind::Upstream, message)
                         .with_code("upstream_error")
-                        .with_status(502),
-                );
-                if let Some(error) = &self.failed {
-                    events.push(Err(error.clone()));
-                }
+                        .with_status(502)
+                };
+                self.failed = Some(error.clone());
+                events.push(Err(error));
             }
             _ => {}
         }
@@ -304,9 +324,10 @@ impl Decoder {
         if self.terminal_sent {
             return;
         }
-        if self.include_usage
-            && let Some(usage) = self.usage
-        {
+        // Always emit Usage when upstream reports it: non-stream JSON responses and SQLite
+        // request logs both read it, while `ob-server` honours `stream_options.include_usage`
+        // when formatting SSE chunks (PRD §5.6).
+        if let Some(usage) = self.usage {
             events.push(Ok(ChatEvent::Usage(usage)));
         }
         events.push(Ok(ChatEvent::Done(self.finish_reason())));
@@ -334,26 +355,31 @@ impl Decoder {
 }
 
 fn parse_usage(value: &Value) -> Option<Usage> {
-    if value.is_null() {
-        return None;
-    }
-    let input = value.get("inputTokens").and_then(Value::as_u64)?;
-    let output = value.get("outputTokens").and_then(Value::as_u64)?;
-    let cached = value
+    let object = value.as_object()?;
+    let input = object.get("inputTokens").and_then(Value::as_u64);
+    let output = object.get("outputTokens").and_then(Value::as_u64);
+    let total = object.get("totalTokens").and_then(Value::as_u64);
+    let cached = object
         .get("inputTokenDetails")
         .and_then(|details| details.get("cacheReadTokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let reasoning = value
+        .and_then(Value::as_u64);
+    let reasoning = object
         .get("outputTokenDetails")
         .and_then(|details| details.get("reasoningTokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .and_then(Value::as_u64);
+    if input.is_none()
+        && output.is_none()
+        && total.is_none()
+        && cached.is_none()
+        && reasoning.is_none()
+    {
+        return None;
+    }
     Some(Usage {
-        input,
-        output,
-        cached,
-        reasoning,
+        input: input.unwrap_or(0),
+        output: output.unwrap_or(0),
+        cached: cached.unwrap_or(0),
+        reasoning: reasoning.unwrap_or(0),
     })
 }
 
@@ -373,6 +399,17 @@ fn normalize_tool_input(raw: Option<&Value>) -> Result<String, ()> {
         Some(_) => return Err(()),
     };
     serde_json::to_string(&value).map_err(|_| ())
+}
+
+fn upstream_error_code(event: &UpstreamEvent) -> Option<String> {
+    event
+        .error
+        .as_ref()
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(str::to_string)
 }
 
 fn upstream_error_message(event: &UpstreamEvent) -> String {
@@ -440,8 +477,8 @@ mod tests {
     const TOOL: &str = include_str!("../tests/fixtures/commandcode-tool.ndjson");
     const ERROR: &str = include_str!("../tests/fixtures/commandcode-error.ndjson");
 
-    fn decode(bytes: &[u8], include_usage: bool) -> Vec<Result<ChatEvent, ChatError>> {
-        let mut decoder = Decoder::new(include_usage);
+    fn decode(bytes: &[u8]) -> Vec<Result<ChatEvent, ChatError>> {
+        let mut decoder = Decoder::new();
         let mut events = decoder.feed(bytes);
         events.extend(decoder.finish());
         events
@@ -454,7 +491,7 @@ mod tests {
     #[test]
     fn text_stream_maps_deltas_usage_and_done() {
         assert_eq!(
-            ok(decode(TEXT.as_bytes(), true)),
+            ok(decode(TEXT.as_bytes())),
             vec![
                 ChatEvent::Delta("Hel".into()),
                 ChatEvent::Delta("lo".into()),
@@ -471,10 +508,10 @@ mod tests {
 
     #[test]
     fn any_byte_split_produces_the_same_events() {
-        let whole = ok(decode(TEXT.as_bytes(), true));
+        let whole = ok(decode(TEXT.as_bytes()));
         let bytes = TEXT.as_bytes();
         for split in 0..=bytes.len() {
-            let mut decoder = Decoder::new(true);
+            let mut decoder = Decoder::new();
             let mut events = decoder.feed(&bytes[..split]);
             events.extend(decoder.feed(&bytes[split..]));
             events.extend(decoder.finish());
@@ -485,7 +522,7 @@ mod tests {
     #[test]
     fn reasoning_usage_and_length_finish_are_mapped() {
         assert_eq!(
-            ok(decode(REASONING.as_bytes(), true)),
+            ok(decode(REASONING.as_bytes())),
             vec![
                 ChatEvent::Reasoning("think".into()),
                 ChatEvent::Delta("answer".into()),
@@ -502,7 +539,7 @@ mod tests {
 
     #[test]
     fn tool_stream_deduplicates_the_final_tool_call() {
-        let events = ok(decode(TOOL.as_bytes(), false));
+        let events = ok(decode(TOOL.as_bytes()));
         assert_eq!(
             events,
             vec![
@@ -524,23 +561,63 @@ mod tests {
                     name: None,
                     arguments: "\"x\"}".into(),
                 },
+                ChatEvent::Usage(Usage {
+                    input: 2,
+                    output: 3,
+                    cached: 0,
+                    reasoning: 0,
+                }),
                 ChatEvent::Done(FinishReason::ToolCalls),
             ]
         );
     }
 
     #[test]
-    fn usage_is_absent_unless_requested() {
-        assert!(
-            !ok(decode(TEXT.as_bytes(), false))
-                .iter()
-                .any(|event| matches!(event, ChatEvent::Usage(_)))
+    fn usage_is_emitted_for_logging_and_non_stream_even_without_stream_options() {
+        assert_eq!(
+            ok(decode(TEXT.as_bytes())),
+            vec![
+                ChatEvent::Delta("Hel".into()),
+                ChatEvent::Delta("lo".into()),
+                ChatEvent::Usage(Usage {
+                    input: 10,
+                    output: 5,
+                    cached: 2,
+                    reasoning: 0,
+                }),
+                ChatEvent::Done(FinishReason::Stop),
+            ]
+        );
+    }
+
+    #[test]
+    fn partial_usage_defaults_missing_counts_without_clobbering_earlier_usage() {
+        let input = concat!(
+            r#"{"type":"text-delta","text":"ok"}"#,
+            "\n",
+            r#"{"type":"finish-step","finishReason":"stop","usage":{"outputTokens":7}}"#,
+            "\n",
+            r#"{"type":"finish","totalUsage":{}}"#,
+            "\n",
+        );
+        assert_eq!(
+            ok(decode(input.as_bytes())),
+            vec![
+                ChatEvent::Delta("ok".into()),
+                ChatEvent::Usage(Usage {
+                    input: 0,
+                    output: 7,
+                    cached: 0,
+                    reasoning: 0,
+                }),
+                ChatEvent::Done(FinishReason::Stop),
+            ]
         );
     }
 
     #[test]
     fn upstream_error_becomes_an_error_never_content() {
-        let events = decode(ERROR.as_bytes(), false);
+        let events = decode(ERROR.as_bytes());
         assert_eq!(events.len(), 1);
         let error = events[0].as_ref().expect_err("error");
         assert_eq!(error.kind, Kind::Upstream);
@@ -558,7 +635,7 @@ mod tests {
             .to_vec(),
         ];
         for bytes in cases {
-            let events = decode(&bytes, false);
+            let events = decode(&bytes);
             let error = events
                 .iter()
                 .find_map(|event| event.as_ref().err())
@@ -575,7 +652,7 @@ mod tests {
             "{\"type\":\"text-delta\",\"text\":\"late\"}\n",
         );
         assert_eq!(
-            ok(decode(input.as_bytes(), false)),
+            ok(decode(input.as_bytes())),
             vec![ChatEvent::Done(FinishReason::Stop)]
         );
     }
@@ -589,7 +666,7 @@ mod tests {
             "{\"type\":\"finish-step\",\"finishReason\":\"stop\"}\n",
         );
         assert_eq!(
-            ok(decode(input.as_bytes(), false)),
+            ok(decode(input.as_bytes())),
             vec![
                 ChatEvent::Delta("ok".into()),
                 ChatEvent::Done(FinishReason::Stop)

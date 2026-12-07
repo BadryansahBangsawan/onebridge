@@ -86,6 +86,13 @@ struct StickyState {
     switches: Vec<Instant>,
 }
 
+/// A provider-wide or egress-wide pause opened by an upstream account-limit code.
+#[derive(Clone)]
+struct Pause {
+    until: Instant,
+    code: String,
+}
+
 /// Model resolution, account selection, admission and failover. One instance per process.
 pub struct Router {
     config: RouterConfig,
@@ -101,6 +108,10 @@ pub struct Router {
     rotations: Rotations,
     /// `provider + group_name` → active account.
     sticky: Mutex<HashMap<String, StickyState>>,
+    /// `global_cap`: no account of the provider is tried until the reset (PRD §5.6.1).
+    provider_pauses: Mutex<HashMap<String, Pause>>,
+    /// `ip_blocked`/`region_unavailable`: no account on the same egress until the reset.
+    egress_pauses: Mutex<HashMap<(String, String), Pause>>,
     events: Arc<dyn EventSink>,
     lease: Option<Arc<dyn AccountLease>>,
     /// Round-robin position per provider, an index into the account snapshot.
@@ -154,6 +165,8 @@ impl Router {
             gone: ArcSwap::from_pointee(HashSet::new()),
             rotations: Rotations::default(),
             sticky: Mutex::new(HashMap::new()),
+            provider_pauses: Mutex::new(HashMap::new()),
+            egress_pauses: Mutex::new(HashMap::new()),
             events,
             lease,
             cursors,
@@ -592,6 +605,7 @@ impl Router {
     /// active, not leased, not cooling for that model and not out of quota (PRD §5.16).
     fn provider_ready(&self, snapshot: &Snapshot, entry: &CatalogEntry, now: Instant) -> bool {
         let policy = self.config.policy_for(&entry.provider);
+        let provider = self.provider(&entry.provider);
         let free_unlimited =
             entry.model.caps.flags.get("free_unlimited") == Some(&serde_json::Value::Bool(true));
         let needs_credits = entry.provider == FREEPI && requires_credits(Some(&entry.model));
@@ -601,6 +615,12 @@ impl Router {
             .filter(|runtime| runtime.provider == entry.provider)
             .any(|runtime| {
                 let account = runtime.account();
+                if provider
+                    .as_ref()
+                    .is_some_and(|p| !p.account_supports_model(&account, &entry.model.id))
+                {
+                    return false;
+                }
                 if needs_credits && !has_credits(&account) {
                     return false;
                 }
@@ -747,6 +767,9 @@ impl Router {
         let mut attempts = 0usize;
 
         while *budget > 0 {
+            if let Some(pause) = self.provider_pause(&target.provider, Instant::now()) {
+                return Err(pause_error(&pause.code, pause.until, Instant::now()));
+            }
             let admission = match self
                 .next_admission(
                     target,
@@ -775,7 +798,9 @@ impl Router {
                 Ok(stream) => stream,
                 Err(error) => {
                     self.record_failure(&admission, &target.model, &error, &mut recorded);
-                    if !error.fails_over_account() {
+                    let provider_paused =
+                        self.record_scope_pause(&target.provider, &account, &error);
+                    if provider_paused || !error.fails_over_account() {
                         return Err(error);
                     }
                     if stall.record(&account_id, &error) {
@@ -816,7 +841,9 @@ impl Router {
                 }
                 Err(error) => {
                     self.record_failure(&admission, &target.model, &error, &mut recorded);
-                    if !error.fails_over_account() {
+                    let provider_paused =
+                        self.record_scope_pause(&target.provider, &account, &error);
+                    if provider_paused || !error.fails_over_account() {
                         return Err(error);
                     }
                     if stall.record(&account_id, &error) {
@@ -891,9 +918,11 @@ impl Router {
                 .await;
         }
 
+        let provider = self.provider(&target.provider);
         let mut ready: Vec<(Arc<Runtime>, View)> = Vec::new();
         let mut blocks = Vec::new();
         let mut in_scope = false;
+        let mut unsupported_model = false;
         for runtime in &snapshot.accounts {
             if runtime.provider != target.provider {
                 continue;
@@ -903,6 +932,17 @@ impl Router {
                 continue;
             }
             in_scope = true;
+            if provider
+                .as_ref()
+                .is_some_and(|p| !p.account_supports_model(&account, &target.model))
+            {
+                unsupported_model = true;
+                continue;
+            }
+            if let Some(pause) = self.egress_pause(&target.provider, &account, now) {
+                blocks.push(Block::Cooldown(pause.until));
+                continue;
+            }
             let leased = self
                 .lease
                 .as_ref()
@@ -911,7 +951,10 @@ impl Router {
                 blocks.push(Block::Leased);
                 continue;
             }
-            let view = runtime.view(&target.model, free_unlimited, policy.min_interval, now);
+            let mut view = runtime.view(&target.model, free_unlimited, policy.min_interval, now);
+            if let Some(provider) = &provider {
+                view.priority = provider.account_priority(&account);
+            }
             if view.status != AccountStatus::Active {
                 blocks.push(Block::Status(view.status));
                 continue;
@@ -928,6 +971,13 @@ impl Router {
         }
         if !in_scope {
             return Err(scope_error(filter));
+        }
+        if ready.is_empty() && blocks.is_empty() && unsupported_model {
+            return Err(
+                ChatError::new(Kind::BadRequest, "model is not enabled for this account")
+                    .with_code("invalid_request")
+                    .with_status(400),
+            );
         }
         if credit_only {
             let credit_account = snapshot.accounts.iter().any(|runtime| {
@@ -1294,6 +1344,57 @@ impl Router {
         );
     }
 
+    /// The provider-wide pause that is still active, if any.
+    fn provider_pause(&self, provider: &str, now: Instant) -> Option<Pause> {
+        let mut pauses = lock(&self.provider_pauses);
+        let pause = pauses.get(provider)?.clone();
+        if pause.until <= now {
+            pauses.remove(provider);
+            return None;
+        }
+        Some(pause)
+    }
+
+    /// The account's egress: its proxy URL, or one shared direct egress.
+    fn egress_pause(&self, provider: &str, account: &Account, now: Instant) -> Option<Pause> {
+        let key = (provider.to_string(), egress_key(account));
+        let mut pauses = lock(&self.egress_pauses);
+        let pause = pauses.get(&key)?.clone();
+        if pause.until <= now {
+            pauses.remove(&key);
+            return None;
+        }
+        Some(pause)
+    }
+
+    /// Records the account-limit code's scope (PRD §5.6.1, FreePi only: the free lane's
+    /// `region_unavailable` is about one model). Returns true when the whole provider must
+    /// stop, so the caller returns the error instead of trying a sibling.
+    fn record_scope_pause(&self, provider: &str, account: &Account, error: &ChatError) -> bool {
+        if provider != FREEPI {
+            return false;
+        }
+        let Some(code) = error.code.as_deref() else {
+            return false;
+        };
+        if !(code.eq_ignore_ascii_case("global_cap")
+            || code.eq_ignore_ascii_case("ip_blocked")
+            || code.eq_ignore_ascii_case("region_unavailable"))
+        {
+            return false;
+        }
+        let pause = Pause {
+            until: Instant::now() + error.retry_after.unwrap_or_else(|| Duration::from_secs(60)),
+            code: code.to_string(),
+        };
+        if code.eq_ignore_ascii_case("global_cap") {
+            lock(&self.provider_pauses).insert(provider.to_string(), pause);
+            return true;
+        }
+        lock(&self.egress_pauses).insert((provider.to_string(), egress_key(account)), pause);
+        false
+    }
+
     fn record_failure(
         &self,
         admission: &Admission,
@@ -1461,7 +1562,7 @@ fn matches_filter(filter: &AccountFilter, account: &Account) -> bool {
     }
 }
 
-const FREEPI: &str = "freepi";
+pub(crate) const FREEPI: &str = "freepi";
 
 /// FreePi models that can only run on an account holding paid credits (PRD §5.9).
 fn requires_credits(model: Option<&Model>) -> bool {
@@ -1483,6 +1584,30 @@ fn has_credits(account: &Account) -> bool {
             }
             _ => false,
         })
+}
+
+/// One egress per proxy URL; every unproxied account shares the direct egress.
+fn egress_key(account: &Account) -> String {
+    account
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|proxy| !proxy.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn pause_error(code: &str, until: Instant, now: Instant) -> ChatError {
+    ChatError::new(
+        Kind::RateLimit,
+        format!("provider paused by upstream `{code}`"),
+    )
+    .with_code(code)
+    .with_retry_after(
+        until
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1)),
+    )
 }
 
 fn no_credits_error(model: &str) -> ChatError {

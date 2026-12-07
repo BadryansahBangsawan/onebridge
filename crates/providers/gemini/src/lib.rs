@@ -46,7 +46,7 @@ pub use cookies::{Credential, Jar, Tokens};
 pub use request::parse_model_request;
 
 use crate::{
-    bootstrap::{batch_call, bootstrap, expired},
+    bootstrap::{BatchRequest, BootstrapRotate, batch_call, bootstrap_with_rotate, expired},
     catalog::{ModelInfo, fetch_models, fetch_quota},
     client::{Clients, USER_AGENT},
     error::classify_http_status,
@@ -114,23 +114,38 @@ struct AccountState {
     credential: RwLock<Credential>,
     tokens: RwLock<Option<Tokens>>,
     tokens_at: Mutex<Option<Instant>>,
+    push_id: RwLock<Option<String>>,
+    pctx: RwLock<Option<String>>,
     catalog: RwLock<Option<(Instant, Vec<ModelInfo>)>>,
     next_rotate_due: Mutex<Option<Instant>>,
     req_id: AtomicI64,
 }
 
+pub(crate) fn default_initial_req_id() -> i64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    100_000 + nanos.rem_euclid(800_000)
+}
+
 impl AccountState {
-    fn new(account: &Account) -> Result<Self, ChatError> {
+    fn new(account: &Account, initial_req_id: Option<i64>) -> Result<Self, ChatError> {
         let credential = Credential::from_account(account)?;
         credential.jar.require_core()?;
+        let seed = initial_req_id
+            .or(credential.last_req_id)
+            .unwrap_or_else(default_initial_req_id);
         Ok(Self {
             account: RwLock::new(account.clone()),
             credential: RwLock::new(credential),
             tokens: RwLock::new(None),
             tokens_at: Mutex::new(None),
+            push_id: RwLock::new(None),
+            pctx: RwLock::new(None),
             catalog: RwLock::new(None),
             next_rotate_due: Mutex::new(None),
-            req_id: AtomicI64::new(100_000),
+            req_id: AtomicI64::new(seed),
         })
     }
 
@@ -156,7 +171,7 @@ impl AccountState {
     }
 
     fn next_req_id(&self) -> i64 {
-        self.req_id.fetch_add(1, Ordering::Relaxed) + 1
+        self.req_id.fetch_add(100_000, Ordering::Relaxed) + 100_000
     }
 }
 
@@ -199,7 +214,10 @@ impl GeminiProvider {
             state.sync(account)?;
             return Ok(Arc::clone(state));
         }
-        let state = Arc::new(AccountState::new(account)?);
+        let state = Arc::new(AccountState::new(
+            account,
+            self.inner.config.initial_req_id,
+        )?);
         accounts.insert(account.id.clone(), Arc::clone(&state));
         Ok(state)
     }
@@ -244,12 +262,16 @@ impl GeminiProvider {
                 credential.bl_override.clone(),
             )
         };
-        let result = bootstrap(
+        let result = bootstrap_with_rotate(
             client,
             &self.inner.config,
             &mut jar,
             auth_user,
             bl_override.as_deref(),
+            Some(BootstrapRotate {
+                rotator: &self.inner.rotator,
+                account_id: account_id.0.as_str(),
+            }),
         )
         .await?;
         let snapshot = {
@@ -259,6 +281,12 @@ impl GeminiProvider {
                 credential.email = result.email;
             }
             credential.tokens = Some(result.tokens.clone());
+            if result.push_id.is_some() {
+                *state.push_id.write().unwrap_or_else(|e| e.into_inner()) = result.push_id;
+            }
+            if result.pctx.is_some() {
+                *state.pctx.write().unwrap_or_else(|e| e.into_inner()) = result.pctx;
+            }
             *state.tokens.write().unwrap_or_else(|e| e.into_inner()) = Some(result.tokens.clone());
             *state.tokens_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             result.cookies_changed.then(|| credential.clone())
@@ -287,7 +315,8 @@ impl GeminiProvider {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            && (fetched.elapsed() < self.inner.config.catalog_ttl || !models.is_empty())
+            && fetched.elapsed() < self.inner.config.catalog_ttl
+            && !models.is_empty()
         {
             return Ok(models.clone());
         }
@@ -302,31 +331,60 @@ impl GeminiProvider {
         state: &AccountState,
         tokens: &Tokens,
     ) -> Result<Vec<ModelInfo>, ChatError> {
-        let (jar, auth_user) = {
+        let (mut jar, auth_user) = {
             let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
             (credential.jar.clone(), credential.auth_user)
         };
-        let models = match fetch_models(client, &self.inner.config, &jar, tokens, auth_user).await {
+        let before = jar.header();
+        let models = match fetch_models(
+            client,
+            &self.inner.config,
+            &mut jar,
+            tokens,
+            auth_user,
+            state.next_req_id(),
+        )
+        .await
+        {
             Ok(models) => models,
             Err(error) if error.kind == Kind::Auth => {
                 // gsb re-bootstraps once on 1016 before giving up.
                 self.invalidate_tokens(state);
                 let tokens = self.tokens(client, &account.id, state).await?;
-                let (jar, auth_user) = {
+                let (next_jar, next_auth_user) = {
                     let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
                     (credential.jar.clone(), credential.auth_user)
                 };
-                fetch_models(client, &self.inner.config, &jar, &tokens, auth_user).await?
+                jar = next_jar;
+                fetch_models(
+                    client,
+                    &self.inner.config,
+                    &mut jar,
+                    &tokens,
+                    next_auth_user,
+                    state.next_req_id(),
+                )
+                .await?
             }
             Err(error) => return Err(error),
         };
+        if jar.header() != before {
+            let snapshot = {
+                let mut credential = state.credential.write().unwrap_or_else(|e| e.into_inner());
+                credential.jar = jar;
+                credential.clone()
+            };
+            self.persist(&account.id, &snapshot).await;
+        }
         *state.catalog.write().unwrap_or_else(|e| e.into_inner()) =
             Some((Instant::now(), models.clone()));
         Ok(models)
     }
 
     fn client(&self, account: &Account) -> Result<Client, ChatError> {
-        self.inner.clients.get(account.proxy_url.as_deref())
+        self.inner
+            .clients
+            .get_for_account(&account.id.0, account.proxy_url.as_deref())
     }
 }
 
@@ -335,7 +393,10 @@ impl GeminiProvider {
     /// (PRD §7 account action). Saves the new credential through the sink and updates the
     /// provider's in-memory jar.
     pub async fn rotate_account(&self, account: &Account) -> Result<(), ChatError> {
-        let client = self.inner.clients.get(account.proxy_url.as_deref())?;
+        let client = self
+            .inner
+            .clients
+            .get_for_account(&account.id.0, account.proxy_url.as_deref())?;
         let mut credential = Credential::from_account(account)?;
         let before = credential.jar.header();
         // A manual click must not be swallowed by the 60 s sentinel gate.
@@ -566,23 +627,43 @@ impl GeminiProvider {
                 let state = self.state(account)?;
                 let client = self.client(account)?;
                 let tokens = self.tokens(&client, &account.id, &state).await?;
-                let (jar, auth_user) = {
+                let (mut jar, auth_user) = {
                     let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
                     (credential.jar.clone(), credential.auth_user)
+                };
+                // gsb polls with `source-path=/app/<cid without c_>` (or the `/u/N` slot).
+                let short = cid.strip_prefix("c_").unwrap_or(&cid);
+                let source_path = if auth_user > 0 {
+                    format!("/u/{auth_user}/app/{short}")
+                } else {
+                    format!("/app/{short}")
                 };
                 let payload = serde_json::json!([cid, 10, null, 1, [1], [4], null, 1]).to_string();
                 for _ in 0..self.inner.config.video_poll_attempts {
                     tokio::time::sleep(self.inner.config.video_poll_interval).await;
-                    let value = batch_call(
+                    let value = match batch_call(
                         &client,
                         &self.inner.config,
-                        &jar,
+                        &mut jar,
                         &tokens,
-                        "hNvQHb",
-                        &payload,
-                        auth_user,
+                        BatchRequest {
+                            rpc_id: "hNvQHb",
+                            payload: &payload,
+                            auth_user,
+                            req_id: state.next_req_id(),
+                            source_path: Some(&source_path),
+                        },
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(value) => value,
+                        // gsb retries every transient poll failure but stops on an auth or
+                        // rate-limit verdict, which cannot recover inside this turn.
+                        Err(error) if matches!(error.kind, Kind::Auth | Kind::RateLimit) => {
+                            return Err(error);
+                        }
+                        Err(_) => continue,
+                    };
                     generated = media::from_poll_payload(&value);
                     if !generated.is_empty() {
                         break;
@@ -678,12 +759,28 @@ impl GeminiProvider {
         let images = media::extract_images(&req.messages).await?;
         let mut files = Vec::new();
         if !images.is_empty() {
-            let jar = {
+            let (jar, push_id, pctx) = {
                 let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
-                credential.jar.clone()
+                let push_id = state
+                    .push_id
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let pctx = state.pctx.read().unwrap_or_else(|e| e.into_inner()).clone();
+                (credential.jar.clone(), push_id, pctx)
             };
             for image in &images {
-                files.push(media::upload_image(&client, &self.inner.config, &jar, image).await?);
+                files.push(
+                    media::upload_image_with_context(
+                        &client,
+                        &self.inner.config,
+                        &jar,
+                        image,
+                        push_id.as_deref(),
+                        pctx.as_deref(),
+                    )
+                    .await?,
+                );
             }
         }
 
@@ -746,6 +843,7 @@ impl GeminiProvider {
 
         let http = client
             .post(format!("{}?{query}", self.inner.config.stream_url()))
+            .orig_headers(client::orig_headers_for(client::RequestKind::Cors))
             .header(
                 "content-type",
                 "application/x-www-form-urlencoded;charset=utf-8",
@@ -888,6 +986,22 @@ impl GeminiProvider {
             Some(Arc::clone(&media_out)),
             Some(Arc::clone(&continuation_out)),
         );
+        let state_for_auth = Arc::clone(&state);
+        let stream: EventStream = Box::pin(futures::StreamExt::map(stream, move |item| {
+            if let Err(ref error) = item
+                && error.kind == Kind::Auth
+            {
+                *state_for_auth
+                    .tokens
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                *state_for_auth
+                    .tokens_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            item
+        }));
         Ok((
             stream,
             TurnOutputs {
@@ -928,28 +1042,37 @@ impl Provider for GeminiProvider {
             (credential.jar.clone(), credential.auth_user)
         };
         let before = jar.header();
-        let quota =
-            match fetch_quota(&client, &self.inner.config, &mut jar, &tokens, auth_user).await {
-                Ok(quota) => quota,
-                Err(error) if error.kind == Kind::Auth => {
-                    self.invalidate_tokens(&state);
-                    let tokens = self.tokens(&client, &account.id, &state).await?;
-                    let (next_jar, next_auth_user) = {
-                        let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
-                        (credential.jar.clone(), credential.auth_user)
-                    };
-                    jar = next_jar;
-                    fetch_quota(
-                        &client,
-                        &self.inner.config,
-                        &mut jar,
-                        &tokens,
-                        next_auth_user,
-                    )
-                    .await?
-                }
-                Err(error) => return Err(error),
-            };
+        let quota = match fetch_quota(
+            &client,
+            &self.inner.config,
+            &mut jar,
+            &tokens,
+            auth_user,
+            &state.req_id,
+        )
+        .await
+        {
+            Ok(quota) => quota,
+            Err(error) if error.kind == Kind::Auth => {
+                self.invalidate_tokens(&state);
+                let tokens = self.tokens(&client, &account.id, &state).await?;
+                let (next_jar, next_auth_user) = {
+                    let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
+                    (credential.jar.clone(), credential.auth_user)
+                };
+                jar = next_jar;
+                fetch_quota(
+                    &client,
+                    &self.inner.config,
+                    &mut jar,
+                    &tokens,
+                    next_auth_user,
+                    &state.req_id,
+                )
+                .await?
+            }
+            Err(error) => return Err(error),
+        };
         if jar.header() != before {
             let snapshot = {
                 let mut credential = state.credential.write().unwrap_or_else(|e| e.into_inner());
@@ -980,6 +1103,8 @@ impl Provider for GeminiProvider {
     /// account out.
     fn retain_accounts(&self, live: &[Account]) {
         let live: HashSet<AccountId> = live.iter().map(|acc| acc.id.clone()).collect();
+        let live_names: HashSet<String> = live.iter().map(|id| id.0.clone()).collect();
+        self.inner.clients.retain_accounts(&live_names);
         self.inner
             .accounts
             .lock()
@@ -1220,7 +1345,11 @@ impl Job for RotateJob {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let client = match self.inner.clients.get(account.proxy_url.as_deref()) {
+            let client = match self
+                .inner
+                .clients
+                .get_for_account(&account.id.0, account.proxy_url.as_deref())
+            {
                 Ok(client) => client,
                 Err(error) => {
                     emit(

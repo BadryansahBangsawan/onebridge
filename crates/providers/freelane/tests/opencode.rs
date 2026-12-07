@@ -141,3 +141,83 @@ async fn a_quota_429_clamps_retry_after_and_never_invents_one() {
     assert_eq!(error.kind, Kind::Quota);
     assert_eq!(error.retry_after, None);
 }
+
+#[tokio::test]
+async fn bare_opencode_free_ids_and_effort_suffixes_route_to_opencode() {
+    let iceman = common::sse_fixture("POST", "/oc/chat/completions", "iceman-free");
+    let big_pickle = common::sse_fixture("POST", "/oc/chat/completions", "big-pickle");
+    let upstream = FakeUpstream::start(vec![iceman, big_pickle]).await.unwrap();
+    let provider = common::provider(upstream.base_url());
+    let account = common::account(&provider);
+
+    // Bare OFM id `iceman-free` (9router strips `ofm/` before /p/free/v1).
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("iceman-free"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+
+    // Bare id with trailing thinking suffix `big-pickle(high)`.
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("big-pickle(high)"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/oc/chat/completions");
+    let first_body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(first_body["model"], json!("iceman-free"));
+
+    assert_eq!(requests[1].path, "/oc/chat/completions");
+    let second_body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(second_body["model"], json!("big-pickle"));
+}
+
+#[tokio::test]
+async fn opencode_catalog_discovers_free_pattern_and_enriches_capabilities() {
+    let listing = common::json_fixture(
+        "GET",
+        "/oc/models",
+        200,
+        json!({
+            "data": [
+                {"id": "iceman-free"},
+                {"id": "brand-new-free"},
+                {"id": "deepseek-v4.1-flash-free", "context_length": 1_048_576},
+                {"id": "paid-pro-model"}
+            ]
+        }),
+    );
+    let upstream = FakeUpstream::start(vec![listing]).await.unwrap();
+    let provider = common::provider(upstream.base_url());
+    let account = common::account(&provider);
+
+    let models = provider.models(&account).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "opencode/iceman-free",
+            "opencode/brand-new-free",
+            "opencode/deepseek-v4.1-flash-free",
+        ]
+    );
+    let iceman = &models[0];
+    assert_eq!(iceman.display.as_deref(), Some("Iceman"));
+    assert_eq!(iceman.context, Some(262_144));
+    assert_eq!(iceman.caps.vision, ob_core::Cap::No);
+    assert_eq!(iceman.caps.reasoning, ob_core::Cap::Yes);
+
+    // Continuity ceiling (#744): free deepseek is capped to 200_000 even when upstream advertises 1M.
+    let deepseek = &models[2];
+    assert_eq!(deepseek.context, Some(200_000));
+    assert_eq!(deepseek.caps.vision, ob_core::Cap::Yes);
+}

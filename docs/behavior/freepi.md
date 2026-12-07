@@ -64,3 +64,12 @@ The router also enforces the credit rules (`docs/behavior/router.md`, FreePi cre
 ## Scheduled ads and token check (2026-12-07)
 - Scheduled ad job: `Provider::scheduled_account_task`, run by `FreepiAdJob` every 10 min with jitter for accounts with `auto_ad` used in the last 30 min, through the same throttled `report_ad`; writes `freepi.ad_reported`. `auto_ad` can be set per account (`PATCH /api/admin/accounts/{id}`) and per provider, live.
 - `check_credential` calls `GET /me` with the token (same helper as `verify`): 2xx with `ok != false` passes; 401/403 or `{"ok":false}` is rejected before an account is saved.
+
+## Parity pass (2026-12-08, v0.1.8)
+
+- SSE and JSON parsing: empty keepalive bodies, tool calls and reasoning aliases no longer fail as malformed.
+- Error codes match case-insensitively; `Retry-After` accepts fractions; reset times parse in more formats.
+- Ads: the account's own session id is used for the lookup, a cancelled request no longer leaves the single-flight stuck, and the impression pixel is only counted when it fired. The whole report (`/ads/next`, pixel, impression) and the requests waiting on it give up after three per-call budgets (the smaller of the 5 s ad timeout and the header timeout), so a stalled ad body cannot hold the account (`tests/ads.rs::a_stalled_ad_body_does_not_hang_the_request`).
+- `model_at_capacity` with a cold version cache fetches `default_model` before falling back; `upgrade_required` is not retried when the refreshed client version did not change; the catalog skips malformed rows.
+- Quota sync writes credit metadata back when it changed; login polling survives non-JSON transient answers, 202 and `authorization_pending`, and concurrent login starts share one upstream start.
+- The router enforces the account-limit scopes (`router.md`, "Provider hooks and FreePi limit scopes").

@@ -29,7 +29,7 @@ pub fn anthropic_request(req: &ChatRequest, model: &str) -> Result<Value, ChatEr
     if req.messages.is_empty() {
         return Err(bad_request("invalid_request_error", "messages is required"));
     }
-    if let Some(n) = req.extra.get("n") {
+    if let Some(n) = req.extra.get("n").filter(|value| !value.is_null()) {
         let n = n
             .as_u64()
             .ok_or_else(|| bad_request("invalid_request_error", "n must be a positive integer"))?;
@@ -41,7 +41,11 @@ pub fn anthropic_request(req: &ChatRequest, model: &str) -> Result<Value, ChatEr
         }
     }
 
-    let max_tokens = match req.extra.get("max_completion_tokens") {
+    let max_tokens = match req
+        .extra
+        .get("max_completion_tokens")
+        .filter(|value| !value.is_null())
+    {
         Some(value) => value.as_u64().filter(|v| *v >= 1).ok_or_else(|| {
             bad_request(
                 "invalid_request_error",
@@ -77,7 +81,19 @@ pub fn anthropic_request(req: &ChatRequest, model: &str) -> Result<Value, ChatEr
     populate_tools(req, &mut body)?;
 
     if let Some(format) = req.response_format.as_ref() {
-        let kind = format.get("type").and_then(Value::as_str).unwrap_or("text");
+        let object = format.as_object().ok_or_else(|| {
+            bad_request("invalid_request_error", "response_format must be an object")
+        })?;
+        let kind = match object.get("type") {
+            None | Some(Value::Null) => "text",
+            Some(Value::String(kind)) => kind.as_str(),
+            Some(_) => {
+                return Err(bad_request(
+                    "invalid_request_error",
+                    "response_format.type must be a string",
+                ));
+            }
+        };
         if !matches!(kind, "text" | "") {
             return Err(bad_request(
                 "unsupported_input",
@@ -127,7 +143,9 @@ fn populate_messages(req: &ChatRequest, body: &mut Map<String, Value>) -> Result
         if pending.is_empty() {
             return;
         }
-        messages.push(json!({"role": "user", "content": std::mem::take(pending)}));
+        // Anthropic wants tool results inside a user turn; when the assistant answered the
+        // preceding user turn directly, merge into it instead of adding a second user turn.
+        append_message(messages, "user", std::mem::take(pending));
     };
 
     for (index, message) in req.messages.iter().enumerate() {
@@ -371,7 +389,7 @@ fn populate_tools(req: &ChatRequest, body: &mut Map<String, Value>) -> Result<()
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or("function");
-        if kind != "function" {
+        if !kind.is_empty() && kind != "function" {
             return Err(bad_request(
                 "unsupported_input",
                 format!("tools[{index}]: only function tools are supported, got {kind:?}"),
@@ -395,7 +413,11 @@ fn populate_tools(req: &ChatRequest, body: &mut Map<String, Value>) -> Result<()
             .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
         let mut converted = Map::new();
         converted.insert("name".into(), Value::String(name.to_string()));
-        if let Some(description) = function.get("description").and_then(Value::as_str) {
+        if let Some(description) = function
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|description| !description.is_empty())
+        {
             converted.insert("description".into(), Value::String(description.to_string()));
         }
         converted.insert("input_schema".into(), schema);
@@ -584,6 +606,8 @@ impl StreamTranslator {
             }
             "message_stop" => out.extend(self.finish()),
             "error" => {
+                // A failed stream must not end with a normal Usage/Done pair afterwards.
+                self.done = true;
                 return Err(stream_error(event));
             }
             _ => {}
@@ -672,6 +696,7 @@ pub fn classify_stream_error(kind: &str) -> Kind {
     match kind {
         "overloaded_error" => Kind::Capacity,
         "rate_limit_error" => Kind::RateLimit,
+        "insufficient_quota" | "credit_limit_exceeded" | "out_of_credits" => Kind::Quota,
         "authentication_error" | "permission_error" => Kind::Auth,
         "invalid_request_error" | "not_found_error" => Kind::BadRequest,
         _ => Kind::Upstream,
@@ -945,6 +970,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, Kind::Capacity);
         assert_eq!(error.code.as_deref(), Some("overloaded_error"));
+        // A translator that saw an error is terminal; a new stream starts a new translator.
+        let mut translator = StreamTranslator::new();
         assert_eq!(
             translator
                 .handle(&json!({"type": "error", "error": {"type": "rate_limit_error", "message": "slow"}}))
@@ -960,5 +987,69 @@ mod tests {
         let finished = translator.finish();
         assert_eq!(finished.len(), 2);
         assert_eq!(finished[1], ChatEvent::Done(FinishReason::Stop));
+    }
+
+    #[test]
+    fn null_optional_counts_are_ignored_like_absent_fields() {
+        let req = request(json!({
+            "model": "m",
+            "n": null,
+            "max_completion_tokens": null,
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let body = anthropic_request(&req, "m").unwrap();
+        assert_eq!(body["max_tokens"], 128);
+    }
+
+    #[test]
+    fn non_object_response_format_is_rejected() {
+        for raw in [
+            json!({"model": "m", "response_format": "json_object", "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "m", "response_format": 42, "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "m", "response_format": {"type": 123}, "messages": [{"role": "user", "content": "hi"}]}),
+        ] {
+            let err = anthropic_request(&request(raw.clone()), "m").unwrap_err();
+            assert_eq!(err.kind, Kind::BadRequest, "{raw}");
+            assert_eq!(err.code.as_deref(), Some("invalid_request_error"), "{raw}");
+        }
+    }
+
+    #[test]
+    fn tool_results_merge_into_a_preceding_user_turn_and_empty_tool_type_is_accepted() {
+        let req = request(json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "before"},
+                {"role": "tool", "tool_call_id": "call_1", "content": "result"}
+            ],
+            "tools": [{"type": "", "function": {"name": "ping", "description": "", "parameters": {"type": "object"}}}]
+        }));
+        let body = anthropic_request(&req, "m").unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "adjacent user and tool turns must merge");
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(body["tools"][0]["name"], "ping");
+        assert!(
+            body["tools"][0].get("description").is_none(),
+            "empty tool description should be omitted"
+        );
+    }
+
+    #[test]
+    fn stream_error_maps_quota_and_suppresses_later_finish() {
+        let mut translator = StreamTranslator::new();
+        let err = translator
+            .handle(&json!({
+                "type": "error",
+                "error": {"type": "insufficient_quota", "message": "out of credits"}
+            }))
+            .unwrap_err();
+        assert_eq!(err.kind, Kind::Quota);
+        assert!(
+            translator.finish().is_empty(),
+            "finish after a stream error must be a no-op"
+        );
     }
 }

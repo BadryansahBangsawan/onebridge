@@ -37,3 +37,10 @@ Copied from OFM (`dsh-our-free-model`) into `crates/providers/freelane`: the Ope
 - The conversation→session map holds at most 512 conversations (`opencode::tests::the_session_map_stays_bounded`).
 - The buffer used before the response shape is known is capped at `MAX_JSON_BODY`; past it the stream fails as a protocol error (`stream::tests::unbounded_leading_whitespace_is_a_protocol_error`).
 - An invalid account `proxy_url` is `Kind::Upstream` + `bad_proxy`, so the router fails over (`tests/egress.rs`).
+
+## Parity pass (2026-12-08, v0.1.8)
+
+- Bare OpenCode ids route to OpenCode: OFM's always-free list plus any id with a `free` token (`(?:^|[-_])free(?:$|[-_.])`, e.g. `iceman-free`, `big-pickle`), with an optional `(level)` effort suffix (OFM `src/catalog.js:24,291-295`, `src/upstream.js:200`). 9router's `ofm` node sends these ids with its prefix stripped. Test `bare_opencode_free_ids_and_effort_suffixes_route_to_opencode`.
+- OpenCode and Kilo rows carry OFM's capability baseline (vision, reasoning, context window, max output); the Kilo listing uses `ETag`/`304`.
+- Memory: listings are parsed into only the 16 top-level fields the catalog reads. The full `Value` tree plus a clone of the model array (about 0.8 MB of JSON) left ~13 MB of freed-but-kept heap: an idle instance went from 10 MB to 23 MB footprint on macOS with the free lane on, now 14 MB. Test `listing_entries_keep_only_the_fields_the_catalog_reads`.
+- Not ported: OFM's EAC lane (`moonshotai/kimi-k3.1-pro` and the other sealed models). OFM opens its co-paid credentials from a sealed vault with a key and pepper it ships as desktop-only; running that on a server works around OFM's protection, so it waits for the owner's decision. EAC ids are therefore not served by `free`.

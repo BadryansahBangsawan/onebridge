@@ -42,6 +42,10 @@ const TOKEN_PATH: &str = "/api/auth/oauth2/token";
 const MESSAGES_PATH: &str = "/api/workspace/inference/v1/messages";
 const MODELS_PATH: &str = "/api/workspace/funded-models";
 const SCOPE: &str = "openid profile email offline_access freecode:inference";
+/// Bounds buffered upstream responses (matching `freecode-bridge`'s `maxUpstreamResponseBytes`).
+pub(crate) const MAX_BUFFERED_BODY_BYTES: usize = 8 << 20;
+/// Bounds error and nonce-challenge bodies so a broken upstream cannot exhaust memory.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 1 << 20;
 
 /// Provider configuration. Timeouts and the optional default egress come from
 /// the app; the per-account `proxy_url` wins over `http.proxy`.
@@ -128,6 +132,75 @@ pub(crate) struct Signed<'a> {
     pub(crate) proxy: Option<&'a str>,
 }
 
+/// Response returned by [`FreecodeProvider::send`]. Usually a live streaming
+/// [`reqwest::Response`], or already buffered when a `400` + `dpop-nonce` body
+/// had to be inspected and turned out not to be a `use_dpop_nonce` challenge.
+pub(crate) enum UpstreamResponse {
+    Stream(Response),
+    Buffered {
+        status: reqwest::StatusCode,
+        headers: reqwest::header::HeaderMap,
+        body: bytes::Bytes,
+    },
+}
+
+impl UpstreamResponse {
+    pub(crate) fn status(&self) -> reqwest::StatusCode {
+        match self {
+            Self::Stream(response) => response.status(),
+            Self::Buffered { status, .. } => *status,
+        }
+    }
+
+    pub(crate) fn headers(&self) -> &reqwest::header::HeaderMap {
+        match self {
+            Self::Stream(response) => response.headers(),
+            Self::Buffered { headers, .. } => headers,
+        }
+    }
+
+    pub(crate) async fn bytes_bounded(self, limit: usize) -> Result<bytes::Bytes, ChatError> {
+        match self {
+            Self::Stream(response) => read_body_bounded(response, limit).await,
+            Self::Buffered { body, .. } => {
+                if body.len() > limit {
+                    Ok(body.slice(..limit))
+                } else {
+                    Ok(body)
+                }
+            }
+        }
+    }
+
+    fn into_response(self) -> Option<Response> {
+        match self {
+            Self::Stream(response) => Some(response),
+            Self::Buffered { .. } => None,
+        }
+    }
+}
+
+pub(crate) async fn read_body_bounded(
+    response: Response,
+    limit: usize,
+) -> Result<bytes::Bytes, ChatError> {
+    let mut stream = response.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(ob_core::http::from_reqwest_error)?;
+        let remaining = limit.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= limit {
+            break;
+        }
+    }
+    Ok(bytes::Bytes::from(buf))
+}
+
 /// Method, target and body of one upstream call, separate from its auth so a
 /// 401 retry can reuse it unchanged.
 #[derive(Clone)]
@@ -193,26 +266,32 @@ impl FreecodeProvider {
         Ok(client)
     }
 
-    fn headers(&self, acc: &Account) -> Vec<(String, String)> {
+    async fn headers(&self, acc: &Account) -> Vec<(String, String)> {
         let installation = identity::installation_from_meta(&acc.meta)
             .unwrap_or_else(|| identity::derived_installation(&acc.id.0));
-        let machine = acc
+        let machine = match acc
             .meta
             .get("machine_identity")
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(identity::machine_identity);
+            .filter(|v| !v.is_empty())
+        {
+            Some(value) => Some(value.to_string()),
+            None => identity::machine_identity().await,
+        };
         identity::headers(&self.cfg.client_version, &installation, machine.as_deref())
     }
 
     /// Sends one DPoP-signed request, retrying once when the server challenges
-    /// the proof with a fresh nonce.
+    /// the proof with a fresh nonce (either `400` + `dpop-nonce` with
+    /// `use_dpop_nonce` in the body, or RFC 9449 `401` + `dpop-nonce` with
+    /// `use_dpop_nonce` in `www-authenticate`). Non-nonce responses are handed
+    /// back intact so callers retain status, headers and body.
     async fn send(
         &self,
         headers: &[(String, String)],
         spec: RequestSpec,
         signed: Signed<'_>,
-    ) -> Result<Response, ChatError> {
+    ) -> Result<UpstreamResponse, ChatError> {
         let client = self.client(signed.proxy)?;
         for attempt in 0..2 {
             let nonce = self.nonces.get(&spec.url);
@@ -248,29 +327,44 @@ impl FreecodeProvider {
                 self.cfg.http.header_timeout,
             )
             .await?;
-            if let Some(next) = response
+            let has_nonce = if let Some(next) = response
                 .headers()
                 .get("dpop-nonce")
                 .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty())
             {
                 self.nonces.set(&spec.url, next);
-            }
-            if response.status() == reqwest::StatusCode::BAD_REQUEST && attempt == 0 {
-                let challenged = response.headers().contains_key("dpop-nonce");
-                if challenged {
-                    let status = response.status().as_u16();
-                    let retry_after = retry_after(&response);
-                    let body = response
-                        .bytes()
-                        .await
-                        .map_err(ob_core::http::from_reqwest_error)?;
+                true
+            } else {
+                false
+            };
+            if attempt == 0 && has_nonce {
+                let status = response.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    let is_nonce_challenge = response
+                        .headers()
+                        .get_all(reqwest::header::WWW_AUTHENTICATE)
+                        .iter()
+                        .filter_map(|value| value.to_str().ok())
+                        .any(|value| value.contains("use_dpop_nonce"));
+                    if is_nonce_challenge {
+                        drop(response);
+                        continue;
+                    }
+                } else if status == reqwest::StatusCode::BAD_REQUEST {
+                    let headers = response.headers().clone();
+                    let body = read_body_bounded(response, MAX_ERROR_BODY_BYTES).await?;
                     if String::from_utf8_lossy(&body).contains("use_dpop_nonce") {
                         continue;
                     }
-                    return Err(api_error(status, &body, retry_after));
+                    return Ok(UpstreamResponse::Buffered {
+                        status,
+                        headers,
+                        body,
+                    });
                 }
             }
-            return Ok(response);
+            return Ok(UpstreamResponse::Stream(response));
         }
         Err(ChatError::new(
             Kind::Auth,
@@ -286,9 +380,9 @@ impl FreecodeProvider {
         gate: &Gate,
         spec: RequestSpec,
         extra: &[(&str, String)],
-    ) -> Result<Response, ChatError> {
+    ) -> Result<UpstreamResponse, ChatError> {
         let credential = self.access(acc, gate).await?;
-        let headers = self.merged_headers(acc, extra);
+        let headers = self.merged_headers(acc, extra).await;
         let response = self
             .send(
                 &headers,
@@ -319,8 +413,12 @@ impl FreecodeProvider {
         .await
     }
 
-    fn merged_headers(&self, acc: &Account, extra: &[(&str, String)]) -> Vec<(String, String)> {
-        let mut headers = self.headers(acc);
+    async fn merged_headers(
+        &self,
+        acc: &Account,
+        extra: &[(&str, String)],
+    ) -> Vec<(String, String)> {
+        let mut headers = self.headers(acc).await;
         headers.extend(
             extra
                 .iter()
@@ -361,13 +459,10 @@ impl FreecodeProvider {
             form_encode(&current.refresh_token),
             form_encode(&current.client_id),
         );
-        let url = format!("{}{TOKEN_PATH}", self.cfg.auth_url);
-        let headers = identity::headers(
-            &self.cfg.client_version,
-            &identity::installation_from_meta(&acc.meta)
-                .unwrap_or_else(|| identity::derived_installation(&acc.id.0)),
-            acc.meta.get("machine_identity").and_then(Value::as_str),
-        );
+        let auth_url = self.auth_url(Some(&current));
+        let api_url = self.api_url(Some(&current));
+        let url = format!("{auth_url}{TOKEN_PATH}");
+        let headers = self.headers(acc).await;
         let response = self
             .send(
                 &headers,
@@ -385,11 +480,8 @@ impl FreecodeProvider {
             )
             .await?;
         let status = response.status().as_u16();
-        let retry_after = retry_after(&response);
-        let body = response
-            .bytes()
-            .await
-            .map_err(ob_core::http::from_reqwest_error)?;
+        let retry_after = retry_after(response.headers());
+        let body = response.bytes_bounded(MAX_ERROR_BODY_BYTES).await?;
         if !(200..300).contains(&status) {
             let mut error = api_error(status, &body, retry_after);
             if matches!(
@@ -418,8 +510,8 @@ impl FreecodeProvider {
         }
         let mut refreshed = current;
         refreshed.apply_token(&payload);
-        refreshed.api_url = self.cfg.api_url.clone();
-        refreshed.auth_url = self.cfg.auth_url.clone();
+        refreshed.api_url = api_url;
+        refreshed.auth_url = auth_url;
         gate.store(refreshed.clone());
         // The rotated refresh token must reach the store or the next process
         // start spends a dead token and needs a manual login.
@@ -442,8 +534,44 @@ impl FreecodeProvider {
         credential
             .map(|credential| credential.api_url.as_str())
             .filter(|url| !url.is_empty())
-            .map(str::to_string)
+            .map(|url| url.trim_end_matches('/').to_string())
             .unwrap_or_else(|| self.cfg.api_url.clone())
+    }
+
+    fn auth_url(&self, credential: Option<&Credential>) -> String {
+        credential
+            .map(|credential| credential.auth_url.as_str())
+            .filter(|url| !url.is_empty())
+            .map(|url| url.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| self.cfg.auth_url.clone())
+    }
+
+    /// Fetches `/api/workspace/funded-models` with reactive 401 refresh and
+    /// single retry (matching the old bridge's `Upstream.fetchModelList`).
+    async fn fetch_models(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
+        let gate = self.gate(acc)?;
+        let credential = self.access(acc, &gate).await?;
+        let url = format!("{}{MODELS_PATH}", self.api_url(Some(&credential)));
+        let response = self
+            .send_authenticated(
+                acc,
+                &gate,
+                RequestSpec {
+                    method: reqwest::Method::GET,
+                    url,
+                    body: None,
+                    content_type: None,
+                },
+                &[],
+            )
+            .await?;
+        let status = response.status().as_u16();
+        let retry_after = retry_after(response.headers());
+        let body = response.bytes_bounded(MAX_BUFFERED_BODY_BYTES).await?;
+        if !(200..300).contains(&status) {
+            return Err(api_error(status, &body, retry_after));
+        }
+        catalog::parse_models(&body)
     }
 
     /// Upstream model list. A failing refresh never empties the catalogue: the
@@ -453,36 +581,7 @@ impl FreecodeProvider {
         if self.catalog.fresh().is_some() {
             return Ok(());
         }
-        let gate = self.gate(acc)?;
-        let credential = self.access(acc, &gate).await?;
-        let url = format!("{}{MODELS_PATH}", self.api_url(Some(&credential)));
-        let headers = self.headers(acc);
-        let response = self
-            .send(
-                &headers,
-                RequestSpec {
-                    method: reqwest::Method::GET,
-                    url,
-                    body: None,
-                    content_type: None,
-                },
-                Signed {
-                    jwk: &credential.dpop_priv_jwk,
-                    token: Some(&credential.access_token),
-                    proxy: acc.proxy_url.as_deref(),
-                },
-            )
-            .await?;
-        let status = response.status().as_u16();
-        let retry_after = retry_after(&response);
-        let body = response
-            .bytes()
-            .await
-            .map_err(ob_core::http::from_reqwest_error)?;
-        if !(200..300).contains(&status) {
-            return Err(api_error(status, &body, retry_after));
-        }
-        let models = catalog::parse_models(&body)?;
+        let models = self.fetch_models(acc).await?;
         self.catalog.store(models);
         Ok(())
     }
@@ -576,6 +675,27 @@ impl Provider for FreecodeProvider {
         Ok(self.catalog.snapshot())
     }
 
+    /// Live authenticated model fetch for `probe_account` so a broken or revoked
+    /// credential surfaces its real error instead of hiding behind the cache.
+    async fn catalog(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
+        let models = self.fetch_models(acc).await?;
+        self.catalog.store(models);
+        Ok(self.catalog.snapshot())
+    }
+
+    async fn rotate_credential(&self, acc: &Account) -> Result<(), ChatError> {
+        let gate = self.gate(acc)?;
+        let current = gate.current();
+        self.refresh(acc, &gate, Some(&current.access_token))
+            .await
+            .map(|_| ())
+    }
+
+    fn retain_accounts(&self, live: &[Account]) {
+        let mut gates = lock(&self.gates);
+        gates.retain(|id, _| live.iter().any(|acc| &acc.id == id));
+    }
+
     async fn check_credential(&self, acc: &Account) -> Result<(), ChatError> {
         let credential = crate::cred::Credential::parse(&acc.secret)?;
         self.verify_credential(&credential, &acc.id.0, &acc.meta, acc.proxy_url.as_deref())
@@ -593,7 +713,7 @@ impl Provider for FreecodeProvider {
             ("x-freecode-conversation", random::hex(16)),
             (
                 "x-freecode-conversation-created-at",
-                format!("{}.000Z", cred::rfc3339_from_unix(unix_now())),
+                cred::rfc3339_millis_from_unix_ms(cred::unix_now_ms()),
             ),
         ];
         let response = self
@@ -616,11 +736,8 @@ impl Provider for FreecodeProvider {
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
         if !(200..300).contains(&status) {
-            let retry_after = retry_after(&response);
-            let body = response
-                .bytes()
-                .await
-                .map_err(ob_core::http::from_reqwest_error)?;
+            let retry_after = retry_after(response.headers());
+            let body = response.bytes_bounded(MAX_ERROR_BODY_BYTES).await?;
             let error = api_error(status, &body, retry_after);
             // The provider trait has no header channel; the upstream id rides in
             // the message so a client can still quote it.
@@ -632,11 +749,7 @@ impl Provider for FreecodeProvider {
                 None => error,
             });
         }
-        if let Some(request_id) = response
-            .headers()
-            .get("x-freecode-request-id")
-            .and_then(|value| value.to_str().ok())
-        {
+        if let Some(request_id) = upstream_request_id.as_deref() {
             // `Provider` has no per-request header channel; the id is logged so a
             // support ticket can quote it. The router's own request id is what the
             // client sees as `X-OneBridge-Request-Id`.
@@ -646,6 +759,12 @@ impl Provider for FreecodeProvider {
                 "freecode accepted the request"
             );
         }
+        let response = response.into_response().ok_or_else(|| {
+            ChatError::new(
+                Kind::Upstream,
+                "unexpected buffered response on streaming chat",
+            )
+        })?;
         Ok(self.stream_events(response, req.model))
     }
 
@@ -735,9 +854,8 @@ fn status_text(status: u16) -> &'static str {
     }
 }
 
-fn retry_after(response: &Response) -> Option<Duration> {
-    response
-        .headers()
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok())

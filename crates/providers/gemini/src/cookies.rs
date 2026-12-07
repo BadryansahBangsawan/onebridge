@@ -217,6 +217,8 @@ pub struct Credential {
     pub auth_user: u32,
     /// gsb `BRIDGE_BL_OVERRIDE`: pin the build label instead of taking cfb2h from /app.
     pub bl_override: Option<String>,
+    /// Last `_reqid` saved in a gsb credential JSON (`lastReqId`), when `>= 100_000`.
+    pub last_req_id: Option<i64>,
     document: Option<serde_json::Value>,
 }
 
@@ -257,6 +259,7 @@ impl Credential {
         let mut email = None;
         let mut auth_user = 0u32;
         let mut bl_override = None;
+        let mut last_req_id = None;
         let mut tokens = None;
 
         if trimmed.starts_with('{') {
@@ -297,6 +300,13 @@ impl Credential {
                 .or_else(|| object.get("f_sid"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            if !fsid.is_empty() {
+                last_req_id = object
+                    .get("lastReqId")
+                    .or_else(|| object.get("last_req_id"))
+                    .and_then(|v| v.as_i64())
+                    .filter(|v| *v >= 100_000);
+            }
             if !at.is_empty() && !fsid.is_empty() {
                 tokens = Some(Tokens {
                     at: at.to_string(),
@@ -342,6 +352,7 @@ impl Credential {
             email,
             auth_user,
             bl_override,
+            last_req_id,
             document,
         })
     }

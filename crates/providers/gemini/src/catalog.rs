@@ -4,17 +4,24 @@
 //! `models.go:142` (thinking policy). Capabilities the registry does not publish stay
 //! `Cap::Unknown`; PRD §5.6.2 forbids guessing them from a model name.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicI64, Ordering},
+    time::Duration,
+};
 
 use ob_core::{Cap, Caps, ChatError, Kind, Model, Quota, QuotaBucket};
 use serde_json::Value;
 use wreq::Client;
 
 use crate::{
-    bootstrap::{batch_call, unix_now},
-    client::{ACCEPT_LANGUAGE_VALUE, SEC_CH_UA, SEC_CH_UA_PLATFORM, USER_AGENT},
+    bootstrap::{BatchRequest, batch_call},
+    client::{
+        ACCEPT_LANGUAGE_VALUE, RequestKind, SEC_CH_UA, SEC_CH_UA_ARCH, SEC_CH_UA_BITNESS,
+        SEC_CH_UA_FULL_VERSION_LIST, SEC_CH_UA_PLATFORM, SEC_CH_UA_PLATFORM_VERSION, USER_AGENT,
+        orig_headers_for,
+    },
     config::GeminiConfig,
-    cookies::{Jar, Tokens, sapisid_hash},
+    cookies::{Jar, Tokens},
     error::{account_status_code, classify_account_status},
     time::parse_rfc3339_ms,
 };
@@ -36,6 +43,7 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub display: String,
+    pub description: String,
     pub aliases: Vec<String>,
     pub model_number: i32,
     pub capacity: i32,
@@ -108,15 +116,50 @@ impl ModelInfo {
 pub async fn fetch_models(
     client: &Client,
     config: &GeminiConfig,
-    jar: &Jar,
+    jar: &mut Jar,
     tokens: &Tokens,
     auth_user: u32,
+    req_id: i64,
 ) -> Result<Vec<ModelInfo>, ChatError> {
-    let payload = batch_call(client, config, jar, tokens, MODELS_RPC, "[]", auth_user).await?;
+    let payload = batch_call(
+        client,
+        config,
+        jar,
+        tokens,
+        BatchRequest {
+            rpc_id: MODELS_RPC,
+            payload: "[]",
+            auth_user,
+            req_id,
+            source_path: None,
+        },
+    )
+    .await?;
     if let Some(error) = classify_account_status(account_status_code(&payload)) {
         return Err(error);
     }
     parse_models(&payload)
+}
+
+/// Derives `(capacity, capacity_field)` from `otAQ7b` field 16 (`tierFlags`) and field 17
+/// (`capFlags`), matching gsb `ComputeCapacity` (`internal/gemini/models.go:329`).
+pub fn compute_capacity(tier_flags: &[i32], cap_flags: &[i32]) -> (i32, i32) {
+    if tier_flags.contains(&21) {
+        return (1, 13);
+    }
+    if tier_flags.contains(&22) {
+        return (2, 13);
+    }
+    if cap_flags.contains(&115) {
+        return (4, 12);
+    }
+    if tier_flags.contains(&16) || cap_flags.contains(&106) {
+        return (3, 12);
+    }
+    if tier_flags.contains(&8) || cap_flags.contains(&19) {
+        return (2, 12);
+    }
+    (1, 12)
 }
 
 /// Parses the `otAQ7b` payload. `p[15]` is the model list, `p[16]/p[17]` the tier flags and
@@ -134,13 +177,21 @@ pub fn parse_models(payload: &Value) -> Result<Vec<ModelInfo>, ChatError> {
     if raw_models.is_empty() {
         return Err(malformed("model registry list is empty"));
     }
+    if let Some(v) = array.get(16)
+        && !v.is_null()
+        && !v.is_array()
+    {
+        return Err(malformed("model registry tier flags are not an array"));
+    }
+    if let Some(v) = array.get(17)
+        && !v.is_null()
+        && !v.is_array()
+    {
+        return Err(malformed("model registry cap flags are not an array"));
+    }
     let tier_flags = ints(array.get(16));
     let cap_flags = ints(array.get(17));
-    let capacity = if tier_flags.contains(&8) || cap_flags.contains(&19) {
-        2
-    } else {
-        1
-    };
+    let (capacity, capacity_field) = compute_capacity(&tier_flags, &cap_flags);
     let policy = parse_thinking_policy(array.get(24));
     let policy_known = !policy.is_empty();
 
@@ -186,10 +237,11 @@ pub fn parse_models(payload: &Value) -> Result<Vec<ModelInfo>, ChatError> {
             } else {
                 display
             },
+            description,
             aliases,
             model_number,
             capacity,
-            capacity_field: 12,
+            capacity_field,
             thinking_levels,
         });
     }
@@ -257,6 +309,7 @@ pub async fn fetch_quota(
     jar: &mut Jar,
     tokens: &Tokens,
     auth_user: u32,
+    req_counter: &AtomicI64,
 ) -> Result<Quota, ChatError> {
     let mut exact_5h = ExactBucket::default();
     let mut exact_week = ExactBucket::default();
@@ -264,7 +317,22 @@ pub async fn fetch_quota(
     let mut last_error = None;
 
     for payload in [QUOTA_PAYLOAD_FLASH, QUOTA_PAYLOAD_ADVANCED] {
-        match batch_call(client, config, jar, tokens, QUOTA_RPC, payload, auth_user).await {
+        let req_id = req_counter.fetch_add(100_000, Ordering::Relaxed) + 100_000;
+        match batch_call(
+            client,
+            config,
+            jar,
+            tokens,
+            BatchRequest {
+                rpc_id: QUOTA_RPC,
+                payload,
+                auth_user,
+                req_id,
+                source_path: None,
+            },
+        )
+        .await
+        {
             Ok(value) => {
                 saw_base = true;
                 absorb_quota_items(&value, &mut exact_5h, &mut exact_week);
@@ -394,26 +462,40 @@ struct Pools {
 async fn fetch_usage_pools(
     client: &Client,
     config: &GeminiConfig,
-    jar: &Jar,
+    jar: &mut Jar,
     auth_user: u32,
 ) -> Option<Pools> {
-    let mut url = format!(
-        "{}?query_signature={}&variables={}",
-        config.graphql_url(),
-        crate::request::encode_component(GRAPHQL_SIGNATURE),
-        crate::request::encode_component(GRAPHQL_VARIABLES)
-    );
+    let auth_user_str = auth_user.to_string();
+    let mut params = vec![
+        ("query_signature", GRAPHQL_SIGNATURE),
+        ("variables", GRAPHQL_VARIABLES),
+    ];
     if auth_user > 0 {
-        url.push_str(&format!("&authuser={auth_user}"));
+        params.push(("authuser", &auth_user_str));
     }
-    let mut request = client
+    let url = format!(
+        "{}?{}",
+        config.graphql_url(),
+        crate::request::encode_query(&params)
+    );
+    let request = client
         .get(url)
+        .orig_headers(orig_headers_for(RequestKind::Cors))
+        .header("x-same-domain", "1")
         .header("cookie", jar.header())
         .header("accept", "application/json")
         .header("user-agent", USER_AGENT)
+        .header("origin", config.base_url.clone())
         .header("accept-language", ACCEPT_LANGUAGE_VALUE)
+        .header("accept-encoding", "gzip, deflate, br, zstd")
         .header("sec-ch-ua", SEC_CH_UA)
         .header("sec-ch-ua-mobile", "?0")
+        .header("sec-ch-ua-full-version-list", SEC_CH_UA_FULL_VERSION_LIST)
+        .header("sec-ch-ua-arch", SEC_CH_UA_ARCH)
+        .header("sec-ch-ua-platform-version", SEC_CH_UA_PLATFORM_VERSION)
+        .header("sec-ch-ua-model", "\"\"")
+        .header("sec-ch-ua-bitness", SEC_CH_UA_BITNESS)
+        .header("sec-ch-ua-wow64", "?0")
         .header("sec-ch-ua-platform", SEC_CH_UA_PLATFORM)
         .header("sec-fetch-site", "same-origin")
         .header("sec-fetch-mode", "cors")
@@ -422,11 +504,18 @@ async fn fetch_usage_pools(
             "referer",
             format!("{}{}", config.base_url, config.source_path(auth_user)),
         )
+        .header("priority", "u=1, i")
         .timeout(Duration::from_secs(10));
-    if let Some(hash) = sapisid_hash(jar, &config.base_url, unix_now()) {
-        request = request.header("authorization", hash);
-    }
     let response = request.send().await.ok()?;
+    let set_cookies: Vec<String> = response
+        .headers()
+        .get_all(wreq::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok().map(str::to_string))
+        .collect();
+    if !set_cookies.is_empty() {
+        jar.absorb_set_cookie(&set_cookies, std::time::SystemTime::now());
+    }
     if response.status().as_u16() != 200 {
         return None;
     }
@@ -780,6 +869,7 @@ mod tests {
             id: "auto1".into(),
             name,
             display: "Auto".into(),
+            description: "Adapts to your needs".into(),
             aliases,
             model_number: 1,
             capacity: 1,
@@ -841,5 +931,30 @@ mod tests {
         assert_eq!(five.remaining, 500.0);
         assert_eq!(week.total, 48384.0);
         assert_eq!(week.remaining, 40000.0);
+    }
+
+    #[test]
+    fn compute_capacity_maps_every_gsb_tier_and_cap_flag() {
+        let cases: &[(&[i32], &[i32], i32, i32)] = &[
+            (&[21], &[115], 1, 13),
+            (&[22], &[115], 2, 13),
+            (&[16], &[115], 4, 12),
+            (&[16], &[], 3, 12),
+            (&[], &[106], 3, 12),
+            (&[8], &[], 2, 12),
+            (&[], &[19], 2, 12),
+            (&[], &[], 1, 12),
+        ];
+        for (tier_flags, cap_flags, want_cap, want_field) in cases {
+            let mut payload = registry_payload();
+            payload.as_array_mut().unwrap()[16] = json!(tier_flags);
+            payload.as_array_mut().unwrap()[17] = json!(cap_flags);
+            let models = parse_models(&payload).unwrap();
+            assert_eq!(
+                (models[0].capacity, models[0].capacity_field),
+                (*want_cap, *want_field),
+                "tier={tier_flags:?} cap={cap_flags:?}"
+            );
+        }
     }
 }
