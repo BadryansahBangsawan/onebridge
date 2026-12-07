@@ -37,6 +37,13 @@ const STATUS_TONE: Record<Model["status"], Tone> = {
   unknown: "neutral",
 };
 
+const STATUS_DOT: Record<Model["status"], string> = {
+  ok: "bg-ok",
+  limited: "bg-warn",
+  down: "bg-bad",
+  unknown: "bg-fg-3",
+};
+
 const STATUS_LABEL: Record<Model["status"], string> = {
   ok: "Ready",
   limited: "Rate-limited",
@@ -60,6 +67,7 @@ export function ModelsPage() {
   const [page, setPage] = useState(1);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [mobileSheet, setMobileSheet] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [inspectorMode, setInspectorMode] = useState<InspectorMode>("test");
   const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
   const [testingModel, setTestingModel] = useState<string | null>(null);
@@ -106,14 +114,19 @@ export function ModelsPage() {
   const selectedModel = current.items.find((m) => m.id === selectedId) ?? current.items[0] ?? null;
 
   const filterTabValue = section === "catalog" ? `prov:${view.provider}` : `sec:${section}`;
+  const visibleProviderTabs = tabs.slice(0, 4);
   const filterOptions = [
     { value: "prov:", label: "All", badge: all.length },
-    ...tabs.map((t) => ({ value: `prov:${t.provider}`, label: kindLabel(t.provider), badge: t.count })),
+    ...visibleProviderTabs.map((t) => ({
+      value: `prov:${t.provider}`,
+      label: kindLabel(t.provider),
+      badge: t.count,
+    })),
     { value: "sec:auto", label: "Auto", badge: autoProfiles.data?.length },
     { value: "sec:combos", label: "Combos", badge: combos.data?.length },
     { value: "sec:bench", label: "Bench" },
     { value: "sec:aliases", label: "Aliases" },
-    { value: "sec:prompts", label: "System prompts" },
+    { value: "sec:prompts", label: "Prompts" },
   ];
 
   function handleTabChange(val: string) {
@@ -147,12 +160,12 @@ export function ModelsPage() {
       <Button
         variant="secondary"
         size="icon"
-        onClick={() => sync.mutate()}
-        disabled={sync.isPending}
-        aria-label="Sync catalog"
+        onClick={() => setMobileSearchOpen((v) => !v)}
+        aria-label="Search models"
+        aria-expanded={mobileSearchOpen}
         className="sm:hidden"
       >
-        <RefreshCw size={15} className={sync.isPending ? "animate-spin" : ""} />
+        <Search size={17} />
       </Button>
       <Button variant="primary" onClick={() => setSection("combos")} className="hidden sm:inline-flex">
         <Plus size={15} />
@@ -210,8 +223,12 @@ export function ModelsPage() {
         </div>
 
         {section === "catalog" && all.length > 0 && (
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <label className="relative flex min-w-0 flex-1 items-center sm:w-[210px] sm:flex-none">
+          <div
+            className={`${
+              mobileSearchOpen || view.search || view.capability ? "flex" : "hidden"
+            } shrink-0 flex-col gap-2 sm:flex sm:flex-row sm:items-center`}
+          >
+            <label className="relative flex min-w-0 flex-1 items-center sm:w-[220px] sm:flex-none">
               <Search size={14} className="pointer-events-none absolute left-3 text-fg-3" />
               <span className="sr-only">Search models</span>
               <input
@@ -235,7 +252,7 @@ export function ModelsPage() {
                 setView((v) => ({ ...v, capability: e.target.value as "" | Capability }));
                 setPage(1);
               }}
-              className="h-[38px] self-start rounded-xl border border-line bg-panel px-3 text-[13px] focus:border-lime/50 focus:outline-none"
+              className="h-[38px] self-start rounded-xl border border-line bg-panel px-3.5 text-[13px] focus:border-lime/50 focus:outline-none"
             >
               <option value="">Any capability</option>
               <option value="tools">Tools</option>
@@ -321,12 +338,12 @@ export function ModelsPage() {
                 </Empty>
               </section>
             ) : (
-              <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
+              <div className="grid min-w-0 items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
                 <section
-                  className="panel min-w-0 flex flex-col gap-2 p-2.5 sm:p-3"
+                  className="panel flex min-w-0 flex-col gap-1.5 p-2 sm:p-3"
                   aria-label="Model catalog"
                 >
-                  <div className="hidden grid-cols-[minmax(0,1fr)_76px] gap-3 border-b border-line px-3.5 py-2.5 text-xs text-fg-3 md:grid">
+                  <div className="hidden grid-cols-[minmax(0,1fr)_76px] gap-3 px-3.5 py-2 text-xs text-fg-3 md:grid">
                     <div className="grid grid-cols-[minmax(0,2.2fr)_56px_132px_58px_110px] gap-3">
                       <span>Model</span>
                       <span>Context</span>
@@ -334,7 +351,7 @@ export function ModelsPage() {
                       <span>TTFT</span>
                       <span>Status</span>
                     </div>
-                    <span className="text-right">Action</span>
+                    <span className="sr-only">Action</span>
                   </div>
                   <ul className="flex min-w-0 flex-col gap-1">
                     {current.items.map((m) => {
@@ -347,31 +364,41 @@ export function ModelsPage() {
                         <li
                           key={m.id}
                           aria-current={active ? "true" : undefined}
-                          className={`flex min-w-0 items-center justify-between gap-2.5 rounded-[14px] border px-3 py-2 transition-colors md:grid md:grid-cols-[minmax(0,1fr)_76px] md:gap-3 ${
+                          className={`flex min-w-0 items-center justify-between gap-2.5 rounded-[14px] border px-2.5 py-2 transition-colors md:grid md:grid-cols-[minmax(0,1fr)_76px] md:gap-3 md:px-3 ${
                             active
-                              ? "border-lime/25 bg-lime/[0.04]"
+                              ? "border-transparent md:border-lime/25 md:bg-lime/[0.04]"
                               : "border-transparent hover:bg-panel-2/70"
                           }`}
                         >
                           <button
                             type="button"
-                            onClick={() => setSelectedId(m.id)}
-                            className="flex min-w-0 flex-1 items-center gap-2.5 text-left md:grid md:grid-cols-[minmax(0,2.2fr)_56px_132px_58px_110px] md:gap-3"
+                            onClick={() => {
+                              setSelectedId(m.id);
+                              if (window.innerWidth < 1280) setMobileSheet(true);
+                            }}
+                            className="flex min-w-0 flex-1 items-center gap-3 text-left md:grid md:grid-cols-[minmax(0,2.2fr)_56px_132px_58px_110px] md:gap-3"
                           >
-                            <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                              <ProviderLogo kind={m.provider} name={kindLabel(m.provider)} size={30} />
+                            <div className="flex min-w-0 flex-1 items-center gap-3">
+                              <ProviderLogo kind={m.provider} name={kindLabel(m.provider)} size={32} />
                               <div className="min-w-0 flex-1">
                                 <p className="flex items-center gap-1.5">
-                                  <span className="truncate text-[13.5px] font-semibold text-fg">
+                                  <span className="truncate text-[14px] font-semibold text-fg">
                                     {m.display || m.upstream_id}
                                   </span>
                                   {m.new && <Badge tone="ok">New</Badge>}
                                   {m.gone && <Badge tone="bad">Gone</Badge>}
                                 </p>
-                                <p className="truncate text-[11.5px] text-fg-3 num" title={m.id}>
+                                <p
+                                  className="hidden truncate text-[11.5px] text-fg-3 md:block num"
+                                  title={m.id}
+                                >
                                   {m.id}
                                 </p>
-                                <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-fg-3 md:hidden">
+                                <p className="mt-0.5 flex items-center gap-1.5 text-xs text-fg-3 md:hidden">
+                                  <span
+                                    aria-hidden
+                                    className={`size-1.5 shrink-0 rounded-full ${STATUS_DOT[m.status]}`}
+                                  />
                                   <span>{STATUS_LABEL[m.status]}</span>
                                   {modelUsage?.ttft_p50_ms != null && (
                                     <span className="num">· {formatMs(modelUsage.ttft_p50_ms)}</span>
@@ -386,14 +413,14 @@ export function ModelsPage() {
 
                             <div className="hidden flex-wrap items-center gap-1 md:flex">
                               {m.caps === null ? (
-                                <span className="text-xs text-fg-3 italic">unknown</span>
+                                <span className="text-xs text-fg-4">—</span>
                               ) : caps.length === 0 ? (
-                                <span className="text-xs text-fg-3">text only</span>
+                                <span className="text-xs text-fg-3">text</span>
                               ) : (
                                 caps.map((cap) => (
                                   <span
                                     key={cap}
-                                    className="rounded-[7px] bg-raise px-1.5 py-0.5 text-[10.5px] font-medium text-fg-2"
+                                    className="rounded-[7px] bg-raise px-1.5 py-0.5 text-[11px] font-medium text-fg-2"
                                   >
                                     {CAP_LABEL[cap] ?? cap}
                                   </span>
@@ -411,26 +438,28 @@ export function ModelsPage() {
                           </button>
 
                           <div className="flex shrink-0 items-center justify-end">
-                            <Button
-                              size="sm"
-                              variant={active ? "primary" : "secondary"}
-                              className="h-[30px] rounded-[9px] px-2.5 text-xs"
+                            <button
+                              type="button"
                               onClick={() => {
                                 runTest(m.id);
                                 if (window.innerWidth < 1280) setMobileSheet(true);
                               }}
                               disabled={isTesting}
-                              busy={isTesting}
+                              className={`inline-flex h-[30px] items-center gap-1.5 rounded-[9px] px-2.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                                active
+                                  ? "bg-raise text-fg hover:bg-line-2 md:bg-lime md:text-ink md:hover:bg-lime-hover"
+                                  : "bg-raise text-fg hover:bg-line-2"
+                              }`}
                             >
                               <Play size={11} />
                               {isTesting ? "…" : "Test"}
-                            </Button>
+                            </button>
                           </div>
                         </li>
                       );
                     })}
                   </ul>
-                  <div className="border-t border-line px-2 pt-2">
+                  <div className="mt-auto border-t border-line px-2 pt-2">
                     <Pager
                       page={current.page}
                       pages={current.pages}
@@ -441,7 +470,7 @@ export function ModelsPage() {
                   </div>
                 </section>
 
-                <div className="hidden xl:block">
+                <div className="hidden xl:flex xl:flex-col">
                   <ModelInspector
                     model={selectedModel}
                     usage={selectedModel ? usageByModel.get(selectedModel.id) : undefined}
@@ -452,6 +481,7 @@ export function ModelsPage() {
                     testError={testError}
                     testing={selectedModel ? testingModel === selectedModel.id : false}
                     onRunTest={runTest}
+                    onClose={inspectorMode === "prompt" ? () => setInspectorMode("test") : undefined}
                   />
                 </div>
               </div>

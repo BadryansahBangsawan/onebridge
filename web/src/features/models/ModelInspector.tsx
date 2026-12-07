@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, Check, GitBranch, Play, Plus, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, GitBranch, GripVertical, Play, Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, type Combo, type Model, type TestResult, type UsageModel } from "../../lib/api";
 import { formatMs, kindLabel } from "../../lib/entities";
@@ -43,17 +43,20 @@ export function ModelInspector({
   const latestBench = bench.data?.[0];
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex h-full flex-col gap-4">
       {model ? (
-        <section className="panel flex flex-col gap-4 p-5" aria-label={`Inspect ${model.id}`}>
+        <section
+          className={`panel flex flex-col gap-4 p-5 ${mode === "prompt" ? "flex-1" : ""}`}
+          aria-label={`Inspect ${model.id}`}
+        >
           <div className="flex items-start justify-between gap-2.5">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <ProviderLogo kind={model.provider} name={kindLabel(model.provider)} size={32} />
+            <div className="flex min-w-0 items-center gap-3">
+              <ProviderLogo kind={model.provider} name={kindLabel(model.provider)} size={40} />
               <div className="min-w-0">
-                <h2 className="truncate text-[15px] font-semibold leading-tight text-fg">
+                <h2 className="truncate text-base leading-tight font-semibold text-fg">
                   {model.display || model.upstream_id}
                 </h2>
-                <p className="mt-0.5 truncate text-[11.5px] text-fg-3 num" title={model.id}>
+                <p className="mt-0.5 truncate text-xs text-fg-3 num" title={model.id}>
                   {model.id}
                 </p>
               </div>
@@ -62,8 +65,8 @@ export function ModelInspector({
               <button
                 type="button"
                 onClick={onClose}
-                aria-label="Close inspector"
-                className="grid size-7 shrink-0 place-items-center rounded-lg text-fg-3 hover:bg-panel-2 hover:text-fg"
+                aria-label="Close system prompt"
+                className="grid size-7 shrink-0 place-items-center rounded-[9px] text-fg-3 hover:bg-panel-2 hover:text-fg"
               >
                 <X size={15} />
               </button>
@@ -74,14 +77,15 @@ export function ModelInspector({
             <MetricBox
               label="Bench"
               value={latestBench ? String(Math.round(latestBench.score_total)) : "—"}
-              tone={latestBench ? "text-lime" : "text-fg-2"}
+              tone={latestBench ? "text-lime" : "text-fg"}
             />
             <MetricBox label="TTFT" value={usage?.ttft_p50_ms != null ? formatMs(usage.ttft_p50_ms) : "—"} />
             <MetricBox label="Success" value={usage ? formatPercent(usage.success_rate) : "—"} />
           </div>
 
           <Segmented
-            size="sm"
+            surface="inset"
+            fullWidth
             ariaLabel="Model panel mode"
             value={mode}
             onChange={onMode}
@@ -230,9 +234,9 @@ function QuickComboCard({ models }: { models: Model[] }) {
   if (list.length === 0) return null;
 
   return (
-    <section className="panel flex flex-col gap-3 p-5" aria-label="Combo editor">
+    <section className="panel flex flex-1 flex-col gap-3.5 p-[22px]" aria-label="Combo editor">
       <div>
-        <h3 className="text-[15px] font-semibold">Combo</h3>
+        <h3 className="text-base font-semibold">Combo</h3>
         <p className="mt-0.5 text-xs text-fg-3">
           Next step on quota, rate limit, capacity or upstream errors.
         </p>
@@ -244,7 +248,7 @@ function QuickComboCard({ models }: { models: Model[] }) {
           aria-label="Choose combo"
           value={active?.name ?? ""}
           onChange={(e) => setSelectedName(e.target.value)}
-          className="h-9 w-full rounded-xl border border-line-2 bg-panel-2 pr-3 pl-9 text-xs font-medium text-fg focus:border-lime/50 focus:outline-none num"
+          className="h-10 w-full rounded-[12px] border border-line-2 bg-panel-2 pr-8 pl-9 text-[13px] font-medium text-fg focus:border-lime focus:outline-none num"
         >
           {list.map((c) => (
             <option key={c.name} value={c.name}>
@@ -254,43 +258,49 @@ function QuickComboCard({ models }: { models: Model[] }) {
         </select>
       </label>
 
-      <ol className="flex flex-col gap-1.5">
+      <ol className="flex flex-col gap-2">
         {steps.map((stepId, i) => {
           const prov = stepId.split("/")[0] ?? "gemini";
+          const shortName = stepId.includes("/") ? stepId.slice(stepId.indexOf("/") + 1) : stepId;
           return (
             <li
               key={stepId}
-              className="flex items-center gap-2 rounded-xl border border-line bg-panel-2 px-2.5 py-2 text-xs"
+              className="group flex h-[46px] items-center gap-2.5 rounded-[13px] bg-panel-2 px-3 text-xs"
             >
-              <span className="w-4 shrink-0 text-fg-3 num">{i + 1}</span>
-              <ProviderLogo kind={prov} name={kindLabel(prov)} size={20} />
-              <span className="min-w-0 flex-1 truncate text-fg-2 num">{stepId}</span>
-              <button
-                type="button"
-                aria-label={`Move ${stepId} up`}
-                disabled={i === 0}
-                onClick={() => setSteps((s) => moveStep(s, i, -1))}
-                className="grid size-6 place-items-center rounded-md text-fg-3 hover:bg-raise hover:text-fg disabled:opacity-30"
-              >
-                <ArrowUp size={12} />
-              </button>
-              <button
-                type="button"
-                aria-label={`Move ${stepId} down`}
-                disabled={i === steps.length - 1}
-                onClick={() => setSteps((s) => moveStep(s, i, 1))}
-                className="grid size-6 place-items-center rounded-md text-fg-3 hover:bg-raise hover:text-fg disabled:opacity-30"
-              >
-                <ArrowDown size={12} />
-              </button>
-              <button
-                type="button"
-                aria-label={`Remove ${stepId}`}
-                onClick={() => setSteps((s) => removeStep(s, i))}
-                className="grid size-6 place-items-center rounded-md text-fg-3 hover:bg-bad/15 hover:text-bad"
-              >
-                <X size={12} />
-              </button>
+              <GripVertical size={14} className="shrink-0 text-fg-4" aria-hidden />
+              <span className="w-3 shrink-0 text-fg-3 num">{i + 1}</span>
+              <ProviderLogo kind={prov} name={kindLabel(prov)} size={24} />
+              <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg num" title={stepId}>
+                {shortName}
+              </span>
+              <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  aria-label={`Move ${stepId} up`}
+                  disabled={i === 0}
+                  onClick={() => setSteps((s) => moveStep(s, i, -1))}
+                  className="hidden size-6 place-items-center rounded-md text-fg-3 hover:bg-raise hover:text-fg disabled:opacity-30 group-hover:grid"
+                >
+                  <ArrowUp size={12} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Move ${stepId} down`}
+                  disabled={i === steps.length - 1}
+                  onClick={() => setSteps((s) => moveStep(s, i, 1))}
+                  className="hidden size-6 place-items-center rounded-md text-fg-3 hover:bg-raise hover:text-fg disabled:opacity-30 group-hover:grid"
+                >
+                  <ArrowDown size={12} />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Remove ${stepId}`}
+                  onClick={() => setSteps((s) => removeStep(s, i))}
+                  className="grid size-6 place-items-center rounded-md text-fg-3 hover:bg-bad/15 hover:text-bad"
+                >
+                  <X size={14} />
+                </button>
+              </div>
             </li>
           );
         })}
@@ -301,9 +311,9 @@ function QuickComboCard({ models }: { models: Model[] }) {
           aria-label="Add model to combo"
           value={pick}
           onChange={(e) => setPick(e.target.value)}
-          className="h-8 min-w-0 flex-1 rounded-xl border border-dashed border-line-2 bg-panel px-2.5 text-xs text-fg-2 focus:border-lime/50 focus:outline-none"
+          className="h-[42px] min-w-0 flex-1 rounded-[13px] border border-[#2a2a2f] bg-transparent px-3 text-[13px] text-fg-2 focus:border-lime focus:outline-none"
         >
-          <option value="">Add step…</option>
+          <option value="">+ Add step…</option>
           {models
             .filter((m) => !steps.includes(m.id))
             .map((m) => (
@@ -312,17 +322,19 @@ function QuickComboCard({ models }: { models: Model[] }) {
               </option>
             ))}
         </select>
-        <Button
-          size="sm"
-          onClick={() => {
-            if (!pick) return;
-            setSteps((s) => addStep(s, pick));
-            setPick("");
-          }}
-          disabled={!pick}
-        >
-          <Plus size={12} />
-        </Button>
+        {pick && (
+          <Button
+            size="icon"
+            className="h-[42px] w-[42px] rounded-[13px]"
+            onClick={() => {
+              setSteps((s) => addStep(s, pick));
+              setPick("");
+            }}
+            aria-label="Confirm add step"
+          >
+            <Plus size={15} />
+          </Button>
+        )}
       </div>
 
       {save.isError && (
@@ -331,26 +343,39 @@ function QuickComboCard({ models }: { models: Model[] }) {
         </p>
       )}
 
-      <div className="flex gap-2 pt-1">
-        <Button
-          size="sm"
-          className="flex-1"
-          onClick={() => active && setSteps(comboStepModels(active))}
-          disabled={save.isPending}
-        >
-          Reset
-        </Button>
-        <Button
-          size="sm"
-          variant="primary"
-          className="flex-1"
-          onClick={() => save.mutate()}
-          disabled={steps.length === 0 || save.isPending}
-          busy={save.isPending}
-        >
-          <Check size={13} />
-          {save.isPending ? "Saving…" : "Save combo"}
-        </Button>
+      <div className="mt-auto flex flex-col gap-3 pt-2">
+        <div className="h-px bg-line" />
+        <dl className="flex flex-col gap-2 text-xs">
+          <div className="flex items-center justify-between">
+            <dt className="text-fg-3">Strategy</dt>
+            <dd className="font-medium text-fg-2 capitalize">{active?.mode ?? "fallback"}</dd>
+          </div>
+          <div className="flex items-center justify-between">
+            <dt className="text-fg-3">Stickiness</dt>
+            <dd className="font-medium text-fg-2 num">{active?.stickiness ?? 1} requests</dd>
+          </div>
+        </dl>
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <Button
+            size="sm"
+            className="h-[34px] px-3.5 text-[13px]"
+            onClick={() => active && setSteps(comboStepModels(active))}
+            disabled={save.isPending}
+          >
+            Cancel
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            className="h-[34px] px-3.5 text-[13px]"
+            onClick={() => save.mutate()}
+            disabled={steps.length === 0 || save.isPending}
+            busy={save.isPending}
+          >
+            <Check size={13} />
+            {save.isPending ? "Saving…" : "Save combo"}
+          </Button>
+        </div>
       </div>
     </section>
   );
@@ -358,9 +383,9 @@ function QuickComboCard({ models }: { models: Model[] }) {
 
 function MetricBox({ label, value, tone = "text-fg" }: { label: string; value: string; tone?: string }) {
   return (
-    <div className="rounded-xl border border-line/70 bg-panel-2 px-2.5 py-2">
-      <p className="text-[10.5px] text-fg-3">{label}</p>
-      <p className={`mt-0.5 truncate text-sm font-semibold num ${tone}`}>{value}</p>
+    <div className="rounded-[12px] bg-panel-2 p-3">
+      <p className="text-xs text-fg-3">{label}</p>
+      <p className={`mt-1 truncate text-[17px] leading-none font-semibold num ${tone}`}>{value}</p>
     </div>
   );
 }

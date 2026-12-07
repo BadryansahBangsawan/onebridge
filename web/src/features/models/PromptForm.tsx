@@ -86,12 +86,12 @@ export function PromptForm({
     );
 
   return (
-    <div className="flex flex-col gap-3.5">
+    <div className={`flex flex-col gap-3.5 ${fixedTarget ? "flex-1" : ""}`}>
       {fixedTarget ? (
-        <div className="grid grid-cols-2 gap-2.5">
-          <div className="flex flex-col gap-1">
-            <span className="text-[11px] font-medium text-fg-3">Applies to</span>
-            <div className="flex h-9 items-center rounded-xl border border-line bg-panel-2 px-3 text-xs font-medium text-fg-2">
+        <div className="grid grid-cols-2 gap-2">
+          <div className="flex flex-col gap-[7px]">
+            <span className="text-[13px] font-medium text-fg-2">Applies to</span>
+            <div className="flex h-[38px] items-center rounded-[11px] border border-line-2 bg-panel-2 px-3 text-[13px] text-fg">
               This model
             </div>
           </div>
@@ -101,7 +101,7 @@ export function PromptForm({
                 id={id}
                 value={draft.mode}
                 onChange={(e) => setDraft({ ...draft, mode: e.target.value as PromptMode })}
-                className="h-9 text-xs"
+                className="h-[38px] rounded-[11px] text-[13px]"
               >
                 {MODES.map((m) => (
                   <option key={m} value={m}>
@@ -186,62 +186,62 @@ export function PromptForm({
         </>
       )}
 
-      <div className="flex flex-col gap-2">
-        <Field label="Prompt" error={attempted ? errors.text : undefined}>
+      <div className={`flex flex-col gap-2.5 ${fixedTarget ? "flex-1" : ""}`}>
+        <Field label={fixedTarget ? "System prompt" : "Prompt"} error={attempted ? errors.text : undefined}>
           {({ id, described, invalid }) => (
             <TextArea
               id={id}
               described={described}
               invalid={invalid}
-              rows={fixedTarget ? 7 : 9}
+              rows={fixedTarget ? 12 : 9}
               value={draft.text}
               onChange={(e) => setDraft({ ...draft, text: e.target.value })}
               spellCheck={false}
               placeholder="You are a coding assistant. Answer in the language the user writes in."
-              className="border-lime/25 bg-well font-mono text-[12.5px] leading-relaxed focus:border-lime/60"
+              className="min-h-[240px] rounded-[14px] border-lime/20 bg-well p-3.5 text-[13px] leading-relaxed text-[#e4e4e7] focus:border-lime"
             />
           )}
         </Field>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1.5">
             {VARIABLES.map((token) => (
               <button
                 key={token}
                 type="button"
                 onClick={() => insertVar(token)}
-                className="rounded-md border border-line bg-panel-2 px-1.5 py-0.5 font-mono text-[10.5px] text-fg-2 transition-colors hover:border-line-2 hover:text-fg"
+                className="inline-flex h-[26px] items-center rounded-[8px] border border-line-2 bg-raise px-[9px] text-xs font-medium text-fg-2 transition-colors hover:border-line-3 hover:text-fg"
               >
                 {token}
               </button>
             ))}
           </div>
-          <span className="text-[11px] text-fg-3 num">
+          <span className="text-xs text-fg-3 num">
             {draft.text.length.toLocaleString()} / {PROMPT_MAX.toLocaleString()}
           </span>
         </div>
       </div>
 
       {preview && (
-        <div className="rounded-xl border border-line bg-well px-3 py-2.5">
+        <div className="rounded-[14px] border border-line bg-well px-3.5 py-2.5">
           <p className="mb-1 text-[10.5px] font-medium text-fg-3 uppercase">Resolved preview</p>
-          <p className="whitespace-pre-wrap font-mono text-xs leading-relaxed text-fg-2">
+          <p className="whitespace-pre-wrap text-xs leading-relaxed text-fg-2">
             {resolvedPreview || "Prompt is empty."}
           </p>
         </div>
       )}
 
-      <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-panel-2 px-3 py-2.5">
-        <div className="min-w-0">
-          <p className="text-[13px] font-medium">Enabled</p>
-          <p className="truncate text-[11.5px] text-fg-3">
-            {initial ? `v${initial.version} · active when enabled` : "Applied on matching requests"}
-          </p>
+      <div className="flex items-center justify-between gap-2.5 py-0.5">
+        <div className="flex items-center gap-2.5">
+          <Toggle
+            checked={draft.enabled}
+            onChange={(enabled) => setDraft({ ...draft, enabled })}
+            label="Apply this prompt"
+          />
+          <span className="text-[13px] font-medium text-fg">Enabled</span>
         </div>
-        <Toggle
-          checked={draft.enabled}
-          onChange={(enabled) => setDraft({ ...draft, enabled })}
-          label="Apply this prompt"
-        />
+        <span className="truncate text-xs text-fg-3">
+          {initial ? `v${initial.version} · overrides provider` : "Applies to matching calls"}
+        </span>
       </div>
 
       {save.isError && (
@@ -252,15 +252,18 @@ export function PromptForm({
         </p>
       )}
 
-      <div className="flex items-center gap-2 pt-0.5">
-        <Button size="sm" onClick={() => setPreview((v) => !v)}>
-          <Eye size={13} />
-          {preview ? "Hide preview" : "Preview"}
+      <div className="mt-auto flex items-center gap-2 pt-1">
+        <Button
+          variant="secondary"
+          className="h-10 rounded-[12px] bg-panel-2 px-4 text-sm"
+          onClick={() => setPreview((v) => !v)}
+        >
+          <Eye size={14} />
+          {preview ? "Hide" : "Preview"}
         </Button>
         <Button
           variant="primary"
-          size="sm"
-          className="flex-1"
+          className="h-10 flex-1 rounded-[12px] text-sm"
           onClick={() => {
             setAttempted(true);
             if (!blocked) save.mutate();
@@ -268,7 +271,7 @@ export function PromptForm({
           disabled={save.isPending}
           busy={save.isPending}
         >
-          {save.isPending ? "Saving…" : initial ? "Save prompt" : "Create prompt"}
+          {save.isPending ? "Saving…" : initial ? "Save prompt" : "Save prompt"}
         </Button>
       </div>
     </div>
