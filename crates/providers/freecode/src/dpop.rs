@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -93,8 +93,17 @@ pub fn proof(
 ) -> Result<String, ChatError> {
     let jwk: Jwk = serde_json::from_str(private_jwk)
         .map_err(|_| ChatError::new(Kind::Auth, "stored DPoP key is not readable"))?;
-    if jwk.d.is_empty() {
-        return Err(ChatError::new(Kind::Auth, "stored DPoP key has no secret"));
+    if jwk.kty != "EC" || jwk.crv != "P-256" {
+        return Err(ChatError::new(
+            Kind::Auth,
+            "stored DPoP key must be an EC P-256 key",
+        ));
+    }
+    if jwk.d.is_empty() || jwk.x.is_empty() || jwk.y.is_empty() {
+        return Err(ChatError::new(
+            Kind::Auth,
+            "stored DPoP key is missing key material",
+        ));
     }
     let key = signing_key(&jwk)?;
     let htu = htu_of(target)?;
@@ -133,22 +142,42 @@ pub fn proof(
     ))
 }
 
-/// `scheme://host/path`, the form the server compares the proof's `htu` against.
+/// `scheme://host[:port]/path`, the form the server compares the proof's `htu` against.
 pub fn htu_of(target: &str) -> Result<String, ChatError> {
     let parsed = reqwest::Url::parse(target)
         .map_err(|_| ChatError::new(Kind::Upstream, "invalid DPoP request URL"))?;
-    if parsed.host_str().is_none() {
+    let Some(host) = parsed.host_str() else {
         return Err(ChatError::new(Kind::Upstream, "invalid DPoP request URL"));
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ChatError::new(
+            Kind::Upstream,
+            "invalid DPoP target: credentials in URL",
+        ));
     }
-    Ok(format!(
-        "{}://{}{}",
-        parsed.scheme(),
-        parsed.host_str().unwrap_or_default(),
-        parsed.path()
-    ))
+    match parsed.port() {
+        Some(port) => Ok(format!(
+            "{}://{host}:{port}{}",
+            parsed.scheme(),
+            parsed.path()
+        )),
+        None => Ok(format!("{}://{host}{}", parsed.scheme(), parsed.path())),
+    }
 }
 
 fn signing_key(jwk: &Jwk) -> Result<SigningKey, ChatError> {
+    let x = URL_SAFE_NO_PAD
+        .decode(jwk.x.as_bytes())
+        .map_err(|_| ChatError::new(Kind::Auth, "stored DPoP key is not readable"))?;
+    let y = URL_SAFE_NO_PAD
+        .decode(jwk.y.as_bytes())
+        .map_err(|_| ChatError::new(Kind::Auth, "stored DPoP key is not readable"))?;
+    if x.is_empty() || y.is_empty() {
+        return Err(ChatError::new(
+            Kind::Auth,
+            "stored DPoP key is missing public coordinates",
+        ));
+    }
     let d = URL_SAFE_NO_PAD
         .decode(jwk.d.as_bytes())
         .map_err(|_| ChatError::new(Kind::Auth, "stored DPoP key is not readable"))?;
@@ -162,10 +191,9 @@ fn encode_error(error: serde_json::Error) -> ChatError {
 
 /// Remembers the `dpop-nonce` an origin handed out so the next proof can echo it.
 /// Nonces are only ever learned from a response, never guessed.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct NonceCache {
-    origin: Mutex<HashMap<String, String>>,
-    create_at: Mutex<HashMap<String, SystemTime>>,
+    entries: Arc<Mutex<HashMap<String, (String, SystemTime)>>>,
 }
 
 /// Nonces are rotated by the server; reusing a stale one just costs a retry, so
@@ -179,11 +207,12 @@ impl NonceCache {
 
     pub fn get(&self, url: &str) -> Option<String> {
         let origin = origin_of(url);
-        let created = *lock(&self.create_at).get(&origin)?;
+        let entries = lock(&self.entries);
+        let (nonce, created) = entries.get(&origin)?;
         if created.elapsed().unwrap_or_default() > NONCE_MAX_AGE {
             return None;
         }
-        lock(&self.origin).get(&origin).cloned()
+        Some(nonce.clone())
     }
 
     pub fn set(&self, url: &str, nonce: &str) {
@@ -191,18 +220,19 @@ impl NonceCache {
             return;
         }
         let origin = origin_of(url);
-        lock(&self.origin).insert(origin.clone(), nonce.to_string());
-        lock(&self.create_at).insert(origin, SystemTime::now());
+        lock(&self.entries).insert(origin, (nonce.to_string(), SystemTime::now()));
     }
 }
 
 fn origin_of(url: &str) -> String {
     match reqwest::Url::parse(url) {
-        Ok(parsed) => format!(
-            "{}://{}",
-            parsed.scheme(),
-            parsed.host_str().unwrap_or_default()
-        ),
+        Ok(parsed) => {
+            let host = parsed.host_str().unwrap_or_default();
+            match parsed.port() {
+                Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                None => format!("{}://{host}", parsed.scheme()),
+            }
+        }
         Err(_) => url.to_string(),
     }
 }
@@ -301,5 +331,66 @@ mod tests {
     fn a_relative_target_is_rejected() {
         assert!(htu_of("/api/x").is_err());
         assert!(proof("{}", "POST", "https://x.test/a", None, None).is_err());
+    }
+
+    #[test]
+    fn htu_preserves_explicit_port_and_rejects_userinfo() {
+        assert_eq!(
+            htu_of("http://127.0.0.1:8788/api/auth/oauth2/token?foo=1").unwrap(),
+            "http://127.0.0.1:8788/api/auth/oauth2/token"
+        );
+        assert_eq!(
+            htu_of("https://api.freecode.sh:8443/v1/messages").unwrap(),
+            "https://api.freecode.sh:8443/v1/messages"
+        );
+        assert_eq!(
+            htu_of("https://api.freecode.sh:443/v1/messages").unwrap(),
+            "https://api.freecode.sh/v1/messages"
+        );
+        assert!(htu_of("https://user:pass@api.freecode.sh/v1/messages").is_err());
+    }
+
+    #[test]
+    fn nonce_cache_isolates_different_ports_on_the_same_host() {
+        let cache = NonceCache::new();
+        cache.set("http://127.0.0.1:1001/api/auth", "n-1001");
+        cache.set("http://127.0.0.1:1002/api/auth", "n-1002");
+        assert_eq!(
+            cache.get("http://127.0.0.1:1001/other").as_deref(),
+            Some("n-1001")
+        );
+        assert_eq!(
+            cache.get("http://127.0.0.1:1002/other").as_deref(),
+            Some("n-1002")
+        );
+        assert!(cache.get("http://127.0.0.1:1003/other").is_none());
+    }
+
+    #[test]
+    fn proof_rejects_non_p256_or_incomplete_jwk() {
+        let (private, _) = generate_key().unwrap();
+        let mut wrong_crv: Jwk = serde_json::from_str(&private).unwrap();
+        wrong_crv.crv = "P-384".into();
+        let err = proof(
+            &serde_json::to_string(&wrong_crv).unwrap(),
+            "POST",
+            "https://api.freecode.sh/x",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, Kind::Auth);
+
+        let mut missing_xy: Jwk = serde_json::from_str(&private).unwrap();
+        missing_xy.x.clear();
+        let err = proof(
+            &serde_json::to_string(&missing_xy).unwrap(),
+            "POST",
+            "https://api.freecode.sh/x",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, Kind::Auth);
     }
 }
