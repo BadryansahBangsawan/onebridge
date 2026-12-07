@@ -13,6 +13,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use axum::body::Bytes;
 use futures::{StreamExt, future::BoxFuture};
 use ob_core::{
     Account, AccountId, AccountLease, AccountStatus, ChatError, ChatEvent, ChatRequest, Event,
@@ -207,6 +208,8 @@ pub struct LoginEntry {
     pub label: Option<String>,
     pub group: Option<String>,
     pub proxy_url: Option<String>,
+    /// The peer that receives the credential; `None` saves locally (PRD §5.6.3).
+    pub target_peer: Option<String>,
 }
 
 struct InstanceEntry {
@@ -1196,8 +1199,7 @@ impl Surface {
         let body: AddAccount = serde_json::from_value(body)
             .map_err(|error| ApiError::invalid(format!("invalid account: {error}")))?;
         let provider_id = body.provider.trim().to_string();
-        let provider = self
-            .provider(&provider_id)
+        self.provider(&provider_id)
             .ok_or_else(|| ApiError::invalid(format!("unknown provider `{provider_id}`")))?;
         let is_commandcode = provider_id == "commandcode";
         let is_instance = lock(&self.inner.instances)
@@ -1220,7 +1222,7 @@ impl Surface {
         if secret.expose().is_empty() && !is_instance {
             return Err(ApiError::invalid("secret is required"));
         }
-        let mut imported = match &importer {
+        let imported = match &importer {
             Some(importer) => importer.inspect(&provider_id, &secret).map_err(|error| {
                 ApiError::new(
                     400,
@@ -1242,19 +1244,6 @@ impl Surface {
                     .ok_or_else(|| ApiError::invalid("name is required"))?
             }
         };
-        let account = Account {
-            id: AccountId("pending".to_string()),
-            provider: provider_id.clone(),
-            name,
-            label: body.label.clone(),
-            group: body.group.clone(),
-            plan: body.plan.clone(),
-            priority: body.priority.unwrap_or(0),
-            status: AccountStatus::Active,
-            proxy_url: body.proxy_url.clone(),
-            secret: secret.clone(),
-            meta: imported.meta.clone(),
-        };
         // Antigravity onboarding can wait on two 12 s attempts; pasted credentials get a
         // longer window than a probe.
         let verify_timeout = if importer.is_some() {
@@ -1262,11 +1251,183 @@ impl Surface {
         } else {
             PROBE_TIMEOUT
         };
+        let (id, _) = self
+            .verify_and_upsert(AccountVerify {
+                provider: provider_id.clone(),
+                name,
+                label: body.label,
+                group: body.group,
+                plan: body.plan,
+                priority: body.priority,
+                proxy_url: body.proxy_url,
+                secret,
+                identity: imported.identity,
+                meta: imported.meta,
+                timeout: verify_timeout,
+            })
+            .await?;
+        let row = self
+            .inner
+            .store
+            .list_accounts()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .ok_or_else(|| ApiError::not_found(&id.0))?;
+        Ok(self.account_value(&row, None))
+    }
+
+    /// `POST /api/admin/accounts/import` (PRD §5.6.3): the peer side of a login started on
+    /// another host. The body carries the raw credential; it is verified here from this
+    /// instance's own egress (or the account's `proxy_url`) and never logged or echoed.
+    pub async fn import_account(&self, body: Value) -> Result<Value, ApiError> {
+        let body: ImportAccount = serde_json::from_value(body)
+            .map_err(|error| ApiError::invalid(format!("invalid import: {error}")))?;
+        let provider_id = body.provider.trim().to_string();
+        if provider_id.is_empty() {
+            return Err(ApiError::invalid("provider is required"));
+        }
+        self.provider(&provider_id)
+            .ok_or_else(|| ApiError::invalid(format!("unknown provider `{provider_id}`")))?;
+        let is_commandcode = provider_id == "commandcode";
+        let is_instance = lock(&self.inner.instances)
+            .iter()
+            .any(|entry| entry.provider.id() == provider_id);
+        let importer = self
+            .inner
+            .importers
+            .get(&provider_id)
+            .filter(|_| !is_commandcode && !is_instance)
+            .cloned();
+        let secret = Secret::new(body.secret.into_bytes());
+        if secret.expose().is_empty() && !is_instance {
+            return Err(ApiError::invalid("secret is required"));
+        }
+        let caller_meta = match body.meta {
+            None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+            Some(meta @ Value::Object(_)) => meta,
+            Some(_) => return Err(ApiError::invalid("meta must be an object")),
+        };
+        let imported = match &importer {
+            Some(importer) => importer.inspect(&provider_id, &secret).map_err(|error| {
+                ApiError::new(
+                    400,
+                    "credential_rejected",
+                    format!("the credential was rejected: {error}"),
+                )
+            })?,
+            None => ImportedAccount::default(),
+        };
+        // The receiving host's own inspect is authoritative; the sender fills the gaps it
+        // learned upstream (identity for dedupe, the handle the dashboard shows).
+        let mut meta = imported.meta.clone();
+        if !meta.is_object() {
+            meta = json!({});
+        }
+        if let (Value::Object(caller), Value::Object(local)) = (&caller_meta, &mut meta) {
+            for (key, value) in caller {
+                local.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        let identity = imported
+            .identity
+            .clone()
+            .or_else(|| meta_text(&meta, &["identity", "email", "user_id", "sub"]));
+        let name = body
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .or_else(|| imported.name.clone())
+            .or(imported.identity.clone())
+            .or_else(|| meta_text(&meta, &["identity", "email", "handle", "user_id", "sub"]))
+            .ok_or_else(|| ApiError::invalid("name is required"))?;
+        // Local login carries the plan in the credential meta; keep the peer's account
+        // identical to what a login started there would have produced.
+        let plan = meta.get("plan").and_then(Value::as_str).map(str::to_string);
+        // Two upstream identities may not share a name; the store's UNIQUE(provider, name)
+        // would otherwise surface as a 500. Reject before the network check so nothing is
+        // written and the sender can retry with another name (PRD §5.6.3).
+        if self
+            .inner
+            .store
+            .account_name_conflict(&provider_id, &name, identity.as_deref())?
+        {
+            return Err(ApiError::invalid(format!(
+                "an account named `{name}` already exists on this host for another identity"
+            )));
+        }
+        let verify_timeout = if importer.is_some() {
+            Duration::from_secs(60)
+        } else {
+            PROBE_TIMEOUT
+        };
+        let verify = AccountVerify {
+            provider: provider_id,
+            name,
+            label: body.label,
+            group: body.group,
+            plan,
+            priority: None,
+            proxy_url: body.proxy_url,
+            secret,
+            identity,
+            meta,
+            timeout: verify_timeout,
+        };
+        // One retry after 1.2 s (PRD §5.6.3). Verification is a read, so the retry cannot
+        // double-write; a rejected credential still stores nothing.
+        let mut outcome = self.verify_and_upsert(verify.clone()).await;
+        if outcome
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.code == "credential_rejected")
+        {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            outcome = self.verify_and_upsert(verify).await;
+        }
+        let (id, updated) = outcome?;
+        let row = self
+            .inner
+            .store
+            .list_accounts()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .ok_or_else(|| ApiError::not_found(&id.0))?;
+        Ok(json!({
+            "account": self.account_value(&row, None),
+            "updated": updated,
+        }))
+    }
+
+    /// Shared verification for every account add (PRD §5.6.3): the provider must accept the
+    /// credential from this instance's egress before anything is stored.
+    async fn verify_and_upsert(
+        &self,
+        verify: AccountVerify,
+    ) -> Result<(AccountId, bool), ApiError> {
+        let provider = self
+            .provider(&verify.provider)
+            .ok_or_else(|| ApiError::invalid(format!("unknown provider `{}`", verify.provider)))?;
+        let is_commandcode = verify.provider == "commandcode";
+        let account = Account {
+            id: AccountId("pending".to_string()),
+            provider: verify.provider.clone(),
+            name: verify.name.clone(),
+            label: verify.label.clone(),
+            group: verify.group.clone(),
+            plan: verify.plan.clone(),
+            priority: verify.priority.unwrap_or(0),
+            status: AccountStatus::Active,
+            proxy_url: verify.proxy_url.clone(),
+            secret: verify.secret.clone(),
+            meta: verify.meta.clone(),
+        };
         // Command Code's `models()` is the selected set, which is empty for a fresh key, and
         // its catalog endpoint is public, so neither proves the key. `check_credential`
         // asks an endpoint that answers 401 before body validation; the catalog then seeds
         // the initial selection so a dashboard-added key is usable at once.
-        let checked = tokio::time::timeout(verify_timeout, async {
+        let checked = tokio::time::timeout(verify.timeout, async {
             if is_commandcode {
                 // The public catalog proves nothing about the key; check it first.
                 provider.check_credential(&account).await?;
@@ -1290,26 +1451,27 @@ impl Surface {
                 format!("the credential was rejected: {error}"),
             )
         })?;
+        let mut meta = verify.meta;
         if is_commandcode {
-            imported.meta["models"] = json!(
+            meta["models"] = json!(
                 models
                     .iter()
                     .map(|model| json!({"name": model.id}))
                     .collect::<Vec<_>>()
             );
         }
-        let id = self.inner.store.upsert_account(NewAccount {
-            provider: provider_id.clone(),
-            name: account.name.clone(),
-            identity: imported.identity.clone(),
-            label: body.label,
-            group: body.group,
-            plan: body.plan,
-            proxy_url: body.proxy_url,
-            secret,
-            meta: imported.meta,
+        let (id, updated) = self.inner.store.upsert_account_with_status(NewAccount {
+            provider: verify.provider.clone(),
+            name: verify.name,
+            identity: verify.identity,
+            label: verify.label,
+            group: verify.group,
+            plan: verify.plan,
+            proxy_url: verify.proxy_url,
+            secret: verify.secret,
+            meta,
         })?;
-        if let Some(priority) = body.priority {
+        if let Some(priority) = verify.priority {
             self.inner.store.update_account(
                 &id,
                 AccountPatch {
@@ -1319,15 +1481,8 @@ impl Surface {
             )?;
         }
         self.rebuild()?;
-        let _ = self.sync_catalog(Some(&provider_id)).await;
-        let row = self
-            .inner
-            .store
-            .list_accounts()?
-            .into_iter()
-            .find(|row| row.id == id)
-            .ok_or_else(|| ApiError::not_found(&id.0))?;
-        Ok(self.account_value(&row, None))
+        let _ = self.sync_catalog(Some(&verify.provider)).await;
+        Ok((id, updated))
     }
 
     pub fn patch_account(&self, id: &str, body: Value) -> Result<Value, ApiError> {
@@ -1477,6 +1632,27 @@ impl Surface {
                 "this sign-in opens a Chrome window on the OneBridge host, so it is only available from the Mac dashboard; sign in from the Mac (or the `onebridge login` command there), or paste a credential here",
             ));
         }
+        // The flow always runs here; only the finished credential is forwarded. An unknown
+        // peer is a dashboard mistake, not a failed login (PRD §5.6.3).
+        let target_peer = body
+            .target_peer
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        if let Some(peer_id) = &target_peer {
+            match self.inner.store.peer(peer_id) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err(ApiError::new(
+                        404,
+                        "peer_not_found",
+                        format!("unknown peer `{peer_id}`"),
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         let attempt = loginer
             .start(ob_core::login::LoginStart {
                 label: body.label.clone(),
@@ -1523,6 +1699,7 @@ impl Surface {
                     label: body.label.clone(),
                     group: body.group.clone(),
                     proxy_url: body.proxy_url.clone(),
+                    target_peer: target_peer.clone(),
                 },
             );
         }
@@ -1550,6 +1727,7 @@ impl Surface {
             "connect_url": connect_url,
             "expires_at_ms": attempt.expires_at_ms,
             "interval_ms": LOGIN_INTERVAL_MS,
+            "target_peer": target_peer,
         }))
     }
 
@@ -1599,9 +1777,49 @@ impl Surface {
                     return;
                 }
                 ob_core::login::LoginState::Done(credential) => {
-                    let proxy = lock(&self.inner.logins)
-                        .get(&id)
-                        .and_then(|entry| entry.proxy_url.clone());
+                    let (proxy, label, group, target_peer) = {
+                        let logins = lock(&self.inner.logins);
+                        let Some(entry) = logins.get(&id) else {
+                            return;
+                        };
+                        (
+                            entry.proxy_url.clone(),
+                            entry.label.clone(),
+                            entry.group.clone(),
+                            entry.target_peer.clone(),
+                        )
+                    };
+                    let name = label
+                        .clone()
+                        .filter(|label| !label.trim().is_empty())
+                        .unwrap_or_else(|| credential.identity.clone());
+                    // A peer-targeted login is verified on the receiving host, from its own
+                    // egress; this host only relays the in-memory credential and keeps no
+                    // copy (PRD §5.6.3, §8).
+                    if let Some(peer_id) = target_peer {
+                        match self
+                            .forward_login(
+                                ForwardedLogin {
+                                    peer_id,
+                                    provider_id: provider_id.clone(),
+                                    name,
+                                    label,
+                                    group,
+                                    proxy_url: proxy,
+                                },
+                                &credential,
+                            )
+                            .await
+                        {
+                            Ok(account_id) => {
+                                self.finish_login(&id, "done", Some(account_id), None)
+                            }
+                            Err((code, message)) => {
+                                self.finish_login(&id, "failed", None, Some((code, message)))
+                            }
+                        }
+                        return;
+                    }
                     if let Err(error) = loginer.verify(&credential, proxy.as_deref()).await {
                         self.finish_login(
                             &id,
@@ -1611,17 +1829,6 @@ impl Surface {
                         );
                         return;
                     }
-                    let (label, group) = {
-                        let logins = lock(&self.inner.logins);
-                        let Some(entry) = logins.get(&id) else {
-                            return;
-                        };
-                        (entry.label.clone(), entry.group.clone())
-                    };
-                    let name = label
-                        .clone()
-                        .filter(|label| !label.trim().is_empty())
-                        .unwrap_or_else(|| credential.identity.clone());
                     let account = NewAccount {
                         provider: provider_id.clone(),
                         name,
@@ -1657,6 +1864,82 @@ impl Surface {
                     return;
                 }
             }
+        }
+    }
+
+    /// Sends a finished credential to the peer's `POST /api/admin/accounts/import`. The
+    /// secret travels only in this request body; the sending host never stores or logs it.
+    /// Returns the account id on the peer, or `(error code, message)` for the login status.
+    async fn forward_login(
+        &self,
+        forward: ForwardedLogin,
+        credential: &ob_core::login::NewCredential,
+    ) -> Result<String, (String, String)> {
+        let ForwardedLogin {
+            peer_id,
+            provider_id,
+            name,
+            label,
+            group,
+            proxy_url,
+        } = forward;
+        let secret = std::str::from_utf8(credential.secret.expose())
+            .map(str::to_string)
+            .map_err(|_| {
+                (
+                    "peer_rejected".to_string(),
+                    "the credential is not a text value the peer can import".to_string(),
+                )
+            })?;
+        let mut meta = credential.meta.clone();
+        if !meta.is_object() {
+            meta = json!({});
+        }
+        if let Value::Object(map) = &mut meta {
+            map.insert("identity".to_string(), json!(credential.identity));
+        }
+        let body = json!({
+            "provider": provider_id,
+            "secret": secret,
+            "name": name,
+            "label": label,
+            "group": group,
+            "proxy_url": proxy_url,
+            "meta": meta,
+        });
+        let payload = serde_json::to_vec(&body).map_err(|error| {
+            (
+                "internal_error".to_string(),
+                format!("could not encode the import: {error}"),
+            )
+        })?;
+        match crate::peers::import(&self.inner.store, &peer_id, Bytes::from(payload)).await {
+            Ok(answer) if (200..300).contains(&answer.status) => {
+                let value: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
+                value
+                    .pointer("/account/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        (
+                            "peer_rejected".to_string(),
+                            "the peer accepted the credential but returned no account".to_string(),
+                        )
+                    })
+            }
+            Ok(answer) => {
+                // A 5xx is the peer's own failure, not a judgement of the credential.
+                let code = if answer.status >= 500 {
+                    "peer_unreachable"
+                } else {
+                    "peer_rejected"
+                };
+                Err((code.to_string(), peer_error_message(&answer.body)))
+            }
+            Err(_) => Err((
+                "peer_unreachable".to_string(),
+                "the peer did not answer".to_string(),
+            )),
         }
     }
 
@@ -1732,7 +2015,7 @@ impl Surface {
         }
         let logins = lock(&self.inner.logins);
         let entry = logins.get(id).ok_or_else(|| ApiError::not_found(id))?;
-        let mut out = json!({"id": id, "state": entry.state});
+        let mut out = json!({"id": id, "state": entry.state, "target_peer": entry.target_peer});
         if let Some(account_id) = &entry.account_id {
             out["account_id"] = json!(account_id);
         }
@@ -3322,6 +3605,79 @@ struct AddAccount {
     proxy_url: Option<String>,
 }
 
+/// `POST /api/admin/accounts/import` body (PRD §5.6.3). `secret` is the raw credential as
+/// the provider's importer or login accepts it; `meta` may carry the upstream identity the
+/// sending host learned.
+#[derive(Default, Deserialize)]
+struct ImportAccount {
+    provider: String,
+    #[serde(default)]
+    secret: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    proxy_url: Option<String>,
+    #[serde(default)]
+    meta: Option<Value>,
+}
+
+/// A finished login on its way to a peer: everything the import body carries except the
+/// credential itself.
+struct ForwardedLogin {
+    peer_id: String,
+    provider_id: String,
+    name: String,
+    label: Option<String>,
+    group: Option<String>,
+    proxy_url: Option<String>,
+}
+
+/// Everything [`Surface::verify_and_upsert`] needs; cloneable so an import can retry the
+/// read-only verification once.
+#[derive(Clone)]
+struct AccountVerify {
+    provider: String,
+    name: String,
+    label: Option<String>,
+    group: Option<String>,
+    plan: Option<String>,
+    priority: Option<i32>,
+    proxy_url: Option<String>,
+    secret: Secret,
+    identity: Option<String>,
+    meta: Value,
+    timeout: Duration,
+}
+
+/// First non-empty string among `keys`, for the identity fields a peer may send.
+fn meta_text(meta: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        meta.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// The peer's own error message from an import answer; never the raw body, which could echo
+/// the credential back.
+fn peer_error_message(body: &[u8]) -> String {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "the peer refused the account".to_string())
+}
+
 #[derive(Default, Deserialize)]
 struct PatchAccount {
     #[serde(default)]
@@ -3347,6 +3703,9 @@ struct StartLogin {
     group: Option<String>,
     #[serde(default)]
     proxy_url: Option<String>,
+    /// Peer id that receives the finished credential; empty saves locally.
+    #[serde(default)]
+    target_peer: Option<String>,
 }
 
 /// Query parameters of `GET /api/admin/accounts`.

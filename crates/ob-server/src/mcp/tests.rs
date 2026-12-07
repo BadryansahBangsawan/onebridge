@@ -40,6 +40,7 @@ fn harness(scopes: Vec<Scope>) -> Harness {
         cf_access: None,
         body_limit: 8 * 1024 * 1024,
         browser_login: false,
+        host_name: "test-host".to_string(),
     };
     let ctx = Ctx::for_test(config, store.clone(), surface.clone());
     let app = build(ctx);

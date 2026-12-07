@@ -93,6 +93,7 @@ pub(crate) async fn capabilities(
     // tunnel is remote even when it reaches the Mac (PRD §5.6.3).
     Json(json!({
         "browser_login": ctx.config.browser_login && !auth::has_tunnel_header(&headers),
+        "host_name": ctx.config.host_name,
         "version": env!("CARGO_PKG_VERSION"),
         "auth": method.as_str(),
         "api_base": format!("http://{}/v1", ctx.config.bind),

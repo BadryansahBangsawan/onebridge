@@ -69,6 +69,36 @@ pub struct ServerConfig {
     pub body_limit: usize,
     /// True on an instance with a display that can open a browser window (the Mac).
     pub browser_login: bool,
+    /// Short label for this host in the dashboard ("mac", "bbserver"), from
+    /// `ONEBRIDGE_HOST_NAME` or the OS hostname (PRD §5.6.3).
+    pub host_name: String,
+}
+
+/// `ONEBRIDGE_HOST_NAME`, else the short OS hostname.
+pub fn host_name() -> String {
+    let label = std::env::var("ONEBRIDGE_HOST_NAME")
+        .ok()
+        .or_else(hostname_command)
+        .unwrap_or_else(|| "this host".to_string());
+    short_host(&label)
+}
+
+fn hostname_command() -> Option<String> {
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+}
+
+/// A short label: trimmed, without the domain part.
+fn short_host(raw: &str) -> String {
+    let short = raw.trim().split('.').next().unwrap_or("").trim();
+    if short.is_empty() {
+        "this host".to_string()
+    } else {
+        short.to_string()
+    }
 }
 
 /// In-process event bus: every event goes to SSE subscribers and to the store.
@@ -294,6 +324,7 @@ fn build(ctx: Ctx) -> Router {
             "/api/admin/accounts",
             get(admin::list_accounts).post(admin::add_account),
         )
+        .route("/api/admin/accounts/import", post(admin::import_account))
         .route(
             "/api/admin/accounts/{id}",
             axum::routing::patch(admin::patch_account).delete(admin::delete_account),

@@ -28,6 +28,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// After this many consecutive failures the breaker stays open for 30 s.
 const FAILURE_LIMIT: u32 = 3;
 const OPEN_FOR: Duration = Duration::from_secs(30);
+/// The peer verifies a forwarded credential from its own egress: up to 60 s per attempt,
+/// two attempts and the 1.2 s retry gap, so a login forward is not cut off by the 5 s
+/// dashboard-proxy limit.
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Why a peer admin call did not produce an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,11 +175,46 @@ pub(crate) async fn call(
     query: Option<&str>,
     body: Bytes,
 ) -> Result<PeerAnswer, PeerCallError> {
+    call_with_timeout(store, id, method, rest, query, body, REQUEST_TIMEOUT).await
+}
+
+/// A forwarded login credential. The peer verifies it against its own egress before saving,
+/// which can take longer than a dashboard read (PRD §5.6.3).
+pub(crate) async fn import(
+    store: &Store,
+    id: &str,
+    body: Bytes,
+) -> Result<PeerAnswer, PeerCallError> {
+    call_with_timeout(
+        store,
+        id,
+        Method::POST,
+        "accounts/import",
+        None,
+        body,
+        IMPORT_TIMEOUT,
+    )
+    .await
+}
+
+async fn call_with_timeout(
+    store: &Store,
+    id: &str,
+    method: Method,
+    rest: &str,
+    query: Option<&str>,
+    body: Bytes,
+    timeout: Duration,
+) -> Result<PeerAnswer, PeerCallError> {
     let (peer, key) = peer_target(store, id)?;
     if allow(id).is_err() {
         return Err(PeerCallError::CircuitOpen);
     }
-    let client = client(false)?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .build()
+        .map_err(|_| PeerCallError::Internal)?;
     let mut target = format!("{}/api/admin/{}", peer.url.trim_end_matches('/'), rest);
     if let Some(query) = query.filter(|query| !query.is_empty()) {
         target.push('?');
@@ -185,7 +224,9 @@ pub(crate) async fn call(
         reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET);
     let mut request = attach(client.request(verb, &target), &peer, &key);
     if !body.is_empty() {
-        request = request.body(body);
+        request = request
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body);
     }
     let upstream = match request.send().await {
         Ok(response) => response,
