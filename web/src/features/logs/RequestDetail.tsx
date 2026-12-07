@@ -27,7 +27,7 @@ const TIMELINE_DOT: Record<TimelineEntry["kind"], string> = {
   done: "bg-ok",
 };
 
-function lifecycleSteps(row: RequestRow, timeline: TimelineEntry[]) {
+export function lifecycleSteps(row: RequestRow, timeline: TimelineEntry[]) {
   if (timeline.length > 0) {
     return timeline.map((t, i) => ({
       key: `${t.ts_ms}-${t.kind}-${i}`,
@@ -41,7 +41,7 @@ function lifecycleSteps(row: RequestRow, timeline: TimelineEntry[]) {
     {
       key: "received",
       title: "Received",
-      subtitle: row.key_name ? `${row.key_name} · /v1/chat/completions` : "/v1/chat/completions",
+      subtitle: row.key_name ? `Key ${row.key_name}` : "Request received",
       offset: "+0 ms",
       dot: "bg-fg-3",
     },
@@ -49,7 +49,8 @@ function lifecycleSteps(row: RequestRow, timeline: TimelineEntry[]) {
       key: "routed",
       title: "Routed",
       subtitle: [row.provider, row.account_name].filter(Boolean).join(" · ") || shortModelName(row.model),
-      offset: "+12 ms",
+      // The row records no routing time; only the timeline does.
+      offset: "",
       dot: "bg-[#7aa2ff]",
     },
   ];
@@ -57,7 +58,7 @@ function lifecycleSteps(row: RequestRow, timeline: TimelineEntry[]) {
     steps.push({
       key: "ttft",
       title: "First token",
-      subtitle: "Upstream streaming started",
+      subtitle: "Time to first token",
       offset: `+${formatMs(row.ttft_ms)}`,
       dot: "bg-lime",
     });
