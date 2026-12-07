@@ -297,3 +297,84 @@ async fn check_credential_proves_the_token_against_me() {
         assert_eq!(error.kind, Kind::Auth, "{token}");
     }
 }
+
+#[tokio::test]
+async fn poll_survives_non_json_transient_errors_202_and_authorization_pending() {
+    let upstream = FakeUpstream::start(vec![
+        json_fixture(
+            "POST",
+            "/auth/connect/start",
+            200,
+            &fixture_text("connect-start.json"),
+        ),
+        ob_core::testkit::Fixture::new("POST", "/auth/connect/poll", 502)
+            .header("content-type", "text/html")
+            .chunk("<html>502 Bad Gateway</html>", 0),
+        ob_core::testkit::Fixture::new("POST", "/auth/connect/poll", 429)
+            .header("content-type", "text/plain")
+            .chunk("rate limited", 0),
+        json_fixture("POST", "/auth/connect/poll", 202, r#"{"status":"pending"}"#),
+        json_fixture(
+            "POST",
+            "/auth/connect/poll",
+            400,
+            r#"{"error":"authorization_pending"}"#,
+        ),
+        json_fixture(
+            "POST",
+            "/auth/connect/poll",
+            200,
+            &fixture_text("connect-poll-token.json"),
+        ),
+        json_fixture("GET", "/me", 200, &fixture_text("me.json")),
+        json_fixture("GET", "/me/stats", 200, &fixture_text("me-stats.json")),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let loginer = freepi.login().unwrap();
+    let attempt = loginer.start(login_start()).await.unwrap();
+
+    for step in ["html-502", "text-429", "http-202", "auth-pending"] {
+        assert!(
+            matches!(loginer.poll(&attempt.id).await, LoginState::Pending),
+            "step {step} must stay Pending"
+        );
+    }
+    match loginer.poll(&attempt.id).await {
+        LoginState::Done(cred) => assert_eq!(cred.identity, "user_01J8WT"),
+        other => panic!("expected Done after transient polls, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn concurrent_login_starts_only_run_one_upstream_start() {
+    let slow_start = ob_core::testkit::Fixture::new("POST", "/auth/connect/start", 200)
+        .header("content-type", "application/json")
+        .chunk(fixture_text("connect-start.json"), 50);
+    let upstream = FakeUpstream::start(vec![slow_start]).await.unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let a = freepi.clone();
+    let b = freepi.clone();
+
+    let (r1, r2) = tokio::join!(
+        async move { a.login().unwrap().start(login_start()).await },
+        async move { b.login().unwrap().start(login_start()).await },
+    );
+    let (ok_count, busy_count) = [r1, r2]
+        .into_iter()
+        .fold((0, 0), |(ok, busy), res| match res {
+            Ok(_) => (ok + 1, busy),
+            Err(err) if err.code.as_deref() == Some("login_in_progress") => (ok, busy + 1),
+            Err(err) => panic!("unexpected error: {err:?}"),
+        });
+    assert_eq!((ok_count, busy_count), (1, 1));
+    assert_eq!(
+        upstream
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/auth/connect/start")
+            .count(),
+        1
+    );
+}

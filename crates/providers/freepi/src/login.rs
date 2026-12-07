@@ -34,6 +34,7 @@ const DEVICE_TTL_MS: i64 = 15 * 60 * 1000;
 pub(crate) struct LoginStore {
     attempts: StdMutex<HashMap<String, Attempt>>,
     active: StdMutex<Option<String>>,
+    start_lock: tokio::sync::Mutex<()>,
     poll_lock: tokio::sync::Mutex<()>,
 }
 
@@ -75,6 +76,7 @@ enum PollOutcome {
 #[async_trait]
 impl Loginer for FreepiProvider {
     async fn start(&self, request: LoginStart) -> Result<LoginAttempt, ChatError> {
+        let _start_guard = self.inner.login.start_lock.lock().await;
         let client = self.inner.client_for_proxy(request.proxy_url.as_deref())?;
         let now = Instant::now();
         let active_id = {
@@ -624,9 +626,30 @@ impl FreepiProvider {
 }
 
 async fn poll_token_response(status: u16, raw: &[u8]) -> PollOutcome {
+    // Transient upstream errors (including HTML 502/503 or plain-text 429) must not
+    // abort an in-progress login attempt.
+    if status == 429 || (500..600).contains(&status) {
+        return PollOutcome::Pending {
+            consent_sent: false,
+        };
+    }
+    if status == 404 || status == 410 {
+        return PollOutcome::Failed(
+            ChatError::new(Kind::Auth, "FreePi login attempt expired upstream")
+                .with_code("login_expired")
+                .with_status(status),
+        );
+    }
     let value: Value = match serde_json::from_slice(raw) {
         Ok(value) => value,
         Err(error) => {
+            if status == 403 {
+                return PollOutcome::Failed(
+                    ChatError::new(Kind::BadRequest, "FreePi login consent was not recorded")
+                        .with_code("consent_required")
+                        .with_status(status),
+                );
+            }
             return PollOutcome::Failed(
                 ChatError::new(
                     Kind::Upstream,
@@ -639,33 +662,43 @@ async fn poll_token_response(status: u16, raw: &[u8]) -> PollOutcome {
     if let Some(token) = string_field(&value, &["token"]) {
         return PollOutcome::Token(token);
     }
-    let code = value.get("code").and_then(Value::as_str);
-    if status == 403
-        || code == Some("consent_required")
-        || value.get("status").and_then(Value::as_str) == Some("consent_required")
-    {
+    let code = value
+        .get("code")
+        .or_else(|| value.pointer("/error/code"))
+        .or_else(|| value.get("error"))
+        .or_else(|| value.get("status"))
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase);
+    if status == 403 || code.as_deref() == Some("consent_required") {
         return PollOutcome::Failed(
             ChatError::new(Kind::BadRequest, "FreePi login consent was not recorded")
                 .with_code("consent_required")
                 .with_status(status),
         );
     }
-    if status == 200 {
+    if matches!(
+        code.as_deref(),
+        Some("authorization_pending" | "slow_down" | "pending")
+    ) || status == 200
+        || status == 202
+    {
         return PollOutcome::Pending {
             consent_sent: false,
         };
     }
-    if status == 404 || status == 410 {
+    if code.as_deref() == Some("expired_token") {
         return PollOutcome::Failed(
             ChatError::new(Kind::Auth, "FreePi login attempt expired upstream")
                 .with_code("login_expired")
                 .with_status(status),
         );
     }
-    if status == 429 || (500..600).contains(&status) {
-        return PollOutcome::Pending {
-            consent_sent: false,
-        };
+    if code.as_deref() == Some("access_denied") {
+        return PollOutcome::Failed(
+            ChatError::new(Kind::Auth, "FreePi login was denied")
+                .with_code("access_denied")
+                .with_status(status),
+        );
     }
     PollOutcome::Failed(error::map_upstream(
         status,
