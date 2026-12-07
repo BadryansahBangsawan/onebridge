@@ -1679,7 +1679,7 @@ impl Surface {
             )
         })?;
         let mut meta = verify.meta;
-        if is_commandcode {
+        if is_commandcode && !secret_has_models(&verify.secret) {
             meta["models"] = json!(
                 models
                     .iter()
@@ -1687,6 +1687,10 @@ impl Surface {
                     .collect::<Vec<_>>()
             );
         }
+        let derived_priority = verify.priority.or_else(|| {
+            let priority = provider.account_priority(&account);
+            (priority > 0).then_some(priority)
+        });
         let (id, updated) = self.inner.store.upsert_account_with_status(NewAccount {
             provider: verify.provider.clone(),
             name: verify.name,
@@ -1698,7 +1702,7 @@ impl Surface {
             secret: verify.secret,
             meta,
         })?;
-        if let Some(priority) = verify.priority {
+        if let Some(priority) = derived_priority {
             self.inner.store.update_account(
                 &id,
                 AccountPatch {
@@ -4769,6 +4773,21 @@ impl Provider for TrackingProvider {
     fn shared_account(&self) -> Option<Account> {
         self.inner.shared_account()
     }
+
+    fn account_supports_model(&self, account: &Account, model: &str) -> bool {
+        self.inner.account_supports_model(account, model)
+    }
+
+    fn account_priority(&self, account: &Account) -> i32 {
+        self.inner.account_priority(account)
+    }
+}
+
+fn secret_has_models(secret: &Secret) -> bool {
+    serde_json::from_slice::<Value>(secret.expose())
+        .ok()
+        .and_then(|value| value.get("models").cloned())
+        .is_some_and(|models| !models.is_null())
 }
 
 fn test_error(model: &str, latency_ms: u64, error: &ChatError) -> Value {

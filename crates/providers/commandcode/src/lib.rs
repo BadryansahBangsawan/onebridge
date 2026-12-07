@@ -299,6 +299,21 @@ impl Provider for CommandcodeProvider {
         // needed by M1. An empty quota means "unknown" and the router never fails over for it.
         Ok(Quota::default())
     }
+
+    fn account_supports_model(&self, account: &Account, model: &str) -> bool {
+        // Only filter accounts with a valid credential; an unparseable credential stays
+        // selectable so `chat` surfaces its auth/routing error instead of "model not enabled".
+        match Credential::from_account(account) {
+            Ok(credential) => credential.resolve_model(model).is_some(),
+            Err(_) => true,
+        }
+    }
+
+    fn account_priority(&self, account: &Account) -> i32 {
+        Credential::from_account(account)
+            .map(|credential| credential.priority)
+            .unwrap_or(account.priority)
+    }
 }
 
 /// Splits the upstream body into NDJSON events as bytes arrive.

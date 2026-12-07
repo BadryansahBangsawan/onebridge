@@ -815,3 +815,42 @@ async fn rate_limit_honours_retry_after_header() {
     assert_eq!(error.retry_after, Some(Duration::from_secs(45)));
     assert!(error.message.contains("slow down"), "{}", error.message);
 }
+
+#[tokio::test]
+async fn account_supports_model_and_priority_reflect_allowlist_and_plan() {
+    let upstream = FakeUpstream::start(vec![]).await.unwrap();
+    let provider = provider(&upstream);
+
+    let acc = account(&[("deepseek/deepseek-v4-pro", Some("cc-pro"))]);
+    assert!(provider.account_supports_model(&acc, "deepseek/deepseek-v4-pro"));
+    assert!(provider.account_supports_model(&acc, "cc-pro"));
+    assert!(!provider.account_supports_model(&acc, "gpt-5.5"));
+    assert_eq!(provider.account_priority(&acc), 7);
+
+    let mut bare_pro = Account {
+        id: AccountId("acc-pro".into()),
+        provider: "commandcode".into(),
+        name: "pro".into(),
+        label: None,
+        group: None,
+        plan: Some("pro".into()),
+        priority: 0,
+        status: AccountStatus::Active,
+        proxy_url: None,
+        secret: Secret::new(b"user_pro".to_vec()),
+        meta: json!({"models": ["thinkingmachines/inkling-2-small:free"]}),
+    };
+    assert!(provider.account_supports_model(&bare_pro, "thinkingmachines/inkling-2-small:free"));
+    assert!(!provider.account_supports_model(&bare_pro, "deepseek/deepseek-v4-pro"));
+    assert_eq!(provider.account_priority(&bare_pro), 5);
+
+    bare_pro.priority = 9;
+    assert_eq!(provider.account_priority(&bare_pro), 9);
+
+    // Invalid credential stays selectable so chat surfaces the real auth/routing error.
+    let broken = Account {
+        secret: Secret::new(b"bad-key".to_vec()),
+        ..bare_pro
+    };
+    assert!(provider.account_supports_model(&broken, "anything"));
+}

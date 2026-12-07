@@ -592,6 +592,7 @@ impl Router {
     /// active, not leased, not cooling for that model and not out of quota (PRD §5.16).
     fn provider_ready(&self, snapshot: &Snapshot, entry: &CatalogEntry, now: Instant) -> bool {
         let policy = self.config.policy_for(&entry.provider);
+        let provider = self.provider(&entry.provider);
         let free_unlimited =
             entry.model.caps.flags.get("free_unlimited") == Some(&serde_json::Value::Bool(true));
         let needs_credits = entry.provider == FREEPI && requires_credits(Some(&entry.model));
@@ -601,6 +602,12 @@ impl Router {
             .filter(|runtime| runtime.provider == entry.provider)
             .any(|runtime| {
                 let account = runtime.account();
+                if provider
+                    .as_ref()
+                    .is_some_and(|p| !p.account_supports_model(&account, &entry.model.id))
+                {
+                    return false;
+                }
                 if needs_credits && !has_credits(&account) {
                     return false;
                 }
@@ -891,9 +898,11 @@ impl Router {
                 .await;
         }
 
+        let provider = self.provider(&target.provider);
         let mut ready: Vec<(Arc<Runtime>, View)> = Vec::new();
         let mut blocks = Vec::new();
         let mut in_scope = false;
+        let mut unsupported_model = false;
         for runtime in &snapshot.accounts {
             if runtime.provider != target.provider {
                 continue;
@@ -903,6 +912,13 @@ impl Router {
                 continue;
             }
             in_scope = true;
+            if provider
+                .as_ref()
+                .is_some_and(|p| !p.account_supports_model(&account, &target.model))
+            {
+                unsupported_model = true;
+                continue;
+            }
             let leased = self
                 .lease
                 .as_ref()
@@ -911,7 +927,10 @@ impl Router {
                 blocks.push(Block::Leased);
                 continue;
             }
-            let view = runtime.view(&target.model, free_unlimited, policy.min_interval, now);
+            let mut view = runtime.view(&target.model, free_unlimited, policy.min_interval, now);
+            if let Some(provider) = &provider {
+                view.priority = provider.account_priority(&account);
+            }
             if view.status != AccountStatus::Active {
                 blocks.push(Block::Status(view.status));
                 continue;
@@ -928,6 +947,13 @@ impl Router {
         }
         if !in_scope {
             return Err(scope_error(filter));
+        }
+        if ready.is_empty() && blocks.is_empty() && unsupported_model {
+            return Err(
+                ChatError::new(Kind::BadRequest, "model is not enabled for this account")
+                    .with_code("invalid_request")
+                    .with_status(400),
+            );
         }
         if credit_only {
             let credit_account = snapshot.accounts.iter().any(|runtime| {
