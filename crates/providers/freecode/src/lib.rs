@@ -459,7 +459,9 @@ impl FreecodeProvider {
             form_encode(&current.refresh_token),
             form_encode(&current.client_id),
         );
-        let url = format!("{}{TOKEN_PATH}", self.cfg.auth_url);
+        let auth_url = self.auth_url(Some(&current));
+        let api_url = self.api_url(Some(&current));
+        let url = format!("{auth_url}{TOKEN_PATH}");
         let headers = self.headers(acc).await;
         let response = self
             .send(
@@ -508,8 +510,8 @@ impl FreecodeProvider {
         }
         let mut refreshed = current;
         refreshed.apply_token(&payload);
-        refreshed.api_url = self.cfg.api_url.clone();
-        refreshed.auth_url = self.cfg.auth_url.clone();
+        refreshed.api_url = api_url;
+        refreshed.auth_url = auth_url;
         gate.store(refreshed.clone());
         // The rotated refresh token must reach the store or the next process
         // start spends a dead token and needs a manual login.
@@ -532,8 +534,44 @@ impl FreecodeProvider {
         credential
             .map(|credential| credential.api_url.as_str())
             .filter(|url| !url.is_empty())
-            .map(str::to_string)
+            .map(|url| url.trim_end_matches('/').to_string())
             .unwrap_or_else(|| self.cfg.api_url.clone())
+    }
+
+    fn auth_url(&self, credential: Option<&Credential>) -> String {
+        credential
+            .map(|credential| credential.auth_url.as_str())
+            .filter(|url| !url.is_empty())
+            .map(|url| url.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| self.cfg.auth_url.clone())
+    }
+
+    /// Fetches `/api/workspace/funded-models` with reactive 401 refresh and
+    /// single retry (matching the old bridge's `Upstream.fetchModelList`).
+    async fn fetch_models(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
+        let gate = self.gate(acc)?;
+        let credential = self.access(acc, &gate).await?;
+        let url = format!("{}{MODELS_PATH}", self.api_url(Some(&credential)));
+        let response = self
+            .send_authenticated(
+                acc,
+                &gate,
+                RequestSpec {
+                    method: reqwest::Method::GET,
+                    url,
+                    body: None,
+                    content_type: None,
+                },
+                &[],
+            )
+            .await?;
+        let status = response.status().as_u16();
+        let retry_after = retry_after(response.headers());
+        let body = response.bytes_bounded(MAX_BUFFERED_BODY_BYTES).await?;
+        if !(200..300).contains(&status) {
+            return Err(api_error(status, &body, retry_after));
+        }
+        catalog::parse_models(&body)
     }
 
     /// Upstream model list. A failing refresh never empties the catalogue: the
@@ -543,33 +581,7 @@ impl FreecodeProvider {
         if self.catalog.fresh().is_some() {
             return Ok(());
         }
-        let gate = self.gate(acc)?;
-        let credential = self.access(acc, &gate).await?;
-        let url = format!("{}{MODELS_PATH}", self.api_url(Some(&credential)));
-        let headers = self.headers(acc).await;
-        let response = self
-            .send(
-                &headers,
-                RequestSpec {
-                    method: reqwest::Method::GET,
-                    url,
-                    body: None,
-                    content_type: None,
-                },
-                Signed {
-                    jwk: &credential.dpop_priv_jwk,
-                    token: Some(&credential.access_token),
-                    proxy: acc.proxy_url.as_deref(),
-                },
-            )
-            .await?;
-        let status = response.status().as_u16();
-        let retry_after = retry_after(response.headers());
-        let body = response.bytes_bounded(MAX_BUFFERED_BODY_BYTES).await?;
-        if !(200..300).contains(&status) {
-            return Err(api_error(status, &body, retry_after));
-        }
-        let models = catalog::parse_models(&body)?;
+        let models = self.fetch_models(acc).await?;
         self.catalog.store(models);
         Ok(())
     }
@@ -661,6 +673,27 @@ impl Provider for FreecodeProvider {
             );
         }
         Ok(self.catalog.snapshot())
+    }
+
+    /// Live authenticated model fetch for `probe_account` so a broken or revoked
+    /// credential surfaces its real error instead of hiding behind the cache.
+    async fn catalog(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
+        let models = self.fetch_models(acc).await?;
+        self.catalog.store(models);
+        Ok(self.catalog.snapshot())
+    }
+
+    async fn rotate_credential(&self, acc: &Account) -> Result<(), ChatError> {
+        let gate = self.gate(acc)?;
+        let current = gate.current();
+        self.refresh(acc, &gate, Some(&current.access_token))
+            .await
+            .map(|_| ())
+    }
+
+    fn retain_accounts(&self, live: &[Account]) {
+        let mut gates = lock(&self.gates);
+        gates.retain(|id, _| live.iter().any(|acc| &acc.id == id));
     }
 
     async fn check_credential(&self, acc: &Account) -> Result<(), ChatError> {

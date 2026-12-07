@@ -579,3 +579,114 @@ async fn refresh_and_check_credential_include_machine_identity_when_meta_omits_i
         );
     }
 }
+
+#[tokio::test]
+async fn models_refreshes_once_on_401_and_retries_with_the_new_token() {
+    let upstream = FakeUpstream::start(vec![
+        ob_core::testkit::Fixture::new("GET", "/api/workspace/funded-models", 401)
+            .header("content-type", "application/json")
+            .chunk(r#"{"error":"unauthorized"}"#, 0),
+        fixture("token_refresh.json"),
+        fixture("models.json"),
+    ])
+    .await
+    .unwrap();
+    let sink = RecordingSink::new();
+    let provider = provider(upstream.base_url(), sink.clone());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    let models = provider.models(&acc).await.unwrap();
+    assert_eq!(models.len(), 2);
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 3, "401, refresh, retry");
+    assert_eq!(requests[0].path, "/api/workspace/funded-models");
+    assert_eq!(requests[1].path, "/api/auth/oauth2/token");
+    assert_eq!(requests[2].path, "/api/workspace/funded-models");
+    assert_eq!(requests[2].headers["authorization"], "DPoP new-token");
+    assert_eq!(sink.saved_refresh_tokens(), vec!["rotated-refresh"]);
+}
+
+#[tokio::test]
+async fn catalog_surfaces_upstream_errors_and_bypasses_warm_cache() {
+    let upstream = FakeUpstream::start(vec![
+        fixture("models.json"),
+        ob_core::testkit::Fixture::new("GET", "/api/workspace/funded-models", 401)
+            .header("content-type", "application/json")
+            .chunk(r#"{"error":"unauthorized"}"#, 0),
+        ob_core::testkit::Fixture::new("POST", "/api/auth/oauth2/token", 400)
+            .header("content-type", "application/json")
+            .chunk(
+                r#"{"error":"invalid_grant","error_description":"revoked"}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let good = account("good", "good-token", "refresh-good", FRESH);
+    let dead = account("dead", "dead-token", "refresh-dead", FRESH);
+
+    // Warm the cache via the healthy account first.
+    assert_eq!(provider.models(&good).await.unwrap().len(), 2);
+
+    // Probing the dead account via `catalog()` must still hit upstream and report Auth error.
+    let error = provider.catalog(&dead).await.unwrap_err();
+    assert_eq!(error.kind, Kind::Auth);
+    assert_eq!(error.code.as_deref(), Some("invalid_grant"));
+}
+
+#[tokio::test]
+async fn rotate_credential_forces_a_refresh_even_when_token_is_fresh() {
+    let upstream = FakeUpstream::start(vec![fixture("token_refresh.json")])
+        .await
+        .unwrap();
+    let sink = RecordingSink::new();
+    let provider = provider(upstream.base_url(), sink.clone());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    provider.rotate_credential(&acc).await.unwrap();
+    assert_eq!(upstream.requests().len(), 1);
+    assert_eq!(upstream.requests()[0].path, "/api/auth/oauth2/token");
+    assert_eq!(sink.saved_refresh_tokens(), vec!["rotated-refresh"]);
+}
+
+#[tokio::test]
+async fn retain_accounts_evicts_deleted_account_gates() {
+    let upstream = FakeUpstream::start(vec![
+        fixture("token_refresh.json"),
+        fixture("stream.json"),
+        fixture("stream.json"),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let expired = account("a1", "old-token", "refresh-1", EXPIRED);
+
+    // First call refreshes and caches "new-token" in the gate for "a1".
+    let _ = provider
+        .chat(&expired, contract_request("contract"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(
+        upstream.requests().last().unwrap().headers["authorization"],
+        "DPoP new-token"
+    );
+
+    // Dropping "a1" via retain_accounts clears its in-memory gate.
+    provider.retain_accounts(&[]);
+
+    // A subsequent call with a fresh snapshot using "fresh-readded" does not reuse the evicted gate.
+    let readded = account("a1", "fresh-readded", "refresh-1", FRESH);
+    let _ = provider
+        .chat(&readded, contract_request("contract"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(
+        upstream.requests().last().unwrap().headers["authorization"],
+        "DPoP fresh-readded"
+    );
+}
