@@ -2206,7 +2206,10 @@ async fn a_command_code_key_is_checked_and_gets_an_initial_model_set() {
     );
     let rows = harness.store.list_accounts().unwrap();
     let cpa = rows.iter().find(|row| row.name == "cpa-go").unwrap();
-    assert_eq!(cpa.priority, 0, "the plan preset must not be stored as an override");
+    assert_eq!(
+        cpa.priority, 0,
+        "the plan preset must not be stored as an override"
+    );
     assert!(
         cpa.meta.get("models").is_none(),
         "custom models in secret JSON must not be clobbered by catalog seeding: {:?}",
