@@ -355,9 +355,9 @@ function ProfileForm({
             if (allowSet.size > 0 && !allowSet.has(m.provider)) return false;
             if (denySet.has(m.provider)) return false;
             if (minCtx > 0 && (m.context ?? 0) < minCtx) return false;
-            if (form.tools && !m.caps?.tools) return false;
-            if (form.vision && !m.caps?.vision) return false;
-            if (form.reasoning && !m.caps?.reasoning) return false;
+            if (form.tools && m.caps?.tools !== "yes") return false;
+            if (form.vision && m.caps?.vision !== "yes") return false;
+            if (form.reasoning && m.caps?.reasoning !== "yes") return false;
             return true;
           })
           .slice(0, 3)

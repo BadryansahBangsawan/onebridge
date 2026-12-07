@@ -412,7 +412,10 @@ export function ModelsPage() {
                             </span>
 
                             <div className="hidden flex-wrap items-center gap-1 md:flex">
-                              {m.caps === null ? (
+                              {m.caps === null ||
+                              (m.caps.tools === "unknown" &&
+                                m.caps.vision === "unknown" &&
+                                m.caps.reasoning === "unknown") ? (
                                 <span className="text-xs text-fg-4">—</span>
                               ) : caps.length === 0 ? (
                                 <span className="text-xs text-fg-3">text</span>

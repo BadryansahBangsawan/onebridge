@@ -141,7 +141,7 @@ const modelCapsKeys: (keyof ModelCaps)[] = ["tools", "vision", "reasoning"];
 /** Capability chips for a model; `null` caps means the provider didn't say. */
 export function capLabels(caps: Model["caps"]): string[] {
   if (caps === null) return [];
-  return modelCapsKeys.filter((k) => caps[k]);
+  return modelCapsKeys.filter((k) => caps[k] === "yes");
 }
 
 export const CAP_LABEL: Record<string, string> = {
