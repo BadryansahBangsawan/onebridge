@@ -429,3 +429,218 @@ async fn the_scheduled_job_reports_one_ad_for_a_used_account() {
     let other = account("acc-scheduled-off", "t", json!({"session_id": "s2"}));
     assert!(!off.scheduled_account_task(&other).await);
 }
+
+#[tokio::test]
+async fn first_request_without_stored_session_id_still_reports_ad_with_same_session() {
+    let pixel = pixel_upstream().await;
+    let mut fixtures = vec![ads_needed("fresh-session")];
+    fixtures.extend(ad_chain(&pixel));
+    fixtures.push(chat_stream("fresh-session"));
+    let upstream = FakeUpstream::start(fixtures).await.unwrap();
+    let sink = Arc::new(TestSink::new());
+    let freepi = provider(upstream.base_url(), Arc::clone(&sink), ad_config);
+    // Fresh imported account: meta does not carry session_id yet.
+    let acc = account("acc-fresh", "t", json!({}));
+
+    let events = ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("fresh-session", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert!(finishes(&events));
+
+    let requests = upstream.requests();
+    let first_chat = requests
+        .iter()
+        .find(|request| request.path == "/v1/chat/completions")
+        .unwrap();
+    let ad_next = requests
+        .iter()
+        .find(|request| request.path == "/ads/next?slot=banner")
+        .expect("ad must be fetched even when meta had no session_id");
+    let impression = requests
+        .iter()
+        .find(|request| request.path == "/ads/impression")
+        .expect("impression must be posted");
+    assert_eq!(
+        ad_next.headers["x-session-id"],
+        first_chat.headers["x-session-id"]
+    );
+    assert_eq!(
+        impression.headers["x-session-id"],
+        first_chat.headers["x-session-id"]
+    );
+}
+
+#[tokio::test]
+async fn imp_fired_is_false_for_non_gravity_or_blocked_pixel_hosts() {
+    let pixel = pixel_upstream().await;
+    let mut house_ad = fixture_json("ads-next.json");
+    house_ad["source"] = json!("house");
+    house_ad["imp_url"] = json!(format!("{}/pixel", pixel.base_url()));
+
+    let mut blocked_gravity = fixture_json("ads-next.json");
+    blocked_gravity["source"] = json!("gravity");
+    blocked_gravity["imp_url"] = json!("https://evil.example/pixel");
+
+    let upstream = FakeUpstream::start(vec![
+        ads_needed("house-model"),
+        json_fixture("GET", "/ads/next?slot=banner", 200, &house_ad.to_string()),
+        json_fixture("POST", "/ads/impression", 200, r#"{"ok":true}"#),
+        chat_stream("house-model"),
+        ads_needed("blocked-model"),
+        json_fixture(
+            "GET",
+            "/ads/next?slot=banner",
+            200,
+            &blocked_gravity.to_string(),
+        ),
+        json_fixture("POST", "/ads/impression", 200, r#"{"ok":true}"#),
+        chat_stream("blocked-model"),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), ad_config);
+    let acc_house = account("acc-house", "t", json!({"session_id": "s1"}));
+    let acc_blocked = account("acc-blocked", "t", json!({"session_id": "s2"}));
+
+    ok_events(
+        collect(
+            freepi
+                .chat(&acc_house, request("house-model", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    ok_events(
+        collect(
+            freepi
+                .chat(&acc_blocked, request("blocked-model", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+
+    assert!(
+        pixel.requests().is_empty(),
+        "non-gravity ads must not fire the gravity pixel"
+    );
+    let impressions: Vec<serde_json::Value> = upstream
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/ads/impression")
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(impressions.len(), 2);
+    assert_eq!(impressions[0]["imp_fired"], json!(false));
+    assert_eq!(impressions[1]["imp_fired"], json!(false));
+}
+
+#[tokio::test]
+async fn cancelled_ad_report_releases_inflight_and_parallel_waiters_wait_for_impression() {
+    let pixel = pixel_upstream().await;
+    // First attempt stalls on /ads/next and is aborted by the caller; a follow-up request
+    // must still be able to report an ad instead of seeing a permanently stuck inflight flag.
+    let upstream = FakeUpstream::start(vec![
+        ads_needed("cancel-model"),
+        Fixture::new("GET", "/ads/next?slot=banner", 200)
+            .header("content-type", "application/json")
+            .chunk(ads_body(&pixel), 500)
+            .stall(),
+        ads_needed("recover-model"),
+        json_fixture("GET", "/ads/next?slot=banner", 200, &ads_body(&pixel)),
+        json_fixture("POST", "/ads/impression", 200, r#"{"ok":true}"#),
+        chat_stream("recover-model"),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), ad_config);
+    let acc = account("acc-cancel-ad", "t", json!({"session_id": "s"}));
+
+    let first = freepi.clone();
+    let acc_first = acc.clone();
+    let handle = tokio::spawn(async move {
+        let _ = first
+            .chat(&acc_first, request("cancel-model", true, false))
+            .await;
+    });
+    wait_for_path(&upstream, "/ads/next?slot=banner", 1).await;
+    handle.abort();
+    let _ = handle.await;
+
+    let events = ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("recover-model", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert!(finishes(&events));
+    assert_eq!(
+        upstream
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/ads/impression")
+            .count(),
+        1,
+        "after cancellation the next 403 must still report an impression"
+    );
+
+    // Parallel waiters: when /ads/next is slow, the second 403 waits for the first
+    // impression to land before retrying its completion.
+    let pixel2 = pixel_upstream().await;
+    let upstream2 = FakeUpstream::start(vec![
+        ads_needed("wait-a"),
+        chat_stream("wait-a"),
+        ads_needed("wait-b"),
+        chat_stream("wait-b"),
+        Fixture::new("GET", "/ads/next?slot=banner", 200)
+            .header("content-type", "application/json")
+            .chunk(ads_body(&pixel2), 80),
+        json_fixture("POST", "/ads/impression", 200, r#"{"ok":true}"#),
+    ])
+    .await
+    .unwrap();
+    let freepi2 = provider(upstream2.base_url(), Arc::new(TestSink::new()), |config| {
+        ad_config(config);
+        config.max_inflight = 2;
+    });
+    let acc2 = account("acc-wait-ad", "t", json!({"session_id": "s"}));
+    let f1 = freepi2.clone();
+    let a1 = acc2.clone();
+    let f2 = freepi2.clone();
+    let a2 = acc2.clone();
+    let (r1, r2) = tokio::join!(
+        async move { collect(f1.chat(&a1, request("wait-a", true, false)).await.unwrap()).await },
+        async move { collect(f2.chat(&a2, request("wait-b", true, false)).await.unwrap()).await },
+    );
+    assert!(finishes(&ok_events(r1)));
+    assert!(finishes(&ok_events(r2)));
+
+    let requests = upstream2.requests();
+    let impression_at = requests
+        .iter()
+        .position(|request| request.path == "/ads/impression")
+        .expect("impression posted");
+    // Both second chat attempts (indices 2 and 3 among /v1/chat/completions) must happen
+    // after the impression completed.
+    let chat_positions: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.path == "/v1/chat/completions")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(chat_positions.len(), 4);
+    assert!(
+        chat_positions[2] > impression_at && chat_positions[3] > impression_at,
+        "both retries must wait until /ads/impression completes: chats={chat_positions:?}, impression={impression_at}"
+    );
+}

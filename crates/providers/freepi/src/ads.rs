@@ -4,11 +4,12 @@
 //! single-flight without holding a lock across the network call. `last_ad_reported_at` is
 //! written only after `/ads/impression` returns 2xx.
 
-use std::time::Duration;
+use std::{collections::HashMap, sync::Mutex as StdMutex, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ob_core::{Account, ChatRequest, Message, Role, http::send_with_header_timeout};
+use ob_core::{Account, AccountId, ChatRequest, Message, Role, http::send_with_header_timeout};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use crate::{config::ClientIdentity, meta};
 
@@ -17,10 +18,57 @@ const AD_CONTEXT_BYTES: usize = 4096;
 const AD_TIMEOUT: Duration = Duration::from_secs(5);
 const PIXEL_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct AdState {
     pub(crate) last_reported_ms: i64,
-    pub(crate) inflight: bool,
+    pub(crate) inflight: Option<watch::Receiver<bool>>,
+}
+
+struct InflightGuard<'a> {
+    ads: &'a StdMutex<HashMap<AccountId, AdState>>,
+    account: AccountId,
+    done: Option<watch::Sender<bool>>,
+}
+
+impl<'a> InflightGuard<'a> {
+    fn finish(mut self, reported_ms: Option<i64>) {
+        {
+            let mut states = self
+                .ads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(state) = states.get_mut(&self.account) {
+                state.inflight = None;
+                if let Some(ms) = reported_ms {
+                    state.last_reported_ms = ms;
+                }
+            }
+        }
+        if let Some(done) = self.done.take() {
+            let _ = done.send(true);
+        }
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            {
+                let mut states = self
+                    .ads
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(state) = states.get_mut(&self.account) {
+                    state.inflight = None;
+                }
+            }
+            let _ = done.send(true);
+        }
+    }
+}
+
+fn is_throttled(last_reported_ms: i64, now_ms: i64, throttle_ms: i64) -> bool {
+    last_reported_ms > 0 && now_ms >= last_reported_ms && (now_ms - last_reported_ms) < throttle_ms
 }
 
 /// `x-ad-context`: base64url of the last user and assistant message, each clipped. `None`
@@ -98,42 +146,51 @@ impl super::provider::Inner {
         turn_id: &str,
         context: Option<&str>,
     ) -> bool {
-        let now = crate::error::now_ms();
-        {
+        let throttle_ms = self.cfg.ad_throttle.as_millis() as i64;
+        let (wait_for, done_tx) = {
+            let now = crate::error::now_ms();
             let mut states = self
                 .ads
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let state = states.entry(acc.id.clone()).or_insert(AdState {
+            let state = states.entry(acc.id.clone()).or_insert_with(|| AdState {
                 last_reported_ms: meta::last_ad_reported_ms(&acc.meta),
-                inflight: false,
+                inflight: None,
             });
-            if now.saturating_sub(state.last_reported_ms) < self.cfg.ad_throttle.as_millis() as i64
-            {
+            if is_throttled(state.last_reported_ms, now, throttle_ms) {
                 return true;
             }
-            if state.inflight {
-                return false;
+            if let Some(rx) = &state.inflight {
+                (Some(rx.clone()), None)
+            } else {
+                let (tx, rx) = watch::channel(false);
+                state.inflight = Some(rx);
+                (None, Some(tx))
             }
-            state.inflight = true;
+        };
+
+        if let Some(mut rx) = wait_for {
+            let _ = rx.wait_for(|done| *done).await;
+            let now = crate::error::now_ms();
+            let states = self
+                .ads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            return states
+                .get(&acc.id)
+                .is_some_and(|state| is_throttled(state.last_reported_ms, now, throttle_ms));
         }
 
+        let guard = InflightGuard {
+            ads: &self.ads,
+            account: acc.id.clone(),
+            done: done_tx,
+        };
         let reported_ms = self
             .send_ad(acc, turn_id, context)
             .await
             .then(crate::error::now_ms);
-        {
-            let mut states = self
-                .ads
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(state) = states.get_mut(&acc.id) {
-                state.inflight = false;
-                if let Some(ms) = reported_ms {
-                    state.last_reported_ms = ms;
-                }
-            }
-        }
+        guard.finish(reported_ms);
 
         if let Some(ms) = reported_ms {
             if let Err(error) = self
@@ -158,7 +215,7 @@ impl super::provider::Inner {
     }
 
     async fn send_ad(&self, acc: &Account, turn_id: &str, context: Option<&str>) -> bool {
-        let Some(session) = meta::session_id(&acc.meta) else {
+        let Ok(session) = self.session_id(acc).await else {
             return false;
         };
         let Some(token) = acc.secret.expose_str().filter(|token| !token.is_empty()) else {
@@ -175,7 +232,7 @@ impl super::provider::Inner {
         let mut request = client
             .get(format!("{base}/ads/next?slot=banner"))
             .bearer_auth(token)
-            .header("x-session-id", session)
+            .header("x-session-id", session.as_str())
             .header("x-turn-id", turn_id)
             .header("x-client-version", version)
             .header("x-client-os", identity.os)
@@ -215,11 +272,13 @@ impl super::provider::Inner {
         };
 
         // Follow the Gravity pixel before reporting the impression, as the old bridge did.
-        // The URL is upstream-controlled and fetched server-side, so only Gravity hosts pass.
-        let imp_url = ad
-            .get("imp_url")
-            .and_then(Value::as_str)
-            .filter(|url| pixel_host_allowed(url, &self.cfg.pixel_hosts));
+        // Only Gravity creatives carry a tracked pixel, and the URL is upstream-controlled
+        // so only allowlisted Gravity hosts are fetched.
+        let is_gravity = ad.get("source").and_then(Value::as_str) == Some("gravity");
+        let imp_url = is_gravity
+            .then(|| ad.get("imp_url").and_then(Value::as_str))
+            .flatten()
+            .filter(|url| !url.is_empty() && pixel_host_allowed(url, &self.cfg.pixel_hosts));
         if let Some(imp_url) = imp_url
             && let Ok(request) = client
                 .get(imp_url)
@@ -232,15 +291,13 @@ impl super::provider::Inner {
         let payload = json!({
             "ad_id": ad_id,
             "click_token": click_token,
-            // The old bridge reports a pixel only for a Gravity creative that carried one.
-            "imp_fired": ad.get("source").and_then(Value::as_str) == Some("gravity")
-                && ad.get("imp_url").is_some_and(Value::is_string),
+            "imp_fired": imp_url.is_some(),
         });
         let Ok(request) = client
             .post(format!("{base}/ads/impression"))
             .bearer_auth(token)
             .header("content-type", "application/json")
-            .header("x-session-id", session)
+            .header("x-session-id", session.as_str())
             .json(&payload)
             .build()
         else {
