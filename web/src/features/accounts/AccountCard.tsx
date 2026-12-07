@@ -85,11 +85,11 @@ export function AccountCard({
             checked={selected}
             onChange={(e) => onSelect(e.target.checked)}
             aria-label={`Select ${accountTitle(a)}`}
-            className="peer sr-only"
+            className="peer absolute inset-0 cursor-pointer opacity-0"
           />
           <span
             aria-hidden
-            className={`grid size-[18px] place-items-center rounded-[5px] border transition-colors peer-focus-visible:outline-2 peer-focus-visible:outline-lime ${
+            className={`pointer-events-none grid size-[18px] place-items-center rounded-[5px] border transition-colors peer-focus-visible:outline-2 peer-focus-visible:outline-lime ${
               selected ? "border-lime bg-lime text-ink" : "border-[#3f3f46] bg-transparent hover:border-fg-3"
             }`}
           >

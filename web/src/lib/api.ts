@@ -190,11 +190,11 @@ export interface LoginStart {
   provider: string;
   flow: LoginFlow;
   /** Popup only: what the server is doing while the Chrome window is open. */
-  message?: string;
-  user_code?: string;
-  verification_url?: string;
-  confirm_code?: string;
-  connect_url?: string;
+  message?: string | null;
+  user_code?: string | null;
+  verification_url?: string | null;
+  confirm_code?: string | null;
+  connect_url?: string | null;
   expires_at_ms: number;
   interval_ms: number;
 }
@@ -202,8 +202,8 @@ export interface LoginStart {
 export interface LoginPoll {
   id: string;
   state: LoginState;
-  account_id?: string;
-  error?: { code: string; message: string };
+  account_id?: string | null;
+  error?: { code: string; message: string } | null;
 }
 
 // ---- Overview, logs and usage (M3 admin contract) ----

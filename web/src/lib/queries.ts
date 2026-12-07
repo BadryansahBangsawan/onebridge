@@ -1,5 +1,12 @@
 import { queryOptions } from "@tanstack/react-query";
-import { api, type PromptTargetKind, type RequestFilters, type SettingsKey, type SettingsMap } from "./api";
+import {
+  ApiError,
+  api,
+  type PromptTargetKind,
+  type RequestFilters,
+  type SettingsKey,
+  type SettingsMap,
+} from "./api";
 
 export const capabilitiesQuery = queryOptions({
   queryKey: ["capabilities"],
@@ -17,12 +24,14 @@ export const modelsQuery = queryOptions({ queryKey: ["models"], queryFn: () => a
 
 /** One in-flight login attempt; refetches at the server's interval and immediately on login.state. */
 export function loginPollQuery(id: string, intervalMs: number) {
+  const safeInterval = Number.isFinite(intervalMs) && intervalMs > 0 ? Math.max(500, intervalMs) : 2000;
   return queryOptions({
     queryKey: ["login", id],
     queryFn: () => api.loginFlows.poll(id),
     refetchInterval: (q) => {
+      if (q.state.error instanceof ApiError && q.state.error.status === 404) return false;
       const state = q.state.data?.state;
-      return state === "pending" ? intervalMs : false;
+      return state === undefined || state === "pending" ? safeInterval : false;
     },
     // A login attempt is server state that changes without user input; always read it fresh.
     staleTime: 0,

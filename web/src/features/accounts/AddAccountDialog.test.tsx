@@ -1,0 +1,428 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { Capabilities, Provider } from "../../lib/api";
+import { ShellContext } from "../shell/ShellContext";
+import { AddAccountDialog } from "./AddAccountDialog";
+
+beforeAll(() => {
+  // jsdom does not implement HTMLDialogElement.showModal/close natively.
+  HTMLDialogElement.prototype.showModal = function showModal() {
+    this.setAttribute("open", "");
+  };
+  HTMLDialogElement.prototype.close = function close() {
+    this.removeAttribute("open");
+  };
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+function jsonReply(status: number, body?: unknown) {
+  return new Response(body === undefined ? null : JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function makeProvider(id: string, kind = id, display = id): Provider {
+  return {
+    id,
+    kind,
+    display,
+    enabled: true,
+    health: "idle",
+    accounts_ready: 0,
+    accounts_total: 0,
+    models: 0,
+    endpoint: `/p/${id}/v1`,
+    strategy: "rotate",
+    gates: { rpm: 0, concurrency: 2, queue_wait_ms: 30000, min_interval_ms: 0 },
+    settings: {},
+    removable: kind === "openai-compat",
+  };
+}
+
+const DEFAULT_PROVIDERS: Provider[] = [
+  makeProvider("freecode", "freecode", "FreeCode"),
+  makeProvider("freepi", "freepi", "FreePi"),
+  makeProvider("commandcode", "commandcode", "Command Code"),
+  makeProvider("gemini", "gemini", "Gemini"),
+  makeProvider("free", "free", "Free lane"),
+];
+
+function renderDialog({
+  browserLogin = false,
+  initialProvider,
+  onClose = vi.fn(),
+  open = true,
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } }),
+}: {
+  browserLogin?: boolean;
+  initialProvider?: string;
+  onClose?: () => void;
+  open?: boolean;
+  qc?: QueryClient;
+} = {}) {
+  const caps: Capabilities = {
+    browser_login: browserLogin,
+    version: "0.1.3",
+    auth: "loopback",
+    api_base: "http://127.0.0.1:20199/v1",
+  };
+  const view = render(
+    <QueryClientProvider client={qc}>
+      <ShellContext.Provider value={{ caps, stream: "live", openDrawer: () => {}, openCommand: () => {} }}>
+        <AddAccountDialog open={open} initialProvider={initialProvider} onClose={onClose} />
+      </ShellContext.Provider>
+    </QueryClientProvider>,
+  );
+  return { ...view, onClose, qc };
+}
+
+describe("AddAccountDialog", () => {
+  it("hides unregistered antigravity and lists custom openai-compat providers separately", async () => {
+    const providers = [...DEFAULT_PROVIDERS, makeProvider("nexa", "openai-compat", "Nexa")];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/providers") return jsonReply(200, providers);
+        return jsonReply(404);
+      }),
+    );
+
+    renderDialog();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Nexa" })).toBeTruthy());
+    expect(screen.queryByRole("button", { name: "agy" })).toBeNull();
+  });
+
+  it("shows FreePi connect_url and confirm_code, keeps copy buttons independent, and auto-closes on done", async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+
+    let pollCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/login/start" && init?.method === "POST") {
+          return jsonReply(200, {
+            id: "fp-1",
+            provider: "freepi",
+            flow: "connect_url",
+            connect_url: "https://freepi.ai/connect#t=secret-token",
+            confirm_code: "5D69-Z5SJ",
+            message: null,
+            user_code: null,
+            verification_url: null,
+            expires_at_ms: Date.now() + 300_000,
+            interval_ms: 500,
+          });
+        }
+        if (path === "/api/admin/login/fp-1") {
+          pollCount += 1;
+          return jsonReply(200, {
+            id: "fp-1",
+            state: pollCount === 1 ? "pending" : "done",
+            account_id: pollCount === 1 ? undefined : "acc-1",
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const onClose = vi.fn();
+    renderDialog({ onClose });
+    fireEvent.click(screen.getByRole("button", { name: "FreePi" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to FreePi" }));
+
+    await waitFor(() => expect(screen.getByText("5D69-Z5SJ")).toBeTruthy());
+    expect(screen.getByRole("link", { name: /Open sign-in page/i }).getAttribute("href")).toBe(
+      "https://freepi.ai/connect#t=secret-token",
+    );
+
+    const copyCodeBtn = screen.getByRole("button", { name: /Copy confirmation code/i });
+    const copyLinkBtn = screen.getByRole("button", { name: /Copy sign-in link/i });
+    fireEvent.click(copyCodeBtn);
+    await waitFor(() => expect(copyCodeBtn.textContent).toMatch(/Copied/));
+    expect(copyLinkBtn.textContent).not.toMatch(/Copied/);
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1), { timeout: 2000 });
+  });
+
+  it("shows freecode device_code and preserves user input with a clear message on failure", async () => {
+    let pollCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/login/start" && init?.method === "POST") {
+          return jsonReply(200, {
+            id: "fc-1",
+            provider: "freecode",
+            flow: "device_code",
+            user_code: "BRAW2EDC",
+            verification_url: "https://freecode.sh/activate?user_code=BRAW2EDC",
+            confirm_code: null,
+            connect_url: null,
+            message: null,
+            expires_at_ms: Date.now() + 300_000,
+            interval_ms: 500,
+          });
+        }
+        if (path === "/api/admin/login/fc-1") {
+          pollCount += 1;
+          if (pollCount === 1) return jsonReply(200, { id: "fc-1", state: "pending" });
+          return jsonReply(200, {
+            id: "fc-1",
+            state: "failed",
+            error: { code: "denied", message: "Access denied by user" },
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "freecode" }));
+    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "fc-work" } });
+    fireEvent.change(screen.getByLabelText(/^Group/i), { target: { value: "team" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to freecode" }));
+
+    await waitFor(() => expect(screen.getByText("BRAW2EDC")).toBeTruthy());
+    expect(screen.getByRole("link", { name: /Open verification page/i }).getAttribute("href")).toBe(
+      "https://freecode.sh/activate?user_code=BRAW2EDC",
+    );
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/Access denied by user/), {
+      timeout: 2000,
+    });
+    expect((screen.getByLabelText(/^Name/i) as HTMLInputElement).value).toBe("fc-work");
+    expect((screen.getByLabelText(/^Group/i) as HTMLInputElement).value).toBe("team");
+  });
+
+  it("cancels on server, shows cancelled message, and preserves input on Cancel click", async () => {
+    const cancelledIds: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/login/start" && init?.method === "POST") {
+          return jsonReply(200, {
+            id: "fp-cancel",
+            provider: "freepi",
+            flow: "connect_url",
+            connect_url: "https://freepi.ai/connect#t=xyz",
+            confirm_code: "ABCD-1234",
+            expires_at_ms: Date.now() + 300_000,
+            interval_ms: 5000,
+          });
+        }
+        if (path === "/api/admin/login/fp-cancel" && init?.method === "DELETE") {
+          cancelledIds.push("fp-cancel");
+          return jsonReply(204);
+        }
+        if (path === "/api/admin/login/fp-cancel") {
+          return jsonReply(200, { id: "fp-cancel", state: "pending" });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "FreePi" }));
+    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "fp-main" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to FreePi" }));
+
+    await waitFor(() => expect(screen.getByText("ABCD-1234")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    await waitFor(() => expect(cancelledIds).toEqual(["fp-cancel"]));
+    await waitFor(() => expect(screen.getByText(/Sign-in was cancelled/i)).toBeTruthy());
+    expect((screen.getByLabelText(/^Name/i) as HTMLInputElement).value).toBe("fp-main");
+  });
+
+  it("cancels an in-flight login session when the dialog is closed via Close button", async () => {
+    const cancelledIds: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/login/start" && init?.method === "POST") {
+          return jsonReply(200, {
+            id: "gem-1",
+            provider: "gemini",
+            flow: "popup",
+            message: "A Chrome window opened on the machine running OneBridge; finish signing in there.",
+            expires_at_ms: Date.now() + 300_000,
+            interval_ms: 5000,
+          });
+        }
+        if (path === "/api/admin/login/gem-1" && init?.method === "DELETE") {
+          cancelledIds.push("gem-1");
+          return jsonReply(204);
+        }
+        if (path === "/api/admin/login/gem-1") {
+          return jsonReply(200, { id: "gem-1", state: "pending" });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const onClose = vi.fn();
+    renderDialog({ browserLogin: true, onClose });
+    fireEvent.click(screen.getByRole("button", { name: /Launch browser/i }));
+
+    await waitFor(() => expect(screen.getByText(/Waiting for the Chrome window/i)).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+    await waitFor(() => expect(cancelledIds).toEqual(["gem-1"]));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("disables Isolated browser when browser_login is false and normalizes JSON cookie paste", async () => {
+    let submittedBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/accounts" && init?.method === "POST") {
+          submittedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(201, { id: "a1", provider: "gemini", name: "gem1" });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const onClose = vi.fn();
+    renderDialog({ browserLogin: false, onClose });
+
+    const browserOption = screen.getByRole("button", { name: /Isolated browser/i }) as HTMLButtonElement;
+    expect(browserOption.disabled).toBe(true);
+
+    const cookiesJson = JSON.stringify([
+      { name: "SID", value: "s1" },
+      { name: "SAPISID", value: "sap1" },
+      { name: "__Secure-1PSID", value: "p1" },
+      { name: "OSID", value: "o1" },
+    ]);
+    fireEvent.change(screen.getByLabelText("Cookies"), { target: { value: cookiesJson } });
+    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "gem1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add account" }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(submittedBody).toMatchObject({
+      provider: "gemini",
+      name: "gem1",
+      secret: "SID=s1; SAPISID=sap1; __Secure-1PSID=p1; OSID=o1",
+    });
+  });
+
+  it("clears previous submission error when switching providers", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/accounts" && init?.method === "POST") {
+          return jsonReply(400, {
+            error: { code: "credential_rejected", message: "Key rejected by upstream" },
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "Command Code" }));
+    fireEvent.change(screen.getByLabelText("API key"), { target: { value: "user_badkey" } });
+    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "cc1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add account" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/Key rejected by upstream/));
+    fireEvent.click(screen.getByRole("button", { name: "FreePi" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows expiry notice and keeps input when a login attempt expires", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/login/start" && init?.method === "POST") {
+          return jsonReply(200, {
+            id: "fc-exp",
+            provider: "freecode",
+            flow: "device_code",
+            user_code: "EXPIRE01",
+            verification_url: "https://freecode.sh/activate?user_code=EXPIRE01",
+            expires_at_ms: Date.now() + 60_000,
+            interval_ms: 500,
+          });
+        }
+        if (path === "/api/admin/login/fc-exp") {
+          return jsonReply(200, { id: "fc-exp", state: "expired" });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "freecode" }));
+    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "fc-exp-name" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to freecode" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/This attempt expired/i));
+    expect((screen.getByLabelText(/^Name/i) as HTMLInputElement).value).toBe("fc-exp-name");
+  });
+
+  it("shows antigravity when registered, validates Command Code keys inline, and supports Gemini popup when browser_login is true", async () => {
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/api/admin/providers") {
+        return jsonReply(200, [
+          ...DEFAULT_PROVIDERS,
+          makeProvider("antigravity", "antigravity", "Antigravity"),
+        ]);
+      }
+      if (path === "/api/admin/login/start" && init?.method === "POST") {
+        return jsonReply(200, {
+          id: "gem-pop",
+          provider: "gemini",
+          flow: "popup",
+          message: "A Chrome window opened on the machine running OneBridge; finish signing in there.",
+          expires_at_ms: Date.now() + 300_000,
+          interval_ms: 5000,
+        });
+      }
+      if (path === "/api/admin/login/gem-pop") {
+        return jsonReply(200, { id: "gem-pop", state: "pending" });
+      }
+      return jsonReply(404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderDialog({ browserLogin: true });
+    await waitFor(() => expect(screen.getByRole("button", { name: "agy" })).toBeTruthy());
+
+    // Command Code rejects non-user_ key inline without calling POST /api/admin/accounts and preserves input.
+    fireEvent.click(screen.getByRole("button", { name: "Command Code" }));
+    fireEvent.change(screen.getByLabelText("API key"), { target: { value: "sk-wrong" } });
+    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "cc1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add account" }));
+    expect(screen.getByText(/Command Code API keys start with user_/i)).toBeTruthy();
+    expect(screen.getByLabelText("API key").getAttribute("aria-invalid")).toBe("true");
+    expect((screen.getByLabelText("API key") as HTMLInputElement).value).toBe("sk-wrong");
+    expect(fetchMock.mock.calls.some(([p]) => p === "/api/admin/accounts")).toBe(false);
+
+    // Gemini with browser_login: true starts popup flow and shows the server message once.
+    fireEvent.click(screen.getByRole("button", { name: "Gemini" }));
+    const launchBtn = screen.getByRole("button", { name: /Launch browser/i }) as HTMLButtonElement;
+    expect(launchBtn.disabled).toBe(false);
+    fireEvent.click(launchBtn);
+
+    await waitFor(() =>
+      expect(screen.getAllByText(/A Chrome window opened on the machine running OneBridge/i)).toHaveLength(1),
+    );
+  });
+});

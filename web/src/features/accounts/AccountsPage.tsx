@@ -58,6 +58,7 @@ export function AccountsPage() {
   const [bulkDelete, setBulkDelete] = useState(false);
   const [bulkMessage, setBulkMessage] = useState<string | null>(null);
   const [refreshingQuota, setRefreshingQuota] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const now = useNow(1000);
 
@@ -69,14 +70,21 @@ export function AccountsPage() {
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ["accounts"] });
     void qc.invalidateQueries({ queryKey: ["providers"] });
+    void qc.invalidateQueries({ queryKey: ["models"] });
+    void qc.invalidateQueries({ queryKey: ["overview"] });
   };
 
   async function refreshAllQuota() {
     if (refreshingQuota) return;
     setRefreshingQuota(true);
+    setRefreshError(null);
     try {
       const activeIds = all.filter((a) => a.status !== "paused").map((a) => a.id);
-      await Promise.allSettled(activeIds.map((id) => api.accounts.probe(id)));
+      const results = await Promise.allSettled(activeIds.map((id) => api.accounts.probe(id)));
+      const failed = results.filter((r) => r.status === "rejected").length;
+      if (failed > 0) {
+        setRefreshError(`${failed} of ${activeIds.length} accounts could not be refreshed.`);
+      }
       refresh();
     } finally {
       setRefreshingQuota(false);
@@ -85,7 +93,15 @@ export function AccountsPage() {
 
   const remove = useMutation({
     mutationFn: (id: string) => api.accounts.remove(id),
-    onSuccess: refresh,
+    onSuccess: (_data, id) => {
+      setSelected((s) => {
+        if (!s.has(id)) return s;
+        const next = new Set(s);
+        next.delete(id);
+        return next;
+      });
+      refresh();
+    },
   });
 
   const bulk = useMutation({
@@ -160,16 +176,18 @@ export function AccountsPage() {
         <Plus size={15} />
         Add account
       </Button>
-      <Button
-        variant="secondary"
-        size="icon"
-        onClick={() => setMobileSearchOpen((v) => !v)}
-        aria-label="Filter accounts"
-        aria-expanded={mobileSearchOpen}
-        className="sm:hidden"
-      >
-        <Search size={17} />
-      </Button>
+      {all.length > 0 && (
+        <Button
+          variant="secondary"
+          size="icon"
+          onClick={() => setMobileSearchOpen((v) => !v)}
+          aria-label="Filter accounts"
+          aria-expanded={mobileSearchOpen}
+          className="sm:hidden"
+        >
+          <Search size={17} />
+        </Button>
+      )}
       <Button
         variant="primary"
         size="icon"
@@ -219,6 +237,12 @@ export function AccountsPage() {
             Sign in to a provider or paste an API key, and its accounts show up here with quota and status.
           </Empty>
         </section>
+      )}
+
+      {refreshError && (
+        <p role="alert" className="mb-4 rounded-xl bg-bad/10 px-3.5 py-2 text-[13px] text-bad">
+          {refreshError}
+        </p>
       )}
 
       {all.length > 0 && (
