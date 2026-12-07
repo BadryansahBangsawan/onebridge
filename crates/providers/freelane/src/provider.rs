@@ -114,6 +114,20 @@ impl FreelaneProvider {
         Ok(reports)
     }
 
+    /// Loads persisted probe verdicts at startup, so a model hidden before a restart stays
+    /// hidden until a probe passes again (PRD §5.6.1).
+    pub fn set_probe_reports(&self, reports: Vec<ProbeReport>) {
+        let mut catalog = self
+            .inner
+            .catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        catalog.probes = reports
+            .into_iter()
+            .map(|report| (report.model.clone(), report))
+            .collect();
+    }
+
     /// Probes kept in memory, for the server to persist after `probe_all`.
     pub fn probe_reports(&self) -> Vec<ProbeReport> {
         self.inner
@@ -353,4 +367,35 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(id: &str) -> Model {
+        Model {
+            id: id.to_string(),
+            display: None,
+            context: None,
+            caps: Default::default(),
+        }
+    }
+
+    #[test]
+    fn stored_probe_reports_hide_models_before_the_first_probe_round() {
+        let provider = FreelaneProvider::new(FreelaneConfig::default()).unwrap();
+        provider.set_probe_enabled(true);
+        provider.set_probe_reports(vec![ProbeReport {
+            model: "bad-free".to_string(),
+            state: ProbeState::Unavailable,
+            checked_at_ms: 1,
+            detail: Some("404".to_string()),
+        }]);
+        let visible = provider
+            .inner
+            .visible_models(vec![model("good-free"), model("bad-free")]);
+        assert_eq!(visible.len(), 1, "{visible:?}");
+        assert_eq!(visible[0].id, "good-free");
+    }
 }

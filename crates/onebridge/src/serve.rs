@@ -373,6 +373,24 @@ fn build_providers(
         })
         .map_err(|error| anyhow::anyhow!("free lane provider: {error}"))?,
     );
+    // Probe verdicts survive a restart: a model hidden by the last round stays hidden until
+    // a probe passes again (PRD §5.6.1).
+    if let Ok(rows) = store.probe_reports("free") {
+        freelane.set_probe_reports(
+            rows.into_iter()
+                .map(|row| ob_freelane::ProbeReport {
+                    model: row.model,
+                    state: match row.state.as_str() {
+                        "available" => ob_freelane::ProbeState::Available,
+                        "unavailable" => ob_freelane::ProbeState::Unavailable,
+                        _ => ob_freelane::ProbeState::Unknown,
+                    },
+                    checked_at_ms: row.checked_at_ms,
+                    detail: row.detail,
+                })
+                .collect(),
+        );
+    }
     extra_jobs.push(JobSpec {
         name: "freelane_probe",
         every: Duration::from_secs(60 * 60),
