@@ -620,6 +620,10 @@ impl Router {
 
     /// Walk ordered model ids until one commits. Combo and auto chains share this: the same
     /// attempt budget, the same pre-commit failover rule and the same skip events.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one walker shared by combo and auto chains"
+    )]
     async fn chat_chain(
         &self,
         label: &str,

@@ -1792,9 +1792,9 @@ impl Store {
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
                 "WITH RECURSIVE days(d) AS (
-                     SELECT date('now', ?1)
+                     SELECT date('now', ?1, ?2)
                      UNION ALL
-                     SELECT date(d, '+1 day') FROM days WHERE d < date('now', ?1)
+                     SELECT date(d, '+1 day') FROM days WHERE d < date('now', ?2)
                  ),
                  live AS (
                      SELECT day, requests,

@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn stored_probe_reports_hide_models_before_the_first_probe_round() {
-        let provider = FreelaneProvider::new(FreelaneConfig::default()).unwrap();
+        let provider = FreelaneProvider::new(FreelaneConfig::default()).expect("provider");
         provider.set_probe_enabled(true);
         provider.set_probe_reports(vec![ProbeReport {
             model: "bad-free".to_string(),
