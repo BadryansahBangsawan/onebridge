@@ -140,7 +140,7 @@ pub(crate) async fn patch_account(
     Path(id): Path<String>,
     AdminJson(body): AdminJson<Value>,
 ) -> Response {
-    result(ctx.surface.patch_account(&id, body), false)
+    result(ctx.surface.patch_account(&id, body).await, false)
 }
 
 pub(crate) async fn delete_account(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {

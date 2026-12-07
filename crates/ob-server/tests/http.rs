@@ -3896,3 +3896,94 @@ async fn telegram_threshold_and_r2_defaults_are_served() {
     assert_eq!(r2["secret_set"], false, "{r2}");
     assert!(r2.get("secret_hint").is_none(), "{r2}");
 }
+
+#[tokio::test]
+async fn account_patch_sets_commandcode_models_and_freepi_auto_ad() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![
+                account("fake", "a", 0, None),
+                account("commandcode", "cc", 0, None),
+                account("freepi", "fp", 0, None),
+            ],
+            extra_providers: vec![
+                (
+                    "commandcode".to_string(),
+                    vec![Model {
+                        id: "cmd-model".to_string(),
+                        display: Some("cmd-model".to_string()),
+                        context: Some(128_000),
+                        caps: Default::default(),
+                    }],
+                ),
+                (
+                    "freepi".to_string(),
+                    vec![Model {
+                        id: "fpi-model".to_string(),
+                        display: Some("fpi-model".to_string()),
+                        context: Some(128_000),
+                        caps: Default::default(),
+                    }],
+                ),
+            ],
+            settings: vec![
+                ("provider.commandcode.enabled", json!(true)),
+                ("provider.freepi.enabled", json!(true)),
+            ],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let accounts = admin_call(&harness, Method::GET, "/api/admin/accounts", None)
+        .await
+        .1;
+    let cc_id = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["provider"] == "commandcode")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fp_id = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["provider"] == "freepi")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{cc_id}"),
+        Some(&json!({"models": ["cmd-model"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["details"]["models"], json!(["cmd-model"]), "{value}");
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{cc_id}"),
+        Some(&json!({"models": ["missing-model"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "unknown_model", "{value}");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{fp_id}"),
+        Some(&json!({"auto_ad": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["details"]["auto_ad"], false, "{value}");
+}

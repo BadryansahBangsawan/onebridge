@@ -1693,15 +1693,56 @@ impl Surface {
         Ok((id, updated))
     }
 
-    pub fn patch_account(&self, id: &str, body: Value) -> Result<Value, ApiError> {
+    pub async fn patch_account(&self, id: &str, body: Value) -> Result<Value, ApiError> {
         let body: PatchAccount = serde_json::from_value(body)
             .map_err(|error| ApiError::invalid(format!("invalid patch: {error}")))?;
+        let account_id = AccountId(id.to_string());
+        let account = self.inner.store.load_account(&account_id)?;
+        let mut meta_patch = serde_json::Map::new();
+        if let Some(models) = &body.models {
+            if account.provider != "commandcode" {
+                return Err(ApiError::invalid(
+                    "models is only available for commandcode accounts",
+                ));
+            }
+            if models.iter().any(|model| model.trim().is_empty()) {
+                return Err(ApiError::invalid("models must not contain an empty id"));
+            }
+            let provider = self
+                .provider("commandcode")
+                .ok_or_else(|| ApiError::unsupported("commandcode is not enabled"))?;
+            let catalog = tokio::time::timeout(PROBE_TIMEOUT, provider.catalog(&account))
+                .await
+                .map_err(|_| {
+                    ApiError::new(504, "upstream_timeout", "the upstream did not answer")
+                })??;
+            if let Some(unknown) = models
+                .iter()
+                .find(|model| !catalog.iter().any(|known| &known.id == *model))
+            {
+                return Err(ApiError::new(
+                    400,
+                    "unknown_model",
+                    format!("the Command Code catalog has no model `{unknown}`"),
+                ));
+            }
+            meta_patch.insert("models".to_string(), json!(models));
+        }
+        if let Some(auto_ad) = body.auto_ad {
+            if account.provider != "freepi" {
+                return Err(ApiError::invalid(
+                    "auto_ad is only available for freepi accounts",
+                ));
+            }
+            meta_patch.insert("auto_ad".to_string(), json!(auto_ad));
+        }
         let mut patch = AccountPatch {
             label: body.label.map(Some),
             group: body.group.map(Some),
             priority: body.priority,
             plan: body.plan.map(Some),
             proxy_url: body.proxy_url.map(Some),
+            meta_patch: (!meta_patch.is_empty()).then(|| Value::Object(meta_patch)),
             ..AccountPatch::default()
         };
         if let Some(status) = body.status.as_deref() {
@@ -1721,7 +1762,6 @@ impl Surface {
                 }
             }
         }
-        let account_id = AccountId(id.to_string());
         self.inner.store.update_account(&account_id, patch)?;
         self.rebuild()?;
         let row = self
@@ -4214,6 +4254,12 @@ fn peer_error_message(body: &[u8]) -> String {
 struct PatchAccount {
     #[serde(default)]
     label: Option<String>,
+    /// Command Code's selected model set (PRD §7 account actions).
+    #[serde(default)]
+    models: Option<Vec<String>>,
+    /// FreePi's per-account ad switch; the provider setting stays the default.
+    #[serde(default)]
+    auto_ad: Option<bool>,
     #[serde(default)]
     group: Option<String>,
     #[serde(default)]
@@ -4318,7 +4364,7 @@ fn account_json_full(
 
 /// Only facts a dashboard card shows. Session ids, cookies and tokens never leave the store.
 fn public_details(meta: &Value) -> Value {
-    const PUBLIC: [&str; 8] = [
+    const PUBLIC: [&str; 9] = [
         "handle",
         "email",
         "tier",
@@ -4326,6 +4372,7 @@ fn public_details(meta: &Value) -> Value {
         "in_flight",
         "token_expires_ms",
         "auto_ad",
+        "models",
         "plan",
     ];
     let mut out = serde_json::Map::new();
