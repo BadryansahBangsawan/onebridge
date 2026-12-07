@@ -75,6 +75,7 @@ struct TestProvider {
     browser_login: AtomicBool,
     fail_poll_after_cancel: AtomicBool,
     catalog_result: Mutex<Option<Result<Vec<Model>, ChatError>>>,
+    check_result: Mutex<Option<Result<(), ChatError>>>,
     quota: Mutex<Quota>,
 }
 
@@ -98,6 +99,7 @@ impl TestProvider {
             browser_login: AtomicBool::new(false),
             fail_poll_after_cancel: AtomicBool::new(false),
             catalog_result: Mutex::new(None),
+            check_result: Mutex::new(None),
             quota: Mutex::new(Quota::default()),
         }
     }
@@ -116,6 +118,10 @@ impl TestProvider {
 
     fn set_catalog(&self, result: Result<Vec<Model>, ChatError>) {
         *self.catalog_result.lock().unwrap() = Some(result);
+    }
+
+    fn set_check(&self, result: Result<(), ChatError>) {
+        *self.check_result.lock().unwrap() = Some(result);
     }
 
     fn fail_poll_after_cancel(&self) {
@@ -192,6 +198,10 @@ impl Provider for TestProvider {
             Some(result) => result,
             None => self.models(account).await,
         }
+    }
+
+    async fn check_credential(&self, _account: &Account) -> Result<(), ChatError> {
+        self.check_result.lock().unwrap().clone().unwrap_or(Ok(()))
     }
 
     async fn chat(
@@ -1663,6 +1673,7 @@ async fn a_command_code_key_is_checked_and_gets_an_initial_model_set() {
         "CommandCode key was rejected",
     )
     .with_code("invalid_credentials")));
+    provider.set_catalog(Ok(Vec::new()));
     let harness = build_harness(Arc::clone(&provider), HarnessOptions::default()).await;
 
     let req = json_request(
@@ -1684,6 +1695,7 @@ async fn a_command_code_key_is_checked_and_gets_an_initial_model_set() {
         "a rejected key must not be saved"
     );
 
+    provider.set_check(Ok(()));
     provider.set_catalog(Ok(vec![Model {
         id: "cc-one".to_string(),
         display: None,
@@ -1719,6 +1731,7 @@ async fn probing_an_account_fails_when_its_credential_is_rejected() {
         "CommandCode key was rejected",
     )
     .with_code("invalid_credentials")));
+    provider.set_catalog(Ok(Vec::new()));
     let harness = build_harness(
         Arc::clone(&provider),
         HarnessOptions {

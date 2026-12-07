@@ -31,6 +31,12 @@ pub trait Provider: Send + Sync {
     async fn catalog(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
         self.models(acc).await
     }
+    /// Proves a pasted credential is accepted upstream without spending a completion.
+    /// The default treats `catalog` as proof; a provider whose catalog needs no key
+    /// (Command Code) overrides it.
+    async fn check_credential(&self, _acc: &Account) -> Result<(), ChatError> {
+        Ok(())
+    }
 
     fn responder(&self) -> Option<&dyn Responder> {
         None

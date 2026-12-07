@@ -1262,17 +1262,19 @@ impl Surface {
         } else {
             PROBE_TIMEOUT
         };
-        // Command Code's `models()` is the selected set, which is empty for a fresh key, so
-        // it proves nothing; its `catalog()` hits the upstream and proves the key. Seeding
-        // that catalog as the initial selection makes a dashboard-added key usable at once.
-        let checked = tokio::time::timeout(
-            verify_timeout,
+        // Command Code's `models()` is the selected set, which is empty for a fresh key, and
+        // its catalog endpoint is public, so neither proves the key. `check_credential`
+        // asks an endpoint that answers 401 before body validation; the catalog then seeds
+        // the initial selection so a dashboard-added key is usable at once.
+        let checked = tokio::time::timeout(verify_timeout, async {
             if is_commandcode {
-                provider.catalog(&account)
+                // The public catalog proves nothing about the key; check it first.
+                provider.check_credential(&account).await?;
+                provider.catalog(&account).await
             } else {
-                provider.models(&account)
-            },
-        )
+                provider.models(&account).await
+            }
+        })
         .await
         .map_err(|_| {
             ApiError::new(
@@ -1389,8 +1391,15 @@ impl Surface {
         self.inner.store.save_quota(&account_id, &quota)?;
         self.record_quota(&account_id, &quota);
         self.router().set_quota(&account_id, quota);
-        // `catalog` is the same upstream check a fresh key gets: for Command Code `models`
-        // would answer from the saved selection without touching the network.
+        // A fresh Command Code key is checked against an endpoint that answers 401 before
+        // body validation; `models` would answer from the saved selection offline.
+        if account.provider == "commandcode" {
+            tokio::time::timeout(PROBE_TIMEOUT, provider.check_credential(&account))
+                .await
+                .map_err(|_| {
+                    ApiError::new(504, "upstream_timeout", "the upstream did not answer")
+                })??;
+        }
         let models = tokio::time::timeout(PROBE_TIMEOUT, provider.catalog(&account))
             .await
             .map_err(|_| ApiError::new(504, "upstream_timeout", "the upstream did not answer"))??;
