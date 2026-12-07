@@ -42,6 +42,10 @@ const TOKEN_PATH: &str = "/api/auth/oauth2/token";
 const MESSAGES_PATH: &str = "/api/workspace/inference/v1/messages";
 const MODELS_PATH: &str = "/api/workspace/funded-models";
 const SCOPE: &str = "openid profile email offline_access freecode:inference";
+/// Bounds buffered upstream responses (matching `freecode-bridge`'s `maxUpstreamResponseBytes`).
+pub(crate) const MAX_BUFFERED_BODY_BYTES: usize = 8 << 20;
+/// Bounds error and nonce-challenge bodies so a broken upstream cannot exhaust memory.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 1 << 20;
 
 /// Provider configuration. Timeouts and the optional default egress come from
 /// the app; the per-account `proxy_url` wins over `http.proxy`.
@@ -128,6 +132,75 @@ pub(crate) struct Signed<'a> {
     pub(crate) proxy: Option<&'a str>,
 }
 
+/// Response returned by [`FreecodeProvider::send`]. Usually a live streaming
+/// [`reqwest::Response`], or already buffered when a `400` + `dpop-nonce` body
+/// had to be inspected and turned out not to be a `use_dpop_nonce` challenge.
+pub(crate) enum UpstreamResponse {
+    Stream(Response),
+    Buffered {
+        status: reqwest::StatusCode,
+        headers: reqwest::header::HeaderMap,
+        body: bytes::Bytes,
+    },
+}
+
+impl UpstreamResponse {
+    pub(crate) fn status(&self) -> reqwest::StatusCode {
+        match self {
+            Self::Stream(response) => response.status(),
+            Self::Buffered { status, .. } => *status,
+        }
+    }
+
+    pub(crate) fn headers(&self) -> &reqwest::header::HeaderMap {
+        match self {
+            Self::Stream(response) => response.headers(),
+            Self::Buffered { headers, .. } => headers,
+        }
+    }
+
+    pub(crate) async fn bytes_bounded(self, limit: usize) -> Result<bytes::Bytes, ChatError> {
+        match self {
+            Self::Stream(response) => read_body_bounded(response, limit).await,
+            Self::Buffered { body, .. } => {
+                if body.len() > limit {
+                    Ok(body.slice(..limit))
+                } else {
+                    Ok(body)
+                }
+            }
+        }
+    }
+
+    fn into_response(self) -> Option<Response> {
+        match self {
+            Self::Stream(response) => Some(response),
+            Self::Buffered { .. } => None,
+        }
+    }
+}
+
+pub(crate) async fn read_body_bounded(
+    response: Response,
+    limit: usize,
+) -> Result<bytes::Bytes, ChatError> {
+    let mut stream = response.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(ob_core::http::from_reqwest_error)?;
+        let remaining = limit.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= limit {
+            break;
+        }
+    }
+    Ok(bytes::Bytes::from(buf))
+}
+
 /// Method, target and body of one upstream call, separate from its auth so a
 /// 401 retry can reuse it unchanged.
 #[derive(Clone)]
@@ -206,13 +279,16 @@ impl FreecodeProvider {
     }
 
     /// Sends one DPoP-signed request, retrying once when the server challenges
-    /// the proof with a fresh nonce.
+    /// the proof with a fresh nonce (either `400` + `dpop-nonce` with
+    /// `use_dpop_nonce` in the body, or RFC 9449 `401` + `dpop-nonce` with
+    /// `use_dpop_nonce` in `www-authenticate`). Non-nonce responses are handed
+    /// back intact so callers retain status, headers and body.
     async fn send(
         &self,
         headers: &[(String, String)],
         spec: RequestSpec,
         signed: Signed<'_>,
-    ) -> Result<Response, ChatError> {
+    ) -> Result<UpstreamResponse, ChatError> {
         let client = self.client(signed.proxy)?;
         for attempt in 0..2 {
             let nonce = self.nonces.get(&spec.url);
@@ -248,29 +324,44 @@ impl FreecodeProvider {
                 self.cfg.http.header_timeout,
             )
             .await?;
-            if let Some(next) = response
+            let has_nonce = if let Some(next) = response
                 .headers()
                 .get("dpop-nonce")
                 .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty())
             {
                 self.nonces.set(&spec.url, next);
-            }
-            if response.status() == reqwest::StatusCode::BAD_REQUEST && attempt == 0 {
-                let challenged = response.headers().contains_key("dpop-nonce");
-                if challenged {
-                    let status = response.status().as_u16();
-                    let retry_after = retry_after(&response);
-                    let body = response
-                        .bytes()
-                        .await
-                        .map_err(ob_core::http::from_reqwest_error)?;
+                true
+            } else {
+                false
+            };
+            if attempt == 0 && has_nonce {
+                let status = response.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    let is_nonce_challenge = response
+                        .headers()
+                        .get_all(reqwest::header::WWW_AUTHENTICATE)
+                        .iter()
+                        .filter_map(|value| value.to_str().ok())
+                        .any(|value| value.contains("use_dpop_nonce"));
+                    if is_nonce_challenge {
+                        drop(response);
+                        continue;
+                    }
+                } else if status == reqwest::StatusCode::BAD_REQUEST {
+                    let headers = response.headers().clone();
+                    let body = read_body_bounded(response, MAX_ERROR_BODY_BYTES).await?;
                     if String::from_utf8_lossy(&body).contains("use_dpop_nonce") {
                         continue;
                     }
-                    return Err(api_error(status, &body, retry_after));
+                    return Ok(UpstreamResponse::Buffered {
+                        status,
+                        headers,
+                        body,
+                    });
                 }
             }
-            return Ok(response);
+            return Ok(UpstreamResponse::Stream(response));
         }
         Err(ChatError::new(
             Kind::Auth,
@@ -286,7 +377,7 @@ impl FreecodeProvider {
         gate: &Gate,
         spec: RequestSpec,
         extra: &[(&str, String)],
-    ) -> Result<Response, ChatError> {
+    ) -> Result<UpstreamResponse, ChatError> {
         let credential = self.access(acc, gate).await?;
         let headers = self.merged_headers(acc, extra);
         let response = self
@@ -385,11 +476,8 @@ impl FreecodeProvider {
             )
             .await?;
         let status = response.status().as_u16();
-        let retry_after = retry_after(&response);
-        let body = response
-            .bytes()
-            .await
-            .map_err(ob_core::http::from_reqwest_error)?;
+        let retry_after = retry_after(response.headers());
+        let body = response.bytes_bounded(MAX_ERROR_BODY_BYTES).await?;
         if !(200..300).contains(&status) {
             let mut error = api_error(status, &body, retry_after);
             if matches!(
@@ -474,11 +562,8 @@ impl FreecodeProvider {
             )
             .await?;
         let status = response.status().as_u16();
-        let retry_after = retry_after(&response);
-        let body = response
-            .bytes()
-            .await
-            .map_err(ob_core::http::from_reqwest_error)?;
+        let retry_after = retry_after(response.headers());
+        let body = response.bytes_bounded(MAX_BUFFERED_BODY_BYTES).await?;
         if !(200..300).contains(&status) {
             return Err(api_error(status, &body, retry_after));
         }
@@ -616,11 +701,8 @@ impl Provider for FreecodeProvider {
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
         if !(200..300).contains(&status) {
-            let retry_after = retry_after(&response);
-            let body = response
-                .bytes()
-                .await
-                .map_err(ob_core::http::from_reqwest_error)?;
+            let retry_after = retry_after(response.headers());
+            let body = response.bytes_bounded(MAX_ERROR_BODY_BYTES).await?;
             let error = api_error(status, &body, retry_after);
             // The provider trait has no header channel; the upstream id rides in
             // the message so a client can still quote it.
@@ -632,11 +714,7 @@ impl Provider for FreecodeProvider {
                 None => error,
             });
         }
-        if let Some(request_id) = response
-            .headers()
-            .get("x-freecode-request-id")
-            .and_then(|value| value.to_str().ok())
-        {
+        if let Some(request_id) = upstream_request_id.as_deref() {
             // `Provider` has no per-request header channel; the id is logged so a
             // support ticket can quote it. The router's own request id is what the
             // client sees as `X-OneBridge-Request-Id`.
@@ -646,6 +724,12 @@ impl Provider for FreecodeProvider {
                 "freecode accepted the request"
             );
         }
+        let response = response.into_response().ok_or_else(|| {
+            ChatError::new(
+                Kind::Upstream,
+                "unexpected buffered response on streaming chat",
+            )
+        })?;
         Ok(self.stream_events(response, req.model))
     }
 
@@ -735,9 +819,8 @@ fn status_text(status: u16) -> &'static str {
     }
 }
 
-fn retry_after(response: &Response) -> Option<Duration> {
-    response
-        .headers()
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok())

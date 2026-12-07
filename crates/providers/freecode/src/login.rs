@@ -152,10 +152,7 @@ impl Loginer for FreecodeProvider {
             )
             .await?;
         let status = response.status().as_u16();
-        let body = response
-            .bytes()
-            .await
-            .map_err(ob_core::http::from_reqwest_error)?;
+        let body = response.bytes_bounded(super::MAX_ERROR_BODY_BYTES).await?;
         if !(200..300).contains(&status) {
             return Err(super::api_error(status, &body, None));
         }
@@ -297,11 +294,8 @@ impl FreecodeProvider {
         if (200..300).contains(&status) {
             return Ok(());
         }
-        let retry_after = super::retry_after(&response);
-        let body = response
-            .bytes()
-            .await
-            .map_err(ob_core::http::from_reqwest_error)?;
+        let retry_after = super::retry_after(response.headers());
+        let body = response.bytes_bounded(super::MAX_ERROR_BODY_BYTES).await?;
         Err(super::api_error(status, &body, retry_after))
     }
 }

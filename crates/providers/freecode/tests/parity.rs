@@ -438,3 +438,109 @@ async fn a_stale_account_snapshot_keeps_the_rotated_gate() {
         "DPoP new-token"
     );
 }
+
+#[tokio::test]
+async fn a_400_with_dpop_nonce_and_invalid_grant_still_maps_to_auth() {
+    let upstream = FakeUpstream::start(vec![
+        ob_core::testkit::Fixture::new("POST", "/api/auth/oauth2/token", 400)
+            .header("content-type", "application/json")
+            .header("dpop-nonce", "server-nonce-1")
+            .chunk(
+                r#"{"error":"invalid_grant","error_description":"refresh token revoked"}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", EXPIRED);
+
+    let error = provider
+        .chat(&acc, contract_request("contract"))
+        .await
+        .err()
+        .expect("revoked refresh token must fail");
+    assert_eq!(error.kind, Kind::Auth);
+    assert_eq!(error.code.as_deref(), Some("invalid_grant"));
+    assert_eq!(upstream.requests().len(), 1, "non-nonce 400 is not retried");
+}
+
+#[tokio::test]
+async fn a_400_with_dpop_nonce_on_chat_keeps_the_upstream_request_id() {
+    let upstream = FakeUpstream::start(vec![
+        ob_core::testkit::Fixture::new("POST", "/api/workspace/inference/v1/messages", 400)
+            .header("content-type", "application/json")
+            .header("dpop-nonce", "server-nonce-2")
+            .header("x-freecode-request-id", "req-bad-400")
+            .chunk(
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad prompt"}}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    let error = provider
+        .chat(&acc, contract_request("contract"))
+        .await
+        .err()
+        .expect("400 error");
+    assert_eq!(error.kind, Kind::BadRequest);
+    assert!(
+        error.message.contains("req-bad-400"),
+        "expected upstream request id in error message, got: {}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn dpop_nonce_challenge_retries_once_on_400_and_401() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let upstream = FakeUpstream::start(vec![
+        ob_core::testkit::Fixture::new("POST", "/api/workspace/inference/v1/messages", 400)
+            .header("content-type", "application/json")
+            .header("dpop-nonce", "nonce-from-400")
+            .chunk(r#"{"error":"use_dpop_nonce"}"#, 0),
+        fixture("stream.json"),
+        ob_core::testkit::Fixture::new("POST", "/api/workspace/inference/v1/messages", 401)
+            .header("content-type", "application/json")
+            .header("dpop-nonce", "nonce-from-401")
+            .header("www-authenticate", r#"DPoP error="use_dpop_nonce""#)
+            .chunk(r#"{"error":"use_dpop_nonce"}"#, 0),
+        fixture("stream.json"),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    let _ = provider
+        .chat(&acc, contract_request("contract"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let _ = provider
+        .chat(&acc, contract_request("contract"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 4, "no refresh call on 401 use_dpop_nonce");
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.path == "/api/workspace/inference/v1/messages")
+    );
+    let claims = |idx: usize| -> serde_json::Value {
+        let part = requests[idx].headers["dpop"].split('.').nth(1).unwrap();
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap()
+    };
+    assert_eq!(claims(1)["nonce"], "nonce-from-400");
+    assert_eq!(claims(3)["nonce"], "nonce-from-401");
+}
