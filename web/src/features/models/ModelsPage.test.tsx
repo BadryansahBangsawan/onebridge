@@ -206,4 +206,122 @@ describe("ModelsPage", () => {
     fireEvent.click(within(inspector).getByRole("tab", { name: "Bench" }));
     expect(await within(inspector).findByRole("button", { name: /Run bench/i })).toBeTruthy();
   });
+
+  it("shows Overridden badge in the table, saves manual overrides, and resets to synced values", async () => {
+    let modelState = {
+      id: "prov-a/z-ai/glm-5.3-flash",
+      provider: "prov-a",
+      upstream_id: "z-ai/glm-5.3-flash",
+      display: "GLM Synced",
+      context: 128_000,
+      caps: { tools: "unknown" as const, vision: "no" as const, reasoning: "unknown" as const },
+      status: "ok" as const,
+      new: false,
+      gone: false,
+      overridden: false,
+      last_seen_ms: 1_700_000_000_000,
+    };
+    const calls: { method: string; url: string; body?: unknown }[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const json = (data: unknown, status = 200) =>
+        status === 204
+          ? new Response(null, { status: 204 })
+          : new Response(JSON.stringify(data), {
+              status,
+              headers: { "content-type": "application/json" },
+            });
+
+      if (url.includes("/api/admin/models/prov-a/z-ai%2Fglm-5.3-flash/override") && method === "DELETE") {
+        calls.push({ method, url });
+        modelState = {
+          ...modelState,
+          display: "GLM Synced",
+          context: 128_000,
+          caps: { tools: "unknown", vision: "no", reasoning: "unknown" },
+          overridden: false,
+        };
+        return json(null, 204);
+      }
+      if (url.includes("/api/admin/models/prov-a/z-ai%2Fglm-5.3-flash") && method === "PATCH") {
+        const body = JSON.parse(String(init?.body));
+        calls.push({ method, url, body });
+        modelState = {
+          ...modelState,
+          display: body.display ?? modelState.upstream_id,
+          context: body.context ?? undefined,
+          caps: body.caps ?? modelState.caps,
+          overridden: true,
+        };
+        return json(modelState);
+      }
+      if (url.includes("/api/admin/models")) return json([modelState]);
+      if (url.includes("/api/admin/providers")) return json(PROVIDERS);
+      if (url.includes("/api/admin/bench")) return json([]);
+      if (url.includes("/api/admin/auto-profiles")) return json([]);
+      if (url.includes("/api/admin/combos")) return json([]);
+      if (url.includes("/api/admin/usage")) {
+        return json({
+          totals: {
+            requests: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            tokens_cached: 0,
+            tokens_reasoning: 0,
+            error_rate: 0,
+          },
+          daily: [],
+          by_provider: [],
+          by_model: [],
+        });
+      }
+      return json([]);
+    });
+
+    renderModels();
+    const catalog = await screen.findByRole("region", { name: "Model catalog" });
+    expect(within(catalog).queryByText("Overridden")).toBeNull();
+
+    const inspector = screen.getByRole("region", { name: /^Inspect / });
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Override" }));
+
+    // Invalid context keeps input and blocks PATCH
+    const contextInput = within(inspector).getByLabelText("Context window") as HTMLInputElement;
+    fireEvent.change(contextInput, { target: { value: "-5" } });
+    fireEvent.click(within(inspector).getByRole("button", { name: "Save override" }));
+    expect(await within(inspector).findByText(/positive whole number/i)).toBeTruthy();
+    expect(contextInput.value).toBe("-5");
+    expect(calls).toHaveLength(0);
+
+    // Valid override saves via PATCH with URL-encoded upstream_id
+    const displayInput = within(inspector).getByLabelText("Display name") as HTMLInputElement;
+    fireEvent.change(displayInput, { target: { value: "GLM Custom" } });
+    fireEvent.change(contextInput, { target: { value: "200000" } });
+    const toolsGroup = within(inspector).getByRole("tablist", { name: "Tools capability" });
+    fireEvent.click(within(toolsGroup).getByRole("tab", { name: "Yes" }));
+    fireEvent.click(within(inspector).getByRole("button", { name: "Save override" }));
+
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]).toMatchObject({
+      method: "PATCH",
+      url: "/api/admin/models/prov-a/z-ai%2Fglm-5.3-flash",
+      body: {
+        display: "GLM Custom",
+        context: 200_000,
+        caps: { tools: "yes", vision: "no", reasoning: "unknown" },
+      },
+    });
+    expect(await within(catalog).findByText("Overridden")).toBeTruthy();
+
+    // Reset to synced values sends DELETE and removes Overridden badge
+    fireEvent.click(within(inspector).getByRole("button", { name: /Reset to synced/i }));
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]).toEqual({
+      method: "DELETE",
+      url: "/api/admin/models/prov-a/z-ai%2Fglm-5.3-flash/override",
+    });
+    await waitFor(() => expect(within(catalog).queryByText("Overridden")).toBeNull());
+  });
 });
