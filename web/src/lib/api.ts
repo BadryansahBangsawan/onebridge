@@ -48,6 +48,13 @@ export interface Gates {
   reserve_percent?: number;
 }
 
+export interface ProviderStats24h {
+  requests: number;
+  errors: number;
+  success_rate: number | null;
+  ttft_p50_ms: number | null;
+}
+
 export interface Provider {
   id: string;
   kind: string;
@@ -62,6 +69,8 @@ export interface Provider {
   gates: Gates;
   settings: Record<string, unknown>;
   removable: boolean;
+  /** 24-hour request stats (excluding benchmark traffic). */
+  stats_24h?: ProviderStats24h;
 }
 
 export interface NewProvider {
@@ -183,6 +192,18 @@ export interface TestResult {
   latency_ms: number;
   sample?: string;
   error?: { code: string; message: string };
+}
+
+export interface TestAllItem {
+  provider: string;
+  ok: boolean;
+  model: string | null;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface TestAllResponse {
+  results: TestAllItem[];
 }
 
 export type LoginFlow = "device_code" | "connect_url" | "popup";
@@ -653,6 +674,8 @@ export const api = {
     remove: (id: string) => request<void>("DELETE", `/api/admin/providers/${enc(id)}`),
     test: (id: string, model?: string) =>
       request<TestResult>("POST", `/api/admin/providers/${enc(id)}/test`, model ? { model } : {}),
+    testAll: (providers?: string[]) =>
+      request<TestAllResponse>("POST", "/api/admin/test-all", providers ? { providers } : {}),
   },
   accounts: {
     list: (filters: AccountFilters = {}) =>

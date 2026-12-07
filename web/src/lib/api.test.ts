@@ -87,6 +87,17 @@ describe("api", () => {
     await api.providers.test("nexa");
     expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/providers/nexa/test");
     expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({});
+
+    await api.providers.testAll();
+    expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/admin/test-all");
+    expect(fetchMock.mock.calls[2]?.[1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({});
+
+    await api.providers.testAll(["freepi", "gemini"]);
+    expect(fetchMock.mock.calls[3]?.[0]).toBe("/api/admin/test-all");
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toEqual({
+      providers: ["freepi", "gemini"],
+    });
   });
 
   it("drives the login flow endpoints including target_peer and peer account creation", async () => {

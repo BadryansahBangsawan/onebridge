@@ -1,9 +1,9 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronDown, Copy, Play, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useState } from "react";
-import { api, type Provider, type TestResult } from "../../lib/api";
+import { api, type Provider, type TestAllItem, type TestResult } from "../../lib/api";
 import { HEALTH_LABEL, HEALTH_TONE, kindColor, providerTitle, STRATEGY_LABEL } from "../../lib/entities";
-import { exact, formatPercent } from "../../lib/observe";
+import { exact } from "../../lib/observe";
 import { Button } from "../../ui/Button";
 import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
@@ -14,44 +14,77 @@ import { Toggle } from "../../ui/Toggle";
 import { useCopy } from "../shell/clipboard";
 import { useShell } from "../shell/ShellContext";
 
-export interface ProviderMetrics {
-  requests: number;
-  ttftMs?: number;
-  successRate?: number;
+export interface ExternalProviderTest {
+  run: number;
+  item: TestAllItem;
 }
 
-function compactMs(ms: number | undefined): string {
-  if (ms === undefined) return "—";
+function compactMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return "—";
   if (ms < 1000) return `${Math.round(ms)}ms`;
   return `${(ms / 1000).toFixed(1)} s`;
 }
 
+function formatSuccessRate(rate: number | null | undefined): string {
+  if (rate === null || rate === undefined || !Number.isFinite(rate)) return "—";
+  const pct = Math.max(0, Math.min(100, rate * 100));
+  if (pct === 0 || pct === 100) return `${pct}%`;
+  return `${(Math.round(pct * 10) / 10).toFixed(1).replace(/\.0$/, "")}%`;
+}
+
+function toTestResult(item: TestAllItem, fallbackTitle: string): TestResult {
+  if (item.ok) {
+    return {
+      ok: true,
+      model: item.model ?? fallbackTitle,
+      latency_ms: item.latency_ms ?? 0,
+    };
+  }
+  const code = item.error ?? "test_failed";
+  const message =
+    code === "no_active_account"
+      ? "No active account available for this provider."
+      : code === "disabled"
+        ? "Provider is disabled."
+        : code;
+  return {
+    ok: false,
+    model: item.model ?? fallbackTitle,
+    latency_ms: item.latency_ms ?? 0,
+    error: { code, message },
+  };
+}
+
 export function ProviderCard({
   provider,
-  metrics,
   externalTest,
   onConfigure,
   onDelete,
 }: {
   provider: Provider;
-  metrics?: ProviderMetrics;
-  externalTest?: TestResult | null;
+  externalTest?: ExternalProviderTest | null;
   onConfigure: () => void;
   onDelete: () => void;
 }) {
   const { caps } = useShell();
   const qc = useQueryClient();
   const { state: copyState, copy } = useCopy();
-  const [tested, setTested] = useState(false);
+  const [localTestRun, setLocalTestRun] = useState(0);
   const p = provider;
+  const stats = p.stats_24h;
 
   const toggle = useMutation({
     mutationFn: (enabled: boolean) => api.providers.update(p.id, { enabled }),
     onSettled: () => qc.invalidateQueries({ queryKey: ["providers"] }),
   });
+  const autoAdToggle = useMutation({
+    mutationFn: (autoAd: boolean) =>
+      api.providers.update(p.id, { settings: { ...p.settings, auto_ad: autoAd } }),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["providers"] }),
+  });
   const test = useMutation({
     mutationFn: () => api.providers.test(p.id),
-    onSuccess: () => setTested(true),
+    onSuccess: () => setLocalTestRun((externalTest?.run ?? 0) + 1),
   });
 
   const url = new URL(p.endpoint, caps.api_base).toString();
@@ -59,7 +92,13 @@ export function ProviderCard({
   const segTotal = p.accounts_total > 0 ? p.accounts_total : p.models;
   const segReady =
     p.accounts_total > 0 ? p.accounts_ready : p.health === "healthy" ? p.models : Math.floor(p.models * 0.75);
-  const result = tested ? (test.data ?? null) : (externalTest ?? null);
+  const result =
+    localTestRun > (externalTest?.run ?? 0)
+      ? (test.data ?? null)
+      : externalTest
+        ? toTestResult(externalTest.item, providerTitle(p))
+        : null;
+  const autoAdOn = p.settings.auto_ad === true;
 
   return (
     <article
@@ -97,19 +136,16 @@ export function ProviderCard({
           {p.enabled ? (p.removable ? "Custom" : "Built in") : "Disabled"}
         </span>
         <span className="truncate text-xs text-fg-2 num sm:hidden">
-          {metrics ? `${exact(metrics.requests)} req` : `${p.accounts_ready}/${p.accounts_total} ready`}
-          {metrics?.ttftMs !== undefined ? ` · ${compactMs(metrics.ttftMs)}` : ""}
-          {metrics?.successRate !== undefined ? ` · ${formatPercent(metrics.successRate)}` : ""}
+          {stats ? `${exact(stats.requests)} req` : `${p.accounts_ready}/${p.accounts_total} ready`}
+          {stats?.ttft_p50_ms != null ? ` · ${compactMs(stats.ttft_p50_ms)}` : ""}
+          {stats?.success_rate != null ? ` · ${formatSuccessRate(stats.success_rate)}` : ""}
         </span>
       </div>
 
       <div className="hidden grid-cols-3 gap-2 sm:grid">
-        <Stat label="Requests" value={metrics ? exact(metrics.requests) : "0"} />
-        <Stat label="TTFT p50" value={compactMs(metrics?.ttftMs)} />
-        <Stat
-          label="Success"
-          value={metrics?.successRate !== undefined ? formatPercent(metrics.successRate) : "—"}
-        />
+        <Stat label="Requests 24h" value={stats ? exact(stats.requests) : "—"} />
+        <Stat label="TTFT p50" value={compactMs(stats?.ttft_p50_ms)} />
+        <Stat label="Success" value={formatSuccessRate(stats?.success_rate)} />
       </div>
 
       <div className="flex flex-col gap-1.5">
@@ -141,6 +177,19 @@ export function ProviderCard({
           label="Limits"
           value={`${p.gates.rpm != null ? `${p.gates.rpm} RPM` : "No RPM limit"} · ${p.gates.concurrency} parallel`}
         />
+        {p.kind === "freepi" && (
+          <div className="flex items-center justify-between gap-2">
+            <dt className="text-fg-3">Report ads</dt>
+            <dd>
+              <Toggle
+                checked={autoAdOn}
+                onChange={(next) => autoAdToggle.mutate(next)}
+                label="Report ads"
+                disabled={autoAdToggle.isPending}
+              />
+            </dd>
+          </div>
+        )}
         <div className="flex items-center justify-between gap-2">
           <dt className="text-fg-3">Endpoint</dt>
           <dd className="flex min-w-0 items-center gap-1.5">
@@ -190,9 +239,9 @@ export function ProviderCard({
         )}
       </div>
 
-      {test.isError && (
+      {(test.isError || autoAdToggle.isError) && (
         <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-xs text-bad">
-          {errorText(test.error)}
+          {errorText(test.error ?? autoAdToggle.error)}
         </p>
       )}
       {result && <TestPanel result={result} />}
