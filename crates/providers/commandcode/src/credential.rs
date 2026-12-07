@@ -106,6 +106,7 @@ impl Credential {
                 .as_ref()
                 .filter(|value| value.get("plan").is_none())
                 .and_then(|value| value.get("priority"))
+                .filter(|value| !value.is_null())
             {
                 let legacy = integer_in_range(value, 0, MAX_PRIORITY_OVERRIDE)?;
                 if legacy.is_some_and(|p| p > 0) {
@@ -115,19 +116,28 @@ impl Credential {
         }
 
         let preset = plan_priority(&plan).unwrap_or(0);
-        let priority = match override_priority {
-            Some(value) => value,
-            None if preset != 0 => preset,
-            None if priority_fallback > 0 => priority_fallback,
-            None => 0,
+        // An explicit positive priority on the account row (dashboard edit / store) beats the
+        // plan preset; 0 means unset so the credential override or plan preset applies.
+        let priority = if priority_fallback > 0 {
+            priority_fallback
+        } else {
+            override_priority.unwrap_or(preset)
         };
 
-        let models = match &object {
-            Some(value) => match value.get("models") {
-                Some(raw_models) if !raw_models.is_null() => parse_models(raw_models)?,
-                _ => models_from_meta(meta)?,
+        // Account meta `models` (set by dashboard add/patch) overrides `secret.models` so
+        // PATCH /api/admin/accounts/:id takes effect even on imported CPA credentials.
+        let models = match meta
+            .and_then(|value| value.get("models"))
+            .filter(|value| !value.is_null())
+        {
+            Some(raw_models) => parse_models(raw_models, true)?,
+            None => match &object {
+                Some(value) => match value.get("models") {
+                    Some(raw_models) if !raw_models.is_null() => parse_models(raw_models, false)?,
+                    _ => Vec::new(),
+                },
+                None => Vec::new(),
             },
-            None => models_from_meta(meta)?,
         };
 
         Ok(Self {
@@ -235,14 +245,7 @@ fn integer_in_range(value: &Value, min: i32, max: i32) -> Result<Option<i32>, Ch
     Ok(Some(number))
 }
 
-fn models_from_meta(meta: Option<&Value>) -> Result<Vec<CredentialModel>, ChatError> {
-    match meta.and_then(|value| value.get("models")) {
-        Some(raw) if !raw.is_null() => parse_models(raw),
-        _ => Ok(Vec::new()),
-    }
-}
-
-fn parse_models(raw: &Value) -> Result<Vec<CredentialModel>, ChatError> {
+fn parse_models(raw: &Value, allow_strings: bool) -> Result<Vec<CredentialModel>, ChatError> {
     let entries = raw
         .as_array()
         .ok_or_else(|| routing_error("invalid model set"))?;
@@ -250,6 +253,17 @@ fn parse_models(raw: &Value) -> Result<Vec<CredentialModel>, ChatError> {
     let mut names = HashSet::new();
     let mut aliases = HashSet::new();
     for entry in entries {
+        if allow_strings && let Some(name) = entry.as_str() {
+            let name = name.trim();
+            if !valid_model_name(name) || !names.insert(name.to_string()) {
+                return Err(routing_error("invalid model set"));
+            }
+            models.push(CredentialModel {
+                name: name.to_string(),
+                alias: None,
+            });
+            continue;
+        }
         let name = entry
             .get("name")
             .and_then(Value::as_str)
@@ -263,10 +277,14 @@ fn parse_models(raw: &Value) -> Result<Vec<CredentialModel>, ChatError> {
             None | Some(Value::Null) => None,
             Some(Value::String(alias)) => {
                 let alias = alias.trim();
-                if !valid_model_name(alias) || !aliases.insert(alias.to_string()) {
-                    return Err(routing_error("invalid model set"));
+                if alias.is_empty() {
+                    None
+                } else {
+                    if !valid_model_name(alias) || !aliases.insert(alias.to_string()) {
+                        return Err(routing_error("invalid model set"));
+                    }
+                    Some(alias.to_string())
                 }
-                Some(alias.to_string())
             }
             Some(_) => return Err(routing_error("invalid model set")),
         };
@@ -451,5 +469,50 @@ mod tests {
             credential.resolve_model("shown").as_deref(),
             Some("a-model")
         );
+    }
+
+    #[test]
+    fn empty_alias_and_null_legacy_priority_match_old_bridge() {
+        let credential = parse(
+            r#"{"api_key":"user_a","priority":null,"models":[
+                {"name":"deepseek/deepseek-v4-pro","alias":""},
+                {"name":"thinkingmachines/inkling-2-small:free","alias":"   "}
+            ]}"#,
+        )
+        .expect("empty alias and null priority");
+        assert_eq!(credential.priority, 0);
+        assert_eq!(credential.models.len(), 2);
+        assert_eq!(credential.models[0].alias, None);
+        assert_eq!(credential.models[1].alias, None);
+    }
+
+    #[test]
+    fn meta_string_models_from_dashboard_patch_work_and_override_secret_models() {
+        // PATCH /api/admin/accounts/:id writes account.meta["models"] as Vec<String>.
+        let meta = serde_json::json!({"models": ["deepseek/deepseek-v4-pro", "thinkingmachines/inkling-2-small:free"]});
+        let bare =
+            Credential::parse(b"user_key", Some("go"), 0, Some(&meta)).expect("meta strings");
+        assert_eq!(bare.models.len(), 2);
+        assert_eq!(
+            bare.resolve_model("deepseek/deepseek-v4-pro").as_deref(),
+            Some("deepseek/deepseek-v4-pro")
+        );
+
+        // Patching models on an imported CPA JSON account must take effect over secret.models.
+        let secret = br#"{"api_key":"user_key","models":[{"name":"old-model","alias":"old"}]}"#;
+        let patched = Credential::parse(secret, None, 0, Some(&meta)).expect("patched models");
+        assert_eq!(patched.resolve_model("old-model"), None);
+        assert_eq!(patched.resolve_model("old"), None);
+        assert_eq!(
+            patched.resolve_model("deepseek/deepseek-v4-pro").as_deref(),
+            Some("deepseek/deepseek-v4-pro")
+        );
+    }
+
+    #[test]
+    fn account_priority_override_beats_plan_preset() {
+        let credential = Credential::parse(b"user_bare", Some("go"), 9, None).expect("override");
+        assert_eq!(credential.plan, "go");
+        assert_eq!(credential.priority, 9);
     }
 }
