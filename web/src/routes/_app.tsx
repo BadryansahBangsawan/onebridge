@@ -98,6 +98,12 @@ function AppShell() {
 
   return (
     <ShellContext.Provider value={{ caps, stream, openDrawer, openCommand }}>
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-xl focus:bg-lime focus:px-3.5 focus:py-2 focus:text-xs focus:font-semibold focus:text-ink"
+      >
+        Skip to main content
+      </a>
       <CommandPalette open={command} onClose={() => setCommand(false)} />
       <div className="relative isolate flex min-h-dvh">
         <div
@@ -130,7 +136,7 @@ function AppShell() {
             <Sidebar collapsed={false} onClose={() => setDrawer(false)} onNavigate={() => setDrawer(false)} />
           </div>
         </dialog>
-        <main className="min-w-0 flex-1 px-4 pt-4 pb-8 sm:px-6 lg:px-8 lg:pt-[22px]">
+        <main id="main-content" className="min-w-0 flex-1 px-4 pt-4 pb-8 sm:px-6 lg:px-8 lg:pt-[22px]">
           <div className="mx-auto w-full max-w-[1280px]">
             <OfflineBanner />
           </div>
