@@ -381,14 +381,20 @@ fn build_providers(
         display: "Free lane".to_string(),
     });
 
-    // Antigravity must not start without a residential egress off the Mac (PRD §5.6.1
-    // safeguard 5), and it is not in the default provider list. Build it only when asked for.
-    if config.providers.value.iter().any(|id| id == "antigravity")
-        || config.egress.contains_key("antigravity")
-    {
+    // Antigravity must not serve without a residential egress off the Mac (PRD §5.6.1
+    // safeguard 5), and it is not in the default provider list. Build it when asked for, and
+    // on the Mac build it anyway: adding an account through Login with Google must work even
+    // though the lane is off (login ≠ serving inference, PRD §5.6.3). Building it does not
+    // enable it; `rebuild` adds a provider to the router only while it is enabled.
+    let antigravity_requested = config.providers.value.iter().any(|id| id == "antigravity")
+        || config.egress.contains_key("antigravity");
+    if antigravity_requested || cfg!(target_os = "macos") {
         let mut antigravity_config = ob_antigravity::AntigravityConfig::from_env();
         if let Some(egress) = config.egress.get("antigravity") {
             antigravity_config.egress = Some(egress.value.clone());
+        } else if cfg!(target_os = "macos") {
+            // The owner's Mac IP is the residential egress; `direct` is allowed only there.
+            antigravity_config.egress = Some("direct".to_string());
         }
         antigravity_config.allow_direct = cfg!(target_os = "macos");
         let antigravity = ob_antigravity::AntigravityProvider::new(antigravity_config)
@@ -1012,6 +1018,60 @@ mod tests {
         let lease = build_agy_lease_with(&store, None);
         assert!(lease.is_leased(&id));
         store.close().unwrap();
+    }
+
+    #[test]
+    fn antigravity_login_exists_on_the_mac_even_when_the_lane_is_off() {
+        // PRD §5.6.3: login is available for every built-in provider on the Mac even when
+        // the provider is not in ONEBRIDGE_PROVIDERS (login != serving inference). A Linux
+        // host has neither a browser nor the direct egress, so this only applies to macOS.
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let config = Config::from_layers(
+            &crate::config::Layers {
+                cli: std::collections::BTreeMap::new(),
+                env: std::collections::BTreeMap::new(),
+                file: std::collections::BTreeMap::new(),
+                settings: None,
+            },
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        assert!(!config.providers.value.iter().any(|id| id == "antigravity"));
+
+        struct NoSink;
+        #[async_trait::async_trait]
+        impl CredentialSink for NoSink {
+            async fn save(
+                &self,
+                _account: &AccountId,
+                _secret: Secret,
+                _meta_patch: Option<serde_json::Value>,
+            ) -> Result<(), ChatError> {
+                Ok(())
+            }
+        }
+
+        let media_store = Arc::new(ob_server::media::MediaStore::new(
+            dir.path().join("media"),
+            store.derive_key(b"test:media"),
+            1024,
+            Duration::from_secs(60),
+        ));
+        let media: Arc<dyn ob_gemini::media::MediaStore> =
+            Arc::new(GeminiMediaStore { store: media_store });
+        let events = Arc::new(EventBus::new(store.clone(), 16));
+        let built = build_providers(&config, &store, Arc::new(NoSink), events, media).unwrap();
+        assert!(
+            built
+                .builtins
+                .iter()
+                .any(|builtin| builtin.provider.id() == "antigravity"),
+            "the Mac must expose the Antigravity login flow even with the lane off"
+        );
     }
 
     #[test]

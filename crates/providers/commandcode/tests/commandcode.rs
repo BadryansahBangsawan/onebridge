@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use ob_commandcode::{CATALOG_PATH, CommandcodeConfig, CommandcodeProvider};
+use ob_commandcode::{CATALOG_PATH, CHECK_PATH, CommandcodeConfig, CommandcodeProvider};
 use ob_core::testkit::{
     CancelProbe, ContractCase, ContractSuite, FakeUpstream, Fixture, RecordedRequest,
     contract_request, contract_with,
@@ -54,6 +54,7 @@ fn provider(upstream: &FakeUpstream) -> CommandcodeProvider {
     let config = CommandcodeConfig {
         generate_url: format!("{}{GENERATE_PATH}", upstream.base_url()),
         catalog_url: format!("{}{CATALOG_PATH}", upstream.base_url()),
+        check_url: format!("{}{CHECK_PATH}", upstream.base_url()),
         http: ob_core::http::HttpOpts {
             idle_timeout: Duration::from_secs(2),
             ..ob_core::http::HttpOpts::default()
@@ -416,6 +417,61 @@ async fn catalog_enriches_selected_models_and_keeps_them_on_failure() {
     let models = provider.models(&account).await.expect("models on failure");
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].context, None);
+}
+
+#[tokio::test]
+async fn check_credential_reads_401_as_a_bad_key_and_a_body_error_as_accepted() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", CHECK_PATH, 401).chunk("{\"error\":\"UNAUTHORIZED\"}", 0),
+        Fixture::new("POST", CHECK_PATH, 400).chunk("{\"error\":\"BAD_REQUEST\"}", 0),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(&upstream);
+    let account = account(&[]);
+
+    let error = provider.check_credential(&account).await.expect_err("401");
+    assert_eq!(error.kind, Kind::Auth);
+    assert_eq!(error.code.as_deref(), Some("invalid_credentials"));
+
+    // A valid key gets past auth and fails on the intentionally empty body.
+    provider
+        .check_credential(&account)
+        .await
+        .expect("a body error proves the key was accepted");
+
+    let check = &upstream.requests()[0];
+    assert_eq!(check.method, "POST");
+    assert_eq!(check.path, CHECK_PATH);
+    assert_eq!(check.body, b"{}");
+    assert_eq!(
+        check.headers.get("authorization").map(String::as_str),
+        Some("Bearer user_test")
+    );
+}
+
+#[tokio::test]
+async fn catalog_returns_every_model_and_rejects_a_catalog_error() {
+    let catalog = json!({"object": "list", "data": [
+        {"id": "b-model", "name": "B", "context_length": 20},
+        {"id": "a-model", "name": "A"}
+    ]});
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", CATALOG_PATH, 200).chunk(catalog.to_string(), 0),
+        Fixture::new("GET", CATALOG_PATH, 401).chunk("{\"error\":\"bad key\"}", 0),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(&upstream);
+    let account = account(&[]);
+
+    let models = provider.catalog(&account).await.expect("catalog");
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, ["a-model", "b-model"]);
+
+    let error = provider.catalog(&account).await.expect_err("bad key");
+    assert_eq!(error.kind, Kind::Auth);
+    assert_eq!(error.code.as_deref(), Some("invalid_credentials"));
 }
 
 #[tokio::test]

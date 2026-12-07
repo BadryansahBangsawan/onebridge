@@ -926,6 +926,10 @@ impl ob_core::provider::MediaMaker for GeminiProvider {
 
 #[async_trait]
 impl ob_core::provider::Loginer for GeminiProvider {
+    fn opens_browser(&self) -> bool {
+        true
+    }
+
     async fn start(
         &self,
         req: ob_core::login::LoginStart,

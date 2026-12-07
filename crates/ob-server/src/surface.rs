@@ -1215,10 +1215,12 @@ impl Surface {
             ));
         }
         let secret = Secret::new(body.secret.into_bytes());
-        if secret.expose().is_empty() {
+        // An openai-compat instance may use auth "none"; its credential (when it has one)
+        // lives on the provider row, so an account under it needs no secret.
+        if secret.expose().is_empty() && !is_instance {
             return Err(ApiError::invalid("secret is required"));
         }
-        let imported = match &importer {
+        let mut imported = match &importer {
             Some(importer) => importer.inspect(&provider_id, &secret).map_err(|error| {
                 ApiError::new(
                     400,
@@ -1260,21 +1262,41 @@ impl Surface {
         } else {
             PROBE_TIMEOUT
         };
-        let verified = tokio::time::timeout(verify_timeout, provider.models(&account))
-            .await
-            .map_err(|_| {
-                ApiError::new(
-                    400,
-                    "credential_rejected",
-                    "the upstream did not answer in time",
-                )
-            })?;
-        if let Err(error) = verified {
-            return Err(ApiError::new(
+        // Command Code's `models()` is the selected set, which is empty for a fresh key, and
+        // its catalog endpoint is public, so neither proves the key. `check_credential`
+        // asks an endpoint that answers 401 before body validation; the catalog then seeds
+        // the initial selection so a dashboard-added key is usable at once.
+        let checked = tokio::time::timeout(verify_timeout, async {
+            if is_commandcode {
+                // The public catalog proves nothing about the key; check it first.
+                provider.check_credential(&account).await?;
+                provider.catalog(&account).await
+            } else {
+                provider.models(&account).await
+            }
+        })
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                400,
+                "credential_rejected",
+                "the upstream did not answer in time",
+            )
+        })?;
+        let models = checked.map_err(|error| {
+            ApiError::new(
                 400,
                 "credential_rejected",
                 format!("the credential was rejected: {error}"),
-            ));
+            )
+        })?;
+        if is_commandcode {
+            imported.meta["models"] = json!(
+                models
+                    .iter()
+                    .map(|model| json!({"name": model.id}))
+                    .collect::<Vec<_>>()
+            );
         }
         let id = self.inner.store.upsert_account(NewAccount {
             provider: provider_id.clone(),
@@ -1369,7 +1391,18 @@ impl Surface {
         self.inner.store.save_quota(&account_id, &quota)?;
         self.record_quota(&account_id, &quota);
         self.router().set_quota(&account_id, quota);
-        if let Ok(Ok(models)) = tokio::time::timeout(PROBE_TIMEOUT, provider.models(&account)).await
+        // A fresh Command Code key is checked against an endpoint that answers 401 before
+        // body validation; `models` would answer from the saved selection offline.
+        if account.provider == "commandcode" {
+            tokio::time::timeout(PROBE_TIMEOUT, provider.check_credential(&account))
+                .await
+                .map_err(|_| {
+                    ApiError::new(504, "upstream_timeout", "the upstream did not answer")
+                })??;
+        }
+        let models = tokio::time::timeout(PROBE_TIMEOUT, provider.catalog(&account))
+            .await
+            .map_err(|_| ApiError::new(504, "upstream_timeout", "the upstream did not answer"))??;
         {
             let outcome = self.inner.store.sync_models(&account.provider, &models)?;
             let catalog = self.inner.store.router_models(&account.provider)?;
@@ -1424,7 +1457,7 @@ impl Surface {
     // Admin: login flows (PRD §5.6.3)
     // -------------------------------------------------------------------------------------
 
-    pub async fn start_login(&self, body: Value) -> Result<Value, ApiError> {
+    pub async fn start_login(&self, body: Value, allow_browser: bool) -> Result<Value, ApiError> {
         let body: StartLogin = serde_json::from_value(body)
             .map_err(|error| ApiError::invalid(format!("invalid login: {error}")))?;
         let provider_id = body.provider.trim().to_string();
@@ -1434,6 +1467,16 @@ impl Surface {
         let loginer = provider
             .login()
             .ok_or_else(|| ApiError::unsupported("this provider has no login flow"))?;
+        // A browser window belongs to the machine running OneBridge, so a remote dashboard
+        // (or a Linux host without a display) must not start that flow: capability and
+        // behaviour have to agree (PRD §5.6.3).
+        if loginer.opens_browser() && !allow_browser {
+            return Err(ApiError::new(
+                409,
+                "browser_login_unavailable",
+                "this sign-in opens a Chrome window on the OneBridge host, so it is only available from the Mac dashboard; sign in from the Mac (or the `onebridge login` command there), or paste a credential here",
+            ));
+        }
         let attempt = loginer
             .start(ob_core::login::LoginStart {
                 label: body.label.clone(),
@@ -1523,6 +1566,11 @@ impl Surface {
                 return;
             }
             if now_ms() >= expires_at {
+                // Close the Chrome window and remove its temp profile too; a timeout in the
+                // server must not leave the host with a stray browser process (PRD §5.6.3).
+                if let Some(loginer) = provider.login() {
+                    loginer.cancel(&id).await;
+                }
                 self.finish_login(&id, "expired", None, None);
                 return;
             }
@@ -1624,6 +1672,11 @@ impl Surface {
             let Some(entry) = logins.get_mut(id) else {
                 return;
             };
+            // A finished attempt is final. Without this, the poll loop waking after a
+            // DELETE rewrites "cancelled" to "failed: cancelled" (or "done" to "failed").
+            if entry.state != "pending" {
+                return;
+            }
             entry.state = state.to_string();
             entry.account_id.clone_from(&account_id);
             entry.error = error.clone();
@@ -1658,6 +1711,23 @@ impl Surface {
             entry.state == "pending" && now_ms() >= entry.expires_at_ms
         };
         if expired {
+            // The polling task may already be gone (a restarted dashboard still holds the
+            // id), so release the provider's attempt here as well; cancel is idempotent.
+            let provider_id = {
+                let logins = lock(&self.inner.logins);
+                logins.get(id).map(|entry| entry.provider.clone())
+            };
+            if let Some(provider_id) = provider_id
+                && let Some(provider) = self.provider(&provider_id)
+                && provider.login().is_some()
+            {
+                let loginer_id = id.to_string();
+                tokio::spawn(async move {
+                    if let Some(loginer) = provider.login() {
+                        loginer.cancel(&loginer_id).await;
+                    }
+                });
+            }
             self.finish_login(id, "expired", None, None);
         }
         let logins = lock(&self.inner.logins);
@@ -1673,13 +1743,15 @@ impl Surface {
     }
 
     pub async fn cancel_login(&self, id: &str) -> Result<(), ApiError> {
-        let provider_id = {
+        let (provider_id, state) = {
             let logins = lock(&self.inner.logins);
-            logins
-                .get(id)
-                .map(|entry| entry.provider.clone())
-                .ok_or_else(|| ApiError::not_found(id))?
+            let entry = logins.get(id).ok_or_else(|| ApiError::not_found(id))?;
+            (entry.provider.clone(), entry.state.clone())
         };
+        // Cancelling a login that already finished must not rewrite its result.
+        if state != "pending" {
+            return Ok(());
+        }
         if let Some(provider) = self.provider(&provider_id)
             && let Some(loginer) = provider.login()
         {

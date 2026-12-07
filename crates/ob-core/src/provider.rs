@@ -25,6 +25,18 @@ pub trait Provider: Send + Sync {
     /// must cancel the upstream request.
     async fn chat(&self, acc: &Account, req: ChatRequest) -> Result<EventStream, ChatError>;
     async fn quota(&self, acc: &Account) -> Result<Quota, ChatError>;
+    /// Every model this credential can reach, including models the account has not selected.
+    /// `add_account` validates a pasted key with it and `probe_account` tests the credential;
+    /// the default is the selected-model view.
+    async fn catalog(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
+        self.models(acc).await
+    }
+    /// Proves a pasted credential is accepted upstream without spending a completion.
+    /// The default treats `catalog` as proof; a provider whose catalog needs no key
+    /// (Command Code) overrides it.
+    async fn check_credential(&self, _acc: &Account) -> Result<(), ChatError> {
+        Ok(())
+    }
 
     fn responder(&self) -> Option<&dyn Responder> {
         None
@@ -80,6 +92,11 @@ pub trait MediaMaker: Send + Sync {
 
 #[async_trait]
 pub trait Loginer: Send + Sync {
+    /// True when the flow opens a window on this host (Gemini, Antigravity). The server
+    /// refuses it when the dashboard is remote or the host has no display (PRD §5.6.3).
+    fn opens_browser(&self) -> bool {
+        false
+    }
     async fn start(&self, req: LoginStart) -> Result<LoginAttempt, ChatError>;
     async fn poll(&self, attempt_id: &str) -> LoginState;
     async fn cancel(&self, attempt_id: &str);

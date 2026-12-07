@@ -81,6 +81,10 @@ impl Clone for Attempt {
 
 #[async_trait]
 impl Loginer for AntigravityProvider {
+    fn opens_browser(&self) -> bool {
+        true
+    }
+
     async fn start(&self, request: LoginStart) -> Result<LoginAttempt, ChatError> {
         let now = Instant::now();
         {

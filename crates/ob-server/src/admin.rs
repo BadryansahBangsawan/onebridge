@@ -4,7 +4,7 @@
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::Value;
@@ -142,9 +142,13 @@ pub(crate) async fn reset_session(State(ctx): State<Ctx>, Path(id): Path<String>
 
 pub(crate) async fn login_start(
     State(ctx): State<Ctx>,
+    headers: HeaderMap,
     AdminJson(body): AdminJson<Value>,
 ) -> Response {
-    match crate::surface::Surface::start_login(&ctx.surface, body).await {
+    // Mirrors `GET /api/admin/capabilities`: a tunnel request is remote even when it lands
+    // on the Mac, and a host without ONEBRIDGE_BROWSER_LOGIN cannot open Chrome.
+    let allow_browser = ctx.config.browser_login && !crate::auth::has_tunnel_header(&headers);
+    match crate::surface::Surface::start_login(&ctx.surface, body, allow_browser).await {
         Ok(value) => ok(value),
         Err(error) => failure(error),
     }

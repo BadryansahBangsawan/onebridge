@@ -72,6 +72,10 @@ struct TestProvider {
     shared: Option<Account>,
     last_media: Mutex<Option<(MediaKind, String, Value)>>,
     login_flow: Mutex<LoginFlow>,
+    browser_login: AtomicBool,
+    fail_poll_after_cancel: AtomicBool,
+    catalog_result: Mutex<Option<Result<Vec<Model>, ChatError>>>,
+    check_result: Mutex<Option<Result<(), ChatError>>>,
     quota: Mutex<Quota>,
 }
 
@@ -92,6 +96,10 @@ impl TestProvider {
                 verification_uri: "https://example.test/device".to_string(),
                 user_code: "ABCD-EFGH".to_string(),
             }),
+            browser_login: AtomicBool::new(false),
+            fail_poll_after_cancel: AtomicBool::new(false),
+            catalog_result: Mutex::new(None),
+            check_result: Mutex::new(None),
             quota: Mutex::new(Quota::default()),
         }
     }
@@ -102,6 +110,22 @@ impl TestProvider {
 
     fn set_login_flow(&self, flow: LoginFlow) {
         *self.login_flow.lock().unwrap() = flow;
+    }
+
+    fn set_opens_browser(&self, yes: bool) {
+        self.browser_login.store(yes, Ordering::SeqCst);
+    }
+
+    fn set_catalog(&self, result: Result<Vec<Model>, ChatError>) {
+        *self.catalog_result.lock().unwrap() = Some(result);
+    }
+
+    fn set_check(&self, result: Result<(), ChatError>) {
+        *self.check_result.lock().unwrap() = Some(result);
+    }
+
+    fn fail_poll_after_cancel(&self) {
+        self.fail_poll_after_cancel.store(true, Ordering::SeqCst);
     }
 
     fn with_shared_account(mut self) -> Self {
@@ -166,6 +190,18 @@ impl Provider for TestProvider {
 
     async fn models(&self, _account: &Account) -> Result<Vec<Model>, ChatError> {
         Ok(self.models.clone())
+    }
+
+    async fn catalog(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
+        let result = self.catalog_result.lock().unwrap().clone();
+        match result {
+            Some(result) => result,
+            None => self.models(account).await,
+        }
+    }
+
+    async fn check_credential(&self, _account: &Account) -> Result<(), ChatError> {
+        self.check_result.lock().unwrap().clone().unwrap_or(Ok(()))
     }
 
     async fn chat(
@@ -248,6 +284,10 @@ impl MediaMaker for TestProvider {
 
 #[async_trait]
 impl Loginer for TestProvider {
+    fn opens_browser(&self) -> bool {
+        self.browser_login.load(Ordering::SeqCst)
+    }
+
     async fn start(&self, _req: LoginStart) -> Result<LoginAttempt, ChatError> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         Ok(LoginAttempt {
@@ -259,6 +299,14 @@ impl Loginer for TestProvider {
 
     async fn poll(&self, _attempt_id: &str) -> LoginState {
         if self.cancelled.load(Ordering::SeqCst) {
+            if self.fail_poll_after_cancel.load(Ordering::SeqCst) {
+                // Gemini/Antigravity answer a cancelled attempt with a failure; the
+                // dashboard must still read "cancelled".
+                return LoginState::Failed(
+                    ChatError::new(Kind::Auth, "the login was cancelled")
+                        .with_code("login_cancelled"),
+                );
+            }
             return LoginState::Pending;
         }
         match self.login_steps.lock().unwrap().pop_front() {
@@ -369,6 +417,7 @@ struct HarnessOptions {
     media: Option<Arc<MediaStore>>,
     lease: Option<Arc<dyn AccountLease>>,
     notifier: Option<Arc<dyn Notifier>>,
+    browser_login: bool,
 }
 
 impl Default for HarnessOptions {
@@ -382,6 +431,7 @@ impl Default for HarnessOptions {
             media: None,
             lease: None,
             notifier: None,
+            browser_login: true,
         }
     }
 }
@@ -433,7 +483,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         admin_key: Some(Secret::new(ADMIN_KEY.as_bytes().to_vec())),
         cf_access: None,
         body_limit: 8 * 1024 * 1024,
-        browser_login: true,
+        browser_login: options.browser_login,
     };
     let app = ob_server::app(AppState {
         store: store.clone(),
@@ -1442,6 +1492,7 @@ async fn telegram_test_sends_through_the_installed_notifier() {
 async fn popup_login_reports_its_flow_and_capabilities_follow_the_tunnel() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     provider.set_login_flow(LoginFlow::Popup);
+    provider.set_opens_browser(true);
     let harness = build_harness(provider, HarnessOptions::default()).await;
 
     let req = json_request(
@@ -1480,6 +1531,226 @@ async fn popup_login_reports_its_flow_and_capabilities_follow_the_tunnel() {
     let req = request(Method::DELETE, &format!("/api/admin/login/{id}"));
     let (status, _, _) = call(&harness.router, req).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_popup_login_is_refused_when_remote_or_without_a_browser() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.set_login_flow(LoginFlow::Popup);
+    provider.set_opens_browser(true);
+
+    // A request through the tunnel is remote even when it lands on the Mac.
+    let remote = build_harness(Arc::clone(&provider), HarnessOptions::default()).await;
+    let mut req = authorized(
+        json_request(
+            Method::POST,
+            "/api/admin/login/start",
+            &json!({"provider": "fake"}),
+        ),
+        ADMIN_KEY,
+    );
+    req.headers_mut()
+        .insert("cf-ray", header::HeaderValue::from_static("test"));
+    let (status, _, body) = call(&remote.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        value["error"]["code"], "browser_login_unavailable",
+        "{value}"
+    );
+    assert_eq!(
+        provider.attempts.load(Ordering::SeqCst),
+        0,
+        "a remote dashboard must not open a Chrome window on the host"
+    );
+
+    // A host without a display (bbserver, browser_login false) refuses it on loopback too.
+    let headless = build_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            browser_login: false,
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let req = json_request(
+        Method::POST,
+        "/api/admin/login/start",
+        &json!({"provider": "fake"}),
+    );
+    let (status, _, body) = call(&headless.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(provider.attempts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_no_auth_instance_can_add_an_account_without_a_secret() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(Arc::clone(&provider), HarnessOptions::default()).await;
+
+    let req = json_request(
+        Method::POST,
+        "/api/admin/providers",
+        &json!({
+            "id": "noauth",
+            "base_url": "http://example.test/v1",
+            "auth": "none",
+            "model_source": "static",
+            "models": ["m1"],
+        }),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let req = json_request(
+        Method::POST,
+        "/api/admin/accounts",
+        &json!({"provider": "noauth", "name": "free", "secret": ""}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["provider"], "noauth", "{value}");
+}
+
+#[tokio::test]
+async fn cancelling_a_pending_login_keeps_the_cancelled_state() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.fail_poll_after_cancel();
+    let harness = build_harness(Arc::clone(&provider), HarnessOptions::default()).await;
+
+    let req = json_request(
+        Method::POST,
+        "/api/admin/login/start",
+        &json!({"provider": "fake"}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let start: Value = serde_json::from_slice(&body).unwrap();
+    let id = start["id"].as_str().unwrap().to_string();
+
+    // Let the poll task read "pending" and start its 2 s sleep, so the DELETE lands while
+    // it is in flight instead of before the task ever runs.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = request(Method::DELETE, &format!("/api/admin/login/{id}"));
+    let (status, _, _) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // The polling loop sleeps 2 s; let it wake once so a late provider failure would land.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let req = request(Method::GET, &format!("/api/admin/login/{id}"));
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["state"], "cancelled", "{value}");
+}
+
+#[tokio::test]
+async fn a_command_code_key_is_checked_and_gets_an_initial_model_set() {
+    let provider = Arc::new(TestProvider::new("commandcode", Vec::new()));
+    provider.set_check(Err(ChatError::new(
+        Kind::Auth,
+        "CommandCode key was rejected",
+    )
+    .with_code("invalid_credentials")));
+    provider.set_catalog(Ok(Vec::new()));
+    let harness = build_harness(Arc::clone(&provider), HarnessOptions::default()).await;
+
+    let req = json_request(
+        Method::POST,
+        "/api/admin/accounts",
+        &json!({"provider": "commandcode", "name": "bad", "secret": "user_bad_key"}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["error"]["code"], "credential_rejected", "{value}");
+    assert!(
+        harness.store.list_accounts().unwrap().is_empty(),
+        "a rejected key must not be saved"
+    );
+
+    provider.set_check(Ok(()));
+    provider.set_catalog(Ok(vec![Model {
+        id: "cc-one".to_string(),
+        display: None,
+        context: None,
+        caps: Default::default(),
+    }]));
+    let req = json_request(
+        Method::POST,
+        "/api/admin/accounts",
+        &json!({"provider": "commandcode", "name": "good", "secret": "user_good_key"}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let rows = harness.store.list_accounts().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].meta["models"][0]["name"], "cc-one",
+        "the pasted key must start with the catalog as its model set: {:?}",
+        rows[0].meta
+    );
+}
+
+#[tokio::test]
+async fn probing_an_account_fails_when_its_credential_is_rejected() {
+    let provider = Arc::new(TestProvider::new("commandcode", Vec::new()));
+    provider.set_check(Err(ChatError::new(
+        Kind::Auth,
+        "CommandCode key was rejected",
+    )
+    .with_code("invalid_credentials")));
+    provider.set_catalog(Ok(Vec::new()));
+    let harness = build_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("commandcode", "cc", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let id = harness.store.list_accounts().unwrap()[0].id.0.clone();
+    let req = request(Method::POST, &format!("/api/admin/accounts/{id}/probe"));
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_GATEWAY,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_credentials", "{value}");
 }
 
 #[tokio::test]
