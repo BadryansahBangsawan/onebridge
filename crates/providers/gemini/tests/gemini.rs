@@ -420,6 +420,41 @@ async fn rotation_job_saves_rotated_cookies_through_the_sink() {
     assert!(saved.contains("SID=v-sid"));
 }
 
+fn rotations(upstream: &FakeUpstream) -> usize {
+    upstream
+        .requests()
+        .iter()
+        .filter(|req| req.method == "POST" && req.path.starts_with("/RotateCookies"))
+        .count()
+}
+
+/// The rotation job only touches accounts the server still routes. An account dropped by
+/// `retain_accounts` (paused, disabled, deleted) must never be rotated: a paused gsb import
+/// rotating next to gemini-stealth-bridge logs the account out (M5 cut-over, 2026-12-07).
+#[tokio::test]
+async fn the_rotation_job_skips_an_account_the_server_dropped() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", "/RotateCookies", 200)
+            .header("set-cookie", "__Secure-1PSIDTS=rotated-new"),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    provider.retain_accounts(&[]);
+    provider.jobs()[0].job.run().await.unwrap();
+    assert_eq!(rotations(&upstream), 0, "a dropped account was rotated");
+
+    // Back in the live set, it rotates again.
+    provider.retain_accounts(std::slice::from_ref(&account));
+    provider.models(&account).await.unwrap();
+    provider.jobs()[0].job.run().await.unwrap();
+    assert_eq!(rotations(&upstream), 1);
+}
+
 #[tokio::test]
 async fn a_manual_rotation_saves_the_rotated_cookies_now() {
     #[derive(Default)]

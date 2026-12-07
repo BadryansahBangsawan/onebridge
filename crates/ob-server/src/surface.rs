@@ -590,6 +590,22 @@ impl Surface {
             store: self.inner.store.clone(),
         }));
         let accounts = self.inner.store.load_accounts()?;
+        // Per-account background work (Gemini cookie rotation) follows the routed set, so a
+        // paused or deleted account stops being touched at once.
+        let retain = |provider: &Arc<dyn Provider>| {
+            let own: Vec<Account> = accounts
+                .iter()
+                .filter(|account| account.provider == provider.id())
+                .cloned()
+                .collect();
+            provider.retain_accounts(&own);
+        };
+        for builtin in &self.inner.builtin {
+            retain(&builtin.provider);
+        }
+        for entry in lock(&self.inner.instances).iter() {
+            retain(&entry.provider);
+        }
         router.set_accounts(accounts);
         for id in &live {
             router.set_catalog(id, self.inner.store.router_models(id)?);
@@ -4740,6 +4756,10 @@ impl Provider for TrackingProvider {
 
     fn login(&self) -> Option<&dyn ob_core::provider::Loginer> {
         self.inner.login()
+    }
+
+    fn retain_accounts(&self, live: &[Account]) {
+        self.inner.retain_accounts(live);
     }
 
     fn jobs(&self) -> Vec<JobSpec> {

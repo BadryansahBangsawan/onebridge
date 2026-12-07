@@ -23,7 +23,7 @@ pub mod time;
 pub mod toolbridge;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicI64, Ordering},
@@ -95,6 +95,9 @@ struct Inner {
     sessions: Arc<SessionCache>,
     login: Mutex<Option<LoginRuntime>>,
     accounts: Mutex<HashMap<AccountId, Arc<AccountState>>>,
+    /// The accounts the server routes (`Provider::retain_accounts`); `None` until the first
+    /// call. Cookie rotation skips every account outside it.
+    live: Mutex<Option<HashSet<AccountId>>>,
 }
 
 struct LoginRuntime {
@@ -176,6 +179,7 @@ impl GeminiProvider {
                 login: Mutex::new(None),
                 sessions: Arc::new(SessionCache::new(session_ttl, session_max_entries)),
                 accounts: Mutex::new(HashMap::new()),
+                live: Mutex::new(None),
             }),
         })
     }
@@ -970,6 +974,19 @@ impl Provider for GeminiProvider {
         Some(self)
     }
 
+    /// A paused, disabled or deleted account must never be rotated: two rotators on one
+    /// cookie jar (an imported gsb account while gemini-stealth-bridge still runs) log the
+    /// account out.
+    fn retain_accounts(&self, live: &[Account]) {
+        let live: HashSet<AccountId> = live.iter().map(|acc| acc.id.clone()).collect();
+        self.inner
+            .accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, _| live.contains(id));
+        *self.inner.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(live);
+    }
+
     fn jobs(&self) -> Vec<JobSpec> {
         vec![JobSpec {
             name: "gemini_cookie_rotate",
@@ -1171,8 +1188,23 @@ impl Job for RotateJob {
             .values()
             .cloned()
             .collect();
+        let live = self
+            .inner
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let now = Instant::now();
         for state in accounts {
+            let id = state
+                .account
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .id
+                .clone();
+            if live.as_ref().is_some_and(|live| !live.contains(&id)) {
+                continue;
+            }
             {
                 let due = *state
                     .next_rotate_due

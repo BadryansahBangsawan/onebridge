@@ -81,6 +81,8 @@ struct TestProvider {
     model_failures: AtomicUsize,
     quota: Mutex<Quota>,
     rotations: AtomicUsize,
+    /// The account ids of the last `retain_accounts` call.
+    retained: Mutex<Option<Vec<String>>>,
 }
 
 impl TestProvider {
@@ -108,6 +110,7 @@ impl TestProvider {
             model_failures: AtomicUsize::new(0),
             quota: Mutex::new(Quota::default()),
             rotations: AtomicUsize::new(0),
+            retained: Mutex::new(None),
         }
     }
 
@@ -223,6 +226,10 @@ fn stream_of(events: Vec<Result<ChatEvent, ChatError>>) -> EventStream {
 impl Provider for TestProvider {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    fn retain_accounts(&self, live: &[Account]) {
+        *self.retained.lock().unwrap() = Some(live.iter().map(|acc| acc.id.0.clone()).collect());
     }
 
     async fn rotate_credential(&self, _acc: &Account) -> Result<(), ChatError> {
@@ -2329,6 +2336,67 @@ async fn auth_failure_persists_the_account_status() {
     let accounts: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(accounts[0]["status"], "expired");
     assert_eq!(accounts[0]["status_reason"], "expired");
+}
+
+/// A paused or deleted account leaves the provider's live set, so per-account background work
+/// (Gemini cookie rotation) stops touching it. Found in the M5 cut-over: a paused gsb import
+/// kept rotating next to gemini-stealth-bridge and logged three accounts out.
+#[tokio::test]
+async fn pausing_or_deleting_an_account_drops_it_from_the_providers_live_set() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None), account("fake", "b", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let accounts: Value = serde_json::from_slice(
+        &call(&harness.router, request(Method::GET, "/api/admin/accounts"))
+            .await
+            .2,
+    )
+    .unwrap();
+    let ids: Vec<String> = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_string())
+        .collect();
+    let retained = || {
+        let mut ids = harness
+            .provider
+            .retained
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    };
+    let mut both = ids.clone();
+    both.sort();
+
+    let pause = json_request(
+        Method::PATCH,
+        &format!("/api/admin/accounts/{}", ids[0]),
+        &json!({"status": "paused"}),
+    );
+    assert_eq!(call(&harness.router, pause).await.0, StatusCode::OK);
+    assert_eq!(retained(), vec![ids[1].clone()]);
+
+    let resume = json_request(
+        Method::PATCH,
+        &format!("/api/admin/accounts/{}", ids[0]),
+        &json!({"status": "active"}),
+    );
+    assert_eq!(call(&harness.router, resume).await.0, StatusCode::OK);
+    assert_eq!(retained(), both);
+
+    let delete = request(Method::DELETE, &format!("/api/admin/accounts/{}", ids[1]));
+    assert!(call(&harness.router, delete).await.0.is_success());
+    assert_eq!(retained(), vec![ids[0].clone()]);
 }
 
 #[tokio::test]
