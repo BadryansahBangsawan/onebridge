@@ -5,7 +5,7 @@
 //! host, including the Linux bbserver (PRD §5.6.1), so one account's traffic
 //! does not look like it roams between operating systems.
 
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
@@ -20,7 +20,7 @@ const MACHINE_COMPONENT_PREFIX: &str = "freecode:machine-component:v1:";
 const MACHINE_FINGERPRINT_TAG: &str = "freecode:machine-fingerprint:v1\0";
 const MAX_MACS: usize = 8;
 #[cfg(target_os = "macos")]
-const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
 const PLACEHOLDERS: &[&str] = &[
     "unknown",
