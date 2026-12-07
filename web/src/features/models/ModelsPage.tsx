@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Boxes, FilterX, Play, Plus, RefreshCw, Search } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
+import type { ModelWithOverride } from "../../lib/adminExtras";
 import { api, type Model, type TestResult } from "../../lib/api";
 import { CAP_LABEL, capLabels, formatContext, formatMs, kindLabel } from "../../lib/entities";
 import {
@@ -431,6 +432,9 @@ export function ModelsPage() {
                                   </span>
                                   {m.new && <Badge tone="ok">New</Badge>}
                                   {m.gone && <Badge tone="bad">Gone</Badge>}
+                                  {(m as ModelWithOverride).overridden && (
+                                    <Badge tone="neutral">Overridden</Badge>
+                                  )}
                                 </p>
                                 <p
                                   className="hidden truncate text-[11.5px] text-fg-3 md:block num"
@@ -573,12 +577,16 @@ export function ModelsPage() {
   );
 }
 
-function Badge({ tone, children }: { tone: "ok" | "bad"; children: ReactNode }) {
+function Badge({ tone, children }: { tone: "ok" | "bad" | "neutral"; children: ReactNode }) {
+  const style =
+    tone === "ok"
+      ? "bg-lime/15 text-lime"
+      : tone === "bad"
+        ? "bg-bad/15 text-bad"
+        : "border border-line-3 bg-raise text-fg-2";
   return (
     <span
-      className={`shrink-0 rounded-full px-1.5 py-px text-[10px] font-semibold uppercase tracking-wide ${
-        tone === "ok" ? "bg-lime/15 text-lime" : "bg-bad/15 text-bad"
-      }`}
+      className={`shrink-0 rounded-full px-1.5 py-px text-[10px] font-semibold uppercase tracking-wide ${style}`}
     >
       {children}
     </span>

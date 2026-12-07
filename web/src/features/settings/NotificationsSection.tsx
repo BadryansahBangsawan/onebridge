@@ -1,13 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useState } from "react";
-import { api, type R2Settings, type TelegramSettings } from "../../lib/api";
+import type { TelegramSettingsWithQuota } from "../../lib/adminExtras";
+import { api, type R2Settings } from "../../lib/api";
 import { settingQuery } from "../../lib/queries";
 import { useOnce } from "../../lib/useOnce";
 import { Button } from "../../ui/Button";
 import { Field, TextInput } from "../../ui/Fields";
 import { errorText, Skeleton } from "../../ui/States";
 import { Toggle } from "../../ui/Toggle";
-import { normalizeR2, r2Body, r2Errors, telegramBody } from "./form";
+import {
+  type NormalizedTelegramSettings,
+  normalizeR2,
+  normalizeTelegram,
+  r2Body,
+  r2Errors,
+  telegramBody,
+  telegramErrors,
+} from "./form";
 import { FormFooter, LoadError, SecretField, Section } from "./Section";
 
 export function TelegramSection() {
@@ -29,10 +38,13 @@ export function TelegramSection() {
   );
 }
 
-function TelegramForm({ initial }: { initial: TelegramSettings }) {
+function TelegramForm({ initial }: { initial: Partial<TelegramSettingsWithQuota> }) {
   const qc = useQueryClient();
-  const [draft, setDraft] = useState(initial);
+  const safeInitial = normalizeTelegram(initial);
+  const [draft, setDraft] = useState<NormalizedTelegramSettings>(() => safeInitial);
   const [token, setToken] = useState("");
+  const [attempted, setAttempted] = useState(false);
+  const errors = telegramErrors(draft);
   const save = useMutation({
     mutationFn: () => api.settings.put("telegram", telegramBody(draft, token)),
     onSuccess: () => {
@@ -45,7 +57,8 @@ function TelegramForm({ initial }: { initial: TelegramSettings }) {
 
   function submit(e: FormEvent) {
     e.preventDefault();
-    void sendSave();
+    setAttempted(true);
+    if (Object.keys(errors).length === 0) void sendSave();
   }
 
   return (
@@ -81,10 +94,35 @@ function TelegramForm({ initial }: { initial: TelegramSettings }) {
             />
           )}
         </Field>
+        <Field
+          label="Quota low threshold (%)"
+          hint="1–50. Warn when a quota bucket drops to or below this share."
+          error={attempted ? errors.quota_low_percent : undefined}
+        >
+          {({ id, described, invalid }) => (
+            <TextInput
+              id={id}
+              described={described}
+              invalid={invalid}
+              type="number"
+              min={1}
+              max={50}
+              value={Number.isFinite(draft.quota_low_percent) ? draft.quota_low_percent : ""}
+              onChange={(e) => {
+                setDraft({
+                  ...draft,
+                  quota_low_percent: e.target.value === "" ? Number.NaN : Number(e.target.value),
+                });
+                save.reset();
+              }}
+              className="sm:max-w-[140px] num"
+            />
+          )}
+        </Field>
         <SecretField
           label="Bot token"
-          set={initial.bot_token_set}
-          hint={initial.bot_token_hint}
+          set={safeInitial.bot_token_set}
+          hint={safeInitial.bot_token_hint}
           value={token}
           onChange={(v) => {
             setToken(v);
@@ -231,12 +269,14 @@ function R2Form({ initial }: { initial: Partial<R2Settings> }) {
               />
             )}
           </Field>
-          <Field label="Prefix" hint="Path inside the bucket, e.g. backups/onebridge/.">
-            {({ id }) => (
+          <Field label="Prefix" hint="Path inside the bucket, e.g. onebridge/.">
+            {({ id, described }) => (
               <TextInput
                 id={id}
+                described={described}
                 value={draft.prefix}
                 onChange={(e) => update({ prefix: e.target.value })}
+                placeholder="onebridge/"
                 autoComplete="off"
                 spellCheck={false}
               />

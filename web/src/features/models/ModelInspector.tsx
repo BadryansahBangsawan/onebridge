@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Check, GitBranch, GripVertical, Play, Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import type { ModelWithOverride } from "../../lib/adminExtras";
 import { api, type Combo, type Model, type TestResult, type UsageModel } from "../../lib/api";
 import { formatMs, kindLabel } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
@@ -12,9 +13,10 @@ import { ProviderLogo } from "../../ui/ProviderLogo";
 import { Segmented } from "../../ui/Segmented";
 import { errorText } from "../../ui/States";
 import { addStep, comboStepModels, moveStep, removeStep } from "./combo";
+import { ModelOverride } from "./ModelOverride";
 import { ModelPrompt } from "./ModelPrompt";
 
-export type InspectorMode = "test" | "prompt" | "bench";
+export type InspectorMode = "test" | "prompt" | "bench" | "override";
 
 export function ModelInspector({
   model,
@@ -29,7 +31,7 @@ export function ModelInspector({
   onNewCombo,
   onClose,
 }: {
-  model: Model | null;
+  model: ModelWithOverride | null;
   usage?: UsageModel;
   models: Model[];
   mode: InspectorMode;
@@ -53,16 +55,23 @@ export function ModelInspector({
     <div className="flex h-full flex-col gap-4">
       {model ? (
         <section
-          className={`panel flex flex-col gap-4 p-5 ${mode === "prompt" ? "flex-1" : ""}`}
+          className={`panel flex flex-col gap-4 p-5 ${mode === "prompt" || mode === "override" ? "flex-1" : ""}`}
           aria-label={`Inspect ${model.id}`}
         >
           <div className="flex items-start justify-between gap-2.5">
             <div className="flex min-w-0 items-center gap-3">
               <ProviderLogo kind={model.provider} name={kindLabel(model.provider)} size={40} />
               <div className="min-w-0">
-                <h2 className="truncate text-base leading-tight font-semibold text-fg">
-                  {model.display || model.upstream_id}
-                </h2>
+                <div className="flex items-center gap-1.5">
+                  <h2 className="truncate text-base leading-tight font-semibold text-fg">
+                    {model.display || model.upstream_id}
+                  </h2>
+                  {model.overridden && (
+                    <span className="shrink-0 rounded-full border border-line-3 bg-raise px-1.5 py-px text-[10px] font-semibold uppercase tracking-wide text-fg-2">
+                      Overridden
+                    </span>
+                  )}
+                </div>
                 <p className="mt-0.5 truncate text-xs text-fg-3 num" title={model.id}>
                   {model.id}
                 </p>
@@ -72,7 +81,7 @@ export function ModelInspector({
               <button
                 type="button"
                 onClick={onClose}
-                aria-label="Close system prompt"
+                aria-label={mode === "override" ? "Close override editor" : "Close system prompt"}
                 className="grid size-7 shrink-0 place-items-center rounded-[9px] text-fg-3 hover:bg-panel-2 hover:text-fg"
               >
                 <X size={15} />
@@ -92,6 +101,7 @@ export function ModelInspector({
 
           <Segmented
             surface="inset"
+            size="sm"
             fullWidth
             ariaLabel="Model panel mode"
             value={mode}
@@ -100,6 +110,7 @@ export function ModelInspector({
               { value: "test", label: "Test" },
               { value: "prompt", label: "System prompt" },
               { value: "bench", label: "Bench" },
+              { value: "override", label: "Override" },
             ]}
           />
 
@@ -223,10 +234,11 @@ export function ModelInspector({
               )}
             </div>
           )}
+          {mode === "override" && <ModelOverride key={model.id} model={model} />}
         </section>
       ) : null}
 
-      {mode !== "prompt" && <QuickComboCard models={models} onNewCombo={onNewCombo} />}
+      {mode !== "prompt" && mode !== "override" && <QuickComboCard models={models} onNewCombo={onNewCombo} />}
     </div>
   );
 }

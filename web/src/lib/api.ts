@@ -694,7 +694,7 @@ export function adminPath(path: string, peerId: string | null = activePeerId): s
   return `/api/admin/peers/${enc(peerId)}/${path.slice("/api/admin/".length)}`;
 }
 
-async function request<T>(
+export async function request<T>(
   method: string,
   path: string,
   body?: unknown,

@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { KeyRound, Plus, Trash2 } from "lucide-react";
+import { KeyRound, Plus, RotateCw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import type { ApiKey } from "../../lib/api";
 import { formatAgo, formatDate, formatDateTime } from "../../lib/format";
@@ -9,6 +9,7 @@ import { Pill } from "../../ui/Pill";
 import { Empty, ErrorState, Skeleton } from "../../ui/States";
 import { CreateKeyDialog } from "./CreateKeyDialog";
 import { RevokeKeyDialog } from "./RevokeKeyDialog";
+import { RotateKeyDialog } from "./RotateKeyDialog";
 import { scopeLabel } from "./scopes";
 
 function sortKeys(keys: ApiKey[]): ApiKey[] {
@@ -22,6 +23,7 @@ function sortKeys(keys: ApiKey[]): ApiKey[] {
 export function KeysPanel() {
   const keys = useQuery(keysQuery);
   const [creating, setCreating] = useState(false);
+  const [rotating, setRotating] = useState<ApiKey | null>(null);
   const [revoking, setRevoking] = useState<ApiKey | null>(null);
 
   const newKey = (
@@ -76,7 +78,7 @@ export function KeysPanel() {
 
       {keys.data && keys.data.length > 0 && (
         <div className="px-2 pb-2 sm:px-3 sm:pb-3">
-          <div className="hidden grid-cols-[minmax(0,1.4fr)_140px_110px_48px] gap-3 px-3 py-2 text-xs text-fg-3 sm:grid">
+          <div className="hidden grid-cols-[minmax(0,1.4fr)_140px_110px_80px] gap-3 px-3 py-2 text-xs text-fg-3 sm:grid">
             <span>Name</span>
             <span>Scope</span>
             <span>Last used</span>
@@ -93,7 +95,7 @@ export function KeysPanel() {
               return (
                 <li
                   key={k.id}
-                  className={`flex items-center justify-between gap-3 rounded-[14px] px-2.5 py-2 transition-colors hover:bg-panel-2/70 sm:grid sm:grid-cols-[minmax(0,1.4fr)_140px_110px_48px] sm:px-3 sm:py-2.5 ${
+                  className={`flex items-center justify-between gap-3 rounded-[14px] px-2.5 py-2 transition-colors hover:bg-panel-2/70 sm:grid sm:grid-cols-[minmax(0,1.4fr)_140px_110px_80px] sm:px-3 sm:py-2.5 ${
                     revoked ? "opacity-55" : ""
                   }`}
                 >
@@ -132,17 +134,28 @@ export function KeysPanel() {
                     )}
                   </div>
 
-                  <div className="flex shrink-0 justify-end">
+                  <div className="flex shrink-0 items-center justify-end gap-2">
                     {!revoked && (
-                      <button
-                        type="button"
-                        onClick={() => setRevoking(k)}
-                        aria-label={`Revoke ${k.name}`}
-                        title="Revoke key"
-                        className="grid size-8 place-items-center rounded-[10px] border border-line bg-panel text-bad transition-colors hover:border-bad/30 hover:bg-bad/12"
-                      >
-                        <Trash2 size={14} />
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setRotating(k)}
+                          aria-label={`Rotate ${k.name}`}
+                          title="Rotate key"
+                          className="grid size-8 place-items-center rounded-[10px] border border-line bg-panel text-fg-2 transition-colors hover:border-line-3 hover:bg-raise hover:text-fg"
+                        >
+                          <RotateCw size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRevoking(k)}
+                          aria-label={`Revoke ${k.name}`}
+                          title="Revoke key"
+                          className="grid size-8 place-items-center rounded-[10px] border border-line bg-panel text-bad transition-colors hover:border-bad/30 hover:bg-bad/12"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </>
                     )}
                   </div>
                 </li>
@@ -153,6 +166,7 @@ export function KeysPanel() {
       )}
 
       <CreateKeyDialog open={creating} onClose={() => setCreating(false)} />
+      <RotateKeyDialog apiKey={rotating} onClose={() => setRotating(null)} />
       <RevokeKeyDialog apiKey={revoking} onClose={() => setRevoking(null)} />
     </section>
   );

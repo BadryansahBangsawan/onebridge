@@ -1,3 +1,4 @@
+import type { TelegramSettingsWithQuota } from "../../lib/adminExtras";
 import type {
   AgySettings,
   EgressSettings,
@@ -81,10 +82,42 @@ export function egressProviders(providers: string[], current: EgressSettings): s
 
 // ---- Telegram ----
 
-export type TelegramErrors = Partial<Record<"chat_id", string>>;
+export const DEFAULT_TELEGRAM_QUOTA_LOW_PERCENT = 10;
 
-export function telegramBody(d: TelegramSettings, token: string): Record<string, unknown> {
-  const body: Record<string, unknown> = { enabled: d.enabled, chat_id: d.chat_id.trim() };
+export type NormalizedTelegramSettings = TelegramSettings & {
+  quota_low_percent: number;
+};
+
+export type TelegramErrors = Partial<Record<"chat_id" | "quota_low_percent", string>>;
+
+export function normalizeTelegram(
+  raw: Partial<TelegramSettingsWithQuota> | undefined | null,
+): NormalizedTelegramSettings {
+  return {
+    enabled: Boolean(raw?.enabled),
+    chat_id: typeof raw?.chat_id === "string" ? raw.chat_id : "",
+    bot_token_set: Boolean(raw?.bot_token_set),
+    bot_token_hint: typeof raw?.bot_token_hint === "string" ? raw.bot_token_hint : undefined,
+    quota_low_percent:
+      typeof raw?.quota_low_percent === "number" && Number.isFinite(raw.quota_low_percent)
+        ? raw.quota_low_percent
+        : DEFAULT_TELEGRAM_QUOTA_LOW_PERCENT,
+  };
+}
+
+export function telegramErrors(d: NormalizedTelegramSettings): TelegramErrors {
+  const errors: TelegramErrors = {};
+  const quota = intError(d.quota_low_percent, 1, 50);
+  if (quota) errors.quota_low_percent = quota;
+  return errors;
+}
+
+export function telegramBody(d: TelegramSettingsWithQuota, token: string): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    enabled: d.enabled,
+    chat_id: d.chat_id.trim(),
+    quota_low_percent: d.quota_low_percent ?? DEFAULT_TELEGRAM_QUOTA_LOW_PERCENT,
+  };
   const t = secretWrite(token);
   if (t) body.bot_token = t;
   return body;
@@ -94,17 +127,32 @@ export function telegramBody(d: TelegramSettings, token: string): Record<string,
 
 export type R2Errors = Partial<Record<keyof R2Settings, string>>;
 
-/** Real ob-server returns only `{ secret_set: false }` until R2 is saved once; fill safe defaults. */
+export const DEFAULT_R2_SETTINGS: R2Settings = {
+  enabled: false,
+  account_id: "",
+  bucket: "",
+  access_key_id: "",
+  secret_set: false,
+  secret_hint: undefined,
+  prefix: "onebridge/",
+  keep_days: 30,
+};
+
+/** Fill the contract default shape when an older server returns a partial R2 payload. */
 export function normalizeR2(raw: Partial<R2Settings> | undefined | null): R2Settings {
   return {
     enabled: Boolean(raw?.enabled),
-    account_id: typeof raw?.account_id === "string" ? raw.account_id : "",
-    bucket: typeof raw?.bucket === "string" ? raw.bucket : "",
-    access_key_id: typeof raw?.access_key_id === "string" ? raw.access_key_id : "",
+    account_id: typeof raw?.account_id === "string" ? raw.account_id : DEFAULT_R2_SETTINGS.account_id,
+    bucket: typeof raw?.bucket === "string" ? raw.bucket : DEFAULT_R2_SETTINGS.bucket,
+    access_key_id:
+      typeof raw?.access_key_id === "string" ? raw.access_key_id : DEFAULT_R2_SETTINGS.access_key_id,
     secret_set: Boolean(raw?.secret_set),
     secret_hint: typeof raw?.secret_hint === "string" ? raw.secret_hint : undefined,
-    prefix: typeof raw?.prefix === "string" ? raw.prefix : "",
-    keep_days: typeof raw?.keep_days === "number" && Number.isFinite(raw.keep_days) ? raw.keep_days : 30,
+    prefix: typeof raw?.prefix === "string" ? raw.prefix : DEFAULT_R2_SETTINGS.prefix,
+    keep_days:
+      typeof raw?.keep_days === "number" && Number.isFinite(raw.keep_days)
+        ? raw.keep_days
+        : DEFAULT_R2_SETTINGS.keep_days,
   };
 }
 
