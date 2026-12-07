@@ -45,7 +45,7 @@ pub(crate) fn now_ms() -> i64 {
 /// Maps a non-2xx upstream response to the router's vocabulary.
 pub(crate) fn map_upstream(status: u16, headers: &HeaderMap, body: &[u8], now: i64) -> ChatError {
     let value = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
-    let code = field_str(&value, "code");
+    let code = extract_code(&value);
     let message = field_str(&value, "message")
         .or_else(|| {
             value
@@ -80,10 +80,14 @@ pub(crate) fn map_body_error(value: &Value, now: i64) -> ChatError {
     map_upstream(status, &HeaderMap::new(), &body, now)
 }
 
-/// The upstream `code` of a JSON error body, if any.
+/// The upstream `code` (or structured `type` fallback) of a JSON error body, if any.
 pub(crate) fn error_code(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
-    field_str(&value, "code")
+    extract_code(&value)
+}
+
+fn extract_code(value: &Value) -> Option<String> {
+    field_str(value, "code").or_else(|| field_str(value, "type"))
 }
 
 fn field_str(value: &Value, name: &str) -> Option<String> {
@@ -103,23 +107,25 @@ fn field_value<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
 
 fn kind_for(status: u16, code: Option<&str>) -> Kind {
     if let Some(code) = code {
-        if HOURLY.contains(&code)
-            || code == "concurrent"
-            || code == "global_cap"
-            || code == "queue_wait"
+        let lower = code.to_ascii_lowercase();
+        let normalized = lower.as_str();
+        if HOURLY.contains(&normalized)
+            || normalized == "concurrent"
+            || normalized == "global_cap"
+            || normalized == "queue_wait"
         {
             return Kind::RateLimit;
         }
-        if DAILY.contains(&code) || DAILY_PROXY.contains(&code) {
+        if DAILY.contains(&normalized) || DAILY_PROXY.contains(&normalized) {
             return Kind::Quota;
         }
-        if CREDITS.contains(&code) {
+        if CREDITS.contains(&normalized) {
             return Kind::Quota;
         }
-        if CLIENT.contains(&code) {
+        if CLIENT.contains(&normalized) {
             return Kind::BadRequest;
         }
-        match code {
+        match normalized {
             "ads_required" | "concurrent_session" => return Kind::RateLimit,
             "model_at_capacity" => return Kind::Capacity,
             "ip_blocked" | "region_unavailable" => return Kind::RateLimit,
@@ -131,6 +137,7 @@ fn kind_for(status: u16, code: Option<&str>) -> Kind {
     }
     match status {
         401 | 403 => Kind::Auth,
+        402 => Kind::Quota,
         400 | 404 | 413 | 422 => Kind::BadRequest,
         429 => Kind::RateLimit,
         500..=599 => Kind::Upstream,
@@ -140,7 +147,8 @@ fn kind_for(status: u16, code: Option<&str>) -> Kind {
 
 /// FreePi defaults the PRD names where upstream gave no explicit reset.
 fn default_retry(kind: Kind, code: Option<&str>, now: i64) -> Option<Duration> {
-    match code {
+    let lower = code.map(str::to_ascii_lowercase);
+    match lower.as_deref() {
         Some("ads_required") => Some(Duration::from_secs(300)),
         Some("concurrent") => Some(Duration::from_secs(5)),
         Some("daily_cap") => Some(duration_until(next_utc_midnight_ms(now), now)),
@@ -160,31 +168,42 @@ fn duration_until(target_ms: i64, now_ms: i64) -> Duration {
 
 /// The first explicit reset upstream named, in the PRD's precedence order.
 fn reset_after(headers: &HeaderMap, value: &Value, now: i64) -> Option<Duration> {
-    let body_time = ["clears_at", "refill_at"]
+    let body_time = ["clears_at", "refill_at", "reset_at"]
         .iter()
         .find_map(|field| field_value(value, field).and_then(parse_timestamp_ms))
+        .filter(|target| *target > now)
         .map(|target| duration_until(target, now));
     if body_time.is_some() {
         return body_time;
     }
-    if let Some(seconds) = field_value(value, "retry_after_seconds")
-        .and_then(number)
-        .filter(|seconds| *seconds >= 0.0)
+    if let Some(seconds) = ["retry_after_seconds", "retry_after"]
+        .iter()
+        .find_map(|field| field_value(value, field).and_then(number))
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
     {
-        return Some(Duration::from_millis((seconds * 1000.0) as u64));
+        return Some(Duration::from_millis((seconds * 1000.0).round() as u64));
     }
     if let Some(ms) = headers
         .get("retry-after-ms")
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
     {
-        return Some(Duration::from_millis(ms));
+        return Some(Duration::from_millis(ms.round() as u64));
     }
-    headers
+    let raw = headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
+        .map(str::trim)?;
+    if let Ok(seconds) = raw.parse::<f64>()
+        && seconds.is_finite()
+        && seconds >= 0.0
+    {
+        return Some(Duration::from_millis((seconds * 1000.0).round() as u64));
+    }
+    parse_http_date_ms(raw)
+        .filter(|target| *target > now)
+        .map(|target| duration_until(target, now))
 }
 
 fn number(value: &Value) -> Option<f64> {
@@ -195,20 +214,70 @@ fn number(value: &Value) -> Option<f64> {
     }
 }
 
-/// Accepts unix seconds, unix milliseconds, or an RFC 3339 timestamp.
+/// Accepts unix seconds, unix milliseconds, numeric strings, or an RFC 3339 timestamp.
 pub(crate) fn parse_timestamp_ms(value: &Value) -> Option<i64> {
     match value {
-        Value::Number(number) => {
-            let number = number.as_f64()?;
-            Some(if number >= 1_000_000_000_000.0 {
-                number as i64
-            } else {
-                (number * 1000.0) as i64
-            })
+        Value::Number(number) => number.as_f64().and_then(unix_to_ms),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if let Ok(number) = trimmed.parse::<f64>()
+                && let Some(ms) = unix_to_ms(number)
+            {
+                return Some(ms);
+            }
+            parse_rfc3339_ms(trimmed)
         }
-        Value::String(text) => parse_rfc3339_ms(text.trim()),
         _ => None,
     }
+}
+
+fn unix_to_ms(number: f64) -> Option<i64> {
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    Some(if number >= 1_000_000_000_000.0 {
+        number as i64
+    } else {
+        (number * 1000.0) as i64
+    })
+}
+
+/// Parses an RFC 7231 IMF-fixdate (`Thu, 01 Jan 2026 00:05:00 GMT`).
+fn parse_http_date_ms(text: &str) -> Option<i64> {
+    let (_, rest) = text.split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    let tz = parts.next()?;
+    if parts.next().is_some() || !tz.eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let mut hms = time.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let minute: i64 = hms.next()?.parse().ok()?;
+    let second: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
+    Some(seconds * 1000)
 }
 
 /// Minimal RFC 3339 parser: `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)`.
@@ -251,7 +320,7 @@ fn parse_rfc3339_ms(text: &str) -> Option<i64> {
     }
     let offset_seconds = match rest.as_bytes().first() {
         Some(b'Z') | Some(b'z') if rest.len() == 1 => 0,
-        Some(sign @ (b'+' | b'-')) if rest.len() == 6 => {
+        Some(sign @ (b'+' | b'-')) if rest.len() == 6 && rest.as_bytes().get(3) == Some(&b':') => {
             let hours: i64 = rest.get(1..3)?.parse().ok()?;
             let minutes: i64 = rest.get(4..6)?.parse().ok()?;
             let total = hours * 3600 + minutes * 60;
@@ -363,5 +432,86 @@ mod tests {
         let error = map_upstream(429, &HeaderMap::new(), &body, now);
         assert_eq!(error.code.as_deref(), Some("hourly_ceiling"));
         assert_eq!(error.retry_after, Some(Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn codes_match_case_insensitively_and_fall_back_to_structured_type() {
+        let now = 1_767_225_600_000i64;
+        for code in [
+            "CreditLimitExceeded",
+            "BudgetLimitError",
+            "GoUsageLimitError",
+            "INSUFFICIENT_QUOTA",
+        ] {
+            let body = serde_json::to_vec(&json!({"code": code})).unwrap();
+            let error = map_upstream(429, &HeaderMap::new(), &body, now);
+            assert_eq!(error.kind, Kind::Quota, "code {code}");
+            assert_eq!(
+                error.retry_after,
+                Some(Duration::from_secs(86_400)),
+                "code {code}"
+            );
+        }
+
+        let typed = serde_json::to_vec(&json!({
+            "error": {"type": "insufficient_quota", "message": "daily budget spent"}
+        }))
+        .unwrap();
+        let error = map_upstream(429, &HeaderMap::new(), &typed, now);
+        assert_eq!(error.kind, Kind::Quota);
+        assert_eq!(error.code.as_deref(), Some("insufficient_quota"));
+
+        let payment = map_upstream(402, &HeaderMap::new(), b"{}", now);
+        assert_eq!(payment.kind, Kind::Quota);
+    }
+
+    #[test]
+    fn retry_after_handles_floats_http_dates_aliases_and_past_timestamps() {
+        let now = 1_767_225_600_000i64; // 2026-01-01T00:00:00Z
+
+        let mut float_headers = HeaderMap::new();
+        float_headers.insert("retry-after", "2.5".parse().unwrap());
+        let error = map_upstream(429, &float_headers, b"{}", now);
+        assert_eq!(error.retry_after, Some(Duration::from_millis(2500)));
+
+        let mut date_headers = HeaderMap::new();
+        date_headers.insert(
+            "retry-after",
+            "Thu, 01 Jan 2026 00:05:00 GMT".parse().unwrap(),
+        );
+        let error = map_upstream(429, &date_headers, b"{}", now);
+        assert_eq!(error.retry_after, Some(Duration::from_secs(300)));
+
+        let body = serde_json::to_vec(&json!({
+            "code": "rate_limit_exceeded",
+            "retry_after": 15
+        }))
+        .unwrap();
+        assert_eq!(
+            map_upstream(429, &HeaderMap::new(), &body, now).retry_after,
+            Some(Duration::from_secs(15))
+        );
+
+        let body = serde_json::to_vec(&json!({
+            "code": "hourly_ceiling",
+            "clears_at": "1767225700"
+        }))
+        .unwrap();
+        assert_eq!(
+            map_upstream(429, &HeaderMap::new(), &body, now).retry_after,
+            Some(Duration::from_secs(100))
+        );
+
+        // A stale clears_at in the past falls through to retry_after_seconds instead of 0 s.
+        let body = serde_json::to_vec(&json!({
+            "code": "hourly_ceiling",
+            "clears_at": now - 5_000,
+            "retry_after_seconds": 45
+        }))
+        .unwrap();
+        assert_eq!(
+            map_upstream(429, &HeaderMap::new(), &body, now).retry_after,
+            Some(Duration::from_secs(45))
+        );
     }
 }

@@ -105,7 +105,7 @@ impl super::provider::Inner {
             let raw = read_limited(response, MAX_ERROR_BODY)
                 .await
                 .unwrap_or_default();
-            let code = error::error_code(&raw);
+            let code = error::error_code(&raw).map(|code| code.to_ascii_lowercase());
             let mapped = error::map_upstream(status, &headers, &raw, error::now_ms());
             last_error = Some(mapped.clone());
 
