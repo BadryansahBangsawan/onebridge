@@ -68,31 +68,34 @@ function RetentionForm({ initial }: { initial: RetentionSettings }) {
 
   return (
     <>
-      <div className="flex flex-col divide-y divide-line">
-        <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 first:pt-0">
-          <span className="text-[13px] font-medium">Request logs</span>
+      <div className="flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[13px] font-medium text-fg-2">Request logs</span>
           <Segmented
             size="sm"
+            surface="inset"
             ariaLabel="Request logs retention"
             value={String(draft.request_days)}
             onChange={(v) => update({ request_days: Number(v) })}
             options={mergePreset(REQ_PRESETS, initial.request_days, " d")}
           />
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
-          <span className="text-[13px] font-medium">Events</span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[13px] font-medium text-fg-2">Events</span>
           <Segmented
             size="sm"
+            surface="inset"
             ariaLabel="Events retention"
             value={String(draft.events_days)}
             onChange={(v) => update({ events_days: Number(v) })}
             options={mergePreset(EVT_PRESETS, initial.events_days, " d")}
           />
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 last:pb-0">
-          <span className="text-[13px] font-medium">Backups kept</span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[13px] font-medium text-fg-2">Backups kept</span>
           <Segmented
             size="sm"
+            surface="inset"
             ariaLabel="Backups kept"
             value={String(draft.backup_keep)}
             onChange={(v) => update({ backup_keep: Number(v) })}

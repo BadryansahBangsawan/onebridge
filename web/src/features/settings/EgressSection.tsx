@@ -71,9 +71,9 @@ function EgressForm({ initial, providers }: { initial: EgressSettings; providers
               ? `Proxy •••${stored.proxy_url_hint ?? ""}`
               : "Direct";
           return (
-            <div key={p} className="flex flex-col gap-2.5 rounded-2xl border border-line bg-panel-2 p-3">
+            <div key={p} className="flex flex-col gap-2 rounded-[13px] bg-panel-2 p-3">
               <div className="flex items-center gap-2.5">
-                <ProviderLogo kind={p} name={kindLabel(p)} size={28} />
+                <ProviderLogo kind={p} name={kindLabel(p)} size={26} />
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[13px] font-semibold">{kindLabel(p)}</p>
                   <p className="truncate text-[11.5px] text-fg-3 num">{state}</p>

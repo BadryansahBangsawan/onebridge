@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { CheckCircle2, RefreshCw, XCircle } from "lucide-react";
+import { CheckCircle2, Stethoscope, XCircle } from "lucide-react";
 import type { AuthMode } from "../../lib/api";
 import { formatAgo } from "../../lib/format";
 import { systemQuery } from "../../lib/queries";
@@ -40,17 +40,17 @@ export function SystemSection() {
       )}
       {system.data && (
         <>
-          <ul className="flex flex-col divide-y divide-line" aria-label="Doctor checks">
+          <ul className="flex flex-col gap-2.5" aria-label="Doctor checks">
             {system.data.doctor.length === 0 ? (
-              <li className="py-2 text-xs text-fg-3">No checks reported.</li>
+              <li className="py-1 text-xs text-fg-3">No checks reported.</li>
             ) : (
               system.data.doctor.map((c) => (
-                <li key={c.check} className="flex items-center justify-between gap-4 py-2.5 text-[13px]">
+                <li key={c.check} className="flex items-center justify-between gap-4 text-[13px]">
                   <span className="flex shrink-0 items-center gap-2 font-medium text-fg">
                     {c.ok ? (
-                      <CheckCircle2 size={14} className="shrink-0 text-ok" />
+                      <CheckCircle2 size={15} className="shrink-0 text-ok" />
                     ) : (
-                      <XCircle size={14} className="shrink-0 text-bad" />
+                      <XCircle size={15} className="shrink-0 text-bad" />
                     )}
                     <span>{c.check}</span>
                   </span>
@@ -65,20 +65,20 @@ export function SystemSection() {
             )}
           </ul>
 
-          <dl className="mt-3 flex flex-col divide-y divide-line border-t border-line text-xs">
-            <div className="flex items-center justify-between gap-3 py-2">
+          <dl className="mt-3.5 flex flex-col gap-2 border-t border-line pt-3 text-xs">
+            <div className="flex items-center justify-between gap-3">
               <dt className="text-fg-3">Database</dt>
               <dd className="text-fg-2 num">{formatBytes(system.data.db_size_bytes)}</dd>
             </div>
-            <div className="flex items-center justify-between gap-3 py-2">
+            <div className="flex items-center justify-between gap-3">
               <dt className="text-fg-3">Uptime</dt>
               <dd className="text-fg-2 num">{formatUptime(system.data.uptime_s)}</dd>
             </div>
-            <div className="flex items-center justify-between gap-3 py-2">
+            <div className="flex items-center justify-between gap-3">
               <dt className="text-fg-3">Auth</dt>
               <dd className="text-fg-2">{AUTH[caps.auth]}</dd>
             </div>
-            <div className="flex items-center justify-between gap-3 py-2">
+            <div className="flex items-center justify-between gap-3">
               <dt className="text-fg-3">Last backup</dt>
               <dd className="text-fg-2">
                 {system.data.last_backup_ms ? formatAgo(system.data.last_backup_ms) : "Never"}
@@ -89,11 +89,12 @@ export function SystemSection() {
           <div className="mt-4">
             <Button
               size="sm"
+              className="h-[34px] px-3.5 text-[13px]"
               onClick={() => void system.refetch()}
               disabled={system.isFetching}
               busy={system.isFetching}
             >
-              <RefreshCw size={13} className={system.isFetching ? "animate-spin" : ""} />
+              <Stethoscope size={15} className={system.isFetching ? "animate-pulse" : ""} />
               Run doctor
             </Button>
           </div>
