@@ -831,6 +831,56 @@ async fn strict_unknown_model_is_404_and_scope_denial_is_400() {
 }
 
 #[tokio::test]
+async fn a_key_with_several_groups_routes_within_them() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "model".to_string(),
+            },
+            ChatEvent::Delta("ok".to_string()),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![
+                account("fake", "a", 0, Some("team-a")),
+                account("fake", "other", 0, Some("team-c")),
+            ],
+            scopes: vec![
+                Scope::Group("team-a".to_string()),
+                Scope::Group("team-b".to_string()),
+            ],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The set is a filter, not a grant: a key whose groups hold no account is refused.
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, Some("team-c"))],
+            scopes: vec![
+                Scope::Group("team-a".to_string()),
+                Scope::Group("team-b".to_string()),
+            ],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("scope_denied"), "{body}");
+}
+
+#[tokio::test]
 async fn provider_route_keeps_bare_ids_and_models_are_canonical() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     let harness = build_harness(

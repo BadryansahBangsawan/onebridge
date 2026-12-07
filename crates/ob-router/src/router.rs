@@ -57,6 +57,11 @@ pub enum AccountFilter {
     Any,
     Group(String),
     Account(AccountId),
+    /// Every account in any of these groups, plus these accounts (multi-scope API keys).
+    Scopes {
+        groups: Vec<String>,
+        accounts: Vec<AccountId>,
+    },
 }
 
 #[derive(Default)]
@@ -1433,6 +1438,13 @@ fn matches_filter(filter: &AccountFilter, account: &Account) -> bool {
         AccountFilter::Any => true,
         AccountFilter::Group(group) => account.group.as_deref() == Some(group.as_str()),
         AccountFilter::Account(id) => &account.id == id,
+        AccountFilter::Scopes { groups, accounts } => {
+            accounts.contains(&account.id)
+                || account
+                    .group
+                    .as_deref()
+                    .is_some_and(|group| groups.iter().any(|allowed| allowed == group))
+        }
     }
 }
 
@@ -1478,6 +1490,11 @@ fn scope_error(filter: &AccountFilter) -> ChatError {
         AccountFilter::Group(group) => ChatError::new(
             Kind::BadRequest,
             format!("this api key cannot use group `{group}`"),
+        )
+        .with_code("scope_denied"),
+        AccountFilter::Scopes { .. } => ChatError::new(
+            Kind::BadRequest,
+            "this api key cannot use any account in its scopes",
         )
         .with_code("scope_denied"),
         AccountFilter::Any => {

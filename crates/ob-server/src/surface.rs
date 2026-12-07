@@ -44,6 +44,9 @@ const BUILTIN_PROVIDER_IDS: [&str; 6] = [
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const CATALOG_SYNC_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const QUOTA_SYNC_EVERY: Duration = Duration::from_secs(60);
+/// How often the pool exhaustion forecast is checked (PRD §5.16, one-hour horizon).
+const POOL_ETA_EVERY: Duration = Duration::from_secs(60);
+const POOL_ETA_HORIZON_MS: i64 = 3_600_000;
 
 /// One provider the binary built from config. `kind` is the crate family (`freecode`,
 /// `freepi`, `commandcode`, …); the id may differ for openai-compat instances, but built-ins
@@ -705,11 +708,13 @@ impl Surface {
             AccountFilter::Group(groups.remove(0))
         } else if accounts.len() == 1 && groups.is_empty() {
             AccountFilter::Account(accounts.remove(0))
+        } else if !groups.is_empty() || !accounts.is_empty() {
+            AccountFilter::Scopes { groups, accounts }
         } else {
             return Err(ApiError::new(
                 400,
                 "scope_denied",
-                "this API key has no single routable scope",
+                "this API key has no routable scope",
             ));
         };
         Ok(Principal {
@@ -3308,6 +3313,15 @@ impl Surface {
                     surface: self.clone(),
                 }),
             },
+            JobSpec {
+                name: "pool_eta",
+                every: POOL_ETA_EVERY,
+                timeout: Duration::from_secs(30),
+                job: Arc::new(PoolEtaJob {
+                    surface: self.clone(),
+                    alerted: Mutex::new(HashSet::new()),
+                }),
+            },
         ]
     }
 
@@ -3355,6 +3369,109 @@ impl Job for CatalogSyncJob {
 
 struct QuotaSyncJob {
     surface: Surface,
+}
+
+/// Emits `provider.pool_eta` once when every account of a provider is forecast to run dry
+/// inside the hour (PRD §5.16). Recovery clears the marker so a later dip alerts again.
+struct PoolEtaJob {
+    surface: Surface,
+    alerted: Mutex<HashSet<String>>,
+}
+
+#[async_trait]
+impl Job for PoolEtaJob {
+    async fn run(&self) -> Result<(), ChatError> {
+        let accounts: Vec<(AccountId, String)> = self
+            .surface
+            .inner
+            .store
+            .list_accounts()
+            .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?
+            .into_iter()
+            .filter(|row| !row.disabled && row.status == AccountStatus::Active)
+            .map(|row| (row.id, row.provider))
+            .collect();
+        let quotas: HashMap<AccountId, Quota> = self
+            .surface
+            .inner
+            .store
+            .quotas()
+            .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?
+            .into_iter()
+            .collect();
+        let now = tokio::time::Instant::now();
+        let at_ms = now_ms();
+        let forecast = lock(&self.surface.inner.forecast);
+        let etas = pool_etas(&accounts, &quotas, &forecast, now, at_ms);
+        drop(forecast);
+        let mut alerted = lock(&self.alerted);
+        for (provider, eta_ms) in etas {
+            if eta_ms <= at_ms + POOL_ETA_HORIZON_MS {
+                if alerted.insert(provider.clone()) {
+                    self.surface.emit(
+                        Level::Warn,
+                        "provider.pool_eta",
+                        Some(&provider),
+                        None,
+                        format!(
+                            "pool {provider} is forecast to run dry in {}",
+                            (eta_ms - at_ms) / 60_000
+                        ),
+                        json!({"provider": provider, "eta_ms": eta_ms}),
+                    );
+                }
+            } else {
+                alerted.remove(&provider);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Earliest time each account's usable quota empties, then the latest across the provider:
+/// the pool is dry only once every account is dry. A provider with an account that has no
+/// forecast is left out, because the pool is not known to run dry.
+fn pool_etas(
+    accounts: &[(AccountId, String)],
+    quotas: &HashMap<AccountId, Quota>,
+    forecast: &HashMap<AccountId, HashMap<String, Vec<Sample>>>,
+    now: tokio::time::Instant,
+    at_ms: i64,
+) -> Vec<(String, i64)> {
+    let mut pools: HashMap<String, Option<i64>> = HashMap::new();
+    for (id, provider) in accounts {
+        let eta = quotas.get(id).and_then(|quota| {
+            let buckets = forecast.get(id)?;
+            let mut earliest: Option<i64> = None;
+            let mut measured = false;
+            for bucket in quota.buckets.iter().filter(|bucket| !bucket.synthetic) {
+                let Some(samples) = buckets.get(&bucket.bucket) else {
+                    continue;
+                };
+                measured = true;
+                let Some(eta) = eta_exhausted(samples, now) else {
+                    continue;
+                };
+                let eta_ms = at_ms + eta.saturating_duration_since(now).as_millis() as i64;
+                if bucket.reset_at_ms.is_some_and(|reset| reset <= eta_ms) {
+                    continue;
+                }
+                earliest = Some(earliest.map_or(eta_ms, |value| value.min(eta_ms)));
+            }
+            measured.then_some(earliest).flatten()
+        });
+        let slot = pools.entry(provider.clone()).or_insert(Some(0));
+        *slot = match (*slot, eta) {
+            (Some(left), Some(right)) => Some(left.max(right)),
+            _ => None,
+        };
+    }
+    let mut out: Vec<(String, i64)> = pools
+        .into_iter()
+        .filter_map(|(provider, eta)| eta.map(|eta| (provider, eta)))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 #[async_trait]
@@ -4320,5 +4437,89 @@ mod peer_url_tests {
         assert!(!peer_url_allowed("http://169.254.169.254"));
         assert!(!peer_url_allowed("https://[fe80::1]"));
         assert!(!peer_url_allowed("ftp://127.0.0.1"));
+    }
+}
+
+#[cfg(test)]
+mod pool_eta_tests {
+    use super::*;
+    use ob_core::{AccountId, Quota, QuotaBucket};
+
+    fn quota(bucket: &str, remaining: f64, reset_at_ms: Option<i64>) -> Quota {
+        Quota {
+            buckets: vec![QuotaBucket {
+                bucket: bucket.to_string(),
+                group: None,
+                remaining,
+                total: Some(1.0),
+                reset_at_ms,
+                synthetic: false,
+            }],
+        }
+    }
+
+    fn samples(now: tokio::time::Instant) -> Vec<Sample> {
+        vec![
+            Sample {
+                at: now - Duration::from_secs(600),
+                remaining: 1.0,
+            },
+            Sample {
+                at: now,
+                remaining: 0.9,
+            },
+        ]
+    }
+
+    #[test]
+    fn the_pool_is_dry_only_when_every_account_is_forecast_to_empty() {
+        let now = tokio::time::Instant::now();
+        let at = now_ms();
+        let a = AccountId("a".to_string());
+        let b = AccountId("b".to_string());
+        let accounts = vec![
+            (a.clone(), "p".to_string()),
+            (b.clone(), "p".to_string()),
+        ];
+        let quotas = HashMap::from([
+            (a.clone(), quota("day", 0.9, None)),
+            (b.clone(), quota("day", 0.9, None)),
+        ]);
+        let mut forecast = HashMap::from([(a.clone(), HashMap::from([("day".to_string(), samples(now))]))]);
+        // `a` empties in 5400 s; `b` empties in 1800 s, so the pool lasts 5400 s.
+        forecast.insert(
+            b.clone(),
+            HashMap::from([(
+                "day".to_string(),
+                vec![
+                    Sample {
+                        at: now - Duration::from_secs(600),
+                        remaining: 0.8,
+                    },
+                    Sample {
+                        at: now,
+                        remaining: 0.6,
+                    },
+                ],
+            )]),
+        );
+        let etas = pool_etas(&accounts, &quotas, &forecast, now, at);
+        assert_eq!(etas.len(), 1, "{etas:?}");
+        assert_eq!(etas[0].0, "p");
+        assert_eq!(etas[0].1, at + 5_400_000);
+
+        // One account without a forecast makes the pool ETA unknown.
+        forecast.remove(&b);
+        assert!(pool_etas(&accounts, &quotas, &forecast, now, at).is_empty());
+
+        // A bucket that resets before it empties never exhausts.
+        forecast.insert(b.clone(), HashMap::from([("day".to_string(), samples(now))]));
+        let reset_quotas = HashMap::from([
+            (a, quota("day", 0.9, None)),
+            (b, quota("day", 0.9, Some(at + 60_000))),
+        ]);
+        assert!(
+            pool_etas(&accounts, &reset_quotas, &forecast, now, at).is_empty()
+        );
     }
 }
