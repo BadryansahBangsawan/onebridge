@@ -36,7 +36,7 @@ export function PageHeader({
             <span className="hidden text-[15px] font-normal text-fg-3 num sm:inline">{count}</span>
           )}
         </div>
-        {host?.isPeer && (
+        {host?.isPeer && host.name && (
           <span
             title={`Viewing peer ${host.name}`}
             className={`inline-flex h-6 max-w-[140px] shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-semibold whitespace-nowrap ${

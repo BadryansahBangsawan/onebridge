@@ -171,7 +171,7 @@ function AppShell() {
   const caps = isPeer && peerCaps.data ? { ...peerCaps.data, auth: localCaps.auth } : localCaps;
   const host: ActiveHost = {
     peerId: activePeerId,
-    name: isPeer ? peerCaps.data?.host_name?.trim() || activePeer?.name || activePeerId : localName,
+    name: isPeer ? peerCaps.data?.host_name?.trim() || activePeer?.name || "" : localName,
     localName,
     isPeer,
     peer: activePeer,

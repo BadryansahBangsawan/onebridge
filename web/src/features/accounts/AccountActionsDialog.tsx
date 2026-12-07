@@ -324,21 +324,21 @@ export function AccountActionsDialog({
                 {extraSelected.map((id) => (
                   <label
                     key={id}
-                    className="flex cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-raise"
+                    className="relative flex cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-raise"
                   >
                     <input
                       type="checkbox"
                       checked
                       onChange={() => toggleModel(id)}
-                      className="peer sr-only"
+                      className="peer absolute inset-0 cursor-pointer opacity-0"
                     />
                     <span
                       aria-hidden
-                      className="grid size-4 shrink-0 place-items-center rounded-[4px] border border-lime bg-lime text-ink peer-focus-visible:outline-2 peer-focus-visible:outline-lime"
+                      className="pointer-events-none grid size-4 shrink-0 place-items-center rounded-[4px] border border-lime bg-lime text-ink peer-focus-visible:outline-2 peer-focus-visible:outline-lime"
                     >
                       <Check size={11} strokeWidth={3} />
                     </span>
-                    <span className="min-w-0 flex-1">
+                    <span className="pointer-events-none min-w-0 flex-1">
                       <span className="block truncate text-[13px] font-medium text-fg num">{id}</span>
                       <span className="block text-[11px] text-warn">Not in current catalog</span>
                     </span>
@@ -353,30 +353,30 @@ export function AccountActionsDialog({
                     return (
                       <label
                         key={m.upstream_id}
-                        className="flex cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-raise"
+                        className="relative flex cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-raise"
                       >
                         <input
                           type="checkbox"
                           checked={checked}
                           onChange={() => toggleModel(m.upstream_id)}
-                          className="peer sr-only"
+                          className="peer absolute inset-0 cursor-pointer opacity-0"
                         />
                         <span
                           aria-hidden
-                          className={`grid size-4 shrink-0 place-items-center rounded-[4px] border transition-colors peer-focus-visible:outline-2 peer-focus-visible:outline-lime ${
+                          className={`pointer-events-none grid size-4 shrink-0 place-items-center rounded-[4px] border transition-colors peer-focus-visible:outline-2 peer-focus-visible:outline-lime ${
                             checked ? "border-lime bg-lime text-ink" : "border-[#3f3f46] bg-transparent"
                           }`}
                         >
                           {checked && <Check size={11} strokeWidth={3} />}
                         </span>
-                        <span className="min-w-0 flex-1">
+                        <span className="pointer-events-none min-w-0 flex-1">
                           <span className="block truncate text-[13px] font-medium text-fg">{primary}</span>
                           {m.display && m.display !== m.upstream_id && (
                             <span className="block truncate text-[11px] text-fg-3 num">{m.upstream_id}</span>
                           )}
                         </span>
                         {m.gone && (
-                          <span className="shrink-0 rounded-md bg-bad/12 px-1.5 py-0.5 text-[10.5px] font-medium text-bad">
+                          <span className="pointer-events-none shrink-0 rounded-md bg-bad/12 px-1.5 py-0.5 text-[10.5px] font-medium text-bad">
                             Gone
                           </span>
                         )}
