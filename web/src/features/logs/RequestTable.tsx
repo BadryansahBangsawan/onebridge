@@ -27,27 +27,20 @@ export function shortModelName(model: string): string {
 }
 
 export function httpStatusChip(row: RequestRow): { label: string; cls: string } {
-  const code = row.error_code?.toLowerCase() ?? "";
-  const raw = row.status.toLowerCase();
-  if (raw === "ok" || raw === "200") {
-    return { label: "200", cls: "bg-ok/12 text-ok" };
+  const code = row.http_status;
+  if (typeof code === "number") {
+    const cls =
+      code >= 200 && code < 300
+        ? "bg-ok/12 text-ok"
+        : code === 429 || code === 409
+          ? "bg-warn/12 text-warn"
+          : "bg-bad/12 text-bad";
+    return { label: String(code), cls };
   }
-  if (raw === "429" || code.includes("rate") || code.includes("quota") || code.includes("limit")) {
-    return { label: "429", cls: "bg-warn/12 text-warn" };
-  }
-  if (raw === "401" || code.includes("auth") || code.includes("expired") || code.includes("unauth")) {
-    return { label: "401", cls: "bg-bad/12 text-bad" };
-  }
-  if (/^\d{3}$/.test(row.status)) {
-    const num = Number(row.status);
-    if (num >= 200 && num < 300) return { label: row.status, cls: "bg-ok/12 text-ok" };
-    if (num === 429 || num === 409) return { label: row.status, cls: "bg-warn/12 text-warn" };
-    return { label: row.status, cls: "bg-bad/12 text-bad" };
-  }
-  const tone = requestTone(row);
+  // Older servers send only ok/error: show their label rather than guess a code.
   return {
-    label: tone === "bad" ? "502" : tone === "warn" ? "429" : requestLabel(row),
-    cls: tone === "ok" ? "bg-ok/12 text-ok" : tone === "warn" ? "bg-warn/12 text-warn" : "bg-bad/12 text-bad",
+    label: requestLabel(row),
+    cls: requestTone(row) === "ok" ? "bg-ok/12 text-ok" : "bg-bad/12 text-bad",
   };
 }
 

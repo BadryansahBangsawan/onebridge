@@ -1749,6 +1749,25 @@ async fn wait_for_request(harness: &Harness) -> Value {
 }
 
 #[tokio::test]
+async fn request_rows_carry_the_http_status_the_client_got() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, body) = chat(&harness, chat_body("nope/model", false, false)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let item = wait_for_request(&harness).await;
+    assert_eq!(item["status"], "error");
+    assert_eq!(item["http_status"], 400);
+}
+
+#[tokio::test]
 async fn requests_detail_and_usage_serve_the_observe_contract() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     provider.behave(

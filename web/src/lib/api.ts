@@ -150,10 +150,13 @@ export interface AccountPatch {
   status?: "paused" | "active";
 }
 
+/** A capability as the provider reported it; `unknown` is never treated as support. */
+export type Cap = "yes" | "no" | "unknown";
+
 export interface ModelCaps {
-  tools: boolean;
-  vision: boolean;
-  reasoning: boolean;
+  tools: Cap;
+  vision: Cap;
+  reasoning: Cap;
 }
 
 export interface Model {
@@ -223,6 +226,8 @@ export interface RequestRow {
   account_id?: string | null;
   account_name?: string | null;
   status: string;
+  /** HTTP status the client got; absent from servers older than 0.1.3. */
+  http_status?: number | null;
   error_code?: string | null;
   ttft_ms?: number | null;
   duration_ms: number;

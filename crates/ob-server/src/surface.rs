@@ -3656,6 +3656,7 @@ pub(crate) fn request_row_json(
         "account_id": account_id,
         "account_name": account_id.as_ref().and_then(|id| accounts.get(id)).cloned(),
         "status": if row.status == 200 { "ok" } else { "error" },
+        "http_status": row.status,
         "error_code": row.error_code,
         "ttft_ms": row.ttft_ms,
         "duration_ms": row.duration_ms,
