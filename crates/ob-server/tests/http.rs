@@ -2185,7 +2185,8 @@ async fn a_command_code_key_is_checked_and_gets_an_initial_model_set() {
     );
 
     // Pasting a CPA JSON credential with its own model set and plan keeps its selection
-    // instead of overwriting meta.models, and persists the derived plan priority.
+    // instead of overwriting meta.models. The plan preset is derived at routing time, so the
+    // stored priority stays the owner's override (none here) and a later plan change counts.
     let req = json_request(
         Method::POST,
         "/api/admin/accounts",
@@ -2205,7 +2206,7 @@ async fn a_command_code_key_is_checked_and_gets_an_initial_model_set() {
     );
     let rows = harness.store.list_accounts().unwrap();
     let cpa = rows.iter().find(|row| row.name == "cpa-go").unwrap();
-    assert_eq!(cpa.priority, 7);
+    assert_eq!(cpa.priority, 0, "the plan preset must not be stored as an override");
     assert!(
         cpa.meta.get("models").is_none(),
         "custom models in secret JSON must not be clobbered by catalog seeding: {:?}",

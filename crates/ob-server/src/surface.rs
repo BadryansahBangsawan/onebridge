@@ -1687,10 +1687,6 @@ impl Surface {
                     .collect::<Vec<_>>()
             );
         }
-        let derived_priority = verify.priority.or_else(|| {
-            let priority = provider.account_priority(&account);
-            (priority > 0).then_some(priority)
-        });
         let (id, updated) = self.inner.store.upsert_account_with_status(NewAccount {
             provider: verify.provider.clone(),
             name: verify.name,
@@ -1702,7 +1698,9 @@ impl Surface {
             secret: verify.secret,
             meta,
         })?;
-        if let Some(priority) = derived_priority {
+        // Only the owner's explicit override is stored; a plan preset is derived at routing time
+        // (`Provider::account_priority`), so a later plan change still counts.
+        if let Some(priority) = verify.priority {
             self.inner.store.update_account(
                 &id,
                 AccountPatch {
