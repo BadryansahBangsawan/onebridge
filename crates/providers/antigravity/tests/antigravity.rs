@@ -988,3 +988,72 @@ fn upstream_model_resolves_reasoning_tiers_and_parenthesized_suffixes() {
         "gemini-3.7-flash-tiered"
     );
 }
+
+#[tokio::test]
+async fn non_stream_handles_empty_parts_safety_block_and_reasoning_token_details() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE, 200).chunk(
+            r#"{"response":{"candidates":[{"finishReason":"PROHIBITED_CONTENT"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":0,"candidatesTokenDetails":[{"reasoningTokens":4}]}}}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut request = chat_request("gemini-4-hydrogen");
+    request.extra.insert("stream".into(), json!(false));
+    let events = collect(
+        provider
+            .chat(&make_account(&credential("tok", 3_600_000)), request)
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ChatEvent::Usage(ob_core::Usage {
+            input: 5,
+            output: 0,
+            cached: 0,
+            reasoning: 4,
+        })
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(ChatEvent::Done(ob_core::FinishReason::ContentFilter))
+    ));
+}
+
+#[tokio::test]
+async fn eof_flushed_stream_error_does_not_leak_done_event() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 200)
+            .header("content-type", "text/event-stream")
+            // No trailing blank line: flushed only when the stream hits EOF.
+            .chunk(
+                sse("data: {\"error\":{\"code\":500,\"message\":\"eof boom\"}}"),
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut stream = provider
+        .chat(
+            &make_account(&credential("tok", 3_600_000)),
+            chat_request("m"),
+        )
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    while let Some(item) = stream.next().await {
+        events.push(item);
+    }
+    assert_eq!(
+        events.len(),
+        2,
+        "must end right after the error: {events:?}"
+    );
+    assert!(matches!(events[0], Ok(ChatEvent::Start { .. })));
+    assert!(events[1].is_err());
+}
