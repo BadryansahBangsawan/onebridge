@@ -125,7 +125,7 @@ impl Loginer for FreecodeProvider {
     async fn start(&self, req: LoginStart) -> Result<LoginAttempt, ChatError> {
         let (private_jwk, _public) = dpop::generate_key()?;
         let installation = identity::new_installation();
-        let machine = identity::machine_identity();
+        let machine = identity::machine_identity().await;
         let headers =
             identity::headers(&self.cfg.client_version, &installation, machine.as_deref());
         let body = json!({
@@ -271,8 +271,16 @@ impl FreecodeProvider {
         };
         let installation = identity::installation_from_meta(meta)
             .unwrap_or_else(|| identity::derived_installation(identity_hint));
-        let machine = meta.get("machine_identity").and_then(Value::as_str);
-        let headers = identity::headers(&self.cfg.client_version, &installation, machine);
+        let machine = match meta
+            .get("machine_identity")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            Some(value) => Some(value.to_string()),
+            None => identity::machine_identity().await,
+        };
+        let headers =
+            identity::headers(&self.cfg.client_version, &installation, machine.as_deref());
         let url = format!("{api_url}/api/workspace/funded-models");
         let response = self
             .send(

@@ -544,3 +544,38 @@ async fn dpop_nonce_challenge_retries_once_on_400_and_401() {
     assert_eq!(claims(1)["nonce"], "nonce-from-400");
     assert_eq!(claims(3)["nonce"], "nonce-from-401");
 }
+
+#[tokio::test]
+async fn refresh_and_check_credential_include_machine_identity_when_meta_omits_it() {
+    let upstream = FakeUpstream::start(vec![
+        fixture("models.json"),
+        fixture("token_refresh.json"),
+        fixture("stream.json"),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let mut acc = account("imported-1", "old-token", "refresh-1", EXPIRED);
+    // Imported accounts from freecode-bridge carry installation but no machine_identity.
+    acc.meta = json!({ "installation": common::INSTALLATION });
+
+    provider.check_credential(&acc).await.unwrap();
+    let _ = provider
+        .chat(&acc, contract_request("contract"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 3);
+    for (idx, req) in requests.iter().enumerate() {
+        assert!(
+            req.headers
+                .get("x-freecode-machine-identity")
+                .is_some_and(|v| !v.is_empty()),
+            "request {idx} ({}) must carry x-freecode-machine-identity",
+            req.path
+        );
+    }
+}

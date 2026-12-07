@@ -266,15 +266,18 @@ impl FreecodeProvider {
         Ok(client)
     }
 
-    fn headers(&self, acc: &Account) -> Vec<(String, String)> {
+    async fn headers(&self, acc: &Account) -> Vec<(String, String)> {
         let installation = identity::installation_from_meta(&acc.meta)
             .unwrap_or_else(|| identity::derived_installation(&acc.id.0));
-        let machine = acc
+        let machine = match acc
             .meta
             .get("machine_identity")
             .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(identity::machine_identity);
+            .filter(|v| !v.is_empty())
+        {
+            Some(value) => Some(value.to_string()),
+            None => identity::machine_identity().await,
+        };
         identity::headers(&self.cfg.client_version, &installation, machine.as_deref())
     }
 
@@ -379,7 +382,7 @@ impl FreecodeProvider {
         extra: &[(&str, String)],
     ) -> Result<UpstreamResponse, ChatError> {
         let credential = self.access(acc, gate).await?;
-        let headers = self.merged_headers(acc, extra);
+        let headers = self.merged_headers(acc, extra).await;
         let response = self
             .send(
                 &headers,
@@ -410,8 +413,12 @@ impl FreecodeProvider {
         .await
     }
 
-    fn merged_headers(&self, acc: &Account, extra: &[(&str, String)]) -> Vec<(String, String)> {
-        let mut headers = self.headers(acc);
+    async fn merged_headers(
+        &self,
+        acc: &Account,
+        extra: &[(&str, String)],
+    ) -> Vec<(String, String)> {
+        let mut headers = self.headers(acc).await;
         headers.extend(
             extra
                 .iter()
@@ -453,12 +460,7 @@ impl FreecodeProvider {
             form_encode(&current.client_id),
         );
         let url = format!("{}{TOKEN_PATH}", self.cfg.auth_url);
-        let headers = identity::headers(
-            &self.cfg.client_version,
-            &identity::installation_from_meta(&acc.meta)
-                .unwrap_or_else(|| identity::derived_installation(&acc.id.0)),
-            acc.meta.get("machine_identity").and_then(Value::as_str),
-        );
+        let headers = self.headers(acc).await;
         let response = self
             .send(
                 &headers,
@@ -544,7 +546,7 @@ impl FreecodeProvider {
         let gate = self.gate(acc)?;
         let credential = self.access(acc, &gate).await?;
         let url = format!("{}{MODELS_PATH}", self.api_url(Some(&credential)));
-        let headers = self.headers(acc);
+        let headers = self.headers(acc).await;
         let response = self
             .send(
                 &headers,
