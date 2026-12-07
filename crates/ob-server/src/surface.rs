@@ -1424,7 +1424,7 @@ impl Surface {
     // Admin: login flows (PRD §5.6.3)
     // -------------------------------------------------------------------------------------
 
-    pub async fn start_login(&self, body: Value) -> Result<Value, ApiError> {
+    pub async fn start_login(&self, body: Value, allow_browser: bool) -> Result<Value, ApiError> {
         let body: StartLogin = serde_json::from_value(body)
             .map_err(|error| ApiError::invalid(format!("invalid login: {error}")))?;
         let provider_id = body.provider.trim().to_string();
@@ -1434,6 +1434,16 @@ impl Surface {
         let loginer = provider
             .login()
             .ok_or_else(|| ApiError::unsupported("this provider has no login flow"))?;
+        // A browser window belongs to the machine running OneBridge, so a remote dashboard
+        // (or a Linux host without a display) must not start that flow: capability and
+        // behaviour have to agree (PRD §5.6.3).
+        if loginer.opens_browser() && !allow_browser {
+            return Err(ApiError::new(
+                409,
+                "browser_login_unavailable",
+                "this sign-in opens a Chrome window on the OneBridge host, so it is only available from the Mac dashboard; sign in from the Mac (or the `onebridge login` command there), or paste a credential here",
+            ));
+        }
         let attempt = loginer
             .start(ob_core::login::LoginStart {
                 label: body.label.clone(),
@@ -1523,6 +1533,11 @@ impl Surface {
                 return;
             }
             if now_ms() >= expires_at {
+                // Close the Chrome window and remove its temp profile too; a timeout in the
+                // server must not leave the host with a stray browser process (PRD §5.6.3).
+                if let Some(loginer) = provider.login() {
+                    loginer.cancel(&id).await;
+                }
                 self.finish_login(&id, "expired", None, None);
                 return;
             }
@@ -1658,6 +1673,23 @@ impl Surface {
             entry.state == "pending" && now_ms() >= entry.expires_at_ms
         };
         if expired {
+            // The polling task may already be gone (a restarted dashboard still holds the
+            // id), so release the provider's attempt here as well; cancel is idempotent.
+            let provider_id = {
+                let logins = lock(&self.inner.logins);
+                logins.get(id).map(|entry| entry.provider.clone())
+            };
+            if let Some(provider_id) = provider_id
+                && let Some(provider) = self.provider(&provider_id)
+                && provider.login().is_some()
+            {
+                let loginer_id = id.to_string();
+                tokio::spawn(async move {
+                    if let Some(loginer) = provider.login() {
+                        loginer.cancel(&loginer_id).await;
+                    }
+                });
+            }
             self.finish_login(id, "expired", None, None);
         }
         let logins = lock(&self.inner.logins);

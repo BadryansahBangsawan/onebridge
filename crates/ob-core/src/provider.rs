@@ -80,6 +80,11 @@ pub trait MediaMaker: Send + Sync {
 
 #[async_trait]
 pub trait Loginer: Send + Sync {
+    /// True when the flow opens a window on this host (Gemini, Antigravity). The server
+    /// refuses it when the dashboard is remote or the host has no display (PRD §5.6.3).
+    fn opens_browser(&self) -> bool {
+        false
+    }
     async fn start(&self, req: LoginStart) -> Result<LoginAttempt, ChatError>;
     async fn poll(&self, attempt_id: &str) -> LoginState;
     async fn cancel(&self, attempt_id: &str);

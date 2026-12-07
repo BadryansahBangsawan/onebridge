@@ -72,6 +72,7 @@ struct TestProvider {
     shared: Option<Account>,
     last_media: Mutex<Option<(MediaKind, String, Value)>>,
     login_flow: Mutex<LoginFlow>,
+    browser_login: AtomicBool,
     quota: Mutex<Quota>,
 }
 
@@ -92,6 +93,7 @@ impl TestProvider {
                 verification_uri: "https://example.test/device".to_string(),
                 user_code: "ABCD-EFGH".to_string(),
             }),
+            browser_login: AtomicBool::new(false),
             quota: Mutex::new(Quota::default()),
         }
     }
@@ -102,6 +104,10 @@ impl TestProvider {
 
     fn set_login_flow(&self, flow: LoginFlow) {
         *self.login_flow.lock().unwrap() = flow;
+    }
+
+    fn set_opens_browser(&self, yes: bool) {
+        self.browser_login.store(yes, Ordering::SeqCst);
     }
 
     fn with_shared_account(mut self) -> Self {
@@ -248,6 +254,10 @@ impl MediaMaker for TestProvider {
 
 #[async_trait]
 impl Loginer for TestProvider {
+    fn opens_browser(&self) -> bool {
+        self.browser_login.load(Ordering::SeqCst)
+    }
+
     async fn start(&self, _req: LoginStart) -> Result<LoginAttempt, ChatError> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         Ok(LoginAttempt {
@@ -369,6 +379,7 @@ struct HarnessOptions {
     media: Option<Arc<MediaStore>>,
     lease: Option<Arc<dyn AccountLease>>,
     notifier: Option<Arc<dyn Notifier>>,
+    browser_login: bool,
 }
 
 impl Default for HarnessOptions {
@@ -382,6 +393,7 @@ impl Default for HarnessOptions {
             media: None,
             lease: None,
             notifier: None,
+            browser_login: true,
         }
     }
 }
@@ -433,7 +445,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         admin_key: Some(Secret::new(ADMIN_KEY.as_bytes().to_vec())),
         cf_access: None,
         body_limit: 8 * 1024 * 1024,
-        browser_login: true,
+        browser_login: options.browser_login,
     };
     let app = ob_server::app(AppState {
         store: store.clone(),
@@ -1442,6 +1454,7 @@ async fn telegram_test_sends_through_the_installed_notifier() {
 async fn popup_login_reports_its_flow_and_capabilities_follow_the_tunnel() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     provider.set_login_flow(LoginFlow::Popup);
+    provider.set_opens_browser(true);
     let harness = build_harness(provider, HarnessOptions::default()).await;
 
     let req = json_request(
@@ -1480,6 +1493,62 @@ async fn popup_login_reports_its_flow_and_capabilities_follow_the_tunnel() {
     let req = request(Method::DELETE, &format!("/api/admin/login/{id}"));
     let (status, _, _) = call(&harness.router, req).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_popup_login_is_refused_when_remote_or_without_a_browser() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.set_login_flow(LoginFlow::Popup);
+    provider.set_opens_browser(true);
+
+    // A request through the tunnel is remote even when it lands on the Mac.
+    let remote = build_harness(Arc::clone(&provider), HarnessOptions::default()).await;
+    let mut req = authorized(
+        json_request(
+            Method::POST,
+            "/api/admin/login/start",
+            &json!({"provider": "fake"}),
+        ),
+        ADMIN_KEY,
+    );
+    req.headers_mut()
+        .insert("cf-ray", header::HeaderValue::from_static("test"));
+    let (status, _, body) = call(&remote.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        provider.attempts.load(Ordering::SeqCst),
+        0,
+        "a remote dashboard must not open a Chrome window on the host"
+    );
+
+    // A host without a display (bbserver, browser_login false) refuses it on loopback too.
+    let headless = build_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            browser_login: false,
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let req = json_request(
+        Method::POST,
+        "/api/admin/login/start",
+        &json!({"provider": "fake"}),
+    );
+    let (status, _, body) = call(&headless.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(provider.attempts.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

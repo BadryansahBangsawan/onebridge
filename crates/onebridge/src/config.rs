@@ -230,9 +230,15 @@ impl Config {
         let record_dir = optional(layers, "ONEBRIDGE_RECORD_DIR", |s| {
             (!s.is_empty()).then(|| expand_tilde(&s))
         });
-        let browser_login = parsed(layers, "ONEBRIDGE_BROWSER_LOGIN", false, |s| {
-            Ok(parse_bool(&s))
-        })?;
+        // The Mac binary runs where a Chrome window can be opened; a Linux host (bbserver)
+        // has no display, so the remote dashboard must offer paste instead (PRD §5.6.3).
+        // An explicit ONEBRIDGE_BROWSER_LOGIN still wins, and an unreadable value is false.
+        let browser_login = parsed(
+            layers,
+            "ONEBRIDGE_BROWSER_LOGIN",
+            cfg!(target_os = "macos"),
+            |s| Ok(parse_bool(&s)),
+        )?;
 
         let config = Config {
             home: Value::new(home, home_origin(layers)),
@@ -737,7 +743,7 @@ NOT_A_SETTING
         assert_eq!(cfg.port.origin, Origin::Default);
         assert!(cfg.admin_key.value.is_none());
         assert!(cfg.master_key_file.value.is_none());
-        assert!(!cfg.browser_login.value);
+        assert_eq!(cfg.browser_login.value, cfg!(target_os = "macos"));
         assert!(cfg.cf_access_aud.value.is_none());
         assert!(cfg.cf_access_team.value.is_none());
         assert_eq!(cfg.home.value, PathBuf::from("/tmp/home"));
@@ -745,6 +751,31 @@ NOT_A_SETTING
         // A dashboard-editable key still applies.
         assert_eq!(cfg.tz.value, "Asia/Jakarta");
         assert_eq!(cfg.tz.origin, Origin::Settings);
+    }
+
+    #[test]
+    fn browser_login_defaults_to_the_host_display() {
+        let cfg = Config::from_layers(
+            &layers(&[], &[], &[], &BTreeMap::new()),
+            PathBuf::from("/tmp/home"),
+        )
+        .unwrap();
+        // The Mac can open Chrome; a Linux host (bbserver) has no display.
+        assert_eq!(cfg.browser_login.value, cfg!(target_os = "macos"));
+        assert_eq!(cfg.browser_login.origin, Origin::Default);
+
+        // An explicit value still wins in both directions.
+        let off = Config::from_layers(
+            &layers(
+                &[],
+                &[("ONEBRIDGE_BROWSER_LOGIN", "false")],
+                &[],
+                &BTreeMap::new(),
+            ),
+            PathBuf::from("/tmp/home"),
+        )
+        .unwrap();
+        assert!(!off.browser_login.value);
     }
 
     #[test]

@@ -381,14 +381,20 @@ fn build_providers(
         display: "Free lane".to_string(),
     });
 
-    // Antigravity must not start without a residential egress off the Mac (PRD §5.6.1
-    // safeguard 5), and it is not in the default provider list. Build it only when asked for.
-    if config.providers.value.iter().any(|id| id == "antigravity")
-        || config.egress.contains_key("antigravity")
-    {
+    // Antigravity must not serve without a residential egress off the Mac (PRD §5.6.1
+    // safeguard 5), and it is not in the default provider list. Build it when asked for, and
+    // on the Mac build it anyway: adding an account through Login with Google must work even
+    // though the lane is off (login ≠ serving inference, PRD §5.6.3). Building it does not
+    // enable it; `rebuild` adds a provider to the router only while it is enabled.
+    let antigravity_requested = config.providers.value.iter().any(|id| id == "antigravity")
+        || config.egress.contains_key("antigravity");
+    if antigravity_requested || cfg!(target_os = "macos") {
         let mut antigravity_config = ob_antigravity::AntigravityConfig::from_env();
         if let Some(egress) = config.egress.get("antigravity") {
             antigravity_config.egress = Some(egress.value.clone());
+        } else if cfg!(target_os = "macos") {
+            // The owner's Mac IP is the residential egress; `direct` is allowed only there.
+            antigravity_config.egress = Some("direct".to_string());
         }
         antigravity_config.allow_direct = cfg!(target_os = "macos");
         let antigravity = ob_antigravity::AntigravityProvider::new(antigravity_config)
