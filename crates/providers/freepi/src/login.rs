@@ -50,6 +50,9 @@ struct Attempt {
 enum AttemptKind {
     Connect {
         poll_secret: String,
+        /// `connect/start` issues a session id and `connect/poll` requires it next to the
+        /// poll secret (live check 2026-12-07: the secret alone answers 400 "invalid body").
+        session_id: String,
     },
     Device {
         session_id: String,
@@ -303,6 +306,8 @@ impl FreepiProvider {
         })?;
         let poll_secret = string_field(&value, &["poll_secret", "secret", "poll_token"])
             .ok_or_else(|| missing("connect/start did not return a poll secret"))?;
+        let session_id = string_field(&value, &["session_id"])
+            .ok_or_else(|| missing("connect/start did not return a session id"))?;
         let confirm_code = string_field(&value, &["confirm_code", "user_code", "code"])
             .ok_or_else(|| missing("connect/start did not return a confirmation code"))?;
         let connect_url =
@@ -319,7 +324,10 @@ impl FreepiProvider {
             .unwrap_or(CONNECT_TTL_MS)
             .min(CONNECT_TTL_MS);
         Ok(Started {
-            kind: AttemptKind::Connect { poll_secret },
+            kind: AttemptKind::Connect {
+                poll_secret,
+                session_id,
+            },
             flow: LoginFlow::Url {
                 connect_url,
                 code: confirm_code,
@@ -383,8 +391,16 @@ impl FreepiProvider {
         })
     }
 
-    async fn poll_connect(&self, client: &reqwest::Client, poll_secret: &str) -> PollOutcome {
-        let payload = json!({ "poll_secret": poll_secret });
+    async fn poll_connect(
+        &self,
+        client: &reqwest::Client,
+        poll_secret: &str,
+        session_id: &str,
+    ) -> PollOutcome {
+        let payload = json!({
+            "poll_secret": poll_secret,
+            "session_id": session_id,
+        });
         let (status, raw) = match post_json(
             client,
             &self.inner.cfg.base_url,
