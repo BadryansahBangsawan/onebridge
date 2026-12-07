@@ -130,3 +130,7 @@ New crate dependencies: `sha2`, `base64` (both already in the workspace dependen
 - Stream: text that arrives before `answered_model_id`/`label` goes through `gate_buffer` when tools or `response_format: json_object` buffer the turn.
 - Tool bridge: trailing-comma repair is UTF-8 safe.
 - Login CDP: the 2 s read bound covers the frame header, extended length and payload.
+
+## Manual rotation (2026-12-07)
+
+`POST /api/admin/accounts/{id}/rotate` runs the same two rotation paths as the schedule (`/RotateCookies`, then the `RotateCookiesPage` iframe for SIDCC), skipping the 60 s sentinel gate; the new jar is saved through `CredentialSink`.

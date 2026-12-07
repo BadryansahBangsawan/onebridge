@@ -86,7 +86,8 @@ The router has no model `state`, so the server pushes only active models (or `ne
 
 ## Not in the router yet
 
-- Internal cooldowns live in memory only; the dashboard does not show them until the store exposes them.
+- Cooldowns live in router memory (not persisted); account JSON shows the latest active one as `cooldown_until_ms` + `cooldown_reason` (2026-12-07).
+- System prompts are applied per attempt through `PromptHook` after model resolution; manual `model_overrides` reach the router's catalog and win over sync (2026-12-07).
 - Session affinity map: at most 4096 entries, TTL-cleaned, not persisted.
 
 ## Review fixes (2026-12-07)

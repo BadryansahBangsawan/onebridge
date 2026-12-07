@@ -42,17 +42,9 @@
 
 ## Known limits
 
-- Provider settings that configure a provider crate (for example FreePi `auto_ad`) are read when the provider is built; changing them from the dashboard needs a restart. Gates, strategy (`rotate`, `lru`, `priority`, `fill-first`, `sticky`), mode and enabled are live.
-- An API key with several non-`pool` scopes is denied (`scope_denied`), because the router filter is single-valued.
-- `cooldown_until_ms` is not in account JSON yet: router cooldowns live in memory.
 - Model `status` is `ok`/`down` only.
 - Client disconnect (499 `client_disconnected`) is covered by the stream's drop path, not by its own test.
 - The dashboard FreePi session reset goes through a server-side hook in `onebridge` and does not share the provider's 5 s reset coalescing.
-- For a combo, the combo or auto system prompt is applied once before routing; a step's own model prompt is not re-applied after a failover (PRD §5.16 asks for per attempt).
-- `events_days` retention is stored, but no job prunes events yet.
-- Free-lane `probe_reports` are saved but not loaded back into the provider's hidden set after a restart.
-- Usage days are UTC, not `ONEBRIDGE_TZ`.
-- Egress proxy URLs in settings are stored as plain JSON.
 
 ## M4 additions (media, Responses, popup login, forecasts, MCP hooks)
 
@@ -75,7 +67,6 @@
 
 Known limits from this slice:
 - No provider exposes a native `Responder`; `/v1/responses` always runs through the adapter.
-- `target_peer` on `POST /api/admin/login/start` and `POST /api/admin/accounts/import` (PRD §5.6.3) are not implemented: a Mac login cannot be forwarded to bbserver. Add bbserver accounts on the bbserver dashboard (FreePi sign-in, Gemini cookie paste, Command Code key) or through `POST /api/admin/peers/{id}/accounts`.
 - Media generation picks the first active, non-leased account and does not go through `Router::chat` failover.
 - The Chrome popup login and the macOS `agy` subprocess tools were not run end to end in tests.
 
@@ -99,7 +90,7 @@ Migration `0006_auto_bench` adds `auto_profiles.seed`, seeds `auto/fast`, `auto/
 
 Known limits from this slice:
 - Candidates shown by `GET /api/admin/auto-profiles` approximate the router ranking: cooldowns, live quota and leases live in router memory.
-- `bench.hour` is UTC. A manual `POST /api/admin/bench/run` is not capped by the nightly budget.
+- A manual `POST /api/admin/bench/run` is not capped by the nightly budget.
 - Bench traffic writes no `requests` rows, so it does not move the 24 h success/TTFT stats.
 - The peer SSE proxy has the 2 s connect limit but no total limit; peer SSE forwarding has no test.
 
@@ -108,3 +99,41 @@ Known limits from this slice:
 - `requests.routed_model` (migration `0007_routed_model`) stores the catalog id the router chose. Per-model stats key on it; rows written before it fall back to the client id without its `<provider>/` prefix. Failed requests that never routed keep the client id. Test: `ob-store tests/store.rs::request_stats_use_the_routed_catalog_id`.
 - The auto-profile candidate list uses `ob_router::auto_score`, so the dashboard shows the order the router routes by.
 - MCP `status` lists every configured provider, including one whose only account is a shared account.
+
+## PRD completion (2026-12-07, v0.1.5)
+
+Every item below has a test that fails without it (`crates/ob-server/tests/http.rs`, `crates/ob-store/tests/store.rs`, the provider crates and `crates/onebridge`).
+
+**Login on one host, account on a peer (PRD §5.6.3)**
+- `GET /api/admin/capabilities` adds `host_name` (`ONEBRIDGE_HOST_NAME`, else the OS hostname).
+- `POST /api/admin/login/start` accepts `target_peer` (a peer id; unknown → `404 peer_not_found`) or `account_id` (log in again; not both, `400 invalid_request`). Start and poll echo both. The flow always runs on the instance that received the request; browser rules are unchanged.
+- With `target_peer`, the finished credential is sent from memory to the peer's `POST /api/admin/accounts/import` with the sealed peer admin key; it is never written on the sending host. Peer accepts → `done` with the peer's `account_id`; peer refuses → `failed/peer_rejected` (the peer's message); peer down → `failed/peer_unreachable`.
+- With `account_id`, the credential replaces that account's credential. Another provider → `400` at start; a different upstream identity → `failed/identity_mismatch`; the account gone or changed → `failed/not_found` / `account_mismatch`. Nothing changes on failure.
+- `POST /api/admin/accounts/import` `{provider, secret, name?, label?, group?, proxy_url?, meta?}`: verified from this host's egress (or `proxy_url`) with one retry after 1.2 s, deduped by upstream identity (Google email, FreePi `user_id`/`sub`, else provider + name; a name already used by another identity → `400 invalid_request`), → `201 {account, updated}`; rejected → `400 credential_rejected`, nothing saved. The secret is never logged or echoed. Every known provider is accepted.
+- Credential proof before saving (`add_account` and import): `Provider::check_credential` runs for every provider (default: no extra call). FreePi calls `GET /me` (401/403 or `{"ok":false}` = rejected); freecode calls `GET /api/workspace/funded-models` (401 rejected, no refresh); Command Code calls the empty `POST /provider/v1/chat/completions` (above).
+- CLI: `onebridge login <provider> [--peer <id|name>] [--label L] [--group G] [--proxy-url U]` drives the local instance over loopback, prints the code / link / "Chrome window opened", waits, and cancels on Ctrl-C. Exit 0 on done, 1 otherwise.
+
+**Dashboard-facing additions**
+- Providers carry `stats_24h {requests, errors, success_rate (0..1, null with 0 requests), ttft_p50_ms (nearest rank)}` from `requests` (bench writes no rows).
+- `POST /api/admin/test-all` (`{}` or `{providers}`) runs the provider test for every enabled provider with an active account, 4 at a time, 30 s each; others are listed `ok:false` with `disabled`, `no_active_account` or `not_found`. Results come in completion order.
+- Account JSON: `cooldown_until_ms` + `cooldown_reason` (the latest active per-model cooldown and its upstream code, from router memory); Command Code accounts expose `details.models`.
+- `GET /api/admin/requests?error_code=` (exact match) and `GET /api/admin/requests/facets` (30-day accounts, keys, error codes; an account appears once it has served a row).
+- `PATCH /api/admin/models/{provider}/{model_id}` stores `display`, `context` and per-key `caps` in `model_overrides`; they win over every catalog sync and feed routing; `null` clears that field; `DELETE …/override` restores the synced values; models carry `overridden`.
+- `GET /api/admin/system` adds `server {bind, port, admin_key_set, admin_key_origin (env|cli|config|unset), master_key_source (keychain|file), master_key_file}`; never a key value.
+- `POST /api/admin/keys/{id}/rotate` → `{key, token}`: same id, name and scopes, new token shown once, the old token stops at once; a revoked or unknown key is 404.
+- `GET /api/admin/import/sources` and `POST /api/admin/import {sources?, activate?}` run the same planners as `onebridge import` on this host's files (read only); see `import.md`.
+- `PATCH /api/admin/accounts/{id}` accepts `models` (Command Code selected set; each must be in the catalog, else `400 unknown_model`) and `auto_ad` (FreePi, per account). `POST /api/admin/accounts/{id}/rotate` rotates a Gemini jar now (other providers `400 unsupported`; upstream 401/403 → 502 `upstream_auth_error`, 429 → 429 with `Retry-After`).
+- Telegram settings hold `quota_low_percent` (1–50, default 10). `GET /api/admin/settings/r2` always returns the full shape with the backup job's defaults (`prefix: "onebridge/"`, `keep_days: 30`).
+
+**Runtime**
+- System prompts are chosen per attempt after model resolution (`ob_router::PromptHook`): the target model's prompt, then the requested combo/auto, then the step's provider. A failover to another model in a combo gets that model's prompt; `Routed.prompt` records the id and version used.
+- `Provider::apply_settings` applies provider settings without a restart (FreePi `auto_ad`, free-lane `probe_enabled`).
+- A key with several group/account scopes routes to any of them (`AccountFilter::Scopes`).
+- Usage days, the rollup and the nightly bench use the `ONEBRIDGE_TZ` offset.
+- The rollup job prunes `events` older than `retention.events_days` (legacy `retention_days` still read).
+- Egress proxy URLs are sealed as `egress.<provider>` and shown masked; plain rows from older builds are sealed when the store opens.
+- Free-lane `probe_reports` are loaded back into the hidden set at start, before the first catalog sync.
+- Off-site backup: `crates/onebridge/src/r2.rs` uploads the snapshot with a SigV4 `PUT` (`UNSIGNED-PAYLOAD`) using the sealed R2 settings; a refused upload fails the backup job and raises `backup:failed`. Proven against a fake S3 endpoint only.
+- FreePi scheduled ad job (`Provider::scheduled_account_task`): every 10 min with jitter, for accounts with `auto_ad` used in the last 30 min, through the same throttled `report_ad`.
+- Command Code keeps the upstream refusal text (capped at 500 characters, the key redacted) in the error, so a request row says why (for example "insufficient credits").
+

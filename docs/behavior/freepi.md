@@ -49,8 +49,7 @@ Copied from `freepi-bridge` (Rust, `src/bridge.rs`) and the 9router-go FreePi fi
 
 ## Not done in this crate yet
 
-- The scheduled ad job (PRD §5.10: every 10 min with jitter, accounts with `auto_ad` used in the last 30 min) needs the router's account snapshot; M1 ships the reactive flow (`403 ads_required` / `409 model_at_capacity`) only.
-- `connect/start` and `connect/poll` field names are inferred from PRD §5.6.3 with tolerant aliases; a live login confirms them.
+- `connect/start` and `connect/poll` were checked live for start + poll (2026-12-07); a full login with a real GitHub account has not been completed yet.
 - `x-session-id` is not rotated by `/session/reset`, matching the old bridge and 9router: reset releases the other sessions, and a new id would spend one of the four slots.
 
 Not tested against the live upstream; every test is fixture-driven on a loopback `FakeUpstream`.
@@ -61,3 +60,7 @@ The router also enforces the credit rules (`docs/behavior/router.md`, FreePi cre
 
 - `clears_at`, `refill_at` and `retry_after_seconds` are also read inside `{"error":{...}}` (`error::tests::reset_time_inside_the_error_object_is_read`).
 - An invalid account `proxy_url` is `Kind::Upstream` + `bad_proxy` (`chat_flow::an_invalid_account_proxy_is_an_upstream_error`).
+
+## Scheduled ads and token check (2026-12-07)
+- Scheduled ad job: `Provider::scheduled_account_task`, run by `FreepiAdJob` every 10 min with jitter for accounts with `auto_ad` used in the last 30 min, through the same throttled `report_ad`; writes `freepi.ad_reported`. `auto_ad` can be set per account (`PATCH /api/admin/accounts/{id}`) and per provider, live.
+- `check_credential` calls `GET /me` with the token (same helper as `verify`): 2xx with `ok != false` passes; 401/403 or `{"ok":false}` is rejected before an account is saved.

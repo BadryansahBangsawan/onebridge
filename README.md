@@ -2,7 +2,7 @@
 
 One Rust binary and one embedded dashboard that replace the separate AI bridges (freecode, FreePi, Gemini web, Command Code, the free lane and `agyp`) behind a single OpenAI-compatible API, plus a direct Antigravity provider and an MCP server.
 
-Status: M1–M6 built: providers freecode, FreePi, Command Code, Gemini (web), the free lane, Antigravity and OpenAI-compatible instances; the router (failover, cooldowns, sticky, combos, aliases, `auto/*`); `/v1` chat, Responses and media; the MCP server; Telegram alerts; the bench job; peers; the full dashboard; import from the old bridges; release and deploy scripts. Deployed v0.1.2 on bbserver (systemd, loopback `:20140`; the dashboard is public at `https://onebridge.badry.engineer/ui` through the existing tunnel, protected by the admin key only (no Cloudflare Access, owner choice); `/v1`, `/p/*` and `/mcp` answer 404 through the tunnel) and on the Mac (LaunchAgent), alongside the old bridges; the M5 cut-over (moving credentials, repointing 9router nodes, the 7-day watch) has not started. Per-area behaviour, with the test that pins each rule: [`docs/behavior/`](docs/behavior/).
+Status: M1–M6 built, including every PRD §5–§8 item (login on one host with the account saved on a peer, the dashboard host switch, model overrides, key rotation, import from the dashboard, per-attempt system prompts, the remaining Telegram triggers, R2 upload): providers freecode, FreePi, Command Code, Gemini (web), the free lane, Antigravity and OpenAI-compatible instances; the router (failover, cooldowns, sticky, combos, aliases, `auto/*`); `/v1` chat, Responses and media; the MCP server; Telegram alerts; the bench job; peers; the full dashboard; import from the old bridges; release and deploy scripts. Deployed v0.1.5 on bbserver (systemd, loopback `:20140`; the dashboard is public at `https://onebridge.badry.engineer/ui` through the existing tunnel, protected by the admin key only (no Cloudflare Access, owner choice); `/v1`, `/p/*` and `/mcp` answer 404 through the tunnel) and on the Mac (LaunchAgent), alongside the old bridges; the M5 cut-over (moving credentials, repointing 9router nodes, the 7-day watch) has not started. Per-area behaviour, with the test that pins each rule: [`docs/behavior/`](docs/behavior/).
 
 - Product requirements: [`docs/specs/onebridge-prd.md`](docs/specs/onebridge-prd.md)
 - Architecture decisions: [`docs/adr/`](docs/adr/)
@@ -43,6 +43,7 @@ Configuration comes from flags, then the environment, then `$ONEBRIDGE_HOME/conf
 | `ONEBRIDGE_PROVIDERS` | Comma-separated built-in providers to start; `antigravity` only runs when listed |
 | `ONEBRIDGE_EGRESS_<PROVIDER>` | Proxy URL per provider (for example `ONEBRIDGE_EGRESS_ANTIGRAVITY`, `ONEBRIDGE_EGRESS_FREE`); Antigravity refuses to start without one except on the Mac (`direct`) |
 | `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID`, `_SECRET` | Antigravity OAuth client (public client values, kept out of the code) |
+| `ONEBRIDGE_HOST_NAME` | Short host label shown in the dashboard and the host selectors (default: the OS hostname) |
 | `ONEBRIDGE_BROWSER_LOGIN` | Default `true` on macOS, `false` elsewhere: Gemini/Antigravity Login with Google opens Chrome on this host. Remote (tunnel) dashboards always get paste instead (`409 browser_login_unavailable`) |
 | `ONEBRIDGE_TZ` | Time zone for the scheduler |
 | `ONEBRIDGE_CF_ACCESS_TEAM`, `ONEBRIDGE_CF_ACCESS_AUD` | Validate Cloudflare Access JWTs on tunnel traffic |
@@ -52,7 +53,7 @@ Configuration comes from flags, then the environment, then `$ONEBRIDGE_HOME/conf
 
 API surface (PRD §6): `/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/v1/images/generations`, `/v1/videos/generations`, `/v1/media/<id>`, `/p/<provider>/v1/*` (drop-in base URL for the old bridges), `/mcp` (Streamable HTTP), `/api/admin/*`. `/v1`, `/p` and `/mcp` answer only on loopback; through the tunnel they are 404.
 
-Requests from the same machine (loopback, no proxy headers) need no admin key. Everyone else signs in with the admin key, or comes through Cloudflare Access.
+Requests from the same machine (loopback, no proxy headers) need no admin key. Everyone else signs in with the admin key (the public dashboard uses no Cloudflare Access).
 
 ## Commands
 
@@ -60,6 +61,8 @@ Requests from the same machine (loopback, no proxy headers) need no admin key. E
 |---|---|
 | `make check` | Everything CI runs: web build, `cargo fmt --check`, clippy `-D warnings`, `cargo test --workspace --features ob-core/testkit`, web typecheck, lint and tests |
 | `make build` | Release binary with the dashboard embedded |
+| `onebridge login <provider> [--peer <id\|name>]` | Starts a sign-in on the running local instance; with `--peer` the account is saved on that peer only |
+| `onebridge import [--from …] [--dry-run] [--activate]` | Reads the old bridges' state into the database; gsb accounts land paused unless `--activate` (see `docs/behavior/import.md`) |
 | `make web` | Dashboard build only (into `crates/ob-server/webui/dist`) |
 | `cd web && ONEBRIDGE_URL=http://127.0.0.1:20140 bunx vite` | Dashboard dev server against a running instance |
 | `cargo bench -p ob-server --features ob-core/testkit` | Baseline latency benchmarks (`stack`, `upstream`, `sse`) |
