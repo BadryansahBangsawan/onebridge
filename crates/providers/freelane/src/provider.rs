@@ -44,6 +44,7 @@ pub struct ProbeReport {
 struct CatalogCache {
     opencode: Option<Vec<Model>>,
     kilo: Option<Vec<Model>>,
+    kilo_etag: Option<String>,
     probes: HashMap<String, ProbeReport>,
 }
 
@@ -259,9 +260,20 @@ impl Inner {
         let header_timeout = self.cfg.http.header_timeout;
         let opencode_url = self.cfg.opencode_models_url();
         let kilo_url = self.cfg.kilo_url("models");
+        let kilo_etag = {
+            let cache = self
+                .catalog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache
+                .kilo
+                .as_ref()
+                .and(cache.kilo_etag.as_deref())
+                .map(str::to_string)
+        };
         let (opencode, kilo) = tokio::join!(
             catalog::fetch_opencode(&client, &opencode_url, header_timeout),
-            catalog::fetch_kilo(&client, &kilo_url, header_timeout),
+            catalog::fetch_kilo(&client, &kilo_url, header_timeout, kilo_etag.as_deref()),
         );
 
         let mut error = None;
@@ -284,9 +296,15 @@ impl Inner {
                 }
             }
             match kilo {
-                Ok(models_now) => {
-                    cache.kilo = Some(models_now.clone());
-                    models.extend(models_now);
+                Ok(catalog::KiloFetch::Fresh { models: now, etag }) => {
+                    cache.kilo = Some(now.clone());
+                    cache.kilo_etag = etag;
+                    models.extend(now);
+                }
+                Ok(catalog::KiloFetch::NotModified) => {
+                    if let Some(cached) = cache.kilo.clone() {
+                        models.extend(cached);
+                    }
                 }
                 Err(failure) => {
                     if let Some(cached) = cache.kilo.clone() {
@@ -302,6 +320,25 @@ impl Inner {
             return Err(error);
         }
         Ok(models)
+    }
+
+    pub(crate) fn is_cached_kilo(&self, id: &str) -> bool {
+        self.catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .kilo
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|model| model.id == id))
+    }
+
+    pub(crate) fn is_cached_opencode(&self, bare: &str) -> bool {
+        let prefixed = format!("opencode/{bare}");
+        self.catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .opencode
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|model| model.id == prefixed))
     }
 
     /// Models the picker shows: probe failures are hidden only while probing is enabled.

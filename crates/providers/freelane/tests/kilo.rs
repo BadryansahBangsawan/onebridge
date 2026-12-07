@@ -106,3 +106,43 @@ async fn a_paid_model_asked_keyless_is_a_bad_request() {
     assert_eq!(error.kind, Kind::BadRequest);
     assert_eq!(error.code.as_deref(), Some("paid_model_auth_required"));
 }
+
+#[tokio::test]
+async fn kilo_listing_supports_etag_304_and_parses_architecture_metadata() {
+    let first = ob_core::testkit::Fixture::new("GET", "/models", 200)
+        .header("content-type", "application/json")
+        .header("etag", "\"kilo-v1\"")
+        .chunk(
+            json!({
+                "data": [{
+                    "id": "nvidia/nemotron-3-nano:free",
+                    "isFree": true,
+                    "name": "NVIDIA: Nemotron 3 Nano (free)",
+                    "top_provider": { "context_length": 131072, "max_completion_tokens": 32768 },
+                    "architecture": { "input_modalities": ["text", "image"] },
+                    "supported_parameters": ["reasoning", "tools"]
+                }]
+            })
+            .to_string(),
+            0,
+        );
+    let not_modified = ob_core::testkit::Fixture::new("GET", "/models", 304)
+        .request_header("if-none-match", "\"kilo-v1\"");
+    let upstream = FakeUpstream::start(vec![first, not_modified])
+        .await
+        .unwrap();
+    let provider = common::provider(upstream.base_url());
+    let account = common::account(&provider);
+
+    let models = provider.models(&account).await.unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "nvidia/nemotron-3-nano:free");
+    assert_eq!(models[0].context, Some(131_072));
+    assert_eq!(models[0].caps.vision, ob_core::Cap::Yes);
+    assert_eq!(models[0].caps.reasoning, ob_core::Cap::Yes);
+    assert_eq!(models[0].caps.tools, ob_core::Cap::Yes);
+
+    // Second call sends If-None-Match and keeps the cached list on 304.
+    let cached = provider.models(&account).await.unwrap();
+    assert_eq!(cached, models);
+}
