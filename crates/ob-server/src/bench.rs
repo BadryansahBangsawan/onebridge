@@ -219,8 +219,8 @@ impl Job for NightlyJob {
             .map(parse_hour)
             .unwrap_or(2 * 60);
         let now = now_ms();
-        let day = now / 1000 / 86_400;
-        let minutes = (now / 1000 % 86_400) / 60;
+        // The nightly hour is wall-clock time in ONEBRIDGE_TZ (PRD §5.10).
+        let (day, minutes) = local_day_minutes(now, self.surface.utc_offset_minutes());
         let last_night = self
             .surface
             .store()
@@ -257,6 +257,14 @@ impl Job for NightlyJob {
         run_models(&self.surface, models).await;
         Ok(())
     }
+}
+
+/// `(local day number, local minute of day)` for a UTC instant and offset in minutes.
+fn local_day_minutes(now_ms: i64, offset_minutes: i32) -> (i64, i64) {
+    let local = now_ms / 1000 + i64::from(offset_minutes) * 60;
+    let day = local.div_euclid(86_400);
+    let minutes = local.rem_euclid(86_400) / 60;
+    (day, minutes)
 }
 
 fn parse_hour(text: &str) -> i64 {
@@ -536,4 +544,21 @@ fn cases() -> Vec<Case> {
             check: |content| content.trim() == "OK:42",
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_nightly_hour_follows_the_configured_zone() {
+        // 2026-01-01T16:30:00Z is 2026-01-02T01:30 in UTC+9.
+        let utc_ms = 1_767_285_000_000;
+        let (utc_day, utc_minute) = local_day_minutes(utc_ms, 0);
+        let (local_day, local_minute) = local_day_minutes(utc_ms, 9 * 60);
+        assert_eq!(local_day, utc_day + 1);
+        assert_eq!(local_minute, 90);
+        assert_eq!(utc_minute, 16 * 60 + 30);
+        assert!(local_minute >= parse_hour("02:00") - 60);
+    }
 }

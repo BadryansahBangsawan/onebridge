@@ -306,6 +306,15 @@ impl Router {
         self.prompt_hook.store(Arc::new(Some(hook)));
     }
 
+    /// Whether the router served a request for this account inside the window.
+    pub fn used_within(&self, account: &AccountId, window: Duration) -> bool {
+        let snapshot = self.accounts.load();
+        snapshot
+            .by_id
+            .get(account)
+            .is_some_and(|runtime| runtime.used_within(window))
+    }
+
     /// In-memory cooldown for one account: the latest `(epoch_ms, upstream code)` across
     /// its model cooldowns, or `None` when it is not cooling. Dashboard account JSON only.
     pub fn cooldown(&self, account: &AccountId) -> Option<(i64, Option<String>)> {

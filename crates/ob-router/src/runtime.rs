@@ -297,6 +297,14 @@ impl Runtime {
         (snapshot, change)
     }
 
+    /// Whether this account served a request inside the window (the ad job's 30 min rule).
+    pub(crate) fn used_within(&self, window: Duration) -> bool {
+        let state = lock(&self.state);
+        state
+            .last_used
+            .is_some_and(|at| at.elapsed() <= window)
+    }
+
     /// The active cooldown that clears last, as `(epoch_ms, upstream code)`, so account JSON
     /// can show when the account is fully out of cooldown. `None` when nothing is cooling.
     pub(crate) fn cooldown_snapshot(&self, now: Instant) -> Option<(i64, Option<String>)> {

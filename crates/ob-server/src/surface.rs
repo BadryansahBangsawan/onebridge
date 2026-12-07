@@ -47,6 +47,8 @@ const QUOTA_SYNC_EVERY: Duration = Duration::from_secs(60);
 /// How often the pool exhaustion forecast is checked (PRD §5.16, one-hour horizon).
 const POOL_ETA_EVERY: Duration = Duration::from_secs(60);
 const POOL_ETA_HORIZON_MS: i64 = 3_600_000;
+/// FreePi ad impression for an account used in the last half hour (PRD §5.10).
+const FREEPI_AD_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// One provider the binary built from config. `kind` is the crate family (`freecode`,
 /// `freepi`, `commandcode`, …); the id may differ for openai-compat instances, but built-ins
@@ -330,6 +332,11 @@ impl Surface {
 
     pub fn store(&self) -> &Store {
         &self.inner.store
+    }
+
+    /// The configured zone's current offset, for wall-clock jobs and usage days.
+    pub fn utc_offset_minutes(&self) -> i32 {
+        self.inner.utc_offset_minutes
     }
 
     pub fn media(&self) -> Option<Arc<MediaStore>> {
@@ -3341,6 +3348,14 @@ impl Surface {
                 }),
             },
             JobSpec {
+                name: "freepi_ads",
+                every: FREEPI_AD_EVERY,
+                timeout: Duration::from_secs(10 * 60),
+                job: Arc::new(FreepiAdJob {
+                    surface: self.clone(),
+                }),
+            },
+            JobSpec {
                 name: "pool_eta",
                 every: POOL_ETA_EVERY,
                 timeout: Duration::from_secs(30),
@@ -3396,6 +3411,60 @@ impl Job for CatalogSyncJob {
 
 struct QuotaSyncJob {
     surface: Surface,
+}
+
+/// Reports one FreePi ad for each account used in the last 30 minutes with auto-ad on
+/// (PRD §5.10). The provider owns the 10 s throttle and the auto-ad switches.
+struct FreepiAdJob {
+    surface: Surface,
+}
+
+#[async_trait]
+impl Job for FreepiAdJob {
+    async fn run(&self) -> Result<(), ChatError> {
+        let accounts = self
+            .surface
+            .inner
+            .store
+            .list_accounts()
+            .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?;
+        for row in accounts
+            .iter()
+            .filter(|row| {
+                row.provider == "freepi"
+                    && !row.disabled
+                    && row.status == AccountStatus::Active
+                    && self
+                        .surface
+                        .router()
+                        .used_within(&row.id, Duration::from_secs(30 * 60))
+            })
+        {
+            let account = self
+                .surface
+                .inner
+                .store
+                .load_account(&row.id)
+                .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?;
+            let Some(provider) = self.surface.provider("freepi") else {
+                return Ok(());
+            };
+            // A little jitter keeps several accounts from asking for ads in the same instant.
+            let jitter = (now_ms() as u64) % 30_000;
+            tokio::time::sleep(Duration::from_millis(jitter)).await;
+            if provider.scheduled_account_task(&account).await {
+                self.surface.emit(
+                    Level::Info,
+                    "freepi.ad_reported",
+                    Some("freepi"),
+                    Some(row.id.clone()),
+                    format!("ad impression reported for {}", row.name),
+                    json!({"account_id": row.id.0, "account": row.name}),
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Emits `provider.pool_eta` once when every account of a provider is forecast to run dry

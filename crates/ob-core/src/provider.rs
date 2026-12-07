@@ -31,6 +31,13 @@ pub trait Provider: Send + Sync {
     async fn catalog(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
         self.models(acc).await
     }
+    /// Provider-scheduled maintenance for one account, such as a FreePi ad impression. The
+    /// scheduler calls it every ten minutes for accounts used in the last thirty (PRD §5.10).
+    /// Returns whether the provider did work.
+    async fn scheduled_account_task(&self, _acc: &Account) -> bool {
+        false
+    }
+
     /// Applies dashboard provider settings that do not rebuild the router (for example
     /// FreePi `auto_ad` or the free-lane probe toggle), so they take effect without a restart.
     fn apply_settings(&self, _settings: &serde_json::Value) {}

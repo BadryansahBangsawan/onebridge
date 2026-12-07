@@ -187,6 +187,16 @@ impl Inner {
         self.auto_ad() && meta::auto_ad(&acc.meta)
     }
 
+    /// Reports one ad impression for an account outside a chat attempt: the 10-minute ad job
+    /// (PRD §5.10). The provider-wide toggle and the per-account switch both apply.
+    async fn report_scheduled_ad(&self, acc: &Account) -> bool {
+        if !self.effective_auto_ad(acc) {
+            return false;
+        }
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        self.report_ad(acc, &turn_id, None).await
+    }
+
     /// The provider-wide ad toggle as currently applied (the dashboard can flip it live).
     fn auto_ad(&self) -> bool {
         self.auto_ad.load(std::sync::atomic::Ordering::Relaxed)
@@ -386,6 +396,10 @@ fn quota_from(value: &Value, now_ms: i64) -> Quota {
 impl Provider for FreepiProvider {
     fn id(&self) -> &str {
         "freepi"
+    }
+
+    async fn scheduled_account_task(&self, acc: &Account) -> bool {
+        self.inner.report_scheduled_ad(acc).await
     }
 
     fn apply_settings(&self, settings: &serde_json::Value) {
