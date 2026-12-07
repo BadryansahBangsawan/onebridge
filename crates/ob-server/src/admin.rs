@@ -209,6 +209,21 @@ pub(crate) struct SyncBody {
     provider: Option<String>,
 }
 
+pub(crate) async fn patch_model(
+    State(ctx): State<Ctx>,
+    Path((provider, model)): Path<(String, String)>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    result(ctx.surface.patch_model_override(&provider, &model, body), false)
+}
+
+pub(crate) async fn delete_model_override(
+    State(ctx): State<Ctx>,
+    Path((provider, model)): Path<(String, String)>,
+) -> Response {
+    empty(ctx.surface.delete_model_override(&provider, &model))
+}
+
 pub(crate) async fn sync_models(
     State(ctx): State<Ctx>,
     AdminJson(body): AdminJson<SyncBody>,
@@ -241,6 +256,23 @@ pub(crate) async fn list_requests(
     Query(query): Query<RequestQuery>,
 ) -> Response {
     result(ctx.surface.admin_requests(&query), false)
+}
+
+pub(crate) async fn import_sources(State(ctx): State<Ctx>) -> Response {
+    result(ctx.surface.import_sources().await, false)
+}
+
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct ImportBody {
+    #[serde(default)]
+    sources: Option<Vec<String>>,
+}
+
+pub(crate) async fn run_import(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<ImportBody>,
+) -> Response {
+    result(ctx.surface.run_import(body.sources).await, false)
 }
 
 pub(crate) async fn request_facets(State(ctx): State<Ctx>) -> Response {

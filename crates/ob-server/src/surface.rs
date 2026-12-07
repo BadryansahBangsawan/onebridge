@@ -83,6 +83,31 @@ pub struct Assembly {
     pub lease: Option<Arc<dyn AccountLease>>,
     /// `ONEBRIDGE_TZ`'s current offset from UTC, in minutes. Usage days follow this zone.
     pub utc_offset_minutes: i32,
+    /// Read-only facts about this process for the dashboard's System page.
+    pub server: ServerInfo,
+    /// Reads the old bridges' state for the import page. `None` answers `unsupported`.
+    pub importer: Option<Arc<dyn ImportRunner>>,
+}
+
+/// The legacy-state import, implemented by `onebridge` (the server never reads those files
+/// itself, so tests can substitute a fake). Both methods return the admin JSON shape.
+#[async_trait]
+pub trait ImportRunner: Send + Sync {
+    async fn sources(&self) -> Result<Value, String>;
+    async fn run(&self, sources: Option<Vec<String>>) -> Result<Value, String>;
+}
+
+/// Bind address and where the admin/master keys come from. Never a key value.
+#[derive(Clone, Debug, Default)]
+pub struct ServerInfo {
+    pub bind: String,
+    pub port: u16,
+    pub admin_key_set: bool,
+    /// `env`, `config`, `cli` or `unset`.
+    pub admin_key_origin: String,
+    /// `keychain` or `file`.
+    pub master_key_source: String,
+    pub master_key_file: Option<String>,
 }
 
 /// The fields of one `provider_instances` row that the provider factory needs.
@@ -232,6 +257,8 @@ struct Inner {
     forecast: Mutex<HashMap<AccountId, HashMap<String, Vec<Sample>>>>,
     /// `ONEBRIDGE_TZ` offset, used to bucket usage days (PRD §5.10).
     utc_offset_minutes: i32,
+    server: ServerInfo,
+    importer: Option<Arc<dyn ImportRunner>>,
     events: Arc<EventBus>,
     base_config: RouterConfig,
     builtin: Vec<BuiltinProvider>,
@@ -276,6 +303,8 @@ impl Surface {
                 lease: assembly.lease,
                 forecast: Mutex::new(HashMap::new()),
                 utc_offset_minutes: assembly.utc_offset_minutes,
+                server: assembly.server,
+                importer: assembly.importer,
                 events: assembly.events,
                 base_config: assembly.router_config,
                 builtin: assembly.providers,
@@ -314,6 +343,8 @@ impl Surface {
                 lease: None,
                 forecast: Mutex::new(HashMap::new()),
                 utc_offset_minutes: 0,
+                server: ServerInfo::default(),
+                importer: None,
                 events,
                 base_config: config,
                 builtin: Vec::new(),
@@ -2227,25 +2258,89 @@ impl Surface {
 
     pub fn models_json(&self, provider: Option<&str>) -> Result<Value, ApiError> {
         let rows = self.inner.store.list_models(provider)?;
-        let out: Vec<Value> = rows
+        Ok(Value::Array(rows.iter().map(model_json).collect()))
+    }
+
+    /// Manual override (PRD §5.6.2): validate, save, and push the effective catalog into the
+    /// router so routing caps agree with what the dashboard shows.
+    pub fn patch_model_override(
+        &self,
+        provider: &str,
+        model: &str,
+        body: Value,
+    ) -> Result<Value, ApiError> {
+        if !self.provider_known(provider) {
+            return Err(ApiError::not_found(provider));
+        }
+        let Some(input) = body.as_object() else {
+            return Err(ApiError::invalid("the patch must be an object"));
+        };
+        for key in input.keys() {
+            if !matches!(key.as_str(), "display" | "context" | "caps") {
+                return Err(ApiError::invalid(format!(
+                    "unknown model field `{key}`; use display, context or caps"
+                )));
+            }
+        }
+        if let Some(display) = input.get("display") {
+            if !display.is_null() && !display.is_string() {
+                return Err(ApiError::invalid("display must be a string or null"));
+            }
+        }
+        if let Some(context) = input.get("context") {
+            if !context.is_null()
+                && !context
+                    .as_u64()
+                    .is_some_and(|value| value <= u64::from(u32::MAX))
+            {
+                return Err(ApiError::invalid(
+                    "context must be a whole number or null",
+                ));
+            }
+        }
+        if let Some(caps) = input.get("caps") {
+            let Some(caps) = caps.as_object() else {
+                return Err(ApiError::invalid("caps must be an object"));
+            };
+            for (key, value) in caps {
+                if !matches!(key.as_str(), "tools" | "vision" | "reasoning") {
+                    return Err(ApiError::invalid(format!(
+                        "unknown capability `{key}`; use tools, vision or reasoning"
+                    )));
+                }
+                if !value.is_null() && serde_json::from_value::<ob_core::Cap>(value.clone()).is_err()
+                {
+                    return Err(ApiError::invalid(format!(
+                        "capability `{key}` must be yes, no, unknown or null"
+                    )));
+                }
+            }
+        }
+        self.inner
+            .store
+            .upsert_model_override(provider, model, &body)?;
+        let catalog = self.inner.store.router_models(provider)?;
+        self.router().set_catalog(provider, catalog);
+        self.refresh_gone_models()?;
+        let row = self
+            .inner
+            .store
+            .list_models(Some(provider))?
             .into_iter()
-            .map(|row| {
-                let caps = caps_json(&row.caps);
-                json!({
-                    "id": format!("{}/{}", row.provider, row.id),
-                    "provider": row.provider,
-                    "upstream_id": row.id,
-                    "display": row.display,
-                    "context": row.context,
-                    "caps": caps,
-                    "status": model_status(&row),
-                    "new": row.state == "new",
-                    "gone": row.state == "gone",
-                    "last_seen_ms": row.last_seen_at_ms,
-                })
-            })
-            .collect();
-        Ok(Value::Array(out))
+            .find(|row| row.id == model)
+            .ok_or_else(|| ApiError::not_found(model))?;
+        Ok(model_json(&row))
+    }
+
+    pub fn delete_model_override(&self, provider: &str, model: &str) -> Result<(), ApiError> {
+        if !self.provider_known(provider) {
+            return Err(ApiError::not_found(provider));
+        }
+        self.inner.store.delete_model_override(provider, model)?;
+        let catalog = self.inner.store.router_models(provider)?;
+        self.router().set_catalog(provider, catalog);
+        self.refresh_gone_models()?;
+        Ok(())
     }
 
     /// Sync one provider or every live one. Returns `{added, removed, total}` (PRD §5.6.2).
@@ -3046,6 +3141,10 @@ impl Surface {
                     "chat_id": stored.get("chat_id").cloned().unwrap_or(json!("")),
                     "bot_token_set": token.is_some(),
                     "bot_token_hint": hint,
+                    "quota_low_percent": stored
+                        .get("quota_low_percent")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(10.0),
                 }))
             }
             "r2" => {
@@ -3057,9 +3156,36 @@ impl Surface {
                     .flatten()
                     .unwrap_or_else(|| json!({}));
                 let secret = self.inner.store.secret_setting("r2.secret_access_key")?;
-                let mut out = stored;
-                out["secret_set"] = json!(secret.is_some());
-                Ok(out)
+                let mut out = serde_json::Map::new();
+                out.insert(
+                    "enabled".to_string(),
+                    json!(stored
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)),
+                );
+                for field in ["account_id", "bucket", "access_key_id"] {
+                    out.insert(
+                        field.to_string(),
+                        json!(stored.get(field).and_then(Value::as_str).unwrap_or("")),
+                    );
+                }
+                out.insert(
+                    "prefix".to_string(),
+                    json!(stored
+                        .get("prefix")
+                        .and_then(Value::as_str)
+                        .unwrap_or("onebridge/")),
+                );
+                out.insert(
+                    "keep_days".to_string(),
+                    json!(stored.get("keep_days").and_then(Value::as_u64).unwrap_or(30)),
+                );
+                out.insert("secret_set".to_string(), json!(secret.is_some()));
+                if let Some(hint) = secret.as_ref().and_then(secret_hint) {
+                    out.insert("secret_hint".to_string(), json!(hint));
+                }
+                Ok(Value::Object(out))
             }
             "agy" => {
                 let stored = self
@@ -3246,6 +3372,15 @@ impl Surface {
                         "telegram.bot_token",
                         &Secret::new(token.trim().as_bytes().to_vec()),
                     )?;
+                }
+                if let Some(percent) = body.get("quota_low_percent") {
+                    let Some(percent) = percent.as_f64() else {
+                        return Err(ApiError::invalid("quota_low_percent must be a number"));
+                    };
+                    if !(1.0..=50.0).contains(&percent) {
+                        return Err(ApiError::invalid("quota_low_percent must be 1..50"));
+                    }
+                    stored["quota_low_percent"] = json!(percent);
                 }
                 self.inner.store.set_setting("telegram", &stored)?;
                 Ok(())
@@ -3444,6 +3579,30 @@ impl Surface {
     }
 
     /// `GET /api/admin/system` (manage contract): version, uptime, database, doctor checks.
+    pub async fn import_sources(&self) -> Result<Value, ApiError> {
+        let importer = self
+            .inner
+            .importer
+            .as_ref()
+            .ok_or_else(|| ApiError::unsupported("legacy import is not available here"))?;
+        importer
+            .sources()
+            .await
+            .map_err(|error| ApiError::internal(error))
+    }
+
+    pub async fn run_import(&self, sources: Option<Vec<String>>) -> Result<Value, ApiError> {
+        let importer = self
+            .inner
+            .importer
+            .as_ref()
+            .ok_or_else(|| ApiError::unsupported("legacy import is not available here"))?;
+        importer
+            .run(sources)
+            .await
+            .map_err(|error| ApiError::internal(error))
+    }
+
     pub fn system_json(&self) -> Value {
         let path = self.inner.store.db_path();
         let home = path
@@ -3480,6 +3639,14 @@ impl Surface {
                     "detail": format!("{live} provider(s) live"),
                 },
             ],
+            "server": {
+                "bind": self.inner.server.bind,
+                "port": self.inner.server.port,
+                "admin_key_set": self.inner.server.admin_key_set,
+                "admin_key_origin": self.inner.server.admin_key_origin,
+                "master_key_source": self.inner.server.master_key_source,
+                "master_key_file": self.inner.server.master_key_file,
+            },
         })
     }
 
@@ -4168,6 +4335,24 @@ fn public_details(meta: &Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// One catalog row as the dashboard shows it; the effective values already include an
+/// override, and `overridden` says whether one exists.
+pub fn model_json(row: &ob_store::ModelRow) -> Value {
+    json!({
+        "id": format!("{}/{}", row.provider, row.id),
+        "provider": row.provider,
+        "upstream_id": row.id,
+        "display": row.display,
+        "context": row.context,
+        "caps": caps_json(&row.caps),
+        "status": model_status(row),
+        "new": row.state == "new",
+        "gone": row.state == "gone",
+        "overridden": row.overridden,
+        "last_seen_ms": row.last_seen_at_ms,
+    })
 }
 
 pub fn caps_json(caps: &ob_core::Caps) -> Value {

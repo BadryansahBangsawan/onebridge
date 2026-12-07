@@ -310,6 +310,7 @@ fn build(ctx: Ctx) -> Router {
             get(handlers::list_keys).post(handlers::create_key),
         )
         .route("/api/admin/keys/{id}", delete(handlers::revoke_key))
+        .route("/api/admin/keys/{id}/rotate", post(handlers::rotate_key))
         .route("/api/admin/stream", get(handlers::stream))
         .route(
             "/api/admin/providers",
@@ -342,6 +343,14 @@ fn build(ctx: Ctx) -> Router {
         )
         .route("/api/admin/models", get(admin::list_models))
         .route("/api/admin/models/sync", post(admin::sync_models))
+        .route(
+            "/api/admin/models/{provider}/{model_id}",
+            axum::routing::patch(admin::patch_model),
+        )
+        .route(
+            "/api/admin/models/{provider}/{model_id}/override",
+            axum::routing::delete(admin::delete_model_override),
+        )
         .route("/api/admin/models/test", post(admin::test_model))
         .route("/api/admin/requests", get(admin::list_requests))
         .route("/api/admin/requests/facets", get(admin::request_facets))
@@ -367,6 +376,8 @@ fn build(ctx: Ctx) -> Router {
             put(admin::update_prompt).delete(admin::delete_prompt),
         )
         .route("/api/admin/system", get(admin::system_info))
+        .route("/api/admin/import/sources", get(admin::import_sources))
+        .route("/api/admin/import", post(admin::run_import))
         .route(
             "/api/admin/peers",
             get(admin::list_peers).post(admin::create_peer),

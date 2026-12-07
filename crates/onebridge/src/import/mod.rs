@@ -126,6 +126,134 @@ impl Report {
     }
 }
 
+/// One source as the dashboard's import page lists it.
+pub struct SourceSurvey {
+    pub id: &'static str,
+    pub path: PathBuf,
+    pub found: bool,
+    pub accounts: usize,
+}
+
+/// What exists on this host, without writing anything. Reuses each source's own planner, so
+/// the count matches what an import would actually write.
+pub fn survey(options: &Options) -> Vec<SourceSurvey> {
+    Source::ALL
+        .into_iter()
+        .map(|source| {
+            let planned = plan_source(source, options);
+            let accounts = planned
+                .iter()
+                .filter(|plan| matches!(plan, Planned::Account(_)))
+                .count();
+            let path = match source {
+                Source::Gsb => gsb::survey_path(options),
+                Source::Freecode => freecode::survey_path(options),
+                Source::Freepi => freepi::survey_path(options),
+                Source::Commandcode => commandcode::survey_path(options),
+                Source::Agy => agy::survey_path(options),
+            };
+            SourceSurvey {
+                id: source.id(),
+                found: path.exists() || accounts > 0,
+                path,
+                accounts,
+            }
+        })
+        .collect()
+}
+
+/// HTTP adapter for the dashboard: the same `run`/`survey` as `onebridge import`, reading
+/// this host's home only. The process environment is passed in as the CLI does.
+pub struct HttpImporter {
+    store: Store,
+    home: PathBuf,
+}
+
+impl HttpImporter {
+    pub fn new(store: Store, home: PathBuf) -> Self {
+        Self { store, home }
+    }
+
+    fn options(&self) -> Options {
+        Options {
+            only: None,
+            dry_run: false,
+            path: None,
+            home: self.home.clone(),
+            env: std::env::vars().collect(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ob_server::surface::ImportRunner for HttpImporter {
+    async fn sources(&self) -> Result<serde_json::Value, String> {
+        let options = self.options();
+        let surveys = tokio::task::spawn_blocking(move || survey(&options))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({
+            "sources": surveys
+                .iter()
+                .map(|source| serde_json::json!({
+                    "id": source.id,
+                    "path": source.path.display().to_string(),
+                    "found": source.found,
+                    "accounts": source.accounts,
+                }))
+                .collect::<Vec<_>>(),
+        }))
+    }
+
+    async fn run(&self, sources: Option<Vec<String>>) -> Result<serde_json::Value, String> {
+        let store = self.store.clone();
+        let options = self.options();
+        tokio::task::spawn_blocking(move || {
+            let mut requested = Vec::new();
+            let mut skipped = Vec::new();
+            match sources {
+                None => requested.extend(Source::ALL),
+                Some(list) => {
+                    for id in list {
+                        match id.parse::<Source>() {
+                            Ok(source) => requested.push(source),
+                            Err(_) => skipped.push(serde_json::json!({
+                                "source": id,
+                                "reason": "unknown source",
+                            })),
+                        }
+                    }
+                }
+            }
+            let mut imported = Vec::new();
+            for source in requested {
+                let mut run_options = options.clone();
+                run_options.only = Some(source);
+                let report = run(Some(&store), &run_options).map_err(|error| error.to_string())?;
+                for entry in report.entries {
+                    match entry.outcome {
+                        Outcome::Added | Outcome::Updated => imported.push(serde_json::json!({
+                            "provider": entry.provider,
+                            "name": entry.name,
+                            "updated": entry.outcome == Outcome::Updated,
+                        })),
+                        Outcome::Skipped => skipped.push(serde_json::json!({
+                            "source": entry.source.id(),
+                            "reason": entry.reason.unwrap_or_default(),
+                        })),
+                    }
+                }
+            }
+            Ok::<_, String>(serde_json::json!({
+                "imported": imported,
+                "skipped": skipped,
+            }))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
 /// Runs the import. `store` is `None` only for a dry run in a home that has no database yet;
 /// in that case every planned account is reported as a would-be addition.
 pub fn run(store: Option<&Store>, options: &Options) -> Result<Report> {
@@ -722,5 +850,89 @@ mod tests {
         options.path = Some(root);
         run(Some(&fixture.store), &options).unwrap();
         assert_eq!(fixture.accounts().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use ob_server::surface::ImportRunner;
+    use std::collections::BTreeMap;
+
+    fn options(home: &std::path::Path) -> Options {
+        Options {
+            only: None,
+            dry_run: false,
+            path: None,
+            home: home.to_path_buf(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    fn store(dir: &std::path::Path) -> Store {
+        let key =
+            ob_store::MasterKey::load_or_create(ob_store::MasterKeySource::File(&dir.join("master.key")))
+                .expect("master key");
+        Store::open(&dir.join("onebridge.db"), key).expect("store")
+    }
+
+    #[test]
+    fn survey_reads_a_temp_home_and_never_the_owner_files() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(home.path().join(".commandcode")).expect("dir");
+        std::fs::write(
+            home.path().join(".commandcode/auth.json"),
+            r#"{"api_key":"user_test","models":["cmd-model"]}"#,
+        )
+        .expect("auth");
+        let surveys = survey(&options(home.path()));
+        let commandcode = surveys
+            .iter()
+            .find(|source| source.id == "commandcode")
+            .expect("commandcode survey");
+        assert!(commandcode.found);
+        assert_eq!(commandcode.accounts, 1);
+        assert!(
+            commandcode.path.ends_with(".commandcode/auth.json"),
+            "{:?}",
+            commandcode.path
+        );
+        let gsb = surveys
+            .iter()
+            .find(|source| source.id == "gsb")
+            .expect("gsb survey");
+        assert!(!gsb.found);
+    }
+
+    #[tokio::test]
+    async fn http_import_reuses_the_cli_path_and_updates_instead_of_duplicating() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("home");
+        std::fs::create_dir_all(home.path().join(".commandcode")).expect("dir");
+        std::fs::write(
+            home.path().join(".commandcode/auth.json"),
+            r#"{"api_key":"user_test","models":["cmd-model"]}"#,
+        )
+        .expect("auth");
+        let importer = HttpImporter::new(store(dir.path()), home.path().to_path_buf());
+
+        let first = importer
+            .run(Some(vec!["commandcode".to_string()]))
+            .await
+            .expect("first import");
+        assert_eq!(first["imported"][0]["provider"], "commandcode", "{first}");
+        assert_eq!(first["imported"][0]["updated"], false, "{first}");
+
+        let second = importer
+            .run(Some(vec!["commandcode".to_string()]))
+            .await
+            .expect("second import");
+        assert_eq!(second["imported"][0]["updated"], true, "{second}");
+
+        let unknown = importer
+            .run(Some(vec!["nope".to_string()]))
+            .await
+            .expect("unknown source");
+        assert_eq!(unknown["skipped"][0]["reason"], "unknown source", "{unknown}");
     }
 }

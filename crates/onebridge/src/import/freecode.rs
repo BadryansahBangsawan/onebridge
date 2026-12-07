@@ -2,6 +2,8 @@
 //! parses verbatim) and `installation.json` (the stable `h1_…` installation id, kept in the
 //! account's meta so the freecode identity headers survive the migration).
 
+use std::path::PathBuf;
+
 use ob_core::Secret;
 use ob_store::NewAccount;
 use serde::Deserialize;
@@ -11,6 +13,17 @@ use super::util::{self, Options, Source};
 use super::{Planned, PlannedAccount};
 
 const PROVIDER: &str = "freecode";
+
+/// The file the dashboard's import page names for this source.
+pub fn survey_path(options: &Options) -> PathBuf {
+    options
+        .explicit_file(Source::Freecode)
+        .unwrap_or_else(|| {
+            options
+                .state_dir(Source::Freecode, "FREECODE_BRIDGE_HOME", ".freecode-bridge")
+                .join("credentials.json")
+        })
+}
 
 pub fn plan(options: &Options) -> Vec<Planned> {
     let root = options.state_dir(Source::Freecode, "FREECODE_BRIDGE_HOME", ".freecode-bridge");

@@ -55,7 +55,7 @@ impl R2Settings {
             access_key_id: text("access_key_id")?,
             secret_access_key,
             prefix: text("prefix")
-                .unwrap_or_default()
+                .unwrap_or_else(|| "onebridge/".to_string())
                 .trim_matches('/')
                 .to_string(),
         })

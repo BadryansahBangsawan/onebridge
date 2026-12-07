@@ -34,8 +34,8 @@ use ob_server::{
     AppState, EventBus, ServerConfig,
     media::MediaStore,
     surface::{
-        AccountImporter, Assembly, BuiltinProvider, ImportedAccount, InstanceFactory, InstanceSpec,
-        Notifier, SessionReset, Surface,
+        AccountImporter, Assembly, BuiltinProvider, ImportRunner, ImportedAccount, InstanceFactory,
+        InstanceSpec, Notifier, SessionReset, Surface,
     },
 };
 use ob_store::{MasterKey, MasterKeySource, NewAccount, Scope, Store};
@@ -435,6 +435,29 @@ impl Notifier for RecordingNotifier {
 }
 
 #[derive(Default)]
+struct FakeImport {
+    ran: Mutex<Vec<Option<Vec<String>>>>,
+}
+
+#[async_trait]
+impl ImportRunner for FakeImport {
+    async fn sources(&self) -> Result<Value, String> {
+        Ok(json!({"sources": [
+            {"id": "gsb", "path": "/tmp/gsb", "found": true, "accounts": 2},
+            {"id": "freecode", "path": "/tmp/freecode", "found": false, "accounts": 0},
+        ]}))
+    }
+
+    async fn run(&self, sources: Option<Vec<String>>) -> Result<Value, String> {
+        self.ran.lock().unwrap().push(sources);
+        Ok(json!({
+            "imported": [{"provider": "gemini", "name": "owner@example.test", "updated": false}],
+            "skipped": [{"source": "agy", "reason": "no profiles"}],
+        }))
+    }
+}
+
+#[derive(Default)]
 struct FakeLease {
     leased: Mutex<Option<AccountId>>,
 }
@@ -454,6 +477,7 @@ struct HarnessOptions {
     media: Option<Arc<MediaStore>>,
     lease: Option<Arc<dyn AccountLease>>,
     notifier: Option<Arc<dyn Notifier>>,
+    importer: Option<Arc<dyn ImportRunner>>,
     browser_login: bool,
     host_name: String,
 }
@@ -469,6 +493,7 @@ impl Default for HarnessOptions {
             media: None,
             lease: None,
             notifier: None,
+            importer: None,
             browser_login: true,
             host_name: "test-host".to_string(),
         }
@@ -512,7 +537,18 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         notifier: options.notifier,
         media: options.media,
         lease: options.lease,
+        importer: options.importer,
         utc_offset_minutes: 0,
+        server: ob_server::surface::ServerInfo {
+            bind: "127.0.0.1".to_string(),
+            port: 20140,
+            admin_key_set: true,
+            admin_key_origin: "config".to_string(),
+            master_key_source: "file".to_string(),
+            master_key_file: Some(
+                dir.path().join("master.key").display().to_string(),
+            ),
+        },
     })
     .await
     .expect("surface");
@@ -3617,4 +3653,239 @@ async fn check_credential_rejects_a_bad_token_on_add_and_import() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
     assert_eq!(value["error"]["code"], "credential_rejected", "{value}");
     assert!(harness.store.list_accounts().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn model_overrides_win_over_a_catalog_sync() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/models/fake/model",
+        Some(&json!({
+            "display": "Owner name",
+            "context": 64_000,
+            "caps": {"tools": "yes"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["display"], "Owner name");
+    assert_eq!(value["context"], 64_000);
+    assert_eq!(value["caps"]["tools"], "yes");
+    assert_eq!(value["overridden"], true);
+
+    // A catalog sync rewrites the synced columns but never the override.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/models/sync",
+        Some(&json!({"provider": "fake"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (_, models) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/models?provider=fake",
+        None,
+    )
+    .await;
+    let row = models.as_array().unwrap().first().unwrap();
+    assert_eq!(row["display"], "Owner name", "{models}");
+    assert_eq!(row["overridden"], true, "{models}");
+
+    // null clears one field, DELETE returns the synced row.
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/models/fake/model",
+        Some(&json!({"display": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(value["display"].is_null(), "{value}");
+    assert_eq!(value["overridden"], true);
+
+    let (status, _) = admin_call(
+        &harness,
+        Method::DELETE,
+        "/api/admin/models/fake/model/override",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, models) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/models?provider=fake",
+        None,
+    )
+    .await;
+    let row = models.as_array().unwrap().first().unwrap();
+    assert_eq!(row["display"], "model", "{models}");
+    assert_eq!(row["overridden"], false, "{models}");
+}
+
+#[tokio::test]
+async fn system_reports_the_server_bind_and_key_sources_without_values() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let (status, value) = admin_call(&harness, Method::GET, "/api/admin/system", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let server = &value["server"];
+    assert_eq!(server["bind"], "127.0.0.1", "{server}");
+    assert_eq!(server["port"], 20140, "{server}");
+    assert_eq!(server["admin_key_set"], true, "{server}");
+    assert_eq!(server["admin_key_origin"], "config", "{server}");
+    assert_eq!(server["master_key_source"], "file", "{server}");
+    assert!(
+        server["master_key_file"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("master.key")),
+        "{server}"
+    );
+    let text = value.to_string();
+    assert!(!text.contains("admin-test-key"), "the key value never leaves: {text}");
+}
+
+#[tokio::test]
+async fn rotating_a_key_keeps_its_name_and_scopes_and_kills_the_old_token() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, keys) = admin_call(&harness, Method::GET, "/api/admin/keys", None).await;
+    assert_eq!(status, StatusCode::OK, "{keys}");
+    let key = &keys.as_array().unwrap()[0];
+    let id = key["id"].as_str().unwrap().to_string();
+    let (status, rotated) = admin_call(
+        &harness,
+        Method::POST,
+        &format!("/api/admin/keys/{id}/rotate"),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    assert_eq!(rotated["key"]["id"], id, "{rotated}");
+    assert_eq!(rotated["key"]["name"], "test", "{rotated}");
+    assert_eq!(rotated["key"]["scopes"], key["scopes"], "{rotated}");
+    let new_token = rotated["token"].as_str().unwrap().to_string();
+    assert_ne!(new_token, harness.token);
+    assert!(!new_token.is_empty());
+
+    // The old token stops working immediately; the new one carries the same scope.
+    let req = authorized(
+        json_request(
+            Method::POST,
+            "/v1/chat/completions",
+            &chat_body("fake/model", false, false),
+        ),
+        &harness.token,
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{}", String::from_utf8_lossy(&body));
+    let req = authorized(
+        json_request(
+            Method::POST,
+            "/v1/chat/completions",
+            &chat_body("fake/model", false, false),
+        ),
+        &new_token,
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+}
+
+#[tokio::test]
+async fn import_over_http_lists_sources_and_runs_the_shared_importer() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let importer = Arc::new(FakeImport::default());
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            importer: Some(Arc::clone(&importer) as Arc<dyn ImportRunner>),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, value) = admin_call(&harness, Method::GET, "/api/admin/import/sources", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["sources"][0]["id"], "gsb", "{value}");
+    assert_eq!(value["sources"][0]["accounts"], 2, "{value}");
+    assert_eq!(value["sources"][1]["found"], false, "{value}");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/import",
+        Some(&json!({"sources": ["gsb"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["imported"][0]["provider"], "gemini", "{value}");
+    assert_eq!(value["imported"][0]["updated"], false, "{value}");
+    assert_eq!(value["skipped"][0]["source"], "agy", "{value}");
+    assert_eq!(
+        importer.ran.lock().unwrap().as_slice(),
+        &[Some(vec!["gsb".to_string()])]
+    );
+}
+
+#[tokio::test]
+async fn telegram_threshold_and_r2_defaults_are_served() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    let (_, telegram) =
+        admin_call(&harness, Method::GET, "/api/admin/settings/telegram", None).await;
+    assert_eq!(telegram["quota_low_percent"], 10.0, "{telegram}");
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/telegram",
+        Some(&json!({"quota_low_percent": 5})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, telegram) =
+        admin_call(&harness, Method::GET, "/api/admin/settings/telegram", None).await;
+    assert_eq!(telegram["quota_low_percent"], 5.0, "{telegram}");
+    for bad in [0, 51] {
+        let (status, _) = admin_call(
+            &harness,
+            Method::PUT,
+            "/api/admin/settings/telegram",
+            Some(&json!({"quota_low_percent": bad})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "threshold {bad}");
+    }
+
+    let (status, r2) = admin_call(&harness, Method::GET, "/api/admin/settings/r2", None).await;
+    assert_eq!(status, StatusCode::OK, "{r2}");
+    assert_eq!(r2["enabled"], false, "{r2}");
+    assert_eq!(r2["account_id"], "", "{r2}");
+    assert_eq!(r2["bucket"], "", "{r2}");
+    assert_eq!(r2["access_key_id"], "", "{r2}");
+    assert_eq!(r2["prefix"], "onebridge/", "{r2}");
+    assert_eq!(r2["keep_days"], 30, "{r2}");
+    assert_eq!(r2["secret_set"], false, "{r2}");
+    assert!(r2.get("secret_hint").is_none(), "{r2}");
 }

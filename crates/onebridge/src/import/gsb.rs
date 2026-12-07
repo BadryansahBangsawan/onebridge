@@ -44,6 +44,11 @@ struct Candidate {
     named: bool,
 }
 
+/// The directory the dashboard's import page names for this source.
+pub fn survey_path(options: &Options) -> PathBuf {
+    options.state_dir(Source::Gsb, "BRIDGE_HOME", ".gemini-stealth-bridge")
+}
+
 pub fn plan(options: &Options) -> Vec<Planned> {
     let root = options.state_dir(Source::Gsb, "BRIDGE_HOME", ".gemini-stealth-bridge");
     let accounts_dir = root.join("accounts");
