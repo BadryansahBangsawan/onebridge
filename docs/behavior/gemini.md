@@ -134,3 +134,7 @@ New crate dependencies: `sha2`, `base64` (both already in the workspace dependen
 ## Manual rotation (2026-12-07)
 
 `POST /api/admin/accounts/{id}/rotate` runs the same two rotation paths as the schedule (`/RotateCookies`, then the `RotateCookiesPage` iframe for SIDCC), skipping the 60 s sentinel gate; the new jar is saved through `CredentialSink`.
+
+## Versioned model ids (2026-12-07, v0.1.6)
+
+The registry entry's category holds the short tier name ("Carbon") and its description (`md[12]`, else `md[2]`) the versioned product name ("4 Carbon"). As in gsb `registryModelNames`, the versioned spelling is the id (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-adapts-to-your-needs`) and the category name (`gemini-carbon`, `gemini-auto`), the display slug and `gemini-<registry id>` stay aliases, so ids from 9router and omp (PRD §6.1) resolve. The auto tier counts as a router tier through its aliases. Found during the M5 cut-over: before the fix `gsb/gemini-4-carbon` answered `model_not_found`. Tests `catalog::tests::registry_names_follow_gsb_versioned_ids`, `a_versioned_entry_parses_and_still_matches_its_short_name`, `the_auto_tier_stays_a_router_tier_under_its_versioned_name`.

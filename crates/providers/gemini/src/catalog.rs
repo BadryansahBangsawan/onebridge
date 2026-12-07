@@ -82,11 +82,14 @@ impl ModelInfo {
     /// `gemini-auto` picks a backing model per request; that is its documented behaviour, not
     /// a downgrade.
     pub fn is_router_tier(&self) -> bool {
-        [&self.name, &self.display].iter().any(|name| {
-            name.to_ascii_lowercase()
-                .split('-')
-                .any(|segment| segment == "auto")
-        })
+        std::iter::once(&self.name)
+            .chain(std::iter::once(&self.display))
+            .chain(self.aliases.iter())
+            .any(|name| {
+                name.to_ascii_lowercase()
+                    .split('-')
+                    .any(|segment| segment == "auto")
+            })
     }
 
     /// The served model label normalized to a OneBridge model id (`"4 Argon"` →
@@ -159,22 +162,16 @@ pub fn parse_models(payload: &Value) -> Result<Vec<ModelInfo>, ChatError> {
             .or_else(|| string_at(md, 19))
             .or_else(|| string_at(md, 1))
             .unwrap_or_default();
+        let description = string_at(md, 12)
+            .or_else(|| string_at(md, 2))
+            .unwrap_or_default();
         let model_number = int_at(md, 17).or_else(|| int_at(md, 9)).unwrap_or(1);
-        let category_slug = slug(&category);
-        let name = if category_slug.is_empty() {
-            format!("gemini-{id}")
-        } else {
-            format!("gemini-{category_slug}")
-        };
-        let mut aliases = Vec::new();
+        let (name, mut aliases) = registry_names(&id, &category, &display, &description);
+        // The bare registry id stays reachable as `gemini-<id>` too (the id itself already
+        // matches through `ModelInfo::id`).
         let registry_alias = format!("gemini-{id}");
-        if registry_alias != name {
+        if registry_alias != name && !aliases.contains(&registry_alias) {
             aliases.push(registry_alias);
-        }
-        let display_slug = slug(&display);
-        let display_alias = format!("gemini-{display_slug}");
-        if !display_slug.is_empty() && display_alias != name && !aliases.contains(&display_alias) {
-            aliases.push(display_alias);
         }
         let thinking_levels = if policy_known {
             Some(policy.get(&model_number).cloned().unwrap_or_default())
@@ -516,6 +513,55 @@ fn ints(value: Option<&Value>) -> Vec<i32> {
         .unwrap_or_default()
 }
 
+/// The published id and aliases of one registry entry, as gsb derives them
+/// (`client.go` `registryModelNames`). The category holds the short tier name ("Carbon") and
+/// the description the versioned product name ("4 Carbon"); the versioned spelling is the id,
+/// because 9router and omp call `gsb/gemini-4-carbon` (PRD §6.1), and the short spelling stays
+/// an alias. The display slug ("gemini-most-complex-work") is an alias as well.
+fn registry_names(
+    id: &str,
+    category: &str,
+    display: &str,
+    description: &str,
+) -> (String, Vec<String>) {
+    let category_slug = slug(category);
+    let mut name = if category_slug.is_empty() {
+        format!("gemini-{id}")
+    } else {
+        format!("gemini-{category_slug}")
+    };
+    let mut aliases = Vec::new();
+    let registry_key = format!("gemini-{id}");
+    // gsb `DocumentedModelKeys`: description, display, then the name; the first usable key wins.
+    let documented = [description, display, name.as_str()]
+        .into_iter()
+        .filter_map(documented_key)
+        .find(|key| *key != registry_key);
+    if let Some(key) = documented
+        && key != name
+    {
+        aliases.push(std::mem::replace(&mut name, key));
+    }
+    let display_slug = slug(display);
+    if !display_slug.is_empty() {
+        let alias = format!("gemini-{display_slug}");
+        if alias != name && !aliases.contains(&alias) {
+            aliases.push(alias);
+        }
+    }
+    (name, aliases)
+}
+
+/// `"4 Carbon"` → `gemini-4-carbon`; a leading "gemini" is not repeated.
+fn documented_key(raw: &str) -> Option<String> {
+    let slug = slug(raw);
+    let slug = slug
+        .strip_prefix("gemini")
+        .unwrap_or(&slug)
+        .trim_start_matches('-');
+    (!slug.is_empty()).then(|| format!("gemini-{slug}"))
+}
+
 fn slug(value: &str) -> String {
     value
         .trim()
@@ -547,7 +593,7 @@ mod tests {
                 4,
                 "",
                 "4 Hydrogen",
-                "Fast",
+                "4 Hydrogen",
                 "",
                 "",
                 "",
@@ -630,6 +676,118 @@ mod tests {
         let auto = &models[1];
         assert!(auto.is_router_tier());
         assert!(!hydrogen.is_router_tier());
+    }
+
+    /// gsb `registry_names_test.go`: the category keeps the short tier name ("Carbon") while the
+    /// description carries the versioned product name ("4 Carbon"). gsb publishes the versioned
+    /// spelling as the id and keeps the short one as an alias; 9router and omp call
+    /// `gsb/gemini-4-carbon` (PRD §6.1), so OneBridge must resolve the same ids.
+    /// (registry id, category, display, description, expected name, expected aliases)
+    type NameCase = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+    );
+
+    #[test]
+    fn registry_names_follow_gsb_versioned_ids() {
+        let cases: [NameCase; 6] = [
+            (
+                "95a4c0abcba24364",
+                "Carbon",
+                "Most complex work",
+                "4 Carbon",
+                "gemini-4-carbon",
+                &["gemini-carbon", "gemini-most-complex-work"],
+            ),
+            (
+                "56fdd199312815e2",
+                "4 Hydrogen",
+                "Everyday help",
+                "4 Hydrogen",
+                "gemini-4-hydrogen",
+                &["gemini-everyday-help"],
+            ),
+            (
+                "e6fa609c3fa255c0",
+                "Pro",
+                "Detailed research",
+                "3.1 Pro",
+                "gemini-3.1-pro",
+                &["gemini-pro", "gemini-detailed-research"],
+            ),
+            (
+                "8c46e95b1a07cecc",
+                "Flash-Lite",
+                "Quick answers",
+                "3.5 Flash-Lite",
+                "gemini-3.5-flash-lite",
+                &["gemini-flash-lite", "gemini-quick-answers"],
+            ),
+            (
+                "abc123",
+                "3.7 Flash",
+                "3.7 Flash",
+                "",
+                "gemini-3.7-flash",
+                &[],
+            ),
+            ("deadbeef", "", "", "", "gemini-deadbeef", &[]),
+        ];
+        for (id, category, display, description, want_name, want_aliases) in cases {
+            let (name, aliases) = registry_names(id, category, display, description);
+            assert_eq!(name, want_name, "{category:?}/{description:?}");
+            assert_eq!(
+                aliases,
+                want_aliases.to_vec(),
+                "{category:?}/{description:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_versioned_entry_parses_and_still_matches_its_short_name() {
+        let mut entry = vec![Value::String(String::new()); 18];
+        entry[0] = json!("95a4c0abcba24364");
+        entry[1] = json!("Carbon");
+        entry[11] = json!("Most complex work");
+        entry[12] = json!("4 Carbon");
+        entry[17] = json!(3);
+        let mut array = vec![Value::Null; 25];
+        array[15] = json!([entry]);
+        let models = parse_models(&Value::Array(array)).unwrap();
+        let carbon = &models[0];
+        assert_eq!(carbon.name, "gemini-4-carbon");
+        assert_eq!(carbon.to_model().id, "gemini-4-carbon");
+        for wanted in [
+            "gemini-4-carbon",
+            "gemini-carbon",
+            "gemini-most-complex-work",
+            "95a4c0abcba24364",
+        ] {
+            assert!(carbon.matches(wanted), "{wanted}");
+        }
+    }
+
+    #[test]
+    fn the_auto_tier_stays_a_router_tier_under_its_versioned_name() {
+        let (name, aliases) = registry_names("auto1", "Auto", "Auto", "Adapts to your needs");
+        assert_eq!(name, "gemini-adapts-to-your-needs");
+        let auto = ModelInfo {
+            id: "auto1".into(),
+            name,
+            display: "Auto".into(),
+            aliases,
+            model_number: 1,
+            capacity: 1,
+            capacity_field: 12,
+            thinking_levels: None,
+        };
+        assert!(auto.matches("gemini-auto"));
+        assert!(auto.is_router_tier());
     }
 
     #[test]
