@@ -498,6 +498,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         notifier: options.notifier,
         media: options.media,
         lease: options.lease,
+        utc_offset_minutes: 0,
     })
     .await
     .expect("surface");

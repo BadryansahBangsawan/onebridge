@@ -848,3 +848,65 @@ fn request_stats_use_the_routed_catalog_id() {
         vec![("free", "kilo-auto/free"), ("free", "kilo-auto/free")]
     );
 }
+
+#[test]
+fn pruning_events_removes_only_rows_older_than_the_cutoff() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let now = now_ms();
+    for (index, ts) in [now - 40 * 86_400_000, now - 20 * 86_400_000]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(store.append_event(Event {
+            ts_ms: ts,
+            level: Level::Info,
+            kind: "test".into(),
+            provider: None,
+            account_id: None,
+            request_id: None,
+            message: format!("event {index}"),
+            data: serde_json::json!({}),
+        }));
+    }
+    store.close().expect("close");
+
+    let (store, _) = open_store(dir.path());
+    let removed = store
+        .prune_events(now - 30 * 86_400_000)
+        .expect("prune events");
+    assert_eq!(removed, 1);
+    let recent = store.recent_events(10).expect("recent events");
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].message, "event 1");
+}
+
+#[test]
+fn usage_days_follow_the_configured_zone_offset() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    let now = now_ms();
+    assert!(store.log_request(RequestLog {
+        id: "tz-row".into(),
+        ts_ms: now,
+        model: "m".into(),
+        provider: Some("fake".into()),
+        status: 200,
+        ..RequestLog::default()
+    }));
+    store.close().expect("close");
+
+    let (store, _) = open_store(dir.path());
+    let conn = rusqlite::Connection::open(&db).expect("open db");
+    let expected: String = conn
+        .query_row(
+            "SELECT date('now', '+540 minutes')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("local day");
+    let rows = store.usage_days_at(1, None, 540).expect("usage days");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].day, expected);
+    assert_eq!(rows[0].requests, 1);
+}

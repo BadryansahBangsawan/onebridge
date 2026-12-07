@@ -179,6 +179,9 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         Arc::new(crate::notify::HttpTelegram::new()),
         Arc::new(crate::notify::StoreNotificationState::new(store.clone())),
     ));
+    let utc_offset_minutes = jiff::tz::TimeZone::get(&config.tz.value)
+        .map(|tz| tz.to_offset(jiff::Timestamp::now()).seconds())
+        .unwrap_or(0);
     let surface = Surface::assemble(Assembly {
         store: store.clone(),
         events: Arc::new(events.clone()),
@@ -191,6 +194,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         notifier: Some(Arc::clone(&notifier) as Arc<dyn ob_server::surface::Notifier>),
         media: Some(Arc::clone(&media)),
         lease: Some(lease),
+        utc_offset_minutes,
     })
     .await
     .map_err(anyhow::Error::msg)
@@ -222,7 +226,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         3,
         0,
         MAINTENANCE_TIMEOUT,
-        Arc::new(RollupJob::new(store.clone())),
+        Arc::new(RollupJob::new(store.clone(), utc_offset_minutes)),
     );
     for spec in surface.jobs() {
         scheduler.add(spec);

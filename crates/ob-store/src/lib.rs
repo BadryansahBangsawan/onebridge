@@ -1732,35 +1732,48 @@ impl Store {
         })
     }
 
-    /// Every day from `days` ago to today (UTC), zeros filled from a recursive CTE. Today and
-    /// anything newer than a sealed day come from the live `requests` rows.
+    /// Every day from `days` ago to today in UTC, zeros filled from a recursive CTE.
     pub fn usage_days(&self, days: u32, provider: Option<&str>) -> Result<Vec<UsageDayRow>> {
-        let offset = format!("-{} days", days.max(1) - 1);
+        self.usage_days_at(days, provider, 0)
+    }
+
+    /// Every day from `days` ago to today in the configured zone, zeros filled from a
+    /// recursive CTE. `utc_offset_minutes` is `ONEBRIDGE_TZ`'s current offset; today and
+    /// anything newer than a sealed day come from the live `requests` rows.
+    pub fn usage_days_at(
+        &self,
+        days: u32,
+        provider: Option<&str>,
+        utc_offset_minutes: i32,
+    ) -> Result<Vec<UsageDayRow>> {
+        let offset = format!("{} minutes", utc_offset_minutes);
+        let offset_secs = i64::from(utc_offset_minutes) * 60;
+        let window = format!("-{} days", days.max(1) - 1);
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
                 "WITH RECURSIVE days(d) AS (
                      SELECT date('now', ?1)
                      UNION ALL
-                     SELECT date(d, '+1 day') FROM days WHERE d < date('now')
+                     SELECT date(d, '+1 day') FROM days WHERE d < date('now', ?1)
                  ),
                  live AS (
                      SELECT day, requests,
                             tokens_in, tokens_out, tokens_cached, tokens_reasoning
                      FROM (
-                         SELECT date(ts / 1000, 'unixepoch') AS day, COUNT(*) AS requests,
+                         SELECT date(ts / 1000 + ?3, 'unixepoch') AS day, COUNT(*) AS requests,
                                 SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out,
                                 SUM(tokens_cached) AS tokens_cached,
                                 SUM(tokens_reasoning) AS tokens_reasoning
                          FROM requests
-                         WHERE date(ts / 1000, 'unixepoch') >= date('now')
-                           AND (?2 IS NULL OR provider = ?2)
+                         WHERE date(ts / 1000 + ?3, 'unixepoch') >= date('now', ?1, ?2)
+                           AND (?4 IS NULL OR provider = ?4)
                          GROUP BY day
                      )
                      UNION ALL
                      SELECT day, requests, tokens_in, tokens_out, tokens_cached,
                             tokens_reasoning
                      FROM usage_daily
-                     WHERE day < date('now') AND (?2 IS NULL OR provider = ?2)
+                     WHERE day < date('now', ?2) AND (?4 IS NULL OR provider = ?4)
                  )
                  SELECT days.d, COALESCE(SUM(live.requests), 0),
                         COALESCE(SUM(live.tokens_in), 0), COALESCE(SUM(live.tokens_out), 0),
@@ -1769,7 +1782,7 @@ impl Store {
                  FROM days LEFT JOIN live ON live.day = days.d
                  GROUP BY days.d ORDER BY days.d",
             )?;
-            let rows = stmt.query_map(params![offset, provider], |row| {
+            let rows = stmt.query_map(params![window, offset, offset_secs, provider], |row| {
                 Ok(UsageDayRow {
                     day: row.get(0)?,
                     requests: row.get(1)?,
@@ -2210,10 +2223,24 @@ impl Store {
 
     /// [`Self::rollup_and_prune`] with an explicit clock, for tests and repeatable jobs.
     pub fn rollup_and_prune_at(&self, retention_days: u32, now_ms: i64) -> Result<()> {
+        self.rollup_and_prune_in(retention_days, now_ms, 0)
+    }
+
+    /// [`Self::rollup_and_prune_at`] with the configured zone's current UTC offset in
+    /// minutes, so sealed `usage_daily` days follow `ONEBRIDGE_TZ` (PRD §5.10).
+    pub fn rollup_and_prune_in(
+        &self,
+        retention_days: u32,
+        now_ms: i64,
+        utc_offset_minutes: i32,
+    ) -> Result<()> {
+        let offset_secs = i64::from(utc_offset_minutes) * 60;
         let cutoff = now_ms - i64::from(retention_days) * 86_400_000;
-        // Only whole UTC days that ended before the cutoff are pruned, so no row is deleted
-        // while its day can still receive requests. The boundary day keeps all its rows.
-        let prune_before = cutoff - cutoff.rem_euclid(86_400_000);
+        // Only whole days in the configured zone that ended before the cutoff are pruned, so
+        // no row is deleted while its day can still receive requests. The boundary day keeps
+        // all its rows.
+        let shifted = cutoff + offset_secs * 1_000;
+        let prune_before = shifted - shifted.rem_euclid(86_400_000) - offset_secs * 1_000;
         // The writer runs every closure inside one transaction, so the rollup, the seal and the
         // delete below commit together or not at all.
         self.write(move |conn| {
@@ -2223,7 +2250,7 @@ impl Store {
                     day, provider, model, requests, tokens_in, tokens_out, tokens_cached,
                     tokens_reasoning, sealed
                  )
-                 SELECT date(ts / 1000, 'unixepoch'), COALESCE(provider, ''), model, COUNT(*),
+                 SELECT date(ts / 1000 + ?2, 'unixepoch'), COALESCE(provider, ''), model, COUNT(*),
                         COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0),
                         COALESCE(SUM(tokens_cached), 0), COALESCE(SUM(tokens_reasoning), 0), 0
                  FROM requests WHERE ts >= ?1
@@ -2232,7 +2259,7 @@ impl Store {
                     requests = excluded.requests, tokens_in = excluded.tokens_in,
                     tokens_out = excluded.tokens_out, tokens_cached = excluded.tokens_cached,
                     tokens_reasoning = excluded.tokens_reasoning, sealed = 0",
-                [prune_before],
+                params![prune_before, offset_secs],
             )?;
             // Days about to lose their rows merge into usage_daily exactly once. An unsealed
             // day is fully present, so its total replaces; a sealed day can only hold late
@@ -2242,7 +2269,7 @@ impl Store {
                     day, provider, model, requests, tokens_in, tokens_out, tokens_cached,
                     tokens_reasoning, sealed
                  )
-                 SELECT date(ts / 1000, 'unixepoch'), COALESCE(provider, ''), model, COUNT(*),
+                 SELECT date(ts / 1000 + ?2, 'unixepoch'), COALESCE(provider, ''), model, COUNT(*),
                         COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0),
                         COALESCE(SUM(tokens_cached), 0), COALESCE(SUM(tokens_reasoning), 0), 1
                  FROM requests WHERE ts < ?1
@@ -2258,10 +2285,18 @@ impl Store {
                     tokens_reasoning = (CASE WHEN sealed = 1 THEN tokens_reasoning ELSE 0 END)
                         + excluded.tokens_reasoning,
                     sealed = 1",
-                [prune_before],
+                params![prune_before, offset_secs],
             )?;
             conn.execute("DELETE FROM requests WHERE ts < ?1", [prune_before])?;
             Ok(())
+        })
+    }
+
+    /// Deletes `events` rows older than `cutoff_ms`; returns how many were removed. Runs on
+    /// the writer thread so it commits in order with the event rows already queued.
+    pub fn prune_events(&self, cutoff_ms: i64) -> Result<usize> {
+        self.write(move |conn| {
+            Ok(conn.execute("DELETE FROM events WHERE ts < ?1", [cutoff_ms])?)
         })
     }
 

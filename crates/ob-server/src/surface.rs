@@ -78,6 +78,8 @@ pub struct Assembly {
     /// Accounts the `agy` CLI owns. The provider already skips them; the dashboard must see
     /// why (`linked_to_agy`) and media must not pick one either.
     pub lease: Option<Arc<dyn AccountLease>>,
+    /// `ONEBRIDGE_TZ`'s current offset from UTC, in minutes. Usage days follow this zone.
+    pub utc_offset_minutes: i32,
 }
 
 /// The fields of one `provider_instances` row that the provider factory needs.
@@ -223,6 +225,8 @@ struct Inner {
     lease: Option<Arc<dyn AccountLease>>,
     /// Quota burn readings per account and bucket, in memory only (PRD §5.16).
     forecast: Mutex<HashMap<AccountId, HashMap<String, Vec<Sample>>>>,
+    /// `ONEBRIDGE_TZ` offset, used to bucket usage days (PRD §5.10).
+    utc_offset_minutes: i32,
     events: Arc<EventBus>,
     base_config: RouterConfig,
     builtin: Vec<BuiltinProvider>,
@@ -266,6 +270,7 @@ impl Surface {
                 media: assembly.media,
                 lease: assembly.lease,
                 forecast: Mutex::new(HashMap::new()),
+                utc_offset_minutes: assembly.utc_offset_minutes,
                 events: assembly.events,
                 base_config: assembly.router_config,
                 builtin: assembly.providers,
@@ -303,6 +308,7 @@ impl Surface {
                 media: None,
                 lease: None,
                 forecast: Mutex::new(HashMap::new()),
+                utc_offset_minutes: 0,
                 events,
                 base_config: config,
                 builtin: Vec::new(),
@@ -2229,7 +2235,7 @@ impl Surface {
         let daily: Vec<Value> = self
             .inner
             .store
-            .usage_days(days, provider)?
+            .usage_days_at(days, provider, self.inner.utc_offset_minutes)?
             .into_iter()
             .map(|day| {
                 json!({
