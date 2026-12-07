@@ -1742,7 +1742,7 @@ impl Surface {
             priority: body.priority,
             plan: body.plan.map(Some),
             proxy_url: body.proxy_url.map(Some),
-            meta_patch: (!meta_patch.is_empty()).then(|| Value::Object(meta_patch)),
+            meta_patch: (!meta_patch.is_empty()).then_some(Value::Object(meta_patch)),
             ..AccountPatch::default()
         };
         if let Some(status) = body.status.as_deref() {
