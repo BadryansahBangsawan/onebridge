@@ -82,7 +82,7 @@ impl super::provider::Inner {
                 ))
                 .bearer_auth(token)
                 .header("content-type", "application/json")
-                .header("x-client-version", version)
+                .header("x-client-version", version.as_str())
                 .header("x-session-id", session.clone())
                 .header("x-turn-id", turn_id.clone())
                 .body(request_body)
@@ -114,7 +114,9 @@ impl super::provider::Inner {
                     return Err(mapped);
                 }
                 upgrade_retried = true;
-                if self.version.force_refresh().await.is_ok() {
+                if let Ok(catalog) = self.version.force_refresh(Some(token)).await
+                    && catalog.version != version
+                {
                     continue;
                 }
                 return Err(mapped);
@@ -148,15 +150,24 @@ impl super::provider::Inner {
                     }
                     continue;
                 }
-                if request.allow_model_fallback
-                    && !fallback_used
-                    && let Some(default_model) = self.version.default_model()
-                    && default_model != requested
-                    && default_model != target
-                {
-                    fallback_used = true;
-                    target = default_model;
-                    continue;
+                if request.allow_model_fallback && !fallback_used {
+                    let default_model = match self.version.default_model() {
+                        Some(model) => Some(model),
+                        None => self
+                            .version
+                            .ensure(Some(token))
+                            .await
+                            .ok()
+                            .and_then(|catalog| catalog.default_model),
+                    };
+                    if let Some(default_model) = default_model
+                        && default_model != requested
+                        && default_model != target
+                    {
+                        fallback_used = true;
+                        target = default_model;
+                        continue;
+                    }
                 }
                 return Err(mapped);
             }

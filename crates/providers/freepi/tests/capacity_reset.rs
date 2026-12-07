@@ -376,3 +376,69 @@ async fn a_reset_on_one_account_never_touches_another() {
     assert_eq!(chat_a.headers["x-session-id"], "session-a");
     assert_eq!(chat_b.headers["x-session-id"], "session-b");
 }
+
+#[tokio::test]
+async fn capacity_fallback_fetches_default_model_when_version_cache_is_cold() {
+    let default = fixture_json("client-version.json")["model"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // /client-version takes 60 ms, so the background refresh is still in flight when both
+    // 409 model_at_capacity responses arrive; fallback must await ensure() instead of giving up.
+    let slow_version = ob_core::testkit::Fixture::new("GET", "/client-version", 200)
+        .header("content-type", "application/json")
+        .chunk(fixture_text("client-version.json"), 60);
+    let upstream = FakeUpstream::start(vec![
+        slow_version,
+        chat_error("cold-full", 409, capacity()),
+        chat_error("cold-full", 409, capacity()),
+        chat_json(&default),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
+        config.auto_ad = false;
+    });
+    let acc = account("acc-cold-cap", "t", json!({"session_id": "s"}));
+
+    // Do not pre-warm via models(): capacity fallback must fetch /client-version on demand.
+    let events = ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("cold-full", false, true))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert_eq!(served_model(&events).as_deref(), Some(default.as_str()));
+    assert!(finishes(&events));
+}
+
+#[tokio::test]
+async fn failed_session_reset_returns_original_error_without_retrying() {
+    let upstream = FakeUpstream::start(vec![
+        chat_error("reset-fail", 409, &concurrent_session()),
+        json_fixture("POST", "/session/reset", 500, r#"{"error":"boom"}"#),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let acc = account("acc-reset-fail", "t", json!({"session_id": "s"}));
+
+    let error = freepi
+        .chat(&acc, request("reset-fail", true, false))
+        .await
+        .err()
+        .expect("failed reset must return the original 409 error");
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert_eq!(error.code.as_deref(), Some("concurrent_session"));
+    assert_eq!(
+        upstream
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/v1/chat/completions")
+            .count(),
+        1
+    );
+}

@@ -45,7 +45,7 @@ pub(crate) struct Inner {
     pub(crate) ads: StdMutex<HashMap<AccountId, AdState>>,
     default_client: reqwest::Client,
     clients: StdMutex<HashMap<String, reqwest::Client>>,
-    gates: StdMutex<HashMap<AccountId, Arc<Semaphore>>>,
+    gates: StdMutex<HashMap<AccountId, (usize, Arc<Semaphore>)>>,
     /// Live copy of `FreepiConfig::auto_ad`; the dashboard may change it at runtime.
     auto_ad: std::sync::atomic::AtomicBool,
     resets: StdMutex<HashMap<AccountId, Arc<ResetState>>>,
@@ -269,14 +269,17 @@ impl Inner {
         if limit == 0 {
             return None;
         }
-        Some(
-            self.gates
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(acc.id.clone())
-                .or_insert_with(|| Arc::new(Semaphore::new(limit)))
-                .clone(),
-        )
+        let mut gates = self
+            .gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = gates
+            .entry(acc.id.clone())
+            .or_insert_with(|| (limit, Arc::new(Semaphore::new(limit))));
+        if entry.0 != limit {
+            *entry = (limit, Arc::new(Semaphore::new(limit)));
+        }
+        Some(Arc::clone(&entry.1))
     }
 
     /// The per-account in-flight gate. A timeout is the PRD's `queue_wait` 429.
@@ -409,7 +412,8 @@ impl Provider for FreepiProvider {
     }
 
     async fn models(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
-        let catalog = self.inner.version.ensure().await?;
+        let token = acc.secret.expose_str().filter(|token| !token.is_empty());
+        let catalog = self.inner.version.ensure(token).await?;
         let credits = meta::has_credits(&acc.meta);
         Ok(catalog
             .models

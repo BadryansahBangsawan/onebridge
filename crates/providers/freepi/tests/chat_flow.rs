@@ -655,3 +655,98 @@ async fn non_stream_json_handles_null_error_and_reasoning_alias() {
         ]
     );
 }
+
+#[tokio::test]
+async fn upgrade_required_does_not_retry_when_refreshed_version_is_unchanged() {
+    let upstream = FakeUpstream::start(vec![
+        chat_error("same-ver", 426, r#"{"code":"upgrade_required"}"#)
+            .request_header("x-client-version", "0.6.28"),
+        client_version(r#"{"latest":"0.6.28","models":[]}"#),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
+        config.client_version_ttl = Duration::from_secs(3600);
+    });
+    let acc = account("acc-same-ver", "t", json!({"session_id": "s"}));
+
+    let error = freepi
+        .chat(&acc, request("same-ver", true, false))
+        .await
+        .err()
+        .expect("unchanged version must fail without retrying");
+    assert_eq!(error.kind, Kind::Upstream);
+    assert_eq!(error.code.as_deref(), Some("upgrade_required"));
+    assert_eq!(
+        upstream
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/v1/chat/completions")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn per_account_max_inflight_override_updates_live() {
+    let upstream = FakeUpstream::start(vec![
+        sse_fixture(
+            "POST",
+            "/v1/chat/completions",
+            &fixture_text("chat-sse.txt"),
+        )
+        .request_body(json!({"model": "hold-1"}))
+        .stall(),
+        sse_fixture(
+            "POST",
+            "/v1/chat/completions",
+            &fixture_text("chat-sse.txt"),
+        )
+        .request_body(json!({"model": "hold-2"}))
+        .stall(),
+        chat_stream("second-slot"),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
+        config.max_inflight = 1;
+        config.queue_wait = Duration::from_millis(80);
+    });
+    let acc1 = account(
+        "acc-inflight",
+        "t",
+        json!({"session_id": "s", "max_inflight": 1}),
+    );
+    let held1 = freepi
+        .chat(&acc1, request("hold-1", true, false))
+        .await
+        .unwrap();
+    assert!(
+        freepi
+            .chat(&acc1, request("blocked", true, false))
+            .await
+            .is_err()
+    );
+    drop(held1);
+
+    let acc2 = account(
+        "acc-inflight",
+        "t",
+        json!({"session_id": "s", "max_inflight": 2}),
+    );
+    let held2 = freepi
+        .chat(&acc2, request("hold-2", true, false))
+        .await
+        .unwrap();
+    let events = ok_events(
+        collect(
+            freepi
+                .chat(&acc2, request("second-slot", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert!(finishes(&events));
+    drop(held2);
+}
