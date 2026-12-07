@@ -11,6 +11,7 @@ import {
 import { formatCountdown } from "../../lib/useNow";
 import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
+import { Toggle } from "../../ui/Toggle";
 import { forecastText, soonestEta } from "./forecast";
 
 const DETAIL_KEYS: [string, string][] = [
@@ -39,6 +40,9 @@ export function AccountCard({
   onSelect,
   onManage,
   onRelogin,
+  onToggleAutoAd,
+  togglingAutoAd = false,
+  autoAdError = null,
   now,
 }: {
   account: Account;
@@ -46,6 +50,9 @@ export function AccountCard({
   onSelect: (next: boolean) => void;
   onManage: () => void;
   onRelogin?: () => void;
+  onToggleAutoAd?: (next: boolean) => void;
+  togglingAutoAd?: boolean;
+  autoAdError?: string | null;
   now: number;
 }) {
   const a = account;
@@ -65,11 +72,12 @@ export function AccountCard({
   if (typeof tokenExpires === "number") {
     details.push(["Token expires", tokenExpires > now ? formatCountdown(tokenExpires, now) : "Expired"]);
   }
-  const autoAd = a.details.auto_ad;
-  if (typeof autoAd === "boolean") {
-    details.push(["Auto-ad", autoAd ? "On" : "Off"]);
-  }
+  const autoAd = Boolean(a.details.auto_ad);
   const isFreepi = a.provider === "freepi";
+  const ccModelsCount =
+    a.provider === "commandcode" && Array.isArray(a.details.models)
+      ? a.details.models.filter((x): x is string => typeof x === "string" && x.trim().length > 0).length
+      : null;
   const eta = soonestEta(a);
   const etaText = eta ? forecastText(eta.eta, now) : null;
   const urgentEta = etaText === "any minute" || Boolean(eta && eta.eta - now < 3_600_000);
@@ -112,6 +120,7 @@ export function AccountCard({
         <p className="min-w-0 truncate text-[12.5px] text-fg-2">
           {kindLabel(a.provider)}
           {a.group ? ` · ${a.group}` : a.plan ? ` · ${a.plan}` : ""}
+          {ccModelsCount !== null ? ` · ${ccModelsCount} ${ccModelsCount === 1 ? "model" : "models"}` : ""}
         </p>
         <div className="flex shrink-0 items-center gap-1.5">
           {a.linked_to_agy && (
@@ -183,17 +192,37 @@ export function AccountCard({
         </div>
       )}
 
-      {isFreepi && details.length > 0 && (
-        <dl className="grid grid-cols-2 gap-x-3 gap-y-1 rounded-xl bg-panel-2 px-3 py-2 text-[11px]">
-          {details.map(([label, value]) => (
-            <div key={label} className="flex min-w-0 justify-between gap-2">
-              <dt className="text-fg-3">{label}</dt>
-              <dd className="truncate font-medium num" title={value}>
-                {value}
-              </dd>
-            </div>
-          ))}
-        </dl>
+      {isFreepi && (
+        <div className="flex flex-col gap-2 rounded-xl bg-panel-2 px-3 py-2 text-[11px]">
+          {details.length > 0 && (
+            <dl className="grid grid-cols-2 gap-x-3 gap-y-1">
+              {details.map(([label, value]) => (
+                <div key={label} className="flex min-w-0 justify-between gap-2">
+                  <dt className="text-fg-3">{label}</dt>
+                  <dd className="truncate font-medium num" title={value}>
+                    {value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          <div
+            className={`flex items-center justify-between gap-2 ${details.length > 0 ? "border-t border-line pt-2" : ""}`}
+          >
+            <span className="text-xs font-medium text-fg-2">Report ads</span>
+            <Toggle
+              checked={autoAd}
+              disabled={togglingAutoAd || !onToggleAutoAd}
+              label={`Report ads for ${accountTitle(a)}`}
+              onChange={(next) => onToggleAutoAd?.(next)}
+            />
+          </div>
+          {autoAdError && (
+            <p role="alert" className="text-[11px] text-bad">
+              {autoAdError}
+            </p>
+          )}
+        </div>
       )}
 
       <div className="mt-auto flex items-center gap-2 pt-0.5 text-xs text-fg-3">

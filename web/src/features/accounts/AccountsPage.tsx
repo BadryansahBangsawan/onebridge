@@ -12,7 +12,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { type Account, api } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
 import { accountsQuery } from "../../lib/queries";
@@ -24,6 +24,7 @@ import { PageHeader } from "../../ui/PageHeader";
 import { Pager } from "../../ui/Pager";
 import { Segmented } from "../../ui/Segmented";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
+import { useShell } from "../shell/ShellContext";
 import { AccountActionsDialog } from "./AccountActionsDialog";
 import { AccountCard } from "./AccountCard";
 import { AddAccountDialog, type AddedAccountInfo } from "./AddAccountDialog";
@@ -46,15 +47,20 @@ const SORTS: { value: SortKey; label: string }[] = [
 const ACCOUNTS_PAGE_SIZE = 12;
 
 export function AccountsPage() {
+  const { host } = useShell();
+  const hostKey = host?.peerId ?? "";
   const accounts = useQuery(accountsQuery);
   const qc = useQueryClient();
   const [view, setView] = useState<AccountView>(EMPTY_VIEW);
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [addingProvider, setAddingProvider] = useState<string | null>(null);
+  const [reloginAccount, setReloginAccount] = useState<Account | null>(null);
   const [addingOpen, setAddingOpen] = useState(false);
-  const [managing, setManaging] = useState<Account | null>(null);
+  const [managingId, setManagingId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<Account | null>(null);
+  const [togglingAutoAdId, setTogglingAutoAdId] = useState<string | null>(null);
+  const [autoAdErrors, setAutoAdErrors] = useState<Record<string, string>>({});
   const [bulkDelete, setBulkDelete] = useState(false);
   const [bulkMessage, setBulkMessage] = useState<string | null>(null);
   const [refreshingQuota, setRefreshingQuota] = useState(false);
@@ -63,7 +69,23 @@ export function AccountsPage() {
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const now = useNow(1000);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset selection and modals when switching hosts
+  useEffect(() => {
+    setSelected(new Set());
+    setManagingId(null);
+    setReloginAccount(null);
+    setAddingOpen(false);
+    setDeleting(null);
+    setBulkDelete(false);
+    setBulkMessage(null);
+    setRefreshError(null);
+    setAddedNotice(null);
+    setAutoAdErrors({});
+    setPage(1);
+  }, [hostKey]);
+
   const all = accounts.data ?? [];
+  const managing = managingId ? (all.find((a) => a.id === managingId) ?? null) : null;
   const filtered = filterAccounts(all, view);
   const current = paginate(filtered, page, ACCOUNTS_PAGE_SIZE);
   const tabs = providerCounts(all);
@@ -91,6 +113,25 @@ export function AccountsPage() {
       setRefreshingQuota(false);
     }
   }
+
+  const toggleAutoAd = useMutation({
+    mutationFn: ({ id, next }: { id: string; next: boolean }) => api.accounts.update(id, { auto_ad: next }),
+    onMutate: ({ id }) => {
+      setTogglingAutoAdId(id);
+      setAutoAdErrors((prev) => {
+        if (!(id in prev)) return prev;
+        const { [id]: _ignored, ...rest } = prev;
+        return rest;
+      });
+    },
+    onSuccess: () => refresh(),
+    onError: (err, { id }) => {
+      setAutoAdErrors((prev) => ({ ...prev, [id]: errorText(err) }));
+    },
+    onSettled: (_data, _err, { id }) => {
+      setTogglingAutoAdId((cur) => (cur === id ? null : cur));
+    },
+  });
 
   const remove = useMutation({
     mutationFn: (id: string) => api.accounts.remove(id),
@@ -150,7 +191,14 @@ export function AccountsPage() {
   }
 
   function openAdd(provider?: string) {
+    setReloginAccount(null);
     setAddingProvider(provider ?? null);
+    setAddingOpen(true);
+  }
+
+  function openRelogin(account: Account) {
+    setReloginAccount(account);
+    setAddingProvider(account.provider);
     setAddingOpen(true);
   }
 
@@ -246,8 +294,17 @@ export function AccountsPage() {
           className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-ok/25 bg-ok/10 px-3.5 py-2.5 text-[13px] text-ok"
         >
           <span>
-            <span className="font-semibold">{kindLabel(addedNotice.provider)}</span> account added to{" "}
-            <span className="font-semibold">{addedNotice.hostName}</span>.
+            {addedNotice.reloginName ? (
+              <>
+                <span className="font-semibold">{kindLabel(addedNotice.provider)}</span> session refreshed for{" "}
+                <span className="font-semibold">{addedNotice.reloginName}</span>.
+              </>
+            ) : (
+              <>
+                <span className="font-semibold">{kindLabel(addedNotice.provider)}</span> account added to{" "}
+                <span className="font-semibold">{addedNotice.hostName}</span>.
+              </>
+            )}
           </span>
           <button
             type="button"
@@ -384,8 +441,13 @@ export function AccountsPage() {
                     now={now}
                     selected={selected.has(a.id)}
                     onSelect={(next) => toggle(a.id, next)}
-                    onManage={() => setManaging(a)}
-                    onRelogin={() => openAdd(a.provider)}
+                    onManage={() => setManagingId(a.id)}
+                    onRelogin={() => openRelogin(a)}
+                    onToggleAutoAd={
+                      a.provider === "freepi" ? (next) => toggleAutoAd.mutate({ id: a.id, next }) : undefined
+                    }
+                    togglingAutoAd={togglingAutoAdId === a.id}
+                    autoAdError={autoAdErrors[a.id] ?? null}
                   />
                 ))}
               </div>
@@ -474,16 +536,19 @@ export function AccountsPage() {
       <AddAccountDialog
         open={addingOpen}
         initialProvider={addingProvider ?? undefined}
+        reloginAccount={reloginAccount}
         onAdded={(info) => setAddedNotice(info)}
         onClose={() => {
           setAddingOpen(false);
           setAddingProvider(null);
+          setReloginAccount(null);
         }}
       />
       <AccountActionsDialog
         account={managing}
-        onClose={() => setManaging(null)}
+        onClose={() => setManagingId(null)}
         onDelete={(a) => setDeleting(a)}
+        onRelogin={(a) => openRelogin(a)}
       />
       <ConfirmDialog
         open={deleting !== null}

@@ -116,6 +116,175 @@ describe("AccountActionsDialog", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(patchBody).toEqual({ status: "active" });
   });
+
+  it("rotates Gemini cookies now via POST /api/admin/accounts/{id}/rotate and shows status", async () => {
+    const gem = makeAccount("a-gem", "GemMain", "gemini");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/accounts/a-gem/rotate" && init?.method === "POST") {
+          return jsonReply(200, gem);
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog account={gem} onClose={() => {}} onDelete={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Rotate cookies now" }));
+    await waitFor(() => expect(screen.getByText(/Cookies rotated/i)).toBeTruthy());
+
+    // Non-Gemini accounts do not show Rotate cookies now.
+    rerender(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog
+          account={makeAccount("a-fp", "fp1", "freepi")}
+          onClose={() => {}}
+          onDelete={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByRole("button", { name: "Rotate cookies now" })).toBeNull();
+  });
+
+  it("lets Command Code accounts choose models from the provider catalog and saves via PATCH models", async () => {
+    const ccAcc: Account = {
+      ...makeAccount("a-cc", "cc-main", "commandcode"),
+      details: { models: ["z-ai/glm-5.3-flash"] },
+    };
+    const patches: unknown[] = [];
+    let failNext = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/models?provider=commandcode") {
+          return jsonReply(200, [
+            {
+              id: "commandcode/z-ai/glm-5.3-flash",
+              provider: "commandcode",
+              upstream_id: "z-ai/glm-5.3-flash",
+              display: "GLM 5.3 Flash",
+              caps: null,
+              status: "ok",
+              new: false,
+              gone: false,
+              last_seen_ms: 1,
+            },
+            {
+              id: "commandcode/deepseek/deepseek-v4-pro",
+              provider: "commandcode",
+              upstream_id: "deepseek/deepseek-v4-pro",
+              display: "DeepSeek V4 Pro",
+              caps: null,
+              status: "ok",
+              new: false,
+              gone: false,
+              last_seen_ms: 1,
+            },
+          ]);
+        }
+        if (path === "/api/admin/accounts/a-cc" && init?.method === "PATCH") {
+          const body = JSON.parse(String(init.body));
+          patches.push(body);
+          if (failNext) {
+            failNext = false;
+            return jsonReply(400, { error: { code: "unknown_model", message: "Model not in catalog" } });
+          }
+          return jsonReply(200, { ...ccAcc, details: { models: body.models } });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog account={ccAcc} onClose={() => {}} onDelete={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Choose models/i }));
+    const glmBox = (await screen.findByLabelText(/GLM 5\.3 Flash/i)) as HTMLInputElement;
+    const dsBox = (await screen.findByLabelText(/DeepSeek V4 Pro/i)) as HTMLInputElement;
+    expect(glmBox.checked).toBe(true);
+    expect(dsBox.checked).toBe(false);
+
+    fireEvent.click(dsBox);
+    expect(dsBox.checked).toBe(true);
+
+    // First attempt fails (unknown_model) — selection is preserved and alert shows.
+    fireEvent.click(screen.getByRole("button", { name: "Save models" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/Model not in catalog/));
+    expect(dsBox.checked).toBe(true);
+
+    // Second attempt succeeds with both models selected.
+    fireEvent.click(screen.getByRole("button", { name: "Save models" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/Models updated/i));
+    expect(patches.at(-1)).toEqual({
+      models: ["z-ai/glm-5.3-flash", "deepseek/deepseek-v4-pro"],
+    });
+  });
+
+  it("toggles per-account Report ads for FreePi inside AccountActionsDialog", async () => {
+    const fpAcc: Account = {
+      ...makeAccount("a-fp", "fp-1", "freepi"),
+      details: { auto_ad: false },
+    };
+    let patchBody: unknown = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/accounts/a-fp" && init?.method === "PATCH") {
+          patchBody = JSON.parse(String(init.body));
+          return jsonReply(200, { ...fpAcc, details: { auto_ad: true } });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog account={fpAcc} onClose={() => {}} onDelete={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const toggle = screen.getByRole("switch", { name: /Report ads/i });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(patchBody).toEqual({ auto_ad: true }));
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+  });
+
+  it("offers Log in again for login-flow accounts and invokes onRelogin with the account", () => {
+    const gem = makeAccount("a-gem", "GemMain", "gemini");
+    const onRelogin = vi.fn();
+    const onClose = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog account={gem} onClose={onClose} onDelete={() => {}} onRelogin={onRelogin} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Log in again" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onRelogin).toHaveBeenCalledWith(gem);
+  });
 });
 
 describe("AccountCard", () => {
@@ -152,8 +321,9 @@ describe("AccountCard", () => {
     expect(screen.getByText("model_at_capacity")).toBeTruthy();
   });
 
-  it("renders FreePi token expiry and read-only auto_ad in the details block", () => {
+  it("renders FreePi token expiry and interactive Report ads toggle on the card", () => {
     const now = 1_700_000_000_000;
+    const onToggleAutoAd = vi.fn();
     const freepiAcc: Account = {
       ...makeAccount("a-fp", "fp-1", "freepi"),
       details: {
@@ -166,12 +336,21 @@ describe("AccountCard", () => {
       },
     };
     render(
-      <AccountCard account={freepiAcc} selected={false} onSelect={() => {}} onManage={() => {}} now={now} />,
+      <AccountCard
+        account={freepiAcc}
+        selected={false}
+        onSelect={() => {}}
+        onManage={() => {}}
+        onToggleAutoAd={onToggleAutoAd}
+        now={now}
+      />,
     );
     expect(screen.getByText("Token expires")).toBeTruthy();
     expect(screen.getByText("2 h 0 m")).toBeTruthy();
-    expect(screen.getByText("Auto-ad")).toBeTruthy();
-    expect(screen.getByText("On")).toBeTruthy();
+    const sw = screen.getByRole("switch", { name: /Report ads for fp-1/i });
+    expect(sw.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(sw);
+    expect(onToggleAutoAd).toHaveBeenCalledWith(false);
   });
 });
 
