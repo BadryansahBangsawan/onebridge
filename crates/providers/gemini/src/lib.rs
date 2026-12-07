@@ -7,6 +7,7 @@
 //! with code `model_substitution` so the router applies the per-model cooldown.
 
 pub mod bootstrap;
+pub mod canned;
 pub mod catalog;
 pub mod client;
 pub mod config;
