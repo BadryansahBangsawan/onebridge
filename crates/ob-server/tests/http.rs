@@ -63,6 +63,7 @@ struct TestProvider {
     id: String,
     models: Vec<Model>,
     behaviours: Mutex<HashMap<String, Behaviour>>,
+    model_behaviours: Mutex<HashMap<String, Behaviour>>,
     last_request: Mutex<Option<ChatRequest>>,
     login_steps: Mutex<VecDeque<LoginStep>>,
     verify_ok: AtomicBool,
@@ -85,6 +86,7 @@ impl TestProvider {
             id: id.to_string(),
             models,
             behaviours: Mutex::new(HashMap::new()),
+            model_behaviours: Mutex::new(HashMap::new()),
             last_request: Mutex::new(None),
             login_steps: Mutex::new(VecDeque::new()),
             verify_ok: AtomicBool::new(true),
@@ -157,6 +159,28 @@ impl TestProvider {
         )
     }
 
+    fn with_models(id: &str, models: &[&str]) -> Self {
+        Self::new(
+            id,
+            models
+                .iter()
+                .map(|model| Model {
+                    id: model.to_string(),
+                    display: Some(model.to_string()),
+                    context: Some(128_000),
+                    caps: Default::default(),
+                })
+                .collect(),
+        )
+    }
+
+    fn behave_model(&self, model: &str, behaviour: Behaviour) {
+        self.model_behaviours
+            .lock()
+            .unwrap()
+            .insert(model.to_string(), behaviour);
+    }
+
     fn behave(&self, account: &str, behaviour: Behaviour) {
         self.behaviours
             .lock()
@@ -211,11 +235,12 @@ impl Provider for TestProvider {
     ) -> Result<EventStream, ChatError> {
         *self.last_request.lock().unwrap() = Some(request.clone());
         let behaviour = self
-            .behaviours
+            .model_behaviours
             .lock()
             .unwrap()
-            .get(&account.name)
+            .get(&request.model)
             .cloned()
+            .or_else(|| self.behaviours.lock().unwrap().get(&account.name).cloned())
             .unwrap_or_else(|| {
                 Behaviour::Events(vec![
                     ChatEvent::Start {
@@ -1185,6 +1210,83 @@ async fn requests_filter_by_error_code_and_offer_facets() {
             .any(|code| code == "rate_limited"),
         "{facets}"
     );
+}
+
+#[tokio::test]
+async fn a_failover_step_gets_the_system_prompt_of_the_model_it_uses() {
+    let provider = Arc::new(TestProvider::with_models("fake", &["model", "alt"]));
+    provider.behave_model(
+        "model",
+        Behaviour::Error(ChatError::new(Kind::Upstream, "first is down").with_code("boom")),
+    );
+    let harness = build_harness(
+        provider.clone(),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, combo) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/combos/chain",
+        Some(&json!({
+            "mode": "fallback",
+            "steps": ["fake/model", "fake/alt"],
+            "force": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{combo}");
+    let (status, combo_prompt) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/system-prompts",
+        Some(&json!({
+            "target_kind": "combo",
+            "target": "chain",
+            "mode": "replace",
+            "text": "FROM-COMBO",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{combo_prompt}");
+    let (status, model_prompt) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/system-prompts",
+        Some(&json!({
+            "target_kind": "model",
+            "target": "fake/alt",
+            "mode": "replace",
+            "text": "FROM-MODEL {{model}}",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{model_prompt}");
+    let model_prompt_id = model_prompt["id"].as_str().unwrap().to_string();
+
+    let (status, body) = chat(&harness, chat_body("combo:chain", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let seen = provider.last_request().unwrap();
+    assert_eq!(seen.model, "alt");
+    assert_eq!(seen.messages[0].role, ob_core::Role::System);
+    assert_eq!(seen.messages[0].content, "FROM-MODEL alt");
+
+    let item = wait_for_request(&harness).await;
+    let id = item["id"].as_str().unwrap().to_string();
+    for _ in 0..50 {
+        if let Some(row) = harness.store.request_by_id(&id).unwrap()
+            && row.prompt_id.as_deref() == Some(model_prompt_id.as_str())
+        {
+            assert_eq!(row.prompt_version, Some(1));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the serving model's prompt never reached the request row");
 }
 
 fn quota_bucket(remaining: f64) -> QuotaBucket {

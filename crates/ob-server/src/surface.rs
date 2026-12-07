@@ -533,6 +533,9 @@ impl Surface {
             self.inner.events.clone() as Arc<dyn EventSink>,
             None,
         );
+        router.set_prompt_hook(Arc::new(StorePromptHook {
+            store: self.inner.store.clone(),
+        }));
         let accounts = self.inner.store.load_accounts()?;
         router.set_accounts(accounts);
         for id in &live {
@@ -3160,52 +3163,15 @@ impl Surface {
     // System prompts (PRD §5.16)
     // -------------------------------------------------------------------------------------
 
-    /// Picks the prompt for this request: model, then combo/auto, then provider (PRD §5.16).
-    /// Returns the row and the rendered text.
+    /// Picks the prompt for this request: the attempt's model, then the combo/auto the
+    /// client asked for, then the attempt's provider (PRD §5.16). Returns the row and the
+    /// rendered text. The router calls the same rule per attempt through [`StorePromptHook`].
     pub fn resolve_prompt(
         &self,
-        requested: &str,
+        requested: &Target,
         target: &Target,
     ) -> Result<Option<(SystemPromptRow, String)>, ApiError> {
-        let prompts = self.inner.store.list_system_prompts(None, None)?;
-        let enabled = |row: &&SystemPromptRow| row.enabled;
-        let pick = |kind: &str, name: &str| {
-            prompts
-                .iter()
-                .find(|row| row.target_kind == kind && row.target == name)
-                .filter(enabled)
-        };
-        let found = if target.provider == "combo" {
-            pick("combo", &target.model)
-        } else if requested.starts_with("auto/") || target.provider == "auto" {
-            pick("auto", requested)
-                .or_else(|| pick("auto", &target.model))
-                .or_else(|| pick("provider", &target.provider))
-        } else {
-            let canonical = format!("{}/{}", target.provider, target.model);
-            pick("model", &canonical)
-                .or_else(|| pick("model", &target.model))
-                .or_else(|| pick("provider", &target.provider))
-        };
-        let Some(row) = found else {
-            return Ok(None);
-        };
-        let text = render_prompt(&row.text, &target.model, &target.provider);
-        Ok(Some((row.clone(), text)))
-    }
-
-    /// Applies [`resolve_prompt`] to the request messages and returns `(prompt_id, version)`.
-    pub fn apply_prompt(
-        &self,
-        request: &mut ChatRequest,
-        requested: &str,
-        target: &Target,
-    ) -> Result<Option<(String, i64)>, ApiError> {
-        let Some((row, text)) = self.resolve_prompt(requested, target)? else {
-            return Ok(None);
-        };
-        apply_prompt_text(&mut request.messages, &row.mode, &text);
-        Ok(Some((row.id, row.version)))
+        resolve_prompt_from(&self.inner.store, requested, target)
     }
 
     pub async fn test_model(&self, model: &str) -> Value {
@@ -3944,6 +3910,55 @@ fn parse_cursor(cursor: &str) -> Option<(i64, String)> {
 }
 
 /// Lower median of the samples; `None` when nothing was measured.
+/// Applies the owner's system prompt to each router attempt (PRD §5.16).
+struct StorePromptHook {
+    store: ob_store::Store,
+}
+
+impl ob_router::PromptHook for StorePromptHook {
+    fn prepare(
+        &self,
+        request: &mut ChatRequest,
+        requested: &Target,
+        target: &Target,
+    ) -> Option<(String, i64)> {
+        let (row, text) = resolve_prompt_from(&self.store, requested, target)
+            .ok()
+            .flatten()?;
+        apply_prompt_text(&mut request.messages, &row.mode, &text);
+        Some((row.id, row.version))
+    }
+}
+
+/// Precedence: the attempt's model, then the requested combo/auto, then the attempt's
+/// provider (PRD §5.16).
+fn resolve_prompt_from(
+    store: &ob_store::Store,
+    requested: &Target,
+    target: &Target,
+) -> Result<Option<(SystemPromptRow, String)>, ApiError> {
+    let prompts = store.list_system_prompts(None, None)?;
+    let pick = |kind: &str, name: &str| {
+        prompts
+            .iter()
+            .find(|row| row.target_kind == kind && row.target == name && row.enabled)
+    };
+    let found = pick("model", &format!("{}/{}", target.provider, target.model))
+        .or_else(|| pick("model", &target.model))
+        .or_else(|| match requested.provider.as_str() {
+            "combo" => pick("combo", &requested.model),
+            "auto" => pick("auto", &format!("auto/{}", requested.model))
+                .or_else(|| pick("auto", &requested.model)),
+            _ => None,
+        })
+        .or_else(|| pick("provider", &target.provider));
+    let Some(row) = found else {
+        return Ok(None);
+    };
+    let text = render_prompt(&row.text, &target.model, &target.provider);
+    Ok(Some((row.clone(), text)))
+}
+
 fn percentile_50(samples: &mut [u32]) -> Option<u32> {
     if samples.is_empty() {
         return None;

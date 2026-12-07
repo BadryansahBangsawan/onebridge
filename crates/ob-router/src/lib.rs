@@ -26,5 +26,5 @@ pub use combo::{Combo, ComboMode};
 pub use config::{ProviderPolicy, RouterConfig, Strategy};
 pub use forecast::{Sample, eta_exhausted};
 pub use resolve::{Entry, Target};
-pub use router::{AccountFilter, Router};
+pub use router::{AccountFilter, PromptHook, Router};
 pub use stream::Routed;
