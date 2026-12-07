@@ -80,7 +80,10 @@ impl ProviderPolicy {
                 policy.min_interval = Duration::from_millis(1500);
             }
             "freecode" => policy.concurrency = 2,
-            "commandcode" => policy.concurrency = 4,
+            "commandcode" => {
+                policy.strategy = Strategy::Priority;
+                policy.concurrency = 4;
+            }
             "free" => policy.concurrency = 4,
             _ => {}
         }

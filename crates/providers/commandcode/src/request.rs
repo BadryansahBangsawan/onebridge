@@ -55,10 +55,15 @@ pub fn build(
                 let mut blocks = text_blocks_optional(&message.content)?;
                 for call in message.tool_calls.iter().flatten() {
                     if let (Some(id), Some(name)) = (
-                        call.get("id").and_then(Value::as_str),
+                        call.get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty()),
                         call.get("function")
                             .and_then(|function| function.get("name"))
-                            .and_then(Value::as_str),
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty()),
                     ) {
                         tool_names.insert(id.to_string(), name.to_string());
                     }
@@ -196,10 +201,11 @@ fn tool_call_block(call: &Value) -> Result<Value, ChatError> {
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .ok_or_else(|| invalid("assistant tool call is invalid"))?;
-    let kind = call
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("function");
+    let kind = match call.get("type") {
+        None | Some(Value::Null) => "function",
+        Some(Value::String(kind)) => kind.as_str(),
+        Some(_) => return Err(invalid("assistant tool call is invalid")),
+    };
     let function = call
         .get("function")
         .ok_or_else(|| invalid("assistant tool call is invalid"))?;
@@ -489,9 +495,9 @@ mod tests {
                 content: Value::Null,
                 name: None,
                 tool_calls: Some(vec![json!({
-                    "id": "call_1",
+                    "id": " call_1 ",
                     "type": "function",
-                    "function": {"name": "lookup", "arguments": "{}"},
+                    "function": {"name": " lookup ", "arguments": "{}"},
                 })]),
                 tool_call_id: None,
                 reasoning_content: None,
@@ -511,6 +517,26 @@ mod tests {
             built.body["params"]["messages"][1]["content"][0]["toolName"],
             "lookup"
         );
+    }
+
+    #[test]
+    fn non_string_assistant_tool_call_type_is_rejected() {
+        let mut req = request();
+        req.messages = vec![Message {
+            role: Role::Assistant,
+            content: Value::Null,
+            name: None,
+            tool_calls: Some(vec![json!({
+                "id": "call_1",
+                "type": 123,
+                "function": {"name": "lookup", "arguments": "{}"},
+            })]),
+            tool_call_id: None,
+            reasoning_content: None,
+        }];
+        let error = build(&req, "m", UNIX_EPOCH, "t", "linux-amd64").expect_err("bad type");
+        assert_eq!(error.kind, Kind::BadRequest);
+        assert_eq!(error.code.as_deref(), Some("invalid_request"));
     }
 
     #[test]

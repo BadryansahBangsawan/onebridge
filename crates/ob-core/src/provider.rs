@@ -65,6 +65,18 @@ pub trait Provider: Send + Sync {
         Ok(())
     }
 
+    /// Whether `acc` is allowed to serve `model` (for example Command Code's per-account
+    /// model allowlist). Providers without per-account allowlists accept every model.
+    fn account_supports_model(&self, _acc: &Account, _model: &str) -> bool {
+        true
+    }
+
+    /// Effective routing priority for `acc` under `Strategy::Priority`. Defaults to
+    /// `acc.priority`; providers with plan presets derive priority when `acc.priority == 0`.
+    fn account_priority(&self, acc: &Account) -> i32 {
+        acc.priority
+    }
+
     fn responder(&self) -> Option<&dyn Responder> {
         None
     }

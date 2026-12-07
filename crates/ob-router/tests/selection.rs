@@ -560,3 +560,190 @@ async fn retry_after_of_a_full_queue_is_reported() {
     assert!(error.retry_after.is_some());
     drop(first);
 }
+
+#[test]
+fn commandcode_defaults_to_priority_strategy() {
+    let policy = ProviderPolicy::for_provider("commandcode");
+    assert_eq!(policy.strategy, Strategy::Priority);
+    assert_eq!(policy.concurrency, 4);
+}
+
+struct AllowlistProvider {
+    id: String,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ob_core::Provider for AllowlistProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn models(
+        &self,
+        _acc: &ob_core::Account,
+    ) -> Result<Vec<ob_core::Model>, ob_core::ChatError> {
+        Ok(vec![])
+    }
+
+    async fn chat(
+        &self,
+        acc: &ob_core::Account,
+        req: ChatRequest,
+    ) -> Result<ob_core::EventStream, ob_core::ChatError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if acc.meta.get("fail_paid").and_then(|v| v.as_bool()) == Some(true)
+            && !req.model.ends_with(":free")
+        {
+            return Err(ob_core::ChatError::new(
+                Kind::Quota,
+                "CommandCode account has insufficient credits",
+            )
+            .with_code("insufficient_credits")
+            .with_status(400));
+        }
+        let events = vec![
+            Ok(ChatEvent::Start {
+                served_model: req.model,
+            }),
+            Ok(ChatEvent::Delta("ok".to_string())),
+            Ok(ChatEvent::Done(ob_core::FinishReason::Stop)),
+        ];
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+
+    async fn quota(&self, _acc: &ob_core::Account) -> Result<ob_core::Quota, ob_core::ChatError> {
+        Ok(ob_core::Quota::default())
+    }
+
+    fn account_supports_model(&self, acc: &ob_core::Account, model: &str) -> bool {
+        acc.meta
+            .get("models")
+            .and_then(|v| v.as_array())
+            .is_some_and(|list| list.iter().any(|entry| entry.as_str() == Some(model)))
+    }
+
+    fn account_priority(&self, acc: &ob_core::Account) -> i32 {
+        if acc.priority > 0 {
+            acc.priority
+        } else {
+            match acc.plan.as_deref() {
+                Some("go") => 7,
+                Some("pro") => 5,
+                _ => 0,
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn router_filters_by_account_allowlist_uses_plan_priority_and_cools_only_paid_model() {
+    let provider = Arc::new(AllowlistProvider {
+        id: "commandcode".to_string(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut a = support::account("a", "commandcode");
+    a.plan = Some("go".to_string());
+    a.meta = serde_json::json!({"models": ["m1", "paid", "m:free"], "fail_paid": true});
+
+    let mut b = support::account("b", "commandcode");
+    b.plan = Some("pro".to_string());
+    b.meta = serde_json::json!({"models": ["m2", "paid"]});
+
+    let mut c = support::account("c", "commandcode");
+    c.meta = serde_json::json!({"models": ["m2"]});
+
+    let (router, _) = support::router_with(
+        RouterConfig::default(),
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![a, b, c],
+    );
+
+    let cc_target = |model: &str| Target {
+        provider: "commandcode".to_string(),
+        model: model.to_string(),
+    };
+
+    // Account `a` does not enable `m2`, so router skips it and picks `b` (pro=5 > c=0).
+    let routed = router
+        .chat(&cc_target("m2"), &AccountFilter::Any, request("m2"))
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 1);
+    support::collect(routed.stream).await;
+
+    // Unselected model across every account returns 400 invalid_request without calling chat.
+    let calls_before = provider.calls.load(std::sync::atomic::Ordering::SeqCst);
+    let err = router
+        .chat(&cc_target("m3"), &AccountFilter::Any, request("m3"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, Kind::BadRequest);
+    assert_eq!(err.code.as_deref(), Some("invalid_request"));
+    assert_eq!(err.message, "model is not enabled for this account");
+    assert_eq!(
+        provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before
+    );
+
+    // Paid model hits `a` (go=7) first, gets Quota/insufficient_credits, cools down (a, paid),
+    // and fails over to `b` (pro=5).
+    let routed = router
+        .chat(&cc_target("paid"), &AccountFilter::Any, request("paid"))
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 2);
+    support::collect(routed.stream).await;
+
+    // A second `paid` request skips cooled `a` and goes straight to `b` in 1 attempt.
+    let routed = router
+        .chat(&cc_target("paid"), &AccountFilter::Any, request("paid"))
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 1);
+    support::collect(routed.stream).await;
+
+    // Meanwhile `:free` on `a` is still active and unaffected by the `paid` cooldown.
+    let routed = router
+        .chat(&cc_target("m:free"), &AccountFilter::Any, request("m:free"))
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    support::collect(routed.stream).await;
+}
+
+#[tokio::test]
+async fn router_uses_provider_plan_priority_when_the_account_priority_is_unset() {
+    let provider = Arc::new(AllowlistProvider {
+        id: "commandcode".to_string(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut first = support::account("first", "commandcode");
+    first.plan = Some("pro".to_string()); // preset 5
+    first.meta = serde_json::json!({"models": ["m"]});
+    let mut second = support::account("second", "commandcode");
+    second.plan = Some("go".to_string()); // preset 7, must win despite being listed later
+    second.meta = serde_json::json!({"models": ["m"]});
+
+    let (router, _) = support::router_with(
+        RouterConfig::default(),
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![first, second],
+    );
+    let routed = router
+        .chat(
+            &Target {
+                provider: "commandcode".to_string(),
+                model: "m".to_string(),
+            },
+            &AccountFilter::Any,
+            request("m"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "second");
+    support::collect(routed.stream).await;
+}
