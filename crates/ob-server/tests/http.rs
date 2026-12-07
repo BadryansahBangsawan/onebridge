@@ -1104,6 +1104,89 @@ async fn account_json_exposes_the_router_cooldown() {
     assert_eq!(row["cooldown_reason"], "rate_limited", "{row}");
 }
 
+#[tokio::test]
+async fn requests_filter_by_error_code_and_offer_facets() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "model".to_string(),
+            },
+            ChatEvent::Delta("hi".to_string()),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    // The successful row names its account; a pre-commit failure has no account to name.
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_for_request(&harness).await;
+    harness.provider.behave(
+        "a",
+        Behaviour::Error(ChatError::new(Kind::RateLimit, "slow down").with_code("rate_limited")),
+    );
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    for _ in 0..50 {
+        let (_, value) = admin_call(
+            &harness,
+            Method::GET,
+            "/api/admin/requests?error_code=rate_limited",
+            None,
+        )
+        .await;
+        if value["items"].as_array().is_some_and(|items| !items.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/requests?error_code=rate_limited",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["items"].as_array().unwrap().len(), 1, "{value}");
+    let (status, value) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/requests?error_code=quota_exhausted",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(value["items"].as_array().unwrap().is_empty(), "{value}");
+
+    let (status, facets) =
+        admin_call(&harness, Method::GET, "/api/admin/requests/facets", None).await;
+    assert_eq!(status, StatusCode::OK, "{facets}");
+    let accounts = facets["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 1, "{facets}");
+    assert_eq!(accounts[0]["name"], "a", "{facets}");
+    assert_eq!(accounts[0]["provider"], "fake", "{facets}");
+    assert_eq!(facets["keys"].as_array().unwrap().len(), 1, "{facets}");
+    assert!(
+        facets["error_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|code| code == "rate_limited"),
+        "{facets}"
+    );
+}
+
 fn quota_bucket(remaining: f64) -> QuotaBucket {
     QuotaBucket {
         bucket: "5h".to_string(),

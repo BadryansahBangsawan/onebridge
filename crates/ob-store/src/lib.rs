@@ -146,6 +146,8 @@ pub struct RequestFilter {
     pub status_text: Option<String>,
     /// Free text over the model and served model.
     pub q: Option<String>,
+    /// Exact error code match, for the dashboard filter.
+    pub error_code: Option<String>,
     pub status: Option<u16>,
     pub key_id: Option<String>,
     /// Keyset pagination: rows older than this id's timestamp.
@@ -258,6 +260,14 @@ pub struct RequestStatRow {
     pub model: String,
     pub ok: bool,
     pub ttft_ms: Option<u32>,
+}
+
+/// Distinct values for the dashboard request filters (last 30 days).
+#[derive(Clone, Debug, Default)]
+pub struct RequestFacets {
+    pub accounts: Vec<(String, String)>,
+    pub keys: Vec<String>,
+    pub error_codes: Vec<String>,
 }
 
 /// Aggregated request counters for the usage and overview pages.
@@ -1777,6 +1787,55 @@ impl Store {
         })
     }
 
+    /// Distinct filter values seen in the request log since `since_ms`, for the dashboard
+    /// filter dropdowns. Accounts carry the provider; keys and codes are bare strings.
+    pub fn request_facets(&self, since_ms: i64) -> Result<RequestFacets> {
+        self.inner.readers.with(|conn| {
+            let mut accounts = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT account_id, provider FROM requests
+                     WHERE ts >= ?1 AND account_id IS NOT NULL AND provider IS NOT NULL
+                     ORDER BY account_id",
+                )?;
+                let rows = stmt.query_map([since_ms], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    accounts.push(row?);
+                }
+            }
+            let mut keys = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT key_id FROM requests
+                     WHERE ts >= ?1 AND key_id IS NOT NULL ORDER BY key_id",
+                )?;
+                let rows = stmt.query_map([since_ms], |row| row.get::<_, String>(0))?;
+                for row in rows {
+                    keys.push(row?);
+                }
+            }
+            let mut error_codes = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT error_code FROM requests
+                     WHERE ts >= ?1 AND error_code IS NOT NULL AND error_code <> ''
+                     ORDER BY error_code",
+                )?;
+                let rows = stmt.query_map([since_ms], |row| row.get::<_, String>(0))?;
+                for row in rows {
+                    error_codes.push(row?);
+                }
+            }
+            Ok(RequestFacets {
+                accounts,
+                keys,
+                error_codes,
+            })
+        })
+    }
+
     /// Requests and errors per minute since `since_ms`, for the overview sparkline.
     pub fn requests_per_minute(&self, since_ms: i64) -> Result<Vec<(i64, i64, i64)>> {
         self.inner.readers.with(|conn| {
@@ -2024,6 +2083,10 @@ impl Store {
                     values.push(Value::Text(code.to_string()));
                 }
             }
+        }
+        if let Some(code) = &filter.error_code {
+            clauses.push("error_code = ?");
+            values.push(Value::Text(code.clone()));
         }
         if let Some(q) = &filter.q
             && !q.trim().is_empty()

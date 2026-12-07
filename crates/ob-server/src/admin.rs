@@ -233,6 +233,10 @@ pub(crate) async fn list_requests(
     result(ctx.surface.admin_requests(&query), false)
 }
 
+pub(crate) async fn request_facets(State(ctx): State<Ctx>) -> Response {
+    result(ctx.surface.request_facets(), false)
+}
+
 pub(crate) async fn request_detail(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
     result(ctx.surface.admin_request(&id), false)
 }

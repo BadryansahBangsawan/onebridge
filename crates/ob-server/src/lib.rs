@@ -313,6 +313,7 @@ fn build(ctx: Ctx) -> Router {
         .route("/api/admin/models/sync", post(admin::sync_models))
         .route("/api/admin/models/test", post(admin::test_model))
         .route("/api/admin/requests", get(admin::list_requests))
+        .route("/api/admin/requests/facets", get(admin::request_facets))
         .route("/api/admin/requests/{id}", get(admin::request_detail))
         .route("/api/admin/usage", get(admin::usage))
         .route("/api/admin/overview", get(admin::overview))

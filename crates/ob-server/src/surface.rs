@@ -2061,6 +2061,7 @@ impl Surface {
             model: query.model.clone(),
             account_id: query.account_id.clone(),
             status_text: query.status.clone(),
+            error_code: query.error_code.clone(),
             q: query.q.clone(),
             key_id: query.key_id.clone(),
             limit,
@@ -2085,6 +2086,41 @@ impl Surface {
             None
         };
         Ok(json!({"items": items, "next_cursor": next_cursor}))
+    }
+
+    /// Filter dropdown values from the last 30 days of requests (dashboard contract).
+    pub fn request_facets(&self) -> Result<Value, ApiError> {
+        let facets = self.inner.store.request_facets(now_ms() - 30 * 86_400_000)?;
+        let accounts = self.inner.store.list_accounts()?;
+        let names: HashMap<String, (String, String)> = accounts
+            .into_iter()
+            .map(|row| (row.id.0, (row.name, row.provider)))
+            .collect();
+        let account_items: Vec<Value> = facets
+            .accounts
+            .iter()
+            .map(|(id, provider)| {
+                let name = names
+                    .get(id)
+                    .map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| id.clone());
+                json!({"id": id, "name": name, "provider": provider})
+            })
+            .collect();
+        let keys = self.key_names();
+        let key_items: Vec<Value> = facets
+            .keys
+            .iter()
+            .map(|id| {
+                let name = keys.get(id).cloned().unwrap_or_else(|| id.clone());
+                json!({"id": id, "name": name})
+            })
+            .collect();
+        Ok(json!({
+            "accounts": account_items,
+            "keys": key_items,
+            "error_codes": facets.error_codes,
+        }))
     }
 
     pub fn admin_request(&self, id: &str) -> Result<Value, ApiError> {
@@ -3506,6 +3542,8 @@ pub struct AccountQuery {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
     pub q: Option<String>,
 }
 
@@ -3818,6 +3856,8 @@ pub struct RequestQuery {
     pub key_id: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
     #[serde(default)]
     pub q: Option<String>,
     #[serde(default)]
