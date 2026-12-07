@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import type { AutoProfile } from "../../lib/api";
 import {
   type AutoProfileForm,
+  candidatePercent,
   emptyAutoForm,
   formFromProfile,
   toAutoProfileBody,
   validateAutoForm,
+  weightShares,
 } from "./auto";
 
 const PROFILE: AutoProfile = {
@@ -63,5 +65,20 @@ describe("auto profile form", () => {
     expect(errors.name).toMatch(/lowercase/i);
     expect(errors.min_context).toMatch(/whole number/i);
     expect(errors.wSuccess).toMatch(/above zero/i);
+  });
+
+  it("normalizes ob-router 0..sum(weights) candidate scores to 0..100 while preserving already-scaled scores", () => {
+    expect(candidatePercent(0.85, { success: 0.5, ttft: 0.3, bench: 0.2 })).toBeCloseTo(85, 1);
+    expect(candidatePercent(1.35, { success: 1.0, ttft: 0.2, bench: 1.5 })).toBeCloseTo(50, 1);
+    expect(candidatePercent(0, { success: 1.0, ttft: 0.2, bench: 1.5 })).toBe(0);
+    expect(candidatePercent(87.5, { success: 0.5, ttft: 0.3, bench: 0.2 })).toBeCloseTo(87.5, 1);
+  });
+
+  it("formats normalized weight shares summing to 100%", () => {
+    expect(weightShares({ success: 1.0, ttft: 0.2, bench: 1.5 })).toEqual({
+      success: 37,
+      ttft: 7,
+      bench: 56,
+    });
   });
 });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { BenchRun, BenchSettings } from "../../lib/api";
-import { benchForm, parseBenchForm, scoreTone } from "./bench";
+import { benchForm, mergeBenchProviders, parseBenchForm, scoreTone } from "./bench";
 
 const SETTINGS: BenchSettings = { nightly_budget: { freepi: 20, gemini: 0 }, hour: "02:00" };
 
@@ -13,6 +13,13 @@ describe("bench budget form", () => {
 
   it("keeps a stored provider that is no longer in the registry", () => {
     expect(benchForm(SETTINGS, ["freepi"]).budgets).toHaveProperty("gemini", "0");
+  });
+
+  it("merges providers that arrive after initial mount without clobbering user edits", () => {
+    const initial = benchForm({ nightly_budget: {}, hour: "02:00" }, []);
+    const edited = { ...initial, budgets: { ...initial.budgets, freepi: "5" } };
+    const merged = mergeBenchProviders(edited, SETTINGS, ["freepi", "gemini", "fake-openai"]);
+    expect(merged.budgets).toEqual({ freepi: "5", gemini: "0", "fake-openai": "20" });
   });
 
   it("parses to whole, non-negative numbers and a valid 24-hour time", () => {

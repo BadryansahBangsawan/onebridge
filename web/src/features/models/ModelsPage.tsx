@@ -1,9 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Boxes, FilterX, Play, Plus, RefreshCw, Search } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
+import type { ModelWithOverride } from "../../lib/adminExtras";
 import { api, type Model, type TestResult } from "../../lib/api";
 import { CAP_LABEL, capLabels, formatContext, formatMs, kindLabel } from "../../lib/entities";
-import { autoProfilesQuery, combosQuery, modelsQuery, usageQuery } from "../../lib/queries";
+import {
+  autoProfilesQuery,
+  benchQuery,
+  combosQuery,
+  modelsQuery,
+  providersQuery,
+  usageQuery,
+} from "../../lib/queries";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
 import { Page } from "../../ui/Page";
@@ -57,12 +65,15 @@ const MODELS_PAGE_SIZE = 12;
 
 export function ModelsPage() {
   const models = useQuery(modelsQuery);
+  const providers = useQuery(providersQuery);
   const autoProfiles = useQuery(autoProfilesQuery);
   const combos = useQuery(combosQuery);
+  const benchRuns = useQuery(benchQuery());
   const usage = useQuery(usageQuery(30));
   const qc = useQueryClient();
 
   const [section, setSection] = useState<SectionTab>("catalog");
+  const [newComboSignal, setNewComboSignal] = useState(0);
   const [view, setView] = useState<ModelView>(EMPTY_MODEL_VIEW);
   const [page, setPage] = useState(1);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -71,7 +82,7 @@ export function ModelsPage() {
   const [inspectorMode, setInspectorMode] = useState<InspectorMode>("test");
   const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
   const [testingModel, setTestingModel] = useState<string | null>(null);
-  const [testError, setTestError] = useState<unknown>(null);
+  const [testErrors, setTestErrors] = useState<Record<string, unknown>>({});
 
   const sync = useMutation({
     mutationFn: () => api.models.sync(),
@@ -84,13 +95,18 @@ export function ModelsPage() {
   const testMutation = useMutation({
     mutationFn: async (modelId: string) => {
       setTestingModel(modelId);
-      setTestError(null);
+      setTestErrors((prev) => {
+        if (!(modelId in prev)) return prev;
+        const next = { ...prev };
+        delete next[modelId];
+        return next;
+      });
       return api.models.test(modelId);
     },
     onSuccess: (res, modelId) => {
       setTestResults((prev) => ({ ...prev, [modelId]: res }));
     },
-    onError: (err) => setTestError(err),
+    onError: (err, modelId) => setTestErrors((prev) => ({ ...prev, [modelId]: err })),
     onSettled: () => setTestingModel(null),
   });
 
@@ -99,10 +115,25 @@ export function ModelsPage() {
   const current = paginate(filtered, page, MODELS_PAGE_SIZE);
   const tabs = providerTabs(all);
 
+  const providerById = useMemo(() => new Map((providers.data ?? []).map((p) => [p.id, p])), [providers.data]);
+  const providerDisplay = (id: string) => {
+    const found = providerById.get(id);
+    return found?.display || kindLabel(found?.kind ?? id);
+  };
+  const providerKind = (id: string) => providerById.get(id)?.kind ?? id;
+
   const usageByModel = useMemo(
     () => new Map((usage.data?.by_model ?? []).map((u) => [u.model, u])),
     [usage.data],
   );
+  const benchByModel = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const run of benchRuns.data ?? []) {
+      const canonical = run.model.includes("/") ? run.model : `${run.provider}/${run.model}`;
+      if (!map.has(canonical)) map.set(canonical, run.score_total);
+    }
+    return map;
+  }, [benchRuns.data]);
 
   useEffect(() => {
     if (section !== "catalog") return;
@@ -114,12 +145,11 @@ export function ModelsPage() {
   const selectedModel = current.items.find((m) => m.id === selectedId) ?? current.items[0] ?? null;
 
   const filterTabValue = section === "catalog" ? `prov:${view.provider}` : `sec:${section}`;
-  const visibleProviderTabs = tabs.slice(0, 4);
   const filterOptions = [
     { value: "prov:", label: "All", badge: all.length },
-    ...visibleProviderTabs.map((t) => ({
+    ...tabs.map((t) => ({
       value: `prov:${t.provider}`,
-      label: kindLabel(t.provider),
+      label: providerDisplay(t.provider),
       badge: t.count,
     })),
     { value: "sec:auto", label: "Auto", badge: autoProfiles.data?.length },
@@ -128,6 +158,11 @@ export function ModelsPage() {
     { value: "sec:aliases", label: "Aliases" },
     { value: "sec:prompts", label: "Prompts" },
   ];
+
+  function openNewCombo() {
+    setSection("combos");
+    setNewComboSignal((n) => n + 1);
+  }
 
   function handleTabChange(val: string) {
     if (val.startsWith("prov:")) {
@@ -157,29 +192,33 @@ export function ModelsPage() {
         <RefreshCw size={14} className={sync.isPending ? "animate-spin" : ""} />
         {sync.isPending ? "Syncing…" : "Sync catalog"}
       </Button>
-      <Button
-        variant="secondary"
-        size="icon"
-        onClick={() => setMobileSearchOpen((v) => !v)}
-        aria-label="Search models"
-        aria-expanded={mobileSearchOpen}
-        className="sm:hidden"
-      >
-        <Search size={17} />
-      </Button>
-      <Button variant="primary" onClick={() => setSection("combos")} className="hidden sm:inline-flex">
-        <Plus size={15} />
-        New combo
-      </Button>
-      <Button
-        variant="primary"
-        size="icon"
-        onClick={() => setSection("combos")}
-        aria-label="New combo"
-        className="sm:hidden"
-      >
-        <Plus size={17} />
-      </Button>
+      {section === "catalog" && (
+        <>
+          <Button
+            variant="secondary"
+            size="icon"
+            onClick={() => setMobileSearchOpen((v) => !v)}
+            aria-label="Search models"
+            aria-expanded={mobileSearchOpen}
+            className="sm:hidden"
+          >
+            <Search size={17} />
+          </Button>
+          <Button variant="primary" onClick={openNewCombo} className="hidden sm:inline-flex">
+            <Plus size={15} />
+            New combo
+          </Button>
+          <Button
+            variant="primary"
+            size="icon"
+            onClick={openNewCombo}
+            aria-label="New combo"
+            className="sm:hidden"
+          >
+            <Plus size={17} />
+          </Button>
+        </>
+      )}
     </>
   );
 
@@ -198,7 +237,7 @@ export function ModelsPage() {
         </div>
 
         <div
-          className="flex w-full min-w-0 items-center gap-2 overflow-x-auto pb-1 sm:hidden"
+          className="flex w-full min-w-0 items-center gap-2 overflow-x-auto pr-6 pb-1 [mask-image:linear-gradient(to_right,black_88%,transparent)] sm:hidden"
           role="tablist"
           aria-label="Models views"
         >
@@ -264,7 +303,7 @@ export function ModelsPage() {
       </div>
 
       {section === "auto" && <AutoPanel />}
-      {section === "combos" && <CombosPanel />}
+      {section === "combos" && <CombosPanel openNewSignal={newComboSignal} />}
       {section === "bench" && <BenchPanel />}
       {section === "aliases" && <AliasesPanel />}
       {section === "prompts" && <PromptsPanel />}
@@ -343,11 +382,12 @@ export function ModelsPage() {
                   className="panel flex min-w-0 flex-col gap-1.5 p-2 sm:p-3"
                   aria-label="Model catalog"
                 >
-                  <div className="hidden grid-cols-[minmax(0,1fr)_76px] gap-3 px-3.5 py-2 text-xs text-fg-3 md:grid">
-                    <div className="grid grid-cols-[minmax(0,2.2fr)_56px_132px_58px_110px] gap-3">
+                  <div className="hidden grid-cols-[minmax(0,1fr)_72px] gap-3 px-3.5 py-2 text-xs text-fg-3 md:grid">
+                    <div className="grid grid-cols-[minmax(0,2.6fr)_52px_104px_48px_56px_104px] gap-2.5">
                       <span>Model</span>
                       <span>Context</span>
                       <span>Capabilities</span>
+                      <span>Bench</span>
                       <span>TTFT</span>
                       <span>Status</span>
                     </div>
@@ -358,13 +398,14 @@ export function ModelsPage() {
                       const active = selectedModel?.id === m.id;
                       const caps = capLabels(m.caps);
                       const modelUsage = usageByModel.get(m.id);
+                      const benchScore = benchByModel.get(m.id);
                       const isTesting = testingModel === m.id;
 
                       return (
                         <li
                           key={m.id}
                           aria-current={active ? "true" : undefined}
-                          className={`flex min-w-0 items-center justify-between gap-2.5 rounded-[14px] border px-2.5 py-2 transition-colors md:grid md:grid-cols-[minmax(0,1fr)_76px] md:gap-3 md:px-3 ${
+                          className={`flex min-w-0 items-center justify-between gap-3 rounded-[14px] border px-2.5 py-2 transition-colors md:grid md:grid-cols-[minmax(0,1fr)_72px] md:gap-3 md:px-3 ${
                             active
                               ? "border-transparent md:border-lime/25 md:bg-lime/[0.04]"
                               : "border-transparent hover:bg-panel-2/70"
@@ -376,10 +417,14 @@ export function ModelsPage() {
                               setSelectedId(m.id);
                               if (window.innerWidth < 1280) setMobileSheet(true);
                             }}
-                            className="flex min-w-0 flex-1 items-center gap-3 text-left md:grid md:grid-cols-[minmax(0,2.2fr)_56px_132px_58px_110px] md:gap-3"
+                            className="flex min-w-0 flex-1 items-center gap-3 text-left md:grid md:grid-cols-[minmax(0,2.6fr)_52px_104px_48px_56px_104px] md:gap-2.5"
                           >
                             <div className="flex min-w-0 flex-1 items-center gap-3">
-                              <ProviderLogo kind={m.provider} name={kindLabel(m.provider)} size={32} />
+                              <ProviderLogo
+                                kind={providerKind(m.provider)}
+                                name={providerDisplay(m.provider)}
+                                size={32}
+                              />
                               <div className="min-w-0 flex-1">
                                 <p className="flex items-center gap-1.5">
                                   <span className="truncate text-[14px] font-semibold text-fg">
@@ -387,6 +432,9 @@ export function ModelsPage() {
                                   </span>
                                   {m.new && <Badge tone="ok">New</Badge>}
                                   {m.gone && <Badge tone="bad">Gone</Badge>}
+                                  {(m as ModelWithOverride).overridden && (
+                                    <Badge tone="neutral">Overridden</Badge>
+                                  )}
                                 </p>
                                 <p
                                   className="hidden truncate text-[11.5px] text-fg-3 md:block num"
@@ -430,6 +478,14 @@ export function ModelsPage() {
                                 ))
                               )}
                             </div>
+
+                            <span
+                              className={`hidden text-xs font-medium num md:block ${
+                                benchScore != null ? "text-lime" : "text-fg-4"
+                              }`}
+                            >
+                              {benchScore != null ? Math.round(benchScore) : "—"}
+                            </span>
 
                             <span className="hidden text-xs text-fg-2 num md:block">
                               {modelUsage?.ttft_p50_ms != null ? formatMs(modelUsage.ttft_p50_ms) : "—"}
@@ -481,10 +537,11 @@ export function ModelsPage() {
                     mode={inspectorMode}
                     onMode={setInspectorMode}
                     testResult={selectedModel ? (testResults[selectedModel.id] ?? null) : null}
-                    testError={testError}
+                    testError={selectedModel ? (testErrors[selectedModel.id] ?? null) : null}
                     testing={selectedModel ? testingModel === selectedModel.id : false}
                     onRunTest={runTest}
-                    onClose={inspectorMode === "prompt" ? () => setInspectorMode("test") : undefined}
+                    onNewCombo={openNewCombo}
+                    onClose={inspectorMode !== "test" ? () => setInspectorMode("test") : undefined}
                   />
                 </div>
               </div>
@@ -498,28 +555,38 @@ export function ModelsPage() {
         title={selectedModel?.display || selectedModel?.upstream_id || "Model"}
         width={480}
       >
-        <ModelInspector
-          model={selectedModel}
-          usage={selectedModel ? usageByModel.get(selectedModel.id) : undefined}
-          models={all}
-          mode={inspectorMode}
-          onMode={setInspectorMode}
-          testResult={selectedModel ? (testResults[selectedModel.id] ?? null) : null}
-          testError={testError}
-          testing={selectedModel ? testingModel === selectedModel.id : false}
-          onRunTest={runTest}
-        />
+        {mobileSheet && selectedModel && (
+          <ModelInspector
+            model={selectedModel}
+            usage={usageByModel.get(selectedModel.id)}
+            models={all}
+            mode={inspectorMode}
+            onMode={setInspectorMode}
+            testResult={testResults[selectedModel.id] ?? null}
+            testError={testErrors[selectedModel.id] ?? null}
+            testing={testingModel === selectedModel.id}
+            onRunTest={runTest}
+            onNewCombo={() => {
+              setMobileSheet(false);
+              openNewCombo();
+            }}
+          />
+        )}
       </Dialog>
     </Page>
   );
 }
 
-function Badge({ tone, children }: { tone: "ok" | "bad"; children: ReactNode }) {
+function Badge({ tone, children }: { tone: "ok" | "bad" | "neutral"; children: ReactNode }) {
+  const style =
+    tone === "ok"
+      ? "bg-lime/15 text-lime"
+      : tone === "bad"
+        ? "bg-bad/15 text-bad"
+        : "border border-line-3 bg-raise text-fg-2";
   return (
     <span
-      className={`shrink-0 rounded-full px-1.5 py-px text-[10px] font-semibold uppercase tracking-wide ${
-        tone === "ok" ? "bg-lime/15 text-lime" : "bg-bad/15 text-bad"
-      }`}
+      className={`shrink-0 rounded-full px-1.5 py-px text-[10px] font-semibold uppercase tracking-wide ${style}`}
     >
       {children}
     </span>

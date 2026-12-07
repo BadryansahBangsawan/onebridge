@@ -38,3 +38,7 @@ Not tested against the live upstream; every test is fixture-driven on a loopback
 - A gate remembers up to 8 rotated-out refresh tokens, so an account snapshot that arrives before the router swap does not reseed the gate with a revoked token (`tests/parity.rs::a_stale_account_snapshot_keeps_the_rotated_gate`).
 - `n != 1` is `Kind::Unsupported` + `unsupported_input` (PRD §6).
 - Login attempts that are finished or expired are evicted, so their credentials do not stay in memory (`login::tests::finished_attempts_do_not_accumulate_forever`).
+
+## Token check (2026-12-07)
+
+`check_credential` calls `GET /api/workspace/funded-models` (the call `Loginer::verify` makes): a 401 rejects the token before an account is saved and does not trigger a refresh.

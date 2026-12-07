@@ -1,0 +1,170 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { AutoProfile, BenchRun, Model, Provider } from "../../lib/api";
+import { AliasesPanel } from "./AliasesPanel";
+import { AutoPanel } from "./AutoPanel";
+import { BenchPanel } from "./BenchPanel";
+import { CombosPanel } from "./CombosPanel";
+
+const PROVIDERS: Provider[] = [
+  {
+    id: "fake-openai",
+    kind: "openai-compat",
+    display: "Fake OpenAI",
+    enabled: true,
+    health: "healthy",
+    accounts_ready: 1,
+    accounts_total: 1,
+    models: 1,
+    endpoint: "/p/fake-openai/v1",
+    strategy: "rotate",
+    gates: { rpm: 60, concurrency: 4, queue_wait_ms: 30_000, min_interval_ms: 0 },
+    settings: {},
+    removable: true,
+  },
+];
+
+const MODELS: Model[] = [
+  {
+    id: "fake-openai/gpt-4o-mini",
+    provider: "fake-openai",
+    upstream_id: "gpt-4o-mini",
+    display: "GPT-4o mini",
+    context: 128_000,
+    caps: { tools: "yes", vision: "unknown", reasoning: "unknown" },
+    status: "ok",
+    new: false,
+    gone: false,
+    last_seen_ms: 1_700_000_000_000,
+  },
+];
+
+const AUTO: AutoProfile[] = [
+  {
+    name: "auto/coding",
+    required: { tools: true, vision: false, reasoning: false, min_context: 0 },
+    allow_providers: [],
+    deny_providers: [],
+    weights: { success: 1.0, ttft: 0.2, bench: 1.5 },
+    candidates: [{ model: "fake-openai/gpt-4o-mini", score: 2.16 }],
+    seed: true,
+  },
+];
+
+const BENCH: BenchRun[] = [
+  {
+    id: "b1",
+    model: "gpt-4o-mini",
+    provider: "fake-openai",
+    started_ms: 1_700_000_000_000,
+    score_total: 75,
+    scores: { tools: 80 } as BenchRun["scores"],
+    ttft_ms: null as unknown as number,
+    tokens_per_s: 30,
+    tokens_used: 100,
+  },
+];
+
+beforeAll(() => {
+  HTMLDialogElement.prototype.showModal = function showModal() {
+    this.setAttribute("open", "");
+  };
+  HTMLDialogElement.prototype.close = function close() {
+    this.removeAttribute("open");
+  };
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+function stubFetch() {
+  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = String(input);
+    const json = (data: unknown) =>
+      new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.includes("/api/admin/auto-profiles")) return json(AUTO);
+    if (url.includes("/api/admin/providers")) return json(PROVIDERS);
+    if (url.includes("/api/admin/models")) return json(MODELS);
+    if (url.includes("/api/admin/settings/bench")) return json({ nightly_budget: {}, hour: "02:00" });
+    if (url.includes("/api/admin/bench")) return json(BENCH);
+    if (url.includes("/api/admin/aliases")) return json([]);
+    if (url.includes("/api/admin/combos")) return json([]);
+    if (url.includes("/api/admin/usage"))
+      return json({
+        totals: {
+          requests: 0,
+          tokens_in: 0,
+          tokens_out: 0,
+          tokens_cached: 0,
+          tokens_reasoning: 0,
+          error_rate: 0,
+        },
+        daily: [],
+        by_provider: [],
+        by_model: [],
+      });
+    return json([]);
+  });
+}
+
+function wrap(ui: React.ReactNode) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
+}
+
+describe("Models sub-tabs", () => {
+  it("renders AutoPanel with normalized scores, 'any context' copy, and interpolated dialog subtitle", async () => {
+    stubFetch();
+    wrap(<AutoPanel />);
+
+    expect(await screen.findByText(/any context/i)).toBeTruthy();
+    expect(screen.queryByText(/— context/)).toBeNull();
+    // 2.16 / 2.7 = 80.0
+    expect(screen.getByText("80")).toBeTruthy();
+    // Normalized weights 37% / 7% / 56%
+    expect(screen.getByText(/37% \/ 7% \/ 56%/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit auto/coding" }));
+    expect(await screen.findByText(/Clients call auto\/coding;/)).toBeTruthy();
+  });
+
+  it("renders BenchPanel safely with null ttft_ms and partial scores and populates provider budgets", async () => {
+    stubFetch();
+    wrap(<BenchPanel />);
+
+    expect(await screen.findByText("gpt-4o-mini")).toBeTruthy();
+    expect(await screen.findByLabelText("Fake OpenAI")).toBeTruthy();
+  });
+
+  it("gives AddAliasDialog datalist a distinct id from its input", async () => {
+    stubFetch();
+    const { container } = wrap(<AliasesPanel />);
+    await screen.findByText(/No aliases yet/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /Add alias/i })[0] as HTMLElement);
+
+    const datalist = container.querySelector("datalist");
+    expect(datalist).not.toBeNull();
+    const matching = container.querySelectorAll(`#${CSS.escape(datalist?.id ?? "")}`);
+    expect(matching).toHaveLength(1);
+    const input = container.querySelector(`input[list="${datalist?.id}"]`);
+    expect(input).not.toBeNull();
+  });
+
+  it("defers ComboDialog name validation until touched and clears model picker after adding a step", async () => {
+    stubFetch();
+    wrap(<CombosPanel />);
+    await screen.findByText(/No combos yet/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /New combo/i })[0] as HTMLElement);
+
+    // No immediate error before user interacts
+    expect(screen.queryByText("Give the combo a name.")).toBeNull();
+
+    const select = screen.getByLabelText("Add a model from the catalog") as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "fake-openai/gpt-4o-mini" } });
+    fireEvent.click(screen.getByRole("button", { name: /Add step/i }));
+    expect(select.value).toBe("");
+  });
+});

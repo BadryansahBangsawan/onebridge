@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Search } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { accountTitle, providerTitle } from "../../lib/entities";
 import { accountsQuery, modelsQuery, providersQuery } from "../../lib/queries";
 import { Dialog } from "../../ui/Dialog";
@@ -19,9 +19,20 @@ interface JumpItem {
 export function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void }) {
   const navigate = useNavigate();
   const [q, setQ] = useState("");
+  const [activeIndex, setActiveIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
   const providers = useQuery(providersQuery);
   const accounts = useQuery(accountsQuery);
   const models = useQuery(modelsQuery);
+
+  useEffect(() => {
+    if (!open) {
+      setQ("");
+      setActiveIndex(0);
+    } else {
+      queueMicrotask(() => inputRef.current?.focus());
+    }
+  }, [open]);
 
   const items = useMemo<JumpItem[]>(() => {
     const out: JumpItem[] = [];
@@ -64,9 +75,12 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       .slice(0, 14);
   }, [accounts.data, models.data, providers.data, q]);
 
+  const clampedIndex = items.length > 0 ? Math.min(activeIndex, items.length - 1) : 0;
+
   function go(to: JumpItem["to"]) {
     onClose();
     setQ("");
+    setActiveIndex(0);
     void navigate({ to });
   }
 
@@ -79,14 +93,24 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
             className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-3"
           />
           <input
+            ref={inputRef}
             type="search"
             autoFocus
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setActiveIndex(0);
+            }}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && items[0]) {
+              if (e.key === "ArrowDown" && items.length > 0) {
                 e.preventDefault();
-                go(items[0].to);
+                setActiveIndex((i) => (i + 1) % items.length);
+              } else if (e.key === "ArrowUp" && items.length > 0) {
+                e.preventDefault();
+                setActiveIndex((i) => (i - 1 + items.length) % items.length);
+              } else if (e.key === "Enter" && items[clampedIndex]) {
+                e.preventDefault();
+                go(items[clampedIndex].to);
               }
             }}
             placeholder="Filter pages, providers, accounts, or models…"
@@ -97,12 +121,15 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
           <p className="py-6 text-center text-xs text-fg-3">No matching routes or resources.</p>
         ) : (
           <ul className="flex max-h-[300px] flex-col gap-1 overflow-y-auto">
-            {items.map((item) => (
+            {items.map((item, idx) => (
               <li key={item.id}>
                 <button
                   type="button"
+                  onMouseEnter={() => setActiveIndex(idx)}
                   onClick={() => go(item.to)}
-                  className="flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left transition-colors hover:bg-panel-2"
+                  className={`flex w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left transition-colors ${
+                    idx === clampedIndex ? "bg-panel-2 text-fg" : "hover:bg-panel-2"
+                  }`}
                 >
                   <div className="min-w-0">
                     <p className="truncate text-[13px] font-medium text-fg">{item.label}</p>

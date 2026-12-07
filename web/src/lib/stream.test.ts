@@ -89,4 +89,19 @@ describe("connectStream", () => {
     es.onerror?.();
     expect(spy).toHaveBeenCalledWith({ queryKey: ["capabilities"] });
   });
+
+  it("connects to /api/admin/peers/{id}/stream when a peer is active and refreshes peer state on close", () => {
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, "invalidateQueries");
+    const stop = connectStream(qc, () => {}, "peer/bb");
+    const es = FakeEventSource.last as FakeEventSource;
+    expect(es.url).toBe("/api/admin/peers/peer%2Fbb/stream");
+    es.readyState = 2;
+    es.onerror?.();
+    expect(spy).toHaveBeenCalledWith({ queryKey: ["peers"] });
+    expect(spy).toHaveBeenCalledWith({ queryKey: ["peer-capabilities", "peer/bb"] });
+    expect(spy).not.toHaveBeenCalledWith({ queryKey: ["capabilities"] });
+    stop();
+  });
 });

@@ -21,5 +21,5 @@ No old bridge sent notifications; the rules come from PRD §5.10.
 - The worker and `POST /api/admin/settings/telegram/test` share one `Notifier`. The token is read from the sealed `telegram.bot_token`, which the dashboard writes.
 - `quota:low` comes from a scan of `Store::quotas()` every 60 s, since nothing emits quota events.
 - Any transition to `cooling` uses the `acct:cooldown24h` key, because `account.status` events do not carry the cooldown length.
-- The threshold setting is `telegram.quota_low_percent` (default 10). The dashboard Settings form does not edit it yet.
-- Not implemented yet: the `pool:eta`, `backup:failed` and `provider:down` triggers.
+- The threshold is `quota_low_percent` inside the `telegram` setting (1–50, default 10; the legacy flat `telegram.quota_low_percent` is still read), editable in Settings.
+- `provider:down:<provider>` fires on a `provider.health` event to `down`; `pool:eta:<provider>` fires once per transition when a 60 s job forecasts every active account of the provider to run dry within 1 h (`provider.pool_eta`); `backup:failed` fires on `job.failed` with `job: "backup"`. All use the `notification_claim` dedupe (2026-12-07).

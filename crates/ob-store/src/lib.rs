@@ -146,6 +146,8 @@ pub struct RequestFilter {
     pub status_text: Option<String>,
     /// Free text over the model and served model.
     pub q: Option<String>,
+    /// Exact error code match, for the dashboard filter.
+    pub error_code: Option<String>,
     pub status: Option<u16>,
     pub key_id: Option<String>,
     /// Keyset pagination: rows older than this id's timestamp.
@@ -168,6 +170,20 @@ pub struct ModelRow {
     pub first_seen_at_ms: i64,
     pub last_seen_at_ms: i64,
     pub missed_syncs: u32,
+    /// A manual override row exists and wins over the synced columns.
+    pub overridden: bool,
+}
+
+/// One manual model override (PRD §5.6.2). The presence of the row is what `overridden`
+/// reports; a NULL display/context or a null cap value clears that field.
+#[derive(Clone, Debug, Default)]
+pub struct ModelOverrideRow {
+    pub provider: String,
+    pub model: String,
+    pub display: Option<String>,
+    pub context: Option<u32>,
+    /// Only the overridden capability keys; a `null` value clears the cap.
+    pub caps: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Result of one catalog sync: models inserted and models that just became `gone`.
@@ -258,6 +274,14 @@ pub struct RequestStatRow {
     pub model: String,
     pub ok: bool,
     pub ttft_ms: Option<u32>,
+}
+
+/// Distinct values for the dashboard request filters (last 30 days).
+#[derive(Clone, Debug, Default)]
+pub struct RequestFacets {
+    pub accounts: Vec<(String, String)>,
+    pub keys: Vec<String>,
+    pub error_codes: Vec<String>,
 }
 
 /// Aggregated request counters for the usage and overview pages.
@@ -397,7 +421,7 @@ impl Store {
             .spawn(move || writer::run(receiver, conn))?;
         let writer = WriterHandle { sender, join };
         let readers = db::ReaderPool::new(path, READER_CONNECTIONS)?;
-        Ok(Self {
+        let store = Self {
             inner: Arc::new(Inner {
                 sealer,
                 master,
@@ -406,7 +430,38 @@ impl Store {
                 dropped: AtomicU64::new(0),
                 path: path.to_path_buf(),
             }),
-        })
+        };
+        // Settings written by older builds kept egress proxy URLs in plain JSON; seal them
+        // once, at the same place every other secret is read (PRD §8).
+        store.seal_legacy_egress()?;
+        Ok(store)
+    }
+
+    /// Moves `egress.<provider>.proxy_url` values from plain settings into sealed settings.
+    /// Idempotent: already-sealed rows carry no `proxy_url` string.
+    fn seal_legacy_egress(&self) -> Result<()> {
+        let Some(serde_json::Value::Object(map)) = self.setting("egress")? else {
+            return Ok(());
+        };
+        let mut clean = map.clone();
+        let mut changed = false;
+        for (provider, value) in &map {
+            let Some(serde_json::Value::String(url)) = value.get("proxy_url") else {
+                continue;
+            };
+            if !url.is_empty() {
+                self.set_secret_setting(
+                    &format!("egress.{provider}"),
+                    &Secret::new(url.as_bytes().to_vec()),
+                )?;
+            }
+            clean.insert(provider.clone(), serde_json::json!({}));
+            changed = true;
+        }
+        if changed {
+            self.set_setting("egress", &serde_json::Value::Object(clean))?;
+        }
+        Ok(())
     }
 
     /// A 32-byte key derived from the master key for one named purpose (media URL signatures).
@@ -436,7 +491,40 @@ impl Store {
             .collect()
     }
 
+    /// Whether `name` under `provider` is already used by a different upstream identity.
+    /// `POST /api/admin/accounts/import` rejects that instead of overwriting another account
+    /// (PRD §5.6.3: dedupe by identity, never another account overwritten).
+    pub fn account_name_conflict(
+        &self,
+        provider: &str,
+        name: &str,
+        identity: Option<&str>,
+    ) -> Result<bool> {
+        let provider = provider.to_string();
+        let name = name.to_string();
+        let identity = identity.map(str::to_string);
+        self.write(move |conn| {
+            let existing = conn
+                .query_row(
+                    "SELECT identity FROM accounts WHERE provider = ?1 AND name = ?2",
+                    params![provider, name],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            Ok(match existing {
+                None => false,
+                Some(found) => found != identity,
+            })
+        })
+    }
+
     pub fn upsert_account(&self, new: NewAccount) -> Result<AccountId> {
+        self.upsert_account_with_status(new).map(|(id, _)| id)
+    }
+
+    /// Like [`Store::upsert_account`], but reports whether an existing row was updated
+    /// (PRD §5.6.3: `POST /api/admin/accounts/import` answers `updated`).
+    pub fn upsert_account_with_status(&self, new: NewAccount) -> Result<(AccountId, bool)> {
         let sealer = Arc::clone(&self.inner.sealer);
         self.write(move |conn| {
             let existing = if let Some(identity) = new.identity.as_deref() {
@@ -485,7 +573,7 @@ impl Store {
                         id.0,
                     ],
                 )?;
-                Ok(id)
+                Ok((id, true))
             } else {
                 let id = AccountId(format!("acc_{}", random_text(12)));
                 let sealed = sealer.seal(&format!("account:{}", id.0), new.secret.expose())?;
@@ -512,7 +600,7 @@ impl Store {
                         now,
                     ],
                 )?;
-                Ok(id)
+                Ok((id, false))
             }
         })
     }
@@ -605,6 +693,49 @@ impl Store {
         })
     }
 
+    /// The upstream identity stored with an account, for the re-login check.
+    pub fn account_identity(&self, id: &AccountId) -> Result<Option<String>> {
+        let id = id.0.clone();
+        self.inner.readers.with(|conn| {
+            Ok(conn
+                .query_row("SELECT identity FROM accounts WHERE id = ?1", [id], |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .optional()?
+                .flatten())
+        })
+    }
+
+    /// Re-login: replaces the credential in place, keeps the row and its label/group, and
+    /// reactivates an account that had expired. Never creates a second row.
+    pub fn replace_account_credential(
+        &self,
+        id: &AccountId,
+        secret: &Secret,
+        meta: &serde_json::Value,
+        identity: Option<&str>,
+    ) -> Result<()> {
+        let sealed = self
+            .inner
+            .sealer
+            .seal(&format!("account:{}", id.0), secret.expose())?;
+        let id = id.0.clone();
+        let meta = meta.to_string();
+        let identity = identity.map(str::to_string);
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE accounts SET secret = ?1, meta = ?2, identity = COALESCE(?3, identity),
+                    status = 'active', status_reason = NULL, updated_at = ?4
+                 WHERE id = ?5",
+                params![sealed, meta, identity, db::now_ms(), id],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(id));
+            }
+            Ok(())
+        })
+    }
+
     pub fn delete_account(&self, id: &AccountId) -> Result<()> {
         let id = id.0.clone();
         self.write(move |conn| {
@@ -641,6 +772,42 @@ impl Store {
                 params![id, name, hash, scopes_json, now],
             )?;
             Ok(())
+        })?;
+        Ok((key, Secret::new(token)))
+    }
+
+    /// Replaces a live key's token in place, keeping id, name and scopes. The old token stops
+    /// matching at once because its hash is overwritten in the same statement.
+    pub fn rotate_api_key(&self, id: &str) -> Result<(ApiKey, Secret)> {
+        let id = id.to_owned();
+        let token = format!("ob_{}", random_text(32));
+        let hash = Sha256::digest(token.as_bytes()).to_vec();
+        let now = db::now_ms();
+        let key = self.write(move |conn| {
+            let row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT name, scopes FROM api_keys WHERE id = ?1 AND revoked_at IS NULL",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((name, scopes_json)) = row else {
+                return Err(StoreError::NotFound(id));
+            };
+            let scopes: Vec<Scope> = serde_json::from_str(&scopes_json).unwrap_or_default();
+            conn.execute(
+                "UPDATE api_keys SET hash = ?2, created_at = ?3, last_used_at = NULL
+                 WHERE id = ?1",
+                params![id, hash, now],
+            )?;
+            Ok(ApiKey {
+                id,
+                name,
+                scopes,
+                created_at_ms: now,
+                last_used_at_ms: None,
+                revoked_at_ms: None,
+            })
         })?;
         Ok((key, Secret::new(token)))
     }
@@ -787,6 +954,15 @@ impl Store {
                     updated_at = excluded.updated_at",
                 params![key, sealed, db::now_ms()],
             )?;
+            Ok(())
+        })
+    }
+
+    /// Removes a sealed setting (the dashboard clearing an egress proxy).
+    pub fn delete_secret_setting(&self, key: &str) -> Result<()> {
+        let key = key.to_owned();
+        self.write(move |conn| {
+            conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
             Ok(())
         })
     }
@@ -990,7 +1166,12 @@ impl Store {
 
     pub fn list_models(&self, provider: Option<&str>) -> Result<Vec<ModelRow>> {
         let provider = provider.map(str::to_string);
-        self.inner.readers.with(|conn| {
+        let overrides: std::collections::HashMap<(String, String), ModelOverrideRow> = self
+            .model_overrides()?
+            .into_iter()
+            .map(|row| ((row.provider.clone(), row.model.clone()), row))
+            .collect();
+        let mut out = self.inner.readers.with(|conn| {
             let sql = if provider.is_some() {
                 "SELECT provider, id, display, context, caps, state, first_seen_at, last_seen_at,
                         missed_syncs
@@ -1013,9 +1194,10 @@ impl Store {
                     first_seen_at_ms: row.get(6)?,
                     last_seen_at_ms: row.get(7)?,
                     missed_syncs: row.get::<_, i64>(8)? as u32,
+                    overridden: false,
                 })
             };
-            let mut out = Vec::new();
+            let mut out: Vec<ModelRow> = Vec::new();
             if let Some(provider) = provider {
                 let rows = stmt.query_map([provider], map)?;
                 for row in rows {
@@ -1028,6 +1210,126 @@ impl Store {
                 }
             }
             Ok(out)
+        })?;
+        for row in &mut out {
+            if let Some(over) = overrides.get(&(row.provider.clone(), row.id.clone())) {
+                row.overridden = true;
+                row.display = over.display.clone();
+                row.context = over.context;
+                for (key, value) in &over.caps {
+                    let cap = serde_json::from_value::<ob_core::Cap>(value.clone())
+                        .unwrap_or(ob_core::Cap::Unknown);
+                    match key.as_str() {
+                        "tools" => row.caps.tools = cap,
+                        "vision" => row.caps.vision = cap,
+                        "reasoning" => row.caps.reasoning = cap,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every manual model override.
+    pub fn model_overrides(&self) -> Result<Vec<ModelOverrideRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT provider, id, display, context, caps
+                 FROM model_overrides ORDER BY provider, id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let caps: String = row.get(4)?;
+                Ok(ModelOverrideRow {
+                    provider: row.get(0)?,
+                    model: row.get(1)?,
+                    display: row.get(2)?,
+                    context: row.get::<_, Option<i64>>(3)?.map(|value| value as u32),
+                    caps: serde_json::from_str(&caps).unwrap_or_default(),
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Merges one PATCH into the override row. `display`/`context` at JSON null clear the
+    /// field; a null cap value clears that capability. Everything else keeps its prior value.
+    pub fn upsert_model_override(
+        &self,
+        provider: &str,
+        model: &str,
+        patch: &serde_json::Value,
+    ) -> Result<ModelOverrideRow> {
+        let provider = provider.to_string();
+        let model = model.to_string();
+        let patch = patch.clone();
+        self.write(move |conn| {
+            let existing: Option<(Option<String>, Option<i64>, String)> = conn
+                .query_row(
+                    "SELECT display, context, caps FROM model_overrides
+                     WHERE provider = ?1 AND id = ?2",
+                    params![provider, model],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let (mut display, mut context, mut caps) = match existing {
+                Some((display, context, caps)) => (
+                    display,
+                    context.map(|value| value as u32),
+                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&caps)
+                        .unwrap_or_default(),
+                ),
+                None => (None, None, serde_json::Map::new()),
+            };
+            if let Some(value) = patch.get("display") {
+                display = value.as_str().map(str::to_string);
+            }
+            if let Some(value) = patch.get("context") {
+                context = value.as_u64().map(|value| value as u32);
+            }
+            if let Some(serde_json::Value::Object(input)) = patch.get("caps") {
+                for key in ["tools", "vision", "reasoning"] {
+                    if let Some(value) = input.get(key) {
+                        caps.insert(key.to_string(), value.clone());
+                    }
+                }
+            }
+            conn.execute(
+                "INSERT INTO model_overrides (provider, id, display, context, caps)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (provider, id) DO UPDATE SET display = excluded.display,
+                    context = excluded.context, caps = excluded.caps",
+                params![
+                    provider,
+                    model,
+                    display,
+                    context.map(i64::from),
+                    serde_json::Value::Object(caps.clone()).to_string(),
+                ],
+            )?;
+            Ok(ModelOverrideRow {
+                provider,
+                model,
+                display,
+                context,
+                caps,
+            })
+        })
+    }
+
+    /// Removes an override; returns whether a row was deleted.
+    pub fn delete_model_override(&self, provider: &str, model: &str) -> Result<bool> {
+        let provider = provider.to_string();
+        let model = model.to_string();
+        self.write(move |conn| {
+            Ok(conn.execute(
+                "DELETE FROM model_overrides WHERE provider = ?1 AND id = ?2",
+                params![provider, model],
+            )? > 0)
         })
     }
 
@@ -1722,35 +2024,48 @@ impl Store {
         })
     }
 
-    /// Every day from `days` ago to today (UTC), zeros filled from a recursive CTE. Today and
-    /// anything newer than a sealed day come from the live `requests` rows.
+    /// Every day from `days` ago to today in UTC, zeros filled from a recursive CTE.
     pub fn usage_days(&self, days: u32, provider: Option<&str>) -> Result<Vec<UsageDayRow>> {
-        let offset = format!("-{} days", days.max(1) - 1);
+        self.usage_days_at(days, provider, 0)
+    }
+
+    /// Every day from `days` ago to today in the configured zone, zeros filled from a
+    /// recursive CTE. `utc_offset_minutes` is `ONEBRIDGE_TZ`'s current offset; today and
+    /// anything newer than a sealed day come from the live `requests` rows.
+    pub fn usage_days_at(
+        &self,
+        days: u32,
+        provider: Option<&str>,
+        utc_offset_minutes: i32,
+    ) -> Result<Vec<UsageDayRow>> {
+        let offset = format!("{} minutes", utc_offset_minutes);
+        let offset_secs = i64::from(utc_offset_minutes) * 60;
+        let window = format!("-{} days", days.max(1) - 1);
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
                 "WITH RECURSIVE days(d) AS (
-                     SELECT date('now', ?1)
+                     SELECT date('now', ?1, ?2)
                      UNION ALL
-                     SELECT date(d, '+1 day') FROM days WHERE d < date('now')
+                     SELECT date(d, '+1 day') FROM days WHERE d < date('now', ?2)
                  ),
                  live AS (
                      SELECT day, requests,
                             tokens_in, tokens_out, tokens_cached, tokens_reasoning
                      FROM (
-                         SELECT date(ts / 1000, 'unixepoch') AS day, COUNT(*) AS requests,
+                         SELECT date(ts / 1000 + ?3, 'unixepoch') AS day, COUNT(*) AS requests,
                                 SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out,
                                 SUM(tokens_cached) AS tokens_cached,
                                 SUM(tokens_reasoning) AS tokens_reasoning
                          FROM requests
-                         WHERE date(ts / 1000, 'unixepoch') >= date('now')
-                           AND (?2 IS NULL OR provider = ?2)
+                         WHERE date(ts / 1000 + ?3, 'unixepoch') >= date('now', ?1, ?2)
+                           AND (?4 IS NULL OR provider = ?4)
                          GROUP BY day
                      )
                      UNION ALL
                      SELECT day, requests, tokens_in, tokens_out, tokens_cached,
                             tokens_reasoning
                      FROM usage_daily
-                     WHERE day < date('now') AND (?2 IS NULL OR provider = ?2)
+                     WHERE day < date('now', ?2) AND (?4 IS NULL OR provider = ?4)
                  )
                  SELECT days.d, COALESCE(SUM(live.requests), 0),
                         COALESCE(SUM(live.tokens_in), 0), COALESCE(SUM(live.tokens_out), 0),
@@ -1759,7 +2074,7 @@ impl Store {
                  FROM days LEFT JOIN live ON live.day = days.d
                  GROUP BY days.d ORDER BY days.d",
             )?;
-            let rows = stmt.query_map(params![offset, provider], |row| {
+            let rows = stmt.query_map(params![window, offset, offset_secs, provider], |row| {
                 Ok(UsageDayRow {
                     day: row.get(0)?,
                     requests: row.get(1)?,
@@ -1774,6 +2089,55 @@ impl Store {
                 out.push(row?);
             }
             Ok(out)
+        })
+    }
+
+    /// Distinct filter values seen in the request log since `since_ms`, for the dashboard
+    /// filter dropdowns. Accounts carry the provider; keys and codes are bare strings.
+    pub fn request_facets(&self, since_ms: i64) -> Result<RequestFacets> {
+        self.inner.readers.with(|conn| {
+            let mut accounts = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT account_id, provider FROM requests
+                     WHERE ts >= ?1 AND account_id IS NOT NULL AND provider IS NOT NULL
+                     ORDER BY account_id",
+                )?;
+                let rows = stmt.query_map([since_ms], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    accounts.push(row?);
+                }
+            }
+            let mut keys = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT key_id FROM requests
+                     WHERE ts >= ?1 AND key_id IS NOT NULL ORDER BY key_id",
+                )?;
+                let rows = stmt.query_map([since_ms], |row| row.get::<_, String>(0))?;
+                for row in rows {
+                    keys.push(row?);
+                }
+            }
+            let mut error_codes = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT error_code FROM requests
+                     WHERE ts >= ?1 AND error_code IS NOT NULL AND error_code <> ''
+                     ORDER BY error_code",
+                )?;
+                let rows = stmt.query_map([since_ms], |row| row.get::<_, String>(0))?;
+                for row in rows {
+                    error_codes.push(row?);
+                }
+            }
+            Ok(RequestFacets {
+                accounts,
+                keys,
+                error_codes,
+            })
         })
     }
 
@@ -2025,6 +2389,10 @@ impl Store {
                 }
             }
         }
+        if let Some(code) = &filter.error_code {
+            clauses.push("error_code = ?");
+            values.push(Value::Text(code.clone()));
+        }
         if let Some(q) = &filter.q
             && !q.trim().is_empty()
         {
@@ -2147,10 +2515,24 @@ impl Store {
 
     /// [`Self::rollup_and_prune`] with an explicit clock, for tests and repeatable jobs.
     pub fn rollup_and_prune_at(&self, retention_days: u32, now_ms: i64) -> Result<()> {
+        self.rollup_and_prune_in(retention_days, now_ms, 0)
+    }
+
+    /// [`Self::rollup_and_prune_at`] with the configured zone's current UTC offset in
+    /// minutes, so sealed `usage_daily` days follow `ONEBRIDGE_TZ` (PRD §5.10).
+    pub fn rollup_and_prune_in(
+        &self,
+        retention_days: u32,
+        now_ms: i64,
+        utc_offset_minutes: i32,
+    ) -> Result<()> {
+        let offset_secs = i64::from(utc_offset_minutes) * 60;
         let cutoff = now_ms - i64::from(retention_days) * 86_400_000;
-        // Only whole UTC days that ended before the cutoff are pruned, so no row is deleted
-        // while its day can still receive requests. The boundary day keeps all its rows.
-        let prune_before = cutoff - cutoff.rem_euclid(86_400_000);
+        // Only whole days in the configured zone that ended before the cutoff are pruned, so
+        // no row is deleted while its day can still receive requests. The boundary day keeps
+        // all its rows.
+        let shifted = cutoff + offset_secs * 1_000;
+        let prune_before = shifted - shifted.rem_euclid(86_400_000) - offset_secs * 1_000;
         // The writer runs every closure inside one transaction, so the rollup, the seal and the
         // delete below commit together or not at all.
         self.write(move |conn| {
@@ -2160,7 +2542,7 @@ impl Store {
                     day, provider, model, requests, tokens_in, tokens_out, tokens_cached,
                     tokens_reasoning, sealed
                  )
-                 SELECT date(ts / 1000, 'unixepoch'), COALESCE(provider, ''), model, COUNT(*),
+                 SELECT date(ts / 1000 + ?2, 'unixepoch'), COALESCE(provider, ''), model, COUNT(*),
                         COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0),
                         COALESCE(SUM(tokens_cached), 0), COALESCE(SUM(tokens_reasoning), 0), 0
                  FROM requests WHERE ts >= ?1
@@ -2169,7 +2551,7 @@ impl Store {
                     requests = excluded.requests, tokens_in = excluded.tokens_in,
                     tokens_out = excluded.tokens_out, tokens_cached = excluded.tokens_cached,
                     tokens_reasoning = excluded.tokens_reasoning, sealed = 0",
-                [prune_before],
+                params![prune_before, offset_secs],
             )?;
             // Days about to lose their rows merge into usage_daily exactly once. An unsealed
             // day is fully present, so its total replaces; a sealed day can only hold late
@@ -2179,7 +2561,7 @@ impl Store {
                     day, provider, model, requests, tokens_in, tokens_out, tokens_cached,
                     tokens_reasoning, sealed
                  )
-                 SELECT date(ts / 1000, 'unixepoch'), COALESCE(provider, ''), model, COUNT(*),
+                 SELECT date(ts / 1000 + ?2, 'unixepoch'), COALESCE(provider, ''), model, COUNT(*),
                         COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0),
                         COALESCE(SUM(tokens_cached), 0), COALESCE(SUM(tokens_reasoning), 0), 1
                  FROM requests WHERE ts < ?1
@@ -2195,11 +2577,17 @@ impl Store {
                     tokens_reasoning = (CASE WHEN sealed = 1 THEN tokens_reasoning ELSE 0 END)
                         + excluded.tokens_reasoning,
                     sealed = 1",
-                [prune_before],
+                params![prune_before, offset_secs],
             )?;
             conn.execute("DELETE FROM requests WHERE ts < ?1", [prune_before])?;
             Ok(())
         })
+    }
+
+    /// Deletes `events` rows older than `cutoff_ms`; returns how many were removed. Runs on
+    /// the writer thread so it commits in order with the event rows already queued.
+    pub fn prune_events(&self, cutoff_ms: i64) -> Result<usize> {
+        self.write(move |conn| Ok(conn.execute("DELETE FROM events WHERE ts < ?1", [cutoff_ms])?))
     }
 
     /// Flushes the writer and closes the database. Called on shutdown.

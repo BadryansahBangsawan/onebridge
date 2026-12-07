@@ -11,6 +11,7 @@ import {
 import { formatCountdown } from "../../lib/useNow";
 import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
+import { Toggle } from "../../ui/Toggle";
 import { forecastText, soonestEta } from "./forecast";
 
 const DETAIL_KEYS: [string, string][] = [
@@ -39,6 +40,9 @@ export function AccountCard({
   onSelect,
   onManage,
   onRelogin,
+  onToggleAutoAd,
+  togglingAutoAd = false,
+  autoAdError = null,
   now,
 }: {
   account: Account;
@@ -46,27 +50,41 @@ export function AccountCard({
   onSelect: (next: boolean) => void;
   onManage: () => void;
   onRelogin?: () => void;
+  onToggleAutoAd?: (next: boolean) => void;
+  togglingAutoAd?: boolean;
+  autoAdError?: string | null;
   now: number;
 }) {
   const a = account;
   const cooling = a.status === "cooling";
   const expired = a.status === "expired";
+  const hasActiveCooldown = typeof a.cooldown_until_ms === "number" && (a.cooldown_until_ms > now || cooling);
+  const cooldownReason = a.cooldown_reason || a.status_reason;
   const resets = a.quota
     .map((q) => q.reset_at_ms)
     .filter((x): x is number => typeof x === "number" && x > now)
     .sort((x, y) => x - y)[0];
-  const details = DETAIL_KEYS.map(([key, label]) => {
+  const details: (readonly [string, string])[] = DETAIL_KEYS.map(([key, label]) => {
     const v = a.details[key];
     return typeof v === "string" || typeof v === "number" ? ([label, String(v)] as const) : null;
   }).filter((x): x is readonly [string, string] => x !== null);
+  const tokenExpires = a.details.token_expires_ms;
+  if (typeof tokenExpires === "number") {
+    details.push(["Token expires", tokenExpires > now ? formatCountdown(tokenExpires, now) : "Expired"]);
+  }
+  const autoAd = Boolean(a.details.auto_ad);
   const isFreepi = a.provider === "freepi";
+  const ccModelsCount =
+    a.provider === "commandcode" && Array.isArray(a.details.models)
+      ? a.details.models.filter((x): x is string => typeof x === "string" && x.trim().length > 0).length
+      : null;
   const eta = soonestEta(a);
   const etaText = eta ? forecastText(eta.eta, now) : null;
   const urgentEta = etaText === "any minute" || Boolean(eta && eta.eta - now < 3_600_000);
 
   return (
     <article
-      className={`panel flex flex-col gap-3.5 rounded-[20px] p-4 transition-colors ${
+      className={`panel flex min-w-0 flex-col gap-3.5 rounded-[20px] p-4 transition-colors ${
         selected ? "border-lime/35 bg-gradient-to-b from-lime/[0.06] to-panel" : "hover:border-line-2"
       }`}
     >
@@ -102,6 +120,7 @@ export function AccountCard({
         <p className="min-w-0 truncate text-[12.5px] text-fg-2">
           {kindLabel(a.provider)}
           {a.group ? ` · ${a.group}` : a.plan ? ` · ${a.plan}` : ""}
+          {ccModelsCount !== null ? ` · ${ccModelsCount} ${ccModelsCount === 1 ? "model" : "models"}` : ""}
         </p>
         <div className="flex shrink-0 items-center gap-1.5">
           {a.linked_to_agy && (
@@ -173,29 +192,52 @@ export function AccountCard({
         </div>
       )}
 
-      {isFreepi && details.length > 0 && (
-        <dl className="grid grid-cols-2 gap-x-3 gap-y-1 rounded-xl bg-panel-2 px-3 py-2 text-[11px]">
-          {details.map(([label, value]) => (
-            <div key={label} className="flex min-w-0 justify-between gap-2">
-              <dt className="text-fg-3">{label}</dt>
-              <dd className="truncate font-medium num" title={value}>
-                {value}
-              </dd>
-            </div>
-          ))}
-        </dl>
+      {isFreepi && (
+        <div className="flex flex-col gap-2 rounded-xl bg-panel-2 px-3 py-2 text-[11px]">
+          {details.length > 0 && (
+            <dl className="grid grid-cols-2 gap-x-3 gap-y-1">
+              {details.map(([label, value]) => (
+                <div key={label} className="flex min-w-0 justify-between gap-2">
+                  <dt className="text-fg-3">{label}</dt>
+                  <dd className="truncate font-medium num" title={value}>
+                    {value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          <div
+            className={`flex items-center justify-between gap-2 ${details.length > 0 ? "border-t border-line pt-2" : ""}`}
+          >
+            <span className="text-xs font-medium text-fg-2">Report ads</span>
+            <Toggle
+              checked={autoAd}
+              disabled={togglingAutoAd || !onToggleAutoAd}
+              label={`Report ads for ${accountTitle(a)}`}
+              onChange={(next) => onToggleAutoAd?.(next)}
+            />
+          </div>
+          {autoAdError && (
+            <p role="alert" className="text-[11px] text-bad">
+              {autoAdError}
+            </p>
+          )}
+        </div>
       )}
 
       <div className="mt-auto flex items-center gap-2 pt-0.5 text-xs text-fg-3">
         <span className="min-w-0 flex-1 truncate">
-          {cooling && a.cooldown_until_ms ? (
+          {hasActiveCooldown && a.cooldown_until_ms ? (
             <>
-              Cooling <span className="num">{formatCountdown(a.cooldown_until_ms, now)}</span>
-              {a.status_reason && (
+              Cooling{" "}
+              <span className="num">
+                {a.cooldown_until_ms > now ? formatCountdown(a.cooldown_until_ms, now) : "0 s"}
+              </span>
+              {cooldownReason && (
                 <>
                   {" · "}
-                  <span className="text-warn" title={a.status_reason}>
-                    {a.status_reason}
+                  <span className="text-warn" title={cooldownReason}>
+                    {cooldownReason}
                   </span>
                 </>
               )}

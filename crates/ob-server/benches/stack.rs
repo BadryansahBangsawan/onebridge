@@ -46,6 +46,7 @@ async fn run() {
         cf_access: None,
         body_limit: 8 * 1024 * 1024,
         browser_login: true,
+        host_name: "test-host".to_string(),
     };
     let state = AppState {
         events: EventBus::new(store.clone(), 64),

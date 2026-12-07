@@ -129,6 +129,32 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         cf_access,
         body_limit: BODY_LIMIT,
         browser_login: config.browser_login.value,
+        host_name: ob_server::host_name(),
+    };
+    let key_source = key_source(&config, home);
+    let server_info = ob_server::surface::ServerInfo {
+        bind: server_config.bind.ip().to_string(),
+        port: server_config.bind.port(),
+        admin_key_set: config.admin_key.value.is_some(),
+        admin_key_origin: if config.admin_key.value.is_none() {
+            "unset".to_string()
+        } else {
+            match config.admin_key.origin {
+                crate::config::Origin::Cli => "cli",
+                crate::config::Origin::Env => "env",
+                _ => "config",
+            }
+            .to_string()
+        },
+        master_key_source: match &key_source {
+            KeySource::Keychain => "keychain",
+            KeySource::File(_) => "file",
+        }
+        .to_string(),
+        master_key_file: match &key_source {
+            KeySource::File(path) => Some(path.display().to_string()),
+            KeySource::Keychain => None,
+        },
     };
     let ready = Arc::new(AtomicBool::new(false));
 
@@ -179,6 +205,9 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         Arc::new(crate::notify::HttpTelegram::new()),
         Arc::new(crate::notify::StoreNotificationState::new(store.clone())),
     ));
+    let utc_offset_minutes = jiff::tz::TimeZone::get(&config.tz.value)
+        .map(|tz| tz.to_offset(jiff::Timestamp::now()).seconds())
+        .unwrap_or(0);
     let surface = Surface::assemble(Assembly {
         store: store.clone(),
         events: Arc::new(events.clone()),
@@ -191,6 +220,12 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         notifier: Some(Arc::clone(&notifier) as Arc<dyn ob_server::surface::Notifier>),
         media: Some(Arc::clone(&media)),
         lease: Some(lease),
+        utc_offset_minutes,
+        server: server_info,
+        importer: Some(Arc::new(crate::import::HttpImporter::new(
+            store.clone(),
+            config.home.value.clone(),
+        ))),
     })
     .await
     .map_err(anyhow::Error::msg)
@@ -222,7 +257,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         3,
         0,
         MAINTENANCE_TIMEOUT,
-        Arc::new(RollupJob::new(store.clone())),
+        Arc::new(RollupJob::new(store.clone(), utc_offset_minutes)),
     );
     for spec in surface.jobs() {
         scheduler.add(spec);
@@ -369,6 +404,24 @@ fn build_providers(
         })
         .map_err(|error| anyhow::anyhow!("free lane provider: {error}"))?,
     );
+    // Probe verdicts survive a restart: a model hidden by the last round stays hidden until
+    // a probe passes again (PRD §5.6.1).
+    if let Ok(rows) = store.probe_reports("free") {
+        freelane.set_probe_reports(
+            rows.into_iter()
+                .map(|row| ob_freelane::ProbeReport {
+                    model: row.model,
+                    state: match row.state.as_str() {
+                        "available" => ob_freelane::ProbeState::Available,
+                        "unavailable" => ob_freelane::ProbeState::Unavailable,
+                        _ => ob_freelane::ProbeState::Unknown,
+                    },
+                    checked_at_ms: row.checked_at_ms,
+                    detail: row.detail,
+                })
+                .collect(),
+        );
+    }
     extra_jobs.push(JobSpec {
         name: "freelane_probe",
         every: Duration::from_secs(60 * 60),

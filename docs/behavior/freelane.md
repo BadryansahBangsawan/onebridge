@@ -23,7 +23,7 @@ Copied from OFM (`dsh-our-free-model`) into `crates/providers/freelane`: the Ope
 - Get the single account from `Provider::shared_account()`; there is no login and no secret. `quota()` always returns empty.
 - Model id split: `opencode/<id>` goes to OpenCode with `<id>` on the wire; every other id (e.g. `kilo-auto/free`) goes to Kilo unchanged.
 - Cooldowns: this crate only reports `Retry-After` (clamped to 30 min) or leaves it `None`; the cooldown ladder, sticky routing, and combo chains (this piece is explicitly out of scope) are the router's.
-- Probe: call `set_probe_enabled(settings)`; job runner calls `probe_all()` on its own schedule (never at startup automatically) and persists `probe_reports()`. Hidden state is in memory only; on restart a hidden model is visible until the next probe round unless the server rehydrates it.
+- Probe: call `set_probe_enabled(settings)`; job runner calls `probe_all()` on its own schedule (never at startup automatically) and persists `probe_reports()`. The server loads the stored `probe_reports` back into the hidden set at start, before the first catalog sync (2026-12-07).
 - Catalog: `models()` fetches both listings each call and keeps the last good list per source in memory; the 6-hour `catalog_sync` job can simply call it. No scheduling here.
 
 ## Live check (2026-12-07)

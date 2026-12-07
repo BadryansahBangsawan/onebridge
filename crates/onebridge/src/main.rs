@@ -8,8 +8,10 @@ mod doctor;
 mod home;
 mod import;
 mod jobs;
+mod login;
 mod mcp_hooks;
 mod notify;
+mod r2;
 mod schedule;
 mod serve;
 
@@ -75,7 +77,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             from,
             dry_run,
             path,
-        } => import::run_cli(&cli, &from, dry_run, path),
+            activate,
+        } => import::run_cli(&cli, &from, dry_run, path, activate),
+        Command::Login { .. } => {
+            init_tracing();
+            login::run(&cli, login::args_from(cli.command_or_serve()))
+        }
         // Dispatched in `main` before the runtime starts.
         Command::Agy { .. } => Ok(()),
     }

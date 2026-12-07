@@ -20,7 +20,7 @@ export function ModelPrompt({ modelId }: { modelId: string }) {
   const prompt = promptFor(prompts.data, "model", modelId) ?? null;
   return (
     <PromptForm
-      key={prompt?.id ?? "new"}
+      key={`${modelId}:${prompt?.id ?? "new"}`}
       initial={prompt}
       fixedTarget={{ kind: "model", target: modelId }}
       sources={{ models: [], combos: [], providers: [] }}

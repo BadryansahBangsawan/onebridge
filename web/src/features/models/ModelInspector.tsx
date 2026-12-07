@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Check, GitBranch, GripVertical, Play, Plus, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import type { ModelWithOverride } from "../../lib/adminExtras";
 import { api, type Combo, type Model, type TestResult, type UsageModel } from "../../lib/api";
 import { formatMs, kindLabel } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
@@ -12,9 +13,10 @@ import { ProviderLogo } from "../../ui/ProviderLogo";
 import { Segmented } from "../../ui/Segmented";
 import { errorText } from "../../ui/States";
 import { addStep, comboStepModels, moveStep, removeStep } from "./combo";
+import { ModelOverride } from "./ModelOverride";
 import { ModelPrompt } from "./ModelPrompt";
 
-export type InspectorMode = "test" | "prompt" | "bench";
+export type InspectorMode = "test" | "prompt" | "bench" | "override";
 
 export function ModelInspector({
   model,
@@ -26,9 +28,10 @@ export function ModelInspector({
   testError,
   testing,
   onRunTest,
+  onNewCombo,
   onClose,
 }: {
-  model: Model | null;
+  model: ModelWithOverride | null;
   usage?: UsageModel;
   models: Model[];
   mode: InspectorMode;
@@ -37,25 +40,38 @@ export function ModelInspector({
   testError: unknown;
   testing: boolean;
   onRunTest: (modelId: string) => void;
+  onNewCombo?: () => void;
   onClose?: () => void;
 }) {
+  const qc = useQueryClient();
   const bench = useQuery({ ...benchQuery(model?.id), enabled: model !== null });
   const latestBench = bench.data?.[0];
+  const runBench = useMutation({
+    mutationFn: (modelId: string) => api.bench.run({ model: modelId }),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: ["bench"] }),
+  });
 
   return (
     <div className="flex h-full flex-col gap-4">
       {model ? (
         <section
-          className={`panel flex flex-col gap-4 p-5 ${mode === "prompt" ? "flex-1" : ""}`}
+          className={`panel flex flex-col gap-4 p-5 ${mode === "prompt" || mode === "override" ? "flex-1" : ""}`}
           aria-label={`Inspect ${model.id}`}
         >
           <div className="flex items-start justify-between gap-2.5">
             <div className="flex min-w-0 items-center gap-3">
               <ProviderLogo kind={model.provider} name={kindLabel(model.provider)} size={40} />
               <div className="min-w-0">
-                <h2 className="truncate text-base leading-tight font-semibold text-fg">
-                  {model.display || model.upstream_id}
-                </h2>
+                <div className="flex items-center gap-1.5">
+                  <h2 className="truncate text-base leading-tight font-semibold text-fg">
+                    {model.display || model.upstream_id}
+                  </h2>
+                  {model.overridden && (
+                    <span className="shrink-0 rounded-full border border-line-3 bg-raise px-1.5 py-px text-[10px] font-semibold uppercase tracking-wide text-fg-2">
+                      Overridden
+                    </span>
+                  )}
+                </div>
                 <p className="mt-0.5 truncate text-xs text-fg-3 num" title={model.id}>
                   {model.id}
                 </p>
@@ -65,7 +81,7 @@ export function ModelInspector({
               <button
                 type="button"
                 onClick={onClose}
-                aria-label="Close system prompt"
+                aria-label={mode === "override" ? "Close override editor" : "Close system prompt"}
                 className="grid size-7 shrink-0 place-items-center rounded-[9px] text-fg-3 hover:bg-panel-2 hover:text-fg"
               >
                 <X size={15} />
@@ -85,6 +101,7 @@ export function ModelInspector({
 
           <Segmented
             surface="inset"
+            size="sm"
             fullWidth
             ariaLabel="Model panel mode"
             value={mode}
@@ -93,6 +110,7 @@ export function ModelInspector({
               { value: "test", label: "Test" },
               { value: "prompt", label: "System prompt" },
               { value: "bench", label: "Bench" },
+              { value: "override", label: "Override" },
             ]}
           />
 
@@ -164,6 +182,29 @@ export function ModelInspector({
 
           {mode === "bench" && (
             <div className="flex flex-col gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-fg-2">Recent runs</span>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => runBench.mutate(model.id)}
+                  disabled={runBench.isPending}
+                  busy={runBench.isPending}
+                >
+                  <Play size={12} />
+                  {runBench.isPending ? "Queueing…" : "Run bench"}
+                </Button>
+              </div>
+              {runBench.isSuccess && (
+                <p role="status" className="rounded-xl bg-ok/10 px-3 py-2 text-xs text-ok">
+                  Queued {runBench.data.queued} {runBench.data.queued === 1 ? "run" : "runs"}.
+                </p>
+              )}
+              {runBench.isError && (
+                <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-xs text-bad">
+                  {errorText(runBench.error)}
+                </p>
+              )}
               {bench.data && bench.data.length > 0 ? (
                 <ul className="flex flex-col gap-2">
                   {bench.data.slice(0, 4).map((run) => (
@@ -179,7 +220,9 @@ export function ModelInspector({
                       </div>
                       <div className="text-right num">
                         <p className="font-semibold text-lime">{run.score_total.toFixed(0)}</p>
-                        <p className="text-[11px] text-fg-3">{formatMs(run.ttft_ms)}</p>
+                        <p className="text-[11px] text-fg-3">
+                          {run.ttft_ms != null ? formatMs(run.ttft_ms) : "—"}
+                        </p>
                       </div>
                     </li>
                   ))}
@@ -191,15 +234,16 @@ export function ModelInspector({
               )}
             </div>
           )}
+          {mode === "override" && <ModelOverride key={model.id} model={model} />}
         </section>
       ) : null}
 
-      {mode !== "prompt" && <QuickComboCard models={models} />}
+      {mode !== "prompt" && mode !== "override" && <QuickComboCard models={models} onNewCombo={onNewCombo} />}
     </div>
   );
 }
 
-function QuickComboCard({ models }: { models: Model[] }) {
+function QuickComboCard({ models, onNewCombo }: { models: Model[]; onNewCombo?: () => void }) {
   const combos = useQuery(combosQuery);
   const qc = useQueryClient();
   const list = combos.data ?? [];
@@ -231,7 +275,24 @@ function QuickComboCard({ models }: { models: Model[] }) {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["combos"] }),
   });
 
-  if (list.length === 0) return null;
+  if (list.length === 0) {
+    return (
+      <section className="panel flex flex-col gap-3 p-5" aria-label="Combo editor">
+        <div>
+          <h3 className="text-[15px] font-semibold">Combo</h3>
+          <p className="mt-0.5 text-xs text-fg-3">
+            Chain fallback models for quota, rate limit or upstream errors.
+          </p>
+        </div>
+        {onNewCombo && (
+          <Button size="sm" variant="secondary" onClick={onNewCombo} className="w-fit">
+            <Plus size={13} />
+            New combo
+          </Button>
+        )}
+      </section>
+    );
+  }
 
   return (
     <section className="panel flex flex-1 flex-col gap-3.5 p-[22px]" aria-label="Combo editor">

@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { Capabilities, Provider } from "../../lib/api";
+import type { Account, Capabilities, Provider } from "../../lib/api";
 import { ShellContext } from "../shell/ShellContext";
 import { AddAccountDialog } from "./AddAccountDialog";
 
@@ -55,31 +55,49 @@ const DEFAULT_PROVIDERS: Provider[] = [
 
 function renderDialog({
   browserLogin = false,
+  hostName = "mac",
   initialProvider,
+  reloginAccount,
   onClose = vi.fn(),
+  onAdded = vi.fn(),
   open = true,
   qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } }),
 }: {
   browserLogin?: boolean;
+  hostName?: string;
   initialProvider?: string;
+  reloginAccount?: Account | null;
   onClose?: () => void;
+  onAdded?: (info: {
+    provider: string;
+    hostName: string;
+    targetPeer: string | null;
+    reloginName?: string;
+  }) => void;
   open?: boolean;
   qc?: QueryClient;
 } = {}) {
   const caps: Capabilities = {
     browser_login: browserLogin,
-    version: "0.1.3",
+    version: "0.1.4",
     auth: "loopback",
     api_base: "http://127.0.0.1:20199/v1",
+    host_name: hostName,
   };
   const view = render(
     <QueryClientProvider client={qc}>
       <ShellContext.Provider value={{ caps, stream: "live", openDrawer: () => {}, openCommand: () => {} }}>
-        <AddAccountDialog open={open} initialProvider={initialProvider} onClose={onClose} />
+        <AddAccountDialog
+          open={open}
+          initialProvider={initialProvider}
+          reloginAccount={reloginAccount}
+          onClose={onClose}
+          onAdded={onAdded}
+        />
       </ShellContext.Provider>
     </QueryClientProvider>,
   );
-  return { ...view, onClose, qc };
+  return { ...view, onClose, onAdded, qc };
 }
 
 describe("AddAccountDialog", () => {
@@ -424,5 +442,221 @@ describe("AddAccountDialog", () => {
     await waitFor(() =>
       expect(screen.getAllByText(/A Chrome window opened on the machine running OneBridge/i)).toHaveLength(1),
     );
+  });
+
+  it("hides the Add to host selector when no peers exist", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/peers") return jsonReply(200, []);
+        return jsonReply(404);
+      }),
+    );
+
+    renderDialog({ hostName: "mac" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Gemini" })).toBeTruthy());
+    expect(screen.queryByLabelText("Add to")).toBeNull();
+  });
+
+  it("shows Add to selector with local host and peers, sends target_peer, and reports target host on done", async () => {
+    let startBody: Record<string, unknown> | null = null;
+    let pollCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/peers") {
+          return jsonReply(200, [
+            {
+              id: "peer-bb",
+              name: "bbserver",
+              url: "https://onebridge.badry.engineer",
+              admin_key_hint: "9999",
+              cf_client_id_set: false,
+              status: "ok",
+            },
+          ]);
+        }
+        if (path === "/api/admin/login/start" && init?.method === "POST") {
+          startBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(200, {
+            id: "gem-peer",
+            provider: "gemini",
+            flow: "popup",
+            target_peer: "peer-bb",
+            message: "Chrome opened on mac",
+            expires_at_ms: Date.now() + 300_000,
+            interval_ms: 500,
+          });
+        }
+        if (path === "/api/admin/login/gem-peer") {
+          pollCount += 1;
+          return jsonReply(200, {
+            id: "gem-peer",
+            state: pollCount === 1 ? "pending" : "done",
+            target_peer: "peer-bb",
+            account_id: pollCount === 1 ? null : "acc-bb-1",
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const onClose = vi.fn();
+    const onAdded = vi.fn();
+    renderDialog({ browserLogin: true, hostName: "mac", onClose, onAdded });
+
+    const hostSelect = (await screen.findByLabelText("Add to")) as HTMLSelectElement;
+    expect(hostSelect.options[0]?.textContent).toBe("This host (mac)");
+    expect(hostSelect.options[1]?.textContent).toContain("bbserver");
+
+    fireEvent.change(hostSelect, { target: { value: "peer-bb" } });
+    fireEvent.click(screen.getByRole("button", { name: /Launch browser/i }));
+
+    await waitFor(() => expect(screen.getByText(/bbserver/i)).toBeTruthy());
+    expect(startBody).toMatchObject({ provider: "gemini", target_peer: "peer-bb" });
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1), { timeout: 2000 });
+    expect(onAdded).toHaveBeenCalledWith({
+      provider: "gemini",
+      hostName: "bbserver",
+      targetPeer: "peer-bb",
+    });
+  });
+
+  it("shows peer_unreachable and peer_rejected errors clearly and opens Proxy and egress on rejection", async () => {
+    let attempt = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/peers") {
+          return jsonReply(200, [
+            {
+              id: "peer-bb",
+              name: "bbserver",
+              url: "https://onebridge.badry.engineer",
+              admin_key_hint: "9999",
+              cf_client_id_set: false,
+              status: "ok",
+            },
+          ]);
+        }
+        if (path === "/api/admin/login/start" && init?.method === "POST") {
+          attempt += 1;
+          return jsonReply(200, {
+            id: `gem-fail-${attempt}`,
+            provider: "gemini",
+            flow: "popup",
+            target_peer: "peer-bb",
+            message: "Chrome opened",
+            expires_at_ms: Date.now() + 300_000,
+            interval_ms: 500,
+          });
+        }
+        if (path === "/api/admin/login/gem-fail-1") {
+          return jsonReply(200, {
+            id: "gem-fail-1",
+            state: "failed",
+            target_peer: "peer-bb",
+            error: { code: "peer_unreachable", message: "Connection timed out to bbserver" },
+          });
+        }
+        if (path === "/api/admin/login/gem-fail-2") {
+          return jsonReply(200, {
+            id: "gem-fail-2",
+            state: "failed",
+            target_peer: "peer-bb",
+            error: {
+              code: "peer_rejected",
+              message: "Google rejected cookies from datacenter IP; try setting a proxy_url.",
+            },
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    renderDialog({ browserLogin: true, hostName: "mac" });
+    const hostSelect = await screen.findByLabelText("Add to");
+    fireEvent.change(hostSelect, { target: { value: "peer-bb" } });
+    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "gem-bb" } });
+    fireEvent.click(screen.getByRole("button", { name: /Launch browser/i }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/Could not reach bbserver/i));
+    expect(screen.getByRole("alert").textContent).toMatch(/Connection timed out to bbserver/i);
+    expect((screen.getByLabelText(/^Name/i) as HTMLInputElement).value).toBe("gem-bb");
+
+    fireEvent.click(screen.getByRole("button", { name: /Launch browser/i }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/bbserver rejected/i));
+    expect(screen.getByRole("alert").textContent).toMatch(/proxy_url/i);
+    expect(screen.getByLabelText("Proxy URL")).toBeTruthy();
+  });
+
+  it("sends account_id in relogin mode and displays identity_mismatch clearly without closing", async () => {
+    const existing: Account = {
+      id: "acc-fp-42",
+      provider: "freepi",
+      name: "fp-alice",
+      label: "Alice",
+      group: "main",
+      plan: "",
+      priority: 1,
+      status: "expired",
+      status_reason: "token expired",
+      quota: [],
+      details: { handle: "alice" },
+      proxy_url_set: false,
+      secret_hint: "abcd",
+      created_at_ms: 1700000000000,
+    };
+    let startBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/login/start" && init?.method === "POST") {
+          startBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(200, {
+            id: "fp-relogin-1",
+            provider: "freepi",
+            flow: "connect_url",
+            account_id: "acc-fp-42",
+            connect_url: "https://freepi.ai/connect#t=relogin",
+            confirm_code: "RELO-1234",
+            expires_at_ms: Date.now() + 300_000,
+            interval_ms: 500,
+          });
+        }
+        if (path === "/api/admin/login/fp-relogin-1") {
+          return jsonReply(200, {
+            id: "fp-relogin-1",
+            state: "failed",
+            account_id: "acc-fp-42",
+            error: {
+              code: "identity_mismatch",
+              message: "Signed in as @bob, expected @alice.",
+            },
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const onClose = vi.fn();
+    renderDialog({ reloginAccount: existing, onClose });
+
+    expect(screen.getByRole("heading", { name: "Log in again" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Gemini" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Sign in to FreePi/i }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toMatch(/Different account signed in/i),
+    );
+    expect(screen.getByRole("alert").textContent).toMatch(/Signed in as @bob, expected @alice/i);
+    expect(screen.getByRole("alert").textContent).toMatch(/Nothing was changed/i);
+    expect(startBody).toMatchObject({ provider: "freepi", account_id: "acc-fp-42" });
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

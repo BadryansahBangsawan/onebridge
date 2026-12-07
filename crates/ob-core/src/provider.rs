@@ -31,6 +31,27 @@ pub trait Provider: Send + Sync {
     async fn catalog(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
         self.models(acc).await
     }
+    /// Provider-scheduled maintenance for one account, such as a FreePi ad impression. The
+    /// scheduler calls it every ten minutes for accounts used in the last thirty (PRD §5.10).
+    /// Returns whether the provider did work.
+    async fn scheduled_account_task(&self, _acc: &Account) -> bool {
+        false
+    }
+
+    /// Rotates an account's credential now (Gemini cookie rotation). The default refuses:
+    /// only a provider whose credential can be refreshed has a manual rotate action.
+    async fn rotate_credential(&self, _acc: &Account) -> Result<(), ChatError> {
+        Err(ChatError::new(
+            crate::Kind::Unsupported,
+            "this provider cannot rotate its credential",
+        )
+        .with_code("unsupported"))
+    }
+
+    /// Applies dashboard provider settings that do not rebuild the router (for example
+    /// FreePi `auto_ad` or the free-lane probe toggle), so they take effect without a restart.
+    fn apply_settings(&self, _settings: &serde_json::Value) {}
+
     /// Proves a pasted credential is accepted upstream without spending a completion.
     /// The default treats `catalog` as proof; a provider whose catalog needs no key
     /// (Command Code) overrides it.

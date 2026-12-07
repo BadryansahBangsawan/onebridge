@@ -1,75 +1,59 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Activity, ArrowUpRight, GitBranch, Plug, Plus } from "lucide-react";
-import { useMemo, useState } from "react";
-import { api, type Provider, type TestResult } from "../../lib/api";
-import { combosQuery, providersQuery, usageQuery } from "../../lib/queries";
+import { Activity, ArrowUpRight, GitBranch, Plug, Plus, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { api, type Provider, type TestAllItem } from "../../lib/api";
+import { combosQuery, providersQuery } from "../../lib/queries";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
-import { Empty, ErrorState, Skeleton } from "../../ui/States";
+import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
+import { useShell } from "../shell/ShellContext";
 import { AddProviderDialog } from "./AddProviderDialog";
-import { ProviderCard, type ProviderMetrics } from "./ProviderCard";
+import { ProviderCard } from "./ProviderCard";
 import { ProviderSettingsDialog } from "./ProviderSettingsDialog";
 
 export function ProvidersPage() {
+  const { host } = useShell();
+  const hostKey = host?.peerId ?? "";
   const providers = useQuery(providersQuery);
-  const usage = useQuery(usageQuery(30));
   const combos = useQuery(combosQuery);
   const qc = useQueryClient();
   const [adding, setAdding] = useState(false);
   const [configuring, setConfiguring] = useState<Provider | null>(null);
   const [deleting, setDeleting] = useState<Provider | null>(null);
-  const [testingAll, setTestingAll] = useState(false);
-  const [testResults, setTestResults] = useState<Record<string, TestResult>>({});
+  const [testAllRun, setTestAllRun] = useState(0);
+  const [testResults, setTestResults] = useState<Record<string, TestAllItem>>({});
+  const [testSummary, setTestSummary] = useState<{ passed: number; total: number } | null>(null);
 
-  const metricsByProvider = useMemo(() => {
-    const out = new Map<string, ProviderMetrics>();
-    if (!usage.data) return out;
-    for (const p of usage.data.by_provider) {
-      out.set(p.provider, { requests: p.requests });
-    }
-    const grouped = new Map<string, { req: number; succSum: number; ttftSum: number; ttftReq: number }>();
-    for (const m of usage.data.by_model) {
-      const cur = grouped.get(m.provider) ?? { req: 0, succSum: 0, ttftSum: 0, ttftReq: 0 };
-      cur.req += m.requests;
-      cur.succSum += m.success_rate * m.requests;
-      if (m.ttft_p50_ms != null) {
-        cur.ttftSum += m.ttft_p50_ms * m.requests;
-        cur.ttftReq += m.requests;
-      }
-      grouped.set(m.provider, cur);
-    }
-    for (const [prov, g] of grouped) {
-      const existing = out.get(prov) ?? { requests: g.req };
-      out.set(prov, {
-        requests: existing.requests || g.req,
-        successRate: g.req > 0 ? g.succSum / g.req : undefined,
-        ttftMs: g.ttftReq > 0 ? g.ttftSum / g.ttftReq : undefined,
-      });
-    }
-    return out;
-  }, [usage.data]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset per-host test state and dialogs when switching hosts
+  useEffect(() => {
+    setConfiguring(null);
+    setDeleting(null);
+    setTestResults({});
+    setTestSummary(null);
+  }, [hostKey]);
 
-  async function runTestAll() {
-    const list = (providers.data ?? []).filter((p) => p.enabled);
-    if (testingAll || list.length === 0) return;
-    setTestingAll(true);
-    try {
-      const settled = await Promise.allSettled(
-        list.map(async (p) => [p.id, await api.providers.test(p.id)] as const),
-      );
-      const next: Record<string, TestResult> = { ...testResults };
-      for (const item of settled) {
-        if (item.status === "fulfilled") {
-          next[item.value[0]] = item.value[1];
-        }
+  const testAll = useMutation({
+    mutationFn: () => api.providers.testAll(),
+    onSuccess: (res) => {
+      const next: Record<string, TestAllItem> = {};
+      let passed = 0;
+      for (const item of res.results) {
+        next[item.provider] = item;
+        if (item.ok) passed += 1;
       }
       setTestResults(next);
-    } finally {
-      setTestingAll(false);
-    }
+      setTestAllRun((n) => n + 1);
+      setTestSummary({ passed, total: res.results.length });
+      void qc.invalidateQueries({ queryKey: ["providers"] });
+    },
+  });
+
+  function runTestAll() {
+    if (testAll.isPending || list.length === 0) return;
+    testAll.mutate();
   }
 
   const remove = useMutation({
@@ -89,23 +73,23 @@ export function ProvidersPage() {
         <>
           <Button
             variant="secondary"
-            onClick={() => void runTestAll()}
-            disabled={testingAll}
-            busy={testingAll}
+            onClick={runTestAll}
+            disabled={testAll.isPending}
+            busy={testAll.isPending}
             className="hidden sm:inline-flex"
           >
-            <Activity size={14} className={testingAll ? "animate-pulse" : ""} />
-            {testingAll ? "Testing…" : "Test all"}
+            <Activity size={14} className={testAll.isPending ? "animate-pulse" : ""} />
+            {testAll.isPending ? "Testing…" : "Test all"}
           </Button>
           <Button
             variant="secondary"
             size="icon"
-            onClick={() => void runTestAll()}
-            disabled={testingAll}
+            onClick={runTestAll}
+            disabled={testAll.isPending}
             aria-label="Test all providers"
             className="sm:hidden"
           >
-            <Activity size={16} className={testingAll ? "animate-pulse" : ""} />
+            <Activity size={16} className={testAll.isPending ? "animate-pulse" : ""} />
           </Button>
         </>
       )}
@@ -173,18 +157,55 @@ export function ProvidersPage() {
         </section>
       )}
 
+      {testAll.isError && (
+        <div
+          role="alert"
+          className="mb-4 flex items-center justify-between gap-3 rounded-xl bg-bad/10 px-3.5 py-2.5 text-[13px] text-bad"
+        >
+          <span>{errorText(testAll.error)}</span>
+          <Button size="sm" variant="ghost" onClick={runTestAll} disabled={testAll.isPending}>
+            Retry
+          </Button>
+        </div>
+      )}
+
+      {testSummary && (
+        <div
+          role="status"
+          className={`mb-4 flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-[13px] ${
+            testSummary.passed === testSummary.total && testSummary.total > 0
+              ? "border-ok/25 bg-ok/10 text-ok"
+              : "border-line-2 bg-panel-2 text-fg-2"
+          }`}
+        >
+          <span className="font-medium num">
+            Test all finished: {testSummary.passed} of {testSummary.total} passed.
+          </span>
+          <button
+            type="button"
+            onClick={() => setTestSummary(null)}
+            aria-label="Dismiss test all summary"
+            className="grid size-6 shrink-0 place-items-center rounded-md opacity-80 hover:bg-panel hover:opacity-100"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {list.length > 0 && (
         <div className="grid min-w-0 gap-4 md:grid-cols-2 xl:grid-cols-4">
-          {list.map((p) => (
-            <ProviderCard
-              key={p.id}
-              provider={p}
-              metrics={metricsByProvider.get(p.id)}
-              externalTest={testResults[p.id] ?? null}
-              onConfigure={() => setConfiguring(p)}
-              onDelete={() => setDeleting(p)}
-            />
-          ))}
+          {list.map((p) => {
+            const ext = testResults[p.id];
+            return (
+              <ProviderCard
+                key={p.id}
+                provider={p}
+                externalTest={ext ? { run: testAllRun, item: ext } : null}
+                onConfigure={() => setConfiguring(p)}
+                onDelete={() => setDeleting(p)}
+              />
+            );
+          })}
 
           {comboList.length > 0 && (
             <section className="panel flex min-w-0 flex-col gap-4 p-4 sm:p-[22px] md:col-span-2">

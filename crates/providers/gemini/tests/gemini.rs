@@ -421,6 +421,48 @@ async fn rotation_job_saves_rotated_cookies_through_the_sink() {
 }
 
 #[tokio::test]
+async fn a_manual_rotation_saves_the_rotated_cookies_now() {
+    #[derive(Default)]
+    struct Sink {
+        saves: tokio::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl CredentialSink for Sink {
+        async fn save(
+            &self,
+            _account: &AccountId,
+            secret: Secret,
+            _meta_patch: Option<Value>,
+        ) -> Result<(), ob_core::ChatError> {
+            self.saves.lock().await.push(secret.expose().to_vec());
+            Ok(())
+        }
+    }
+
+    let sink = Arc::new(Sink::default());
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", "/RotateCookies", 200)
+            .header("set-cookie", "__Secure-1PSIDTS=manual-new"),
+    ])
+    .await
+    .unwrap();
+    let deps = GeminiDeps {
+        sink: Some(sink.clone()),
+        ..Default::default()
+    };
+    let provider = provider(upstream.base_url(), deps);
+    let account = account(cookie());
+    provider.rotate_account(&account).await.expect("rotate");
+    let saves = sink.saves.lock().await;
+    assert_eq!(saves.len(), 1);
+    let saved = String::from_utf8(saves[0].clone()).unwrap();
+    assert!(saved.contains("__Secure-1PSIDTS=manual-new"), "{saved}");
+}
+
+#[tokio::test]
 async fn dropping_the_stream_closes_the_upstream_request() {
     let upstream = FakeUpstream::start(vec![
         app_fixture(),

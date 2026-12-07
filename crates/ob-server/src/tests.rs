@@ -32,6 +32,7 @@ fn config() -> ServerConfig {
         cf_access: None,
         body_limit: 8 * 1024 * 1024,
         browser_login: true,
+        host_name: "test-host".to_string(),
     }
 }
 

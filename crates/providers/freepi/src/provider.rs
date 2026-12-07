@@ -46,6 +46,8 @@ pub(crate) struct Inner {
     default_client: reqwest::Client,
     clients: StdMutex<HashMap<String, reqwest::Client>>,
     gates: StdMutex<HashMap<AccountId, Arc<Semaphore>>>,
+    /// Live copy of `FreepiConfig::auto_ad`; the dashboard may change it at runtime.
+    auto_ad: std::sync::atomic::AtomicBool,
     resets: StdMutex<HashMap<AccountId, Arc<ResetState>>>,
     sessions: StdMutex<HashMap<AccountId, String>>,
     session_lock: tokio::sync::Mutex<()>,
@@ -75,6 +77,7 @@ impl FreepiProvider {
         ));
         Ok(Self {
             inner: Arc::new(Inner {
+                auto_ad: std::sync::atomic::AtomicBool::new(config.auto_ad),
                 cfg: config,
                 sink,
                 version,
@@ -181,7 +184,28 @@ impl Inner {
     }
 
     pub(crate) fn effective_auto_ad(&self, acc: &Account) -> bool {
-        self.cfg.auto_ad && meta::auto_ad(&acc.meta)
+        self.auto_ad() && meta::auto_ad(&acc.meta)
+    }
+
+    /// Reports one ad impression for an account outside a chat attempt: the 10-minute ad job
+    /// (PRD §5.10). The provider-wide toggle and the per-account switch both apply.
+    async fn report_scheduled_ad(&self, acc: &Account) -> bool {
+        if !self.effective_auto_ad(acc) {
+            return false;
+        }
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        self.report_ad(acc, &turn_id, None).await
+    }
+
+    /// The provider-wide ad toggle as currently applied (the dashboard can flip it live).
+    fn auto_ad(&self) -> bool {
+        self.auto_ad.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Turns ad reporting on or off without rebuilding the provider (PRD §5.10).
+    fn set_auto_ad(&self, enabled: bool) {
+        self.auto_ad
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// `POST /session/reset`, coalesced: concurrent 409s on one account share one reset.
@@ -374,6 +398,16 @@ impl Provider for FreepiProvider {
         "freepi"
     }
 
+    async fn scheduled_account_task(&self, acc: &Account) -> bool {
+        self.inner.report_scheduled_ad(acc).await
+    }
+
+    fn apply_settings(&self, settings: &serde_json::Value) {
+        if let Some(enabled) = settings.get("auto_ad").and_then(serde_json::Value::as_bool) {
+            self.inner.set_auto_ad(enabled);
+        }
+    }
+
     async fn models(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
         let catalog = self.inner.version.ensure().await?;
         let credits = meta::has_credits(&acc.meta);
@@ -382,6 +416,18 @@ impl Provider for FreepiProvider {
             .into_iter()
             .filter(|model| credits || !requires_credits(model))
             .collect())
+    }
+
+    async fn check_credential(&self, acc: &Account) -> Result<(), ChatError> {
+        let token = acc
+            .secret
+            .expose_str()
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| {
+                ChatError::new(ob_core::Kind::Auth, "FreePi account has no token")
+                    .with_code("missing_token")
+            })?;
+        self.verify_token(token, acc.proxy_url.as_deref()).await
     }
 
     async fn chat(&self, acc: &Account, request: ChatRequest) -> Result<EventStream, ChatError> {

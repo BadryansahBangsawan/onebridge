@@ -66,6 +66,14 @@ impl Rotator {
         last.is_none_or(|last| now.saturating_duration_since(last) >= MIN_SENTINEL_INTERVAL)
     }
 
+    /// Clears the 60 s gate so a manual rotation runs immediately.
+    pub fn allow_now(&self, account_id: &str) {
+        self.last_sentinel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account_id);
+    }
+
     pub async fn rotate(
         &self,
         client: &Client,

@@ -78,12 +78,14 @@ export function streamLabel(s: StreamStatus) {
 }
 
 function useLiveRpm() {
+  const { host } = useShell();
   const overview = useQuery(overviewQuery);
   const [live, setLive] = useState(0);
+  const peerKey = host?.peerId ?? "";
 
   useEffect(() => subscribeRequests(() => setLive((n) => n + 1)), []);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: resetting on a new snapshot is the point
-  useEffect(() => setLive(0), [overview.dataUpdatedAt]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: resetting on a new snapshot or host switch is the point
+  useEffect(() => setLive(0), [overview.dataUpdatedAt, peerKey]);
 
   return {
     overview,
@@ -256,7 +258,7 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
         </span>
       </div>
       <div className="flex items-center justify-between gap-1 py-0.5">
-        {list.slice(0, 6).map((p) => (
+        {list.slice(0, list.length > 6 ? 5 : 6).map((p) => (
           <Link
             key={p.id}
             to="/providers"
@@ -271,64 +273,125 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
             />
           </Link>
         ))}
+        {list.length > 6 && (
+          <Link
+            to="/providers"
+            onClick={onNavigate}
+            title={`View all ${list.length} upstreams`}
+            className="grid size-8 shrink-0 place-items-center rounded-[8px] border border-line bg-panel-2 text-[11px] font-semibold text-fg-2 num transition-colors hover:border-line-2 hover:text-fg"
+          >
+            +{list.length - 5}
+          </Link>
+        )}
       </div>
     </div>
   );
 }
 
+function peerDotClass(status: string): string {
+  if (status === "ok" || status === "healthy") return "bg-ok";
+  if (status === "down") return "bg-bad";
+  return "bg-fg-3";
+}
+
 function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
+  const { caps, localCaps, host, selectHost } = useShell();
   const peers = useQuery(peersQuery);
   const peerList = peers.data ?? [];
-  const localLabel =
+  const activePeerId = host?.peerId ?? null;
+  const fallbackLocal =
     typeof window !== "undefined" &&
     (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost")
       ? "Local"
       : (typeof window !== "undefined" ? window.location.hostname.split(".")[0] : "Local") || "Local";
+  const localName =
+    host?.localName || localCaps?.host_name?.trim() || caps.host_name?.trim() || fallbackLocal;
+  const localLabel = `This host (${localName})`;
 
-  if (peerList.length === 0) {
-    return (
-      <div className="flex items-center justify-between rounded-[14px] border border-line bg-panel p-1">
-        <span className="inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-[10px] bg-raise px-2.5 text-xs font-medium text-fg">
-          <span className="size-1.5 rounded-full bg-ok" />
-          <span className="truncate">{localLabel}</span>
-        </span>
-        <Link
-          to="/settings"
-          hash="peers"
-          onClick={onNavigate}
-          className="inline-flex h-7 items-center gap-1 rounded-[10px] px-2.5 text-xs text-fg-3 transition-colors hover:text-fg-2"
-          title="Add peer host in Settings"
-        >
-          <Plus size={12} />
-          Peer
-        </Link>
-      </div>
-    );
+  function choose(peerId: string | null) {
+    selectHost?.(peerId);
+    onNavigate?.();
   }
 
   return (
-    <div className="flex items-center gap-1 rounded-[14px] border border-line bg-panel p-1">
-      <span className="inline-flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[10px] bg-raise px-2 text-xs font-medium text-fg">
-        <span className="size-1.5 shrink-0 rounded-full bg-ok" />
-        <span className="truncate">{localLabel}</span>
-      </span>
-      {peerList.slice(0, 1).map((peer) => (
-        <a
-          key={peer.id}
-          href={peer.url}
-          target="_blank"
-          rel="noreferrer"
-          className="inline-flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[10px] px-2 text-xs font-medium text-fg-3 transition-colors hover:bg-panel-2 hover:text-fg-2"
-          title={`Open ${peer.name} (${peer.url})`}
-        >
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-center justify-between gap-2 px-1">
+        <span className="text-[10px] font-semibold tracking-[0.08em] text-fg-4 uppercase">Host</span>
+        {host?.isPeer ? (
           <span
-            className={`size-1.5 shrink-0 rounded-full ${
-              peer.status === "ok" ? "bg-ok" : peer.status === "down" ? "bg-bad" : "bg-fg-3"
+            className={`truncate text-[11px] font-medium ${host.down ? "text-bad" : "text-lime"}`}
+            title={`Viewing ${host.name}`}
+          >
+            {host.down ? "Peer offline" : `Viewing ${host.name}`}
+          </span>
+        ) : (
+          <span className="text-[11px] text-fg-3">Local</span>
+        )}
+      </div>
+      {peerList.length === 0 ? (
+        <div className="flex items-center justify-between gap-1 rounded-[14px] border border-line bg-panel p-1">
+          <span
+            title={localLabel}
+            className="inline-flex h-8 min-w-0 flex-1 items-center gap-2 rounded-[10px] bg-line-2 px-2.5 text-xs font-semibold text-fg"
+          >
+            <span className="size-1.5 shrink-0 rounded-full bg-ok" />
+            <span className="truncate">{localLabel}</span>
+          </span>
+          <Link
+            to="/settings"
+            hash="peers"
+            onClick={onNavigate}
+            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-[10px] px-2 text-xs text-fg-3 transition-colors hover:bg-panel-2 hover:text-fg-2"
+            title="Add peer host in Settings"
+          >
+            <Plus size={12} />
+            Peer
+          </Link>
+        </div>
+      ) : (
+        <fieldset
+          aria-label="Host"
+          className="m-0 flex flex-col gap-1 rounded-[14px] border border-line bg-panel p-1"
+        >
+          <button
+            type="button"
+            aria-pressed={activePeerId === null}
+            onClick={() => choose(null)}
+            title={localLabel}
+            className={`inline-flex h-8 w-full min-w-0 items-center gap-2 rounded-[10px] px-2.5 text-left text-xs transition-colors ${
+              activePeerId === null
+                ? "bg-line-2 font-semibold text-fg"
+                : "font-medium text-fg-3 hover:bg-panel-2 hover:text-fg-2"
             }`}
-          />
-          <span className="truncate">{peer.name}</span>
-        </a>
-      ))}
+          >
+            <span className="size-1.5 shrink-0 rounded-full bg-ok" />
+            <span className="min-w-0 flex-1 truncate">{localLabel}</span>
+          </button>
+          {peerList.map((peer) => {
+            const active = activePeerId === peer.id;
+            return (
+              <button
+                key={peer.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => choose(peer.id)}
+                title={`${peer.name} (${peer.url})`}
+                className={`inline-flex h-8 w-full min-w-0 items-center gap-2 rounded-[10px] px-2.5 text-left text-xs transition-colors ${
+                  active
+                    ? "bg-line-2 font-semibold text-fg"
+                    : "font-medium text-fg-3 hover:bg-panel-2 hover:text-fg-2"
+                }`}
+              >
+                <span className={`size-1.5 shrink-0 rounded-full ${peerDotClass(peer.status)}`} />
+                <span className="min-w-0 flex-1 truncate">{peer.name}</span>
+                {peer.status === "down" && (
+                  <span className="shrink-0 text-[10.5px] font-medium text-bad">Down</span>
+                )}
+              </button>
+            );
+          })}
+        </fieldset>
+      )}
     </div>
   );
 }
@@ -372,7 +435,7 @@ export function Sidebar({
   onClose?: () => void;
   onNavigate?: () => void;
 }) {
-  const { caps } = useShell();
+  const { caps, host } = useShell();
   const { rpm } = useLiveRpm();
   const system = useQuery(systemQuery);
 
@@ -418,7 +481,31 @@ export function Sidebar({
 
       <div className="flex flex-col gap-3">
         {!collapsed && <UpstreamsDock onNavigate={onNavigate} />}
-        {!collapsed && <HostSwitch onNavigate={onNavigate} />}
+        {!collapsed ? (
+          <HostSwitch onNavigate={onNavigate} />
+        ) : (
+          host && (
+            <button
+              type="button"
+              onClick={onToggle}
+              title={`Host: ${host.isPeer ? host.name : `This host (${host.localName})`}`}
+              aria-label={`Host: ${host.isPeer ? host.name : `This host (${host.localName})`}`}
+              className={`mx-auto grid size-8 place-items-center rounded-[10px] border transition-colors ${
+                host.isPeer
+                  ? host.down
+                    ? "border-bad/40 bg-bad/10"
+                    : "border-lime/40 bg-lime/10"
+                  : "border-line bg-panel hover:border-line-2"
+              }`}
+            >
+              <span
+                className={`size-2 rounded-full ${
+                  host.isPeer ? (host.down ? "bg-bad" : "bg-lime") : "bg-ok"
+                }`}
+              />
+            </button>
+          )
+        )}
         <div
           className={`flex items-center ${collapsed ? "flex-col gap-2" : "justify-between px-1 text-[11px] text-fg-3 num"}`}
         >

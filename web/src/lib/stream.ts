@@ -1,6 +1,6 @@
-// Subscribes to GET /api/admin/stream (SSE) and turns server events into TanStack Query invalidations.
+// Subscribes to GET /api/admin/stream (or the active peer's stream) and turns server events into TanStack Query invalidations.
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
-import type { RequestRow } from "./api";
+import { adminPath, getActivePeer, type RequestRow } from "./api";
 
 export type StreamStatus = "connecting" | "live" | "reconnecting" | "down";
 
@@ -43,15 +43,24 @@ export function queriesFor(kind: string): QueryKey[] {
 }
 
 /** Opens the stream; returns a function that closes it. EventSource reconnects on its own. */
-export function connectStream(qc: QueryClient, onStatus: (s: StreamStatus) => void): () => void {
-  const es = new EventSource("/api/admin/stream");
+export function connectStream(
+  qc: QueryClient,
+  onStatus: (s: StreamStatus) => void,
+  peerId: string | null = getActivePeer(),
+): () => void {
+  const es = new EventSource(adminPath("/api/admin/stream", peerId));
   onStatus("connecting");
   es.onopen = () => onStatus("live");
   es.onerror = () => {
     if (es.readyState === 2 /* CLOSED */) {
-      // The browser stopped retrying (often a 401 after the session expired): re-check auth.
+      // The browser stopped retrying (401 on local, or 502/503 on a down peer).
       onStatus("down");
-      void qc.invalidateQueries({ queryKey: ["capabilities"] });
+      if (peerId) {
+        void qc.invalidateQueries({ queryKey: ["peers"] });
+        void qc.invalidateQueries({ queryKey: ["peer-capabilities", peerId] });
+      } else {
+        void qc.invalidateQueries({ queryKey: ["capabilities"] });
+      }
     } else {
       onStatus("reconnecting");
     }

@@ -69,6 +69,36 @@ pub struct ServerConfig {
     pub body_limit: usize,
     /// True on an instance with a display that can open a browser window (the Mac).
     pub browser_login: bool,
+    /// Short label for this host in the dashboard ("mac", "bbserver"), from
+    /// `ONEBRIDGE_HOST_NAME` or the OS hostname (PRD §5.6.3).
+    pub host_name: String,
+}
+
+/// `ONEBRIDGE_HOST_NAME`, else the short OS hostname.
+pub fn host_name() -> String {
+    let label = std::env::var("ONEBRIDGE_HOST_NAME")
+        .ok()
+        .or_else(hostname_command)
+        .unwrap_or_else(|| "this host".to_string());
+    short_host(&label)
+}
+
+fn hostname_command() -> Option<String> {
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+}
+
+/// A short label: trimmed, without the domain part.
+fn short_host(raw: &str) -> String {
+    let short = raw.trim().split('.').next().unwrap_or("").trim();
+    if short.is_empty() {
+        "this host".to_string()
+    } else {
+        short.to_string()
+    }
 }
 
 /// In-process event bus: every event goes to SSE subscribers and to the store.
@@ -280,6 +310,7 @@ fn build(ctx: Ctx) -> Router {
             get(handlers::list_keys).post(handlers::create_key),
         )
         .route("/api/admin/keys/{id}", delete(handlers::revoke_key))
+        .route("/api/admin/keys/{id}/rotate", post(handlers::rotate_key))
         .route("/api/admin/stream", get(handlers::stream))
         .route(
             "/api/admin/providers",
@@ -290,15 +321,21 @@ fn build(ctx: Ctx) -> Router {
             axum::routing::patch(admin::patch_provider).delete(admin::delete_provider),
         )
         .route("/api/admin/providers/{id}/test", post(admin::test_provider))
+        .route("/api/admin/test-all", post(admin::test_all))
         .route(
             "/api/admin/accounts",
             get(admin::list_accounts).post(admin::add_account),
         )
+        .route("/api/admin/accounts/import", post(admin::import_account))
         .route(
             "/api/admin/accounts/{id}",
             axum::routing::patch(admin::patch_account).delete(admin::delete_account),
         )
         .route("/api/admin/accounts/{id}/probe", post(admin::probe_account))
+        .route(
+            "/api/admin/accounts/{id}/rotate",
+            post(admin::rotate_account),
+        )
         .route(
             "/api/admin/accounts/{id}/reset-session",
             post(admin::reset_session),
@@ -310,8 +347,17 @@ fn build(ctx: Ctx) -> Router {
         )
         .route("/api/admin/models", get(admin::list_models))
         .route("/api/admin/models/sync", post(admin::sync_models))
+        .route(
+            "/api/admin/models/{provider}/{model_id}",
+            axum::routing::patch(admin::patch_model),
+        )
+        .route(
+            "/api/admin/models/{provider}/{model_id}/override",
+            axum::routing::delete(admin::delete_model_override),
+        )
         .route("/api/admin/models/test", post(admin::test_model))
         .route("/api/admin/requests", get(admin::list_requests))
+        .route("/api/admin/requests/facets", get(admin::request_facets))
         .route("/api/admin/requests/{id}", get(admin::request_detail))
         .route("/api/admin/usage", get(admin::usage))
         .route("/api/admin/overview", get(admin::overview))
@@ -334,6 +380,8 @@ fn build(ctx: Ctx) -> Router {
             put(admin::update_prompt).delete(admin::delete_prompt),
         )
         .route("/api/admin/system", get(admin::system_info))
+        .route("/api/admin/import/sources", get(admin::import_sources))
+        .route("/api/admin/import", post(admin::run_import))
         .route(
             "/api/admin/peers",
             get(admin::list_peers).post(admin::create_peer),

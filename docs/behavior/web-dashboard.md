@@ -42,12 +42,8 @@ Models has Combos, Aliases and System prompts tabs (plus the System prompt tab o
 
 ## Not built yet
 
-- Logs has controls for search, provider and ok/error only; date range, account, key and exact error-code filters exist in the client without controls.
 - Custom provider instances show neutral tiles on Overview (the contract has no provider `kind`).
-
-- Provider stat boxes (requests, TTFT p50, success rate) and "Test all": the M1 admin API has no request stats or bulk test endpoint.
-- Per-account `auto_ad` toggle: the API exposes `details.auto_ad` read-only; FreePi's provider-level toggle writes `settings.auto_ad`.
-- Auto profiles, combos and system prompt editors (M3+).
+- Auto profiles cannot require a `json` capability (shown in the design; `ob_core::ModelCaps` has tools/vision/reasoning only, as in PRD §5.6.2).
 
 ## M4 screens (account logins, forecasts, auto profiles, bench)
 
@@ -59,7 +55,7 @@ Models has Combos, Aliases and System prompts tabs (plus the System prompt tab o
 - Endpoints: `/api/admin/auto-profiles/{name}` encodes `/` as `%2F`; `/api/admin/bench?model=` omits the empty filter; `/api/admin/bench/run` accepts `{}`; the budget lives under settings key `bench` (`web/src/lib/api.test.ts`).
 - Stream kinds `auto.*` invalidate `["auto-profiles"]`, `bench.*` invalidate `["bench"]` (`web/src/lib/stream.test.ts`).
 
-Verified against the contract mock at 1440×900 and 390×844; not yet against a live `ob-server`.
+Verified against the contract mock at 1440×900 and 390×844, and on 2026-12-07 against a live `ob-server` with a fake upstream (every page, both sizes).
 
 ## Sign-in audit fixes (2026-12-07, v0.1.4)
 
@@ -74,3 +70,15 @@ Browser pass: FreePi start → waiting → cancel against the live FreePi API, f
 ## Live-test fixes (2026-12-07)
 
 - The request timeline counts offsets from the first event (`timelineOffset` in `web/src/features/logs/filters.ts`): the request row's `ts_ms` is the end time.
+
+## PRD completion (2026-12-07, v0.1.5)
+
+- **Host switch** (PRD §7): the sidebar lists This host (`host_name`) and every peer. Choosing a peer routes every `/api/admin/*` call through `/api/admin/peers/{id}/*` (`adminPath` in `web/src/lib/api.ts`) and the live stream through `/api/admin/peers/{id}/stream`; the choice is kept in localStorage, the page title and header show the host, and a down peer shows its last healthy time, Retry and a way back to the local host (`PeerDownBanner`).
+- **Add account**: "Add to" selector (This host + peers, hidden without peers). Sign-in flows send `target_peer`; paste and API key go through `POST /api/admin/peers/{id}/accounts`. `peer_unreachable`, `peer_rejected` (opens Proxy and egress) and `identity_mismatch` have their own messages; done names the host that got the account.
+- **Account actions**: Choose models (Command Code, checklist from the catalog, `PATCH models`), Rotate cookies now (Gemini), Log in again (`account_id`), per-account Report ads (FreePi `auto_ad`), Unlock for `quarantined` accounts (PRD §5.9: only opened manually). Cards show the cooldown countdown and reason, FreePi token expiry.
+- **Providers**: stat boxes from `stats_24h` (requests 24 h, TTFT p50, success rate) and Test all (`POST /api/admin/test-all`) with per-provider results; inline FreePi Report ads.
+- **Logs**: filters for time range (15m/1h/24h/7d/All/custom), account, API key and error code (options from `GET /api/admin/requests/facets`), kept in the URL.
+- **Models**: Override tab in the model panel (display, context, tools/vision/reasoning yes/no/unknown), an Overridden badge, Reset to synced values; auto-profile candidate scores are shown on 0–100 (`candidatePercent`; the router scores on 0..sum of weights).
+- **Settings**: read-only Server card (bind, port, admin key set and its origin, master key source and file), API key Rotate (new token shown once), Import from old bridges (sources found on this host with account counts, Import, results), Telegram quota-low threshold (1–50), R2 form on the full default shape (`normalizeR2`).
+- Browser pass 2026-12-07 on a live build: every page at 1440×900 and 390×844 without horizontal overflow or console errors; host switch between two instances; key rotation; a model override that survives a catalog sync.
+

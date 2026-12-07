@@ -1,12 +1,13 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Outlet, redirect, useRouterState } from "@tanstack/react-router";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { CommandPalette } from "../features/shell/CommandPalette";
 import { OfflineBanner } from "../features/shell/OfflineBanner";
-import { ShellContext } from "../features/shell/ShellContext";
+import { PeerDownBanner } from "../features/shell/PeerDownBanner";
+import { type ActiveHost, ShellContext } from "../features/shell/ShellContext";
 import { Sidebar } from "../features/shell/Sidebar";
-import { isUnauthorized } from "../lib/api";
-import { capabilitiesQuery } from "../lib/queries";
+import { getActivePeer, isUnauthorized, setActivePeer, subscribeActivePeer } from "../lib/api";
+import { capabilitiesQuery, peerCapabilitiesQuery, peersQuery } from "../lib/queries";
 import { connectStream, type StreamStatus } from "../lib/stream";
 import { Mark } from "../ui/Mark";
 import { ErrorState } from "../ui/States";
@@ -48,9 +49,23 @@ function useCollapsed() {
   return { collapsed, toggle };
 }
 
+function fallbackLocalHost(): string {
+  if (typeof window === "undefined") return "local";
+  if (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") return "local";
+  return window.location.hostname.split(".")[0] || "local";
+}
+
+function isHostScopedQuery(query: { queryKey: readonly unknown[] }): boolean {
+  const root = query.queryKey[0];
+  return root !== "capabilities" && root !== "peers";
+}
+
 function AppShell() {
   const qc = useQueryClient();
-  const { data: caps } = useQuery(capabilitiesQuery);
+  const { data: localCaps } = useQuery(capabilitiesQuery);
+  const peers = useQuery(peersQuery);
+  const activePeerId = useSyncExternalStore(subscribeActivePeer, getActivePeer);
+  const [streamEpoch, setStreamEpoch] = useState(0);
   const [stream, setStream] = useState<StreamStatus>("connecting");
   const { collapsed, toggle } = useCollapsed();
   const [drawer, setDrawer] = useState(false);
@@ -59,7 +74,40 @@ function AppShell() {
   const drawerInnerRef = useRef<HTMLDivElement>(null);
   const pathname = useRouterState({ select: (s) => s.location.pathname });
 
-  useEffect(() => connectStream(qc, setStream), [qc]);
+  const peerCaps = useQuery({
+    ...peerCapabilitiesQuery(activePeerId ?? ""),
+    enabled: activePeerId !== null,
+  });
+
+  // If a persisted peer was removed on the server, fall back cleanly to the local host.
+  useEffect(() => {
+    if (!activePeerId || !peers.data) return;
+    if (!peers.data.some((p) => p.id === activePeerId)) {
+      setActivePeer(null);
+      qc.removeQueries({ predicate: isHostScopedQuery, type: "inactive" });
+      void qc.resetQueries({ predicate: isHostScopedQuery, type: "active" });
+    }
+  }, [activePeerId, peers.data, qc]);
+
+  const activePeer = useMemo(
+    () => (activePeerId ? (peers.data?.find((p) => p.id === activePeerId) ?? null) : null),
+    [activePeerId, peers.data],
+  );
+
+  // Sync the sidebar's peer status dot when peer capability checks flip between reachable and down.
+  const activePeerStatus = activePeer?.status;
+  useEffect(() => {
+    if (!activePeerId) return;
+    if (peerCaps.isSuccess && activePeerStatus && activePeerStatus !== "ok") {
+      void qc.invalidateQueries({ queryKey: ["peers"] });
+    }
+    if (peerCaps.isError && activePeerStatus !== "down") {
+      void qc.invalidateQueries({ queryKey: ["peers"] });
+    }
+  }, [activePeerId, activePeerStatus, peerCaps.isError, peerCaps.isSuccess, qc]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: streamEpoch explicitly reconnects the stream on Retry
+  useEffect(() => connectStream(qc, setStream, activePeerId), [qc, activePeerId, streamEpoch]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -92,12 +140,56 @@ function AppShell() {
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
+  const selectHost = useCallback(
+    (nextPeerId: string | null) => {
+      const normalized = nextPeerId?.trim() ? nextPeerId.trim() : null;
+      if (normalized === getActivePeer()) return;
+      setActivePeer(normalized);
+      qc.removeQueries({ predicate: isHostScopedQuery, type: "inactive" });
+      void qc.resetQueries({ predicate: isHostScopedQuery, type: "active" });
+    },
+    [qc],
+  );
+
+  const retryHost = useCallback(() => {
+    if (!activePeerId) return;
+    void qc.invalidateQueries({ queryKey: ["peers"] });
+    void peerCaps.refetch();
+    void qc.resetQueries({ predicate: isHostScopedQuery, type: "active" });
+    setStreamEpoch((n) => n + 1);
+  }, [activePeerId, peerCaps, qc]);
+
   const openDrawer = useCallback(() => setDrawer(true), []);
   const openCommand = useCallback(() => setCommand(true), []);
-  if (!caps) return <Booting />;
+  if (!localCaps) return <Booting />;
+
+  const localName = localCaps.host_name?.trim() || fallbackLocalHost();
+  const isPeer = activePeerId !== null;
+  const peerDown =
+    isPeer &&
+    (peerCaps.isError || (activePeer?.status === "down" && !peerCaps.isSuccess && !peerCaps.isFetching));
+  const caps = isPeer && peerCaps.data ? { ...peerCaps.data, auth: localCaps.auth } : localCaps;
+  const host: ActiveHost = {
+    peerId: activePeerId,
+    name: isPeer ? peerCaps.data?.host_name?.trim() || activePeer?.name || "" : localName,
+    localName,
+    isPeer,
+    peer: activePeer,
+    down: peerDown,
+    error: peerCaps.error ?? null,
+    retrying: peerCaps.isFetching,
+  };
 
   return (
-    <ShellContext.Provider value={{ caps, stream, openDrawer, openCommand }}>
+    <ShellContext.Provider
+      value={{ caps, localCaps, stream, openDrawer, openCommand, host, selectHost, retryHost }}
+    >
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-xl focus:bg-lime focus:px-3.5 focus:py-2 focus:text-xs focus:font-semibold focus:text-ink"
+      >
+        Skip to main content
+      </a>
       <CommandPalette open={command} onClose={() => setCommand(false)} />
       <div className="relative isolate flex min-h-dvh">
         <div
@@ -130,9 +222,10 @@ function AppShell() {
             <Sidebar collapsed={false} onClose={() => setDrawer(false)} onNavigate={() => setDrawer(false)} />
           </div>
         </dialog>
-        <main className="min-w-0 flex-1 px-4 pt-4 pb-8 sm:px-6 lg:px-8 lg:pt-[22px]">
+        <main id="main-content" className="min-w-0 flex-1 px-4 pt-4 pb-8 sm:px-6 lg:px-8 lg:pt-[22px]">
           <div className="mx-auto w-full max-w-[1280px]">
             <OfflineBanner />
+            <PeerDownBanner />
           </div>
           <Outlet />
         </main>

@@ -5,6 +5,7 @@ import type { Account, Capabilities } from "../../lib/api";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { ShellContext } from "../shell/ShellContext";
 import { AccountActionsDialog } from "./AccountActionsDialog";
+import { AccountCard } from "./AccountCard";
 import { AccountsPage } from "./AccountsPage";
 
 beforeAll(() => {
@@ -85,6 +86,271 @@ describe("AccountActionsDialog", () => {
     );
 
     await waitFor(() => expect(screen.queryByText(/Quota and models refreshed/i)).toBeNull());
+  });
+
+  it("offers Unlock account for quarantined accounts and patches status active", async () => {
+    const quarantined: Account = { ...makeAccount("a-q", "BannedOne"), status: "quarantined" };
+    let patchBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/accounts/a-q" && init?.method === "PATCH") {
+          patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(200, { ...quarantined, status: "active" });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const onClose = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog account={quarantined} onClose={onClose} onDelete={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Unlock account" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(patchBody).toEqual({ status: "active" });
+  });
+
+  it("rotates Gemini cookies now via POST /api/admin/accounts/{id}/rotate and shows status", async () => {
+    const gem = makeAccount("a-gem", "GemMain", "gemini");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/accounts/a-gem/rotate" && init?.method === "POST") {
+          return jsonReply(200, gem);
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog account={gem} onClose={() => {}} onDelete={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Rotate cookies now" }));
+    await waitFor(() => expect(screen.getByText(/Cookies rotated/i)).toBeTruthy());
+
+    // Non-Gemini accounts do not show Rotate cookies now.
+    rerender(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog
+          account={makeAccount("a-fp", "fp1", "freepi")}
+          onClose={() => {}}
+          onDelete={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByRole("button", { name: "Rotate cookies now" })).toBeNull();
+  });
+
+  it("lets Command Code accounts choose models from the provider catalog and saves via PATCH models", async () => {
+    const ccAcc: Account = {
+      ...makeAccount("a-cc", "cc-main", "commandcode"),
+      details: { models: ["z-ai/glm-5.3-flash"] },
+    };
+    const patches: unknown[] = [];
+    let failNext = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/models?provider=commandcode") {
+          return jsonReply(200, [
+            {
+              id: "commandcode/z-ai/glm-5.3-flash",
+              provider: "commandcode",
+              upstream_id: "z-ai/glm-5.3-flash",
+              display: "GLM 5.3 Flash",
+              caps: null,
+              status: "ok",
+              new: false,
+              gone: false,
+              last_seen_ms: 1,
+            },
+            {
+              id: "commandcode/deepseek/deepseek-v4-pro",
+              provider: "commandcode",
+              upstream_id: "deepseek/deepseek-v4-pro",
+              display: "DeepSeek V4 Pro",
+              caps: null,
+              status: "ok",
+              new: false,
+              gone: false,
+              last_seen_ms: 1,
+            },
+          ]);
+        }
+        if (path === "/api/admin/accounts/a-cc" && init?.method === "PATCH") {
+          const body = JSON.parse(String(init.body));
+          patches.push(body);
+          if (failNext) {
+            failNext = false;
+            return jsonReply(400, { error: { code: "unknown_model", message: "Model not in catalog" } });
+          }
+          return jsonReply(200, { ...ccAcc, details: { models: body.models } });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog account={ccAcc} onClose={() => {}} onDelete={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Choose models/i }));
+    const glmBox = (await screen.findByLabelText(/GLM 5\.3 Flash/i)) as HTMLInputElement;
+    const dsBox = (await screen.findByLabelText(/DeepSeek V4 Pro/i)) as HTMLInputElement;
+    expect(glmBox.checked).toBe(true);
+    expect(dsBox.checked).toBe(false);
+
+    fireEvent.click(dsBox);
+    expect(dsBox.checked).toBe(true);
+
+    // First attempt fails (unknown_model) — selection is preserved and alert shows.
+    fireEvent.click(screen.getByRole("button", { name: "Save models" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/Model not in catalog/));
+    expect(dsBox.checked).toBe(true);
+
+    // Second attempt succeeds with both models selected.
+    fireEvent.click(screen.getByRole("button", { name: "Save models" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/Models updated/i));
+    expect(patches.at(-1)).toEqual({
+      models: ["z-ai/glm-5.3-flash", "deepseek/deepseek-v4-pro"],
+    });
+  });
+
+  it("toggles per-account Report ads for FreePi inside AccountActionsDialog", async () => {
+    const fpAcc: Account = {
+      ...makeAccount("a-fp", "fp-1", "freepi"),
+      details: { auto_ad: false },
+    };
+    let patchBody: unknown = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/accounts/a-fp" && init?.method === "PATCH") {
+          patchBody = JSON.parse(String(init.body));
+          return jsonReply(200, { ...fpAcc, details: { auto_ad: true } });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog account={fpAcc} onClose={() => {}} onDelete={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const toggle = screen.getByRole("switch", { name: /Report ads/i });
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(patchBody).toEqual({ auto_ad: true }));
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+  });
+
+  it("offers Log in again for login-flow accounts and invokes onRelogin with the account", () => {
+    const gem = makeAccount("a-gem", "GemMain", "gemini");
+    const onRelogin = vi.fn();
+    const onClose = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog account={gem} onClose={onClose} onDelete={() => {}} onRelogin={onRelogin} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Log in again" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onRelogin).toHaveBeenCalledWith(gem);
+  });
+});
+
+describe("AccountCard", () => {
+  it("shows cooldown countdown and cooldown_reason for cooling and active per-model cooldowns", () => {
+    const now = 1_700_000_000_000;
+    const coolingAcc: Account = {
+      ...makeAccount("a-cool", "CoolAcc", "gemini"),
+      status: "cooling",
+      cooldown_until_ms: now + 185_000,
+      cooldown_reason: "rate_limited",
+    };
+    const { rerender } = render(
+      <AccountCard account={coolingAcc} selected={false} onSelect={() => {}} onManage={() => {}} now={now} />,
+    );
+    expect(screen.getByText("3 m")).toBeTruthy();
+    expect(screen.getByText("rate_limited")).toBeTruthy();
+
+    const perModelCooling: Account = {
+      ...makeAccount("a-model-cool", "ActiveCool", "freepi"),
+      status: "active",
+      cooldown_until_ms: now + 45_000,
+      cooldown_reason: "model_at_capacity",
+    };
+    rerender(
+      <AccountCard
+        account={perModelCooling}
+        selected={false}
+        onSelect={() => {}}
+        onManage={() => {}}
+        now={now}
+      />,
+    );
+    expect(screen.getByText("45 s")).toBeTruthy();
+    expect(screen.getByText("model_at_capacity")).toBeTruthy();
+  });
+
+  it("renders FreePi token expiry and interactive Report ads toggle on the card", () => {
+    const now = 1_700_000_000_000;
+    const onToggleAutoAd = vi.fn();
+    const freepiAcc: Account = {
+      ...makeAccount("a-fp", "fp-1", "freepi"),
+      details: {
+        handle: "alice",
+        tier: "pro",
+        credits: 42,
+        in_flight: 1,
+        token_expires_ms: now + 7_200_000,
+        auto_ad: true,
+      },
+    };
+    render(
+      <AccountCard
+        account={freepiAcc}
+        selected={false}
+        onSelect={() => {}}
+        onManage={() => {}}
+        onToggleAutoAd={onToggleAutoAd}
+        now={now}
+      />,
+    );
+    expect(screen.getByText("Token expires")).toBeTruthy();
+    expect(screen.getByText("2 h 0 m")).toBeTruthy();
+    const sw = screen.getByRole("switch", { name: /Report ads for fp-1/i });
+    expect(sw.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(sw);
+    expect(onToggleAutoAd).toHaveBeenCalledWith(false);
   });
 });
 
@@ -196,5 +462,80 @@ describe("AccountsPage", () => {
     if (confirmDelete) fireEvent.click(confirmDelete);
 
     await waitFor(() => expect(screen.queryByText("1 selected")).toBeNull());
+  });
+
+  it("shows which host received the account after AddAccountDialog completes", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/accounts") return jsonReply(200, []);
+        if (path === "/api/admin/providers") {
+          return jsonReply(200, [
+            {
+              id: "commandcode",
+              kind: "commandcode",
+              display: "Command Code",
+              enabled: true,
+              health: "idle",
+              accounts_ready: 0,
+              accounts_total: 0,
+              models: 0,
+              endpoint: "/p/commandcode/v1",
+              strategy: "priority",
+              gates: { rpm: 0, concurrency: 4, queue_wait_ms: 30000, min_interval_ms: 0 },
+              settings: {},
+              removable: false,
+            },
+          ]);
+        }
+        if (path === "/api/admin/peers") {
+          return jsonReply(200, [
+            {
+              id: "peer-bb",
+              name: "bbserver",
+              url: "https://onebridge.badry.engineer",
+              admin_key_hint: "9999",
+              cf_client_id_set: false,
+              status: "ok",
+            },
+          ]);
+        }
+        if (path === "/api/admin/peers/peer-bb/accounts" && init?.method === "POST") {
+          return jsonReply(201, makeAccount("a-bb", "cc-bb", "commandcode"));
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{
+            caps: { ...CAPS, host_name: "mac" },
+            stream: "live",
+            openDrawer: () => {},
+            openCommand: () => {},
+          }}
+        >
+          <AccountsPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("No accounts yet")).toBeTruthy());
+    const openBtn = screen.getAllByRole("button", { name: "Add account" })[0];
+    expect(openBtn).toBeDefined();
+    if (openBtn) fireEvent.click(openBtn);
+    const hostSelect = await screen.findByLabelText("Add to");
+    fireEvent.change(hostSelect, { target: { value: "peer-bb" } });
+    fireEvent.click(screen.getByRole("button", { name: "Command Code" }));
+    fireEvent.change(screen.getByLabelText("API key"), { target: { value: "user_valid123" } });
+    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "cc-bb" } });
+    const submitBtn = screen.getAllByRole("button", { name: "Add account" }).at(-1);
+    expect(submitBtn).toBeDefined();
+    if (submitBtn) fireEvent.click(submitBtn);
+
+    await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/added to bbserver/i));
   });
 });

@@ -13,6 +13,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use axum::body::Bytes;
 use futures::{StreamExt, future::BoxFuture};
 use ob_core::{
     Account, AccountId, AccountLease, AccountStatus, ChatError, ChatEvent, ChatRequest, Event,
@@ -44,6 +45,11 @@ const BUILTIN_PROVIDER_IDS: [&str; 6] = [
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const CATALOG_SYNC_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const QUOTA_SYNC_EVERY: Duration = Duration::from_secs(60);
+/// How often the pool exhaustion forecast is checked (PRD §5.16, one-hour horizon).
+const POOL_ETA_EVERY: Duration = Duration::from_secs(60);
+const POOL_ETA_HORIZON_MS: i64 = 3_600_000;
+/// FreePi ad impression for an account used in the last half hour (PRD §5.10).
+const FREEPI_AD_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// One provider the binary built from config. `kind` is the crate family (`freecode`,
 /// `freepi`, `commandcode`, …); the id may differ for openai-compat instances, but built-ins
@@ -75,6 +81,34 @@ pub struct Assembly {
     /// Accounts the `agy` CLI owns. The provider already skips them; the dashboard must see
     /// why (`linked_to_agy`) and media must not pick one either.
     pub lease: Option<Arc<dyn AccountLease>>,
+    /// `ONEBRIDGE_TZ`'s current offset from UTC, in minutes. Usage days follow this zone.
+    pub utc_offset_minutes: i32,
+    /// Read-only facts about this process for the dashboard's System page.
+    pub server: ServerInfo,
+    /// Reads the old bridges' state for the import page. `None` answers `unsupported`.
+    pub importer: Option<Arc<dyn ImportRunner>>,
+}
+
+/// The legacy-state import, implemented by `onebridge` (the server never reads those files
+/// itself, so tests can substitute a fake). Both methods return the admin JSON shape.
+#[async_trait]
+pub trait ImportRunner: Send + Sync {
+    async fn sources(&self) -> Result<Value, String>;
+    /// `activate` imports gsb accounts active (the cut-over after the old bridge stops).
+    async fn run(&self, sources: Option<Vec<String>>, activate: bool) -> Result<Value, String>;
+}
+
+/// Bind address and where the admin/master keys come from. Never a key value.
+#[derive(Clone, Debug, Default)]
+pub struct ServerInfo {
+    pub bind: String,
+    pub port: u16,
+    pub admin_key_set: bool,
+    /// `env`, `config`, `cli` or `unset`.
+    pub admin_key_origin: String,
+    /// `keychain` or `file`.
+    pub master_key_source: String,
+    pub master_key_file: Option<String>,
 }
 
 /// The fields of one `provider_instances` row that the provider factory needs.
@@ -207,6 +241,10 @@ pub struct LoginEntry {
     pub label: Option<String>,
     pub group: Option<String>,
     pub proxy_url: Option<String>,
+    /// The peer that receives the credential; `None` saves locally (PRD §5.6.3).
+    pub target_peer: Option<String>,
+    /// Re-login target: the finished credential replaces this account's credential.
+    pub target_account_id: Option<String>,
 }
 
 struct InstanceEntry {
@@ -220,6 +258,10 @@ struct Inner {
     lease: Option<Arc<dyn AccountLease>>,
     /// Quota burn readings per account and bucket, in memory only (PRD §5.16).
     forecast: Mutex<HashMap<AccountId, HashMap<String, Vec<Sample>>>>,
+    /// `ONEBRIDGE_TZ` offset, used to bucket usage days (PRD §5.10).
+    utc_offset_minutes: i32,
+    server: ServerInfo,
+    importer: Option<Arc<dyn ImportRunner>>,
     events: Arc<EventBus>,
     base_config: RouterConfig,
     builtin: Vec<BuiltinProvider>,
@@ -263,6 +305,9 @@ impl Surface {
                 media: assembly.media,
                 lease: assembly.lease,
                 forecast: Mutex::new(HashMap::new()),
+                utc_offset_minutes: assembly.utc_offset_minutes,
+                server: assembly.server,
+                importer: assembly.importer,
                 events: assembly.events,
                 base_config: assembly.router_config,
                 builtin: assembly.providers,
@@ -300,6 +345,9 @@ impl Surface {
                 media: None,
                 lease: None,
                 forecast: Mutex::new(HashMap::new()),
+                utc_offset_minutes: 0,
+                server: ServerInfo::default(),
+                importer: None,
                 events,
                 base_config: config,
                 builtin: Vec::new(),
@@ -321,6 +369,11 @@ impl Surface {
 
     pub fn store(&self) -> &Store {
         &self.inner.store
+    }
+
+    /// The configured zone's current offset, for wall-clock jobs and usage days.
+    pub fn utc_offset_minutes(&self) -> i32 {
+        self.inner.utc_offset_minutes
     }
 
     pub fn media(&self) -> Option<Arc<MediaStore>> {
@@ -383,6 +436,7 @@ impl Surface {
             quota,
             &self.forecasts(&row.id),
             self.linked_to_agy(row),
+            self.router().cooldown(&row.id),
         )
     }
 
@@ -532,6 +586,9 @@ impl Surface {
             self.inner.events.clone() as Arc<dyn EventSink>,
             None,
         );
+        router.set_prompt_hook(Arc::new(StorePromptHook {
+            store: self.inner.store.clone(),
+        }));
         let accounts = self.inner.store.load_accounts()?;
         router.set_accounts(accounts);
         for id in &live {
@@ -701,11 +758,13 @@ impl Surface {
             AccountFilter::Group(groups.remove(0))
         } else if accounts.len() == 1 && groups.is_empty() {
             AccountFilter::Account(accounts.remove(0))
+        } else if !groups.is_empty() || !accounts.is_empty() {
+            AccountFilter::Scopes { groups, accounts }
         } else {
             return Err(ApiError::new(
                 400,
                 "scope_denied",
-                "this API key has no single routable scope",
+                "this API key has no routable scope",
             ));
         };
         Ok(Principal {
@@ -721,14 +780,147 @@ impl Surface {
     pub fn providers_json(&self) -> Result<Value, ApiError> {
         let accounts = self.inner.store.list_accounts()?;
         let models = self.inner.store.list_models(None)?;
+        let stats = self.provider_stats_24h()?;
         let mut out = Vec::new();
         for builtin in &self.inner.builtin {
-            out.push(self.builtin_provider_json(builtin, &accounts, &models)?);
+            out.push(self.builtin_provider_json(builtin, &accounts, &models, &stats)?);
         }
         for row in self.inner.store.provider_instances()? {
-            out.push(self.instance_provider_json(&row, &accounts, &models));
+            out.push(self.instance_provider_json(&row, &accounts, &models, &stats));
         }
         Ok(Value::Array(out))
+    }
+
+    /// Runs the provider check for every enabled provider with an active account, at most
+    /// four at a time with a 30 s cap each (dashboard contract). Providers that cannot be
+    /// checked are still listed, with the reason in `error`.
+    pub async fn test_all(&self, only: Vec<String>) -> Result<Value, ApiError> {
+        struct Candidate {
+            id: String,
+            status: Option<&'static str>,
+        }
+        let accounts = self.inner.store.list_accounts()?;
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for builtin in &self.inner.builtin {
+            let id = builtin.provider.id().to_string();
+            let enabled = match self
+                .inner
+                .store
+                .setting(&format!("provider.{id}.enabled"))?
+            {
+                Some(Value::Bool(value)) => value,
+                _ => lock(&self.inner.enabled).contains(&id),
+            };
+            let shared_active = builtin
+                .provider
+                .shared_account()
+                .is_some_and(|account| account.status == AccountStatus::Active);
+            let active = shared_active
+                || accounts.iter().any(|row| {
+                    row.provider == id && !row.disabled && row.status == AccountStatus::Active
+                });
+            let status = (!enabled)
+                .then_some("disabled")
+                .or((!active).then_some("no_active_account"));
+            candidates.push(Candidate { id, status });
+        }
+        for row in self.inner.store.provider_instances()? {
+            let active = accounts.iter().any(|account| {
+                account.provider == row.id
+                    && !account.disabled
+                    && account.status == AccountStatus::Active
+            });
+            let status = row
+                .disabled
+                .then_some("disabled")
+                .or((!active).then_some("no_active_account"));
+            candidates.push(Candidate { id: row.id, status });
+        }
+        if !only.is_empty() {
+            let mut selected = Vec::new();
+            for id in &only {
+                match candidates.iter().find(|candidate| &candidate.id == id) {
+                    Some(candidate) => selected.push(Candidate {
+                        id: candidate.id.clone(),
+                        status: candidate.status,
+                    }),
+                    None => selected.push(Candidate {
+                        id: id.clone(),
+                        status: Some("not_found"),
+                    }),
+                }
+            }
+            candidates = selected;
+        }
+        let results = futures::stream::iter(candidates.into_iter().map(|candidate| async move {
+            let Some(reason) = candidate.status else {
+                let checked = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    self.test_provider(&candidate.id, None),
+                )
+                .await;
+                let value = match checked {
+                    Ok(value) => value,
+                    Err(_) => json!({
+                        "ok": false,
+                        "model": Value::Null,
+                        "latency_ms": 30_000,
+                        "error": {"code": "timeout", "message": "the provider did not answer in 30 s"},
+                    }),
+                };
+                return json!({
+                    "provider": candidate.id,
+                    "ok": value["ok"].as_bool().unwrap_or(false),
+                    "model": value["model"].clone(),
+                    "latency_ms": value["latency_ms"].clone(),
+                    "error": value["error"]["code"].as_str(),
+                });
+            };
+            json!({
+                "provider": candidate.id,
+                "ok": false,
+                "model": Value::Null,
+                "latency_ms": Value::Null,
+                "error": reason,
+            })
+        }))
+        .buffer_unordered(4)
+        .collect::<Vec<Value>>()
+        .await;
+        Ok(json!({ "results": results }))
+    }
+
+    /// Per-provider request counts, error counts and TTFT p50 over the last 24 hours.
+    /// Bench traffic writes no `requests` rows, so it is not counted (PRD §5.16, §7).
+    fn provider_stats_24h(&self) -> Result<HashMap<String, Value>, ApiError> {
+        let since = now_ms() - 86_400_000;
+        let mut acc: HashMap<String, (i64, i64, Vec<u32>)> = HashMap::new();
+        for row in self.inner.store.request_stats_since(since)? {
+            let entry = acc.entry(row.provider).or_default();
+            entry.0 += 1;
+            if !row.ok {
+                entry.1 += 1;
+            }
+            if let Some(ttft) = row.ttft_ms {
+                entry.2.push(ttft);
+            }
+        }
+        Ok(acc
+            .into_iter()
+            .map(|(provider, (requests, errors, mut ttft))| {
+                let success_rate =
+                    (requests > 0).then(|| (requests - errors) as f64 / requests as f64);
+                (
+                    provider,
+                    json!({
+                        "requests": requests,
+                        "errors": errors,
+                        "success_rate": success_rate,
+                        "ttft_p50_ms": percentile_50(&mut ttft),
+                    }),
+                )
+            })
+            .collect())
     }
 
     fn builtin_provider_json(
@@ -736,6 +928,7 @@ impl Surface {
         builtin: &BuiltinProvider,
         accounts: &[AccountRow],
         models: &[ob_store::ModelRow],
+        stats: &HashMap<String, Value>,
     ) -> Result<Value, ApiError> {
         let id = builtin.provider.id().to_string();
         let enabled = match self
@@ -763,6 +956,7 @@ impl Surface {
             accounts,
             models,
             builtin.provider.shared_account().as_ref(),
+            stats.get(&id),
         ))
     }
 
@@ -771,6 +965,7 @@ impl Surface {
         row: &ProviderInstanceRow,
         accounts: &[AccountRow],
         models: &[ob_store::ModelRow],
+        stats: &HashMap<String, Value>,
     ) -> Value {
         self.provider_json(
             &row.id,
@@ -781,6 +976,7 @@ impl Surface {
             accounts,
             models,
             None,
+            stats.get(&row.id),
         )
     }
 
@@ -798,6 +994,7 @@ impl Surface {
         accounts: &[AccountRow],
         models: &[ob_store::ModelRow],
         shared: Option<&Account>,
+        stats: Option<&Value>,
     ) -> Value {
         let mine: Vec<&AccountRow> = accounts.iter().filter(|row| row.provider == id).collect();
         // The free lane serves without an account row; its shared account still counts.
@@ -845,6 +1042,12 @@ impl Surface {
             },
             "settings": settings,
             "removable": removable,
+            "stats_24h": stats.cloned().unwrap_or_else(|| json!({
+                "requests": 0,
+                "errors": 0,
+                "success_rate": null,
+                "ttft_p50_ms": null,
+            })),
         })
     }
 
@@ -1001,7 +1204,8 @@ impl Surface {
         let _ = self.sync_catalog(Some(&id)).await;
         let accounts = self.inner.store.list_accounts()?;
         let models = self.inner.store.list_models(Some(&id))?;
-        Ok(self.instance_provider_json(&stored, &accounts, &models))
+        let stats = self.provider_stats_24h()?;
+        Ok(self.instance_provider_json(&stored, &accounts, &models, &stats))
     }
 
     pub async fn patch_provider(&self, id: &str, body: Value) -> Result<Value, ApiError> {
@@ -1037,6 +1241,14 @@ impl Surface {
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.settings"), settings)?;
+            if let Some(builtin) = self
+                .inner
+                .builtin
+                .iter()
+                .find(|builtin| builtin.provider.id() == id)
+            {
+                builtin.provider.apply_settings(settings);
+            }
         }
         if let Some(display) = &body.display {
             self.inner
@@ -1196,8 +1408,7 @@ impl Surface {
         let body: AddAccount = serde_json::from_value(body)
             .map_err(|error| ApiError::invalid(format!("invalid account: {error}")))?;
         let provider_id = body.provider.trim().to_string();
-        let provider = self
-            .provider(&provider_id)
+        self.provider(&provider_id)
             .ok_or_else(|| ApiError::invalid(format!("unknown provider `{provider_id}`")))?;
         let is_commandcode = provider_id == "commandcode";
         let is_instance = lock(&self.inner.instances)
@@ -1220,7 +1431,7 @@ impl Surface {
         if secret.expose().is_empty() && !is_instance {
             return Err(ApiError::invalid("secret is required"));
         }
-        let mut imported = match &importer {
+        let imported = match &importer {
             Some(importer) => importer.inspect(&provider_id, &secret).map_err(|error| {
                 ApiError::new(
                     400,
@@ -1242,19 +1453,6 @@ impl Surface {
                     .ok_or_else(|| ApiError::invalid("name is required"))?
             }
         };
-        let account = Account {
-            id: AccountId("pending".to_string()),
-            provider: provider_id.clone(),
-            name,
-            label: body.label.clone(),
-            group: body.group.clone(),
-            plan: body.plan.clone(),
-            priority: body.priority.unwrap_or(0),
-            status: AccountStatus::Active,
-            proxy_url: body.proxy_url.clone(),
-            secret: secret.clone(),
-            meta: imported.meta.clone(),
-        };
         // Antigravity onboarding can wait on two 12 s attempts; pasted credentials get a
         // longer window than a probe.
         let verify_timeout = if importer.is_some() {
@@ -1262,14 +1460,188 @@ impl Surface {
         } else {
             PROBE_TIMEOUT
         };
+        let (id, _) = self
+            .verify_and_upsert(AccountVerify {
+                provider: provider_id.clone(),
+                name,
+                label: body.label,
+                group: body.group,
+                plan: body.plan,
+                priority: body.priority,
+                proxy_url: body.proxy_url,
+                secret,
+                identity: imported.identity,
+                meta: imported.meta,
+                timeout: verify_timeout,
+            })
+            .await?;
+        let row = self
+            .inner
+            .store
+            .list_accounts()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .ok_or_else(|| ApiError::not_found(&id.0))?;
+        Ok(self.account_value(&row, None))
+    }
+
+    /// `POST /api/admin/accounts/import` (PRD §5.6.3): the peer side of a login started on
+    /// another host. The body carries the raw credential; it is verified here from this
+    /// instance's own egress (or the account's `proxy_url`) and never logged or echoed.
+    pub async fn import_account(&self, body: Value) -> Result<Value, ApiError> {
+        let body: ImportAccount = serde_json::from_value(body)
+            .map_err(|error| ApiError::invalid(format!("invalid import: {error}")))?;
+        let provider_id = body.provider.trim().to_string();
+        if provider_id.is_empty() {
+            return Err(ApiError::invalid("provider is required"));
+        }
+        self.provider(&provider_id)
+            .ok_or_else(|| ApiError::invalid(format!("unknown provider `{provider_id}`")))?;
+        let is_commandcode = provider_id == "commandcode";
+        let is_instance = lock(&self.inner.instances)
+            .iter()
+            .any(|entry| entry.provider.id() == provider_id);
+        let importer = self
+            .inner
+            .importers
+            .get(&provider_id)
+            .filter(|_| !is_commandcode && !is_instance)
+            .cloned();
+        let secret = Secret::new(body.secret.into_bytes());
+        if secret.expose().is_empty() && !is_instance {
+            return Err(ApiError::invalid("secret is required"));
+        }
+        let caller_meta = match body.meta {
+            None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+            Some(meta @ Value::Object(_)) => meta,
+            Some(_) => return Err(ApiError::invalid("meta must be an object")),
+        };
+        let imported = match &importer {
+            Some(importer) => importer.inspect(&provider_id, &secret).map_err(|error| {
+                ApiError::new(
+                    400,
+                    "credential_rejected",
+                    format!("the credential was rejected: {error}"),
+                )
+            })?,
+            None => ImportedAccount::default(),
+        };
+        // The receiving host's own inspect is authoritative; the sender fills the gaps it
+        // learned upstream (identity for dedupe, the handle the dashboard shows).
+        let mut meta = imported.meta.clone();
+        if !meta.is_object() {
+            meta = json!({});
+        }
+        if let (Value::Object(caller), Value::Object(local)) = (&caller_meta, &mut meta) {
+            for (key, value) in caller {
+                local.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        let identity = imported
+            .identity
+            .clone()
+            .or_else(|| meta_text(&meta, &["identity", "email", "user_id", "sub"]));
+        let name = body
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .or_else(|| imported.name.clone())
+            .or(imported.identity.clone())
+            .or_else(|| meta_text(&meta, &["identity", "email", "handle", "user_id", "sub"]))
+            .ok_or_else(|| ApiError::invalid("name is required"))?;
+        // Local login carries the plan in the credential meta; keep the peer's account
+        // identical to what a login started there would have produced.
+        let plan = meta.get("plan").and_then(Value::as_str).map(str::to_string);
+        // Two upstream identities may not share a name; the store's UNIQUE(provider, name)
+        // would otherwise surface as a 500. Reject before the network check so nothing is
+        // written and the sender can retry with another name (PRD §5.6.3).
+        if self
+            .inner
+            .store
+            .account_name_conflict(&provider_id, &name, identity.as_deref())?
+        {
+            return Err(ApiError::invalid(format!(
+                "an account named `{name}` already exists on this host for another identity"
+            )));
+        }
+        let verify_timeout = if importer.is_some() {
+            Duration::from_secs(60)
+        } else {
+            PROBE_TIMEOUT
+        };
+        let verify = AccountVerify {
+            provider: provider_id,
+            name,
+            label: body.label,
+            group: body.group,
+            plan,
+            priority: None,
+            proxy_url: body.proxy_url,
+            secret,
+            identity,
+            meta,
+            timeout: verify_timeout,
+        };
+        // One retry after 1.2 s (PRD §5.6.3). Verification is a read, so the retry cannot
+        // double-write; a rejected credential still stores nothing.
+        let mut outcome = self.verify_and_upsert(verify.clone()).await;
+        if outcome
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.code == "credential_rejected")
+        {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            outcome = self.verify_and_upsert(verify).await;
+        }
+        let (id, updated) = outcome?;
+        let row = self
+            .inner
+            .store
+            .list_accounts()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .ok_or_else(|| ApiError::not_found(&id.0))?;
+        Ok(json!({
+            "account": self.account_value(&row, None),
+            "updated": updated,
+        }))
+    }
+
+    /// Shared verification for every account add (PRD §5.6.3): the provider must accept the
+    /// credential from this instance's egress before anything is stored.
+    async fn verify_and_upsert(
+        &self,
+        verify: AccountVerify,
+    ) -> Result<(AccountId, bool), ApiError> {
+        let provider = self
+            .provider(&verify.provider)
+            .ok_or_else(|| ApiError::invalid(format!("unknown provider `{}`", verify.provider)))?;
+        let is_commandcode = verify.provider == "commandcode";
+        let account = Account {
+            id: AccountId("pending".to_string()),
+            provider: verify.provider.clone(),
+            name: verify.name.clone(),
+            label: verify.label.clone(),
+            group: verify.group.clone(),
+            plan: verify.plan.clone(),
+            priority: verify.priority.unwrap_or(0),
+            status: AccountStatus::Active,
+            proxy_url: verify.proxy_url.clone(),
+            secret: verify.secret.clone(),
+            meta: verify.meta.clone(),
+        };
         // Command Code's `models()` is the selected set, which is empty for a fresh key, and
         // its catalog endpoint is public, so neither proves the key. `check_credential`
         // asks an endpoint that answers 401 before body validation; the catalog then seeds
         // the initial selection so a dashboard-added key is usable at once.
-        let checked = tokio::time::timeout(verify_timeout, async {
+        let checked = tokio::time::timeout(verify.timeout, async {
+            // Every provider gets its own credential proof first (FreePi /me, FreeCode
+            // funded-models, Command Code key check); the default is Ok for providers
+            // whose models call is the proof.
+            provider.check_credential(&account).await?;
             if is_commandcode {
-                // The public catalog proves nothing about the key; check it first.
-                provider.check_credential(&account).await?;
                 provider.catalog(&account).await
             } else {
                 provider.models(&account).await
@@ -1290,26 +1662,27 @@ impl Surface {
                 format!("the credential was rejected: {error}"),
             )
         })?;
+        let mut meta = verify.meta;
         if is_commandcode {
-            imported.meta["models"] = json!(
+            meta["models"] = json!(
                 models
                     .iter()
                     .map(|model| json!({"name": model.id}))
                     .collect::<Vec<_>>()
             );
         }
-        let id = self.inner.store.upsert_account(NewAccount {
-            provider: provider_id.clone(),
-            name: account.name.clone(),
-            identity: imported.identity.clone(),
-            label: body.label,
-            group: body.group,
-            plan: body.plan,
-            proxy_url: body.proxy_url,
-            secret,
-            meta: imported.meta,
+        let (id, updated) = self.inner.store.upsert_account_with_status(NewAccount {
+            provider: verify.provider.clone(),
+            name: verify.name,
+            identity: verify.identity,
+            label: verify.label,
+            group: verify.group,
+            plan: verify.plan,
+            proxy_url: verify.proxy_url,
+            secret: verify.secret,
+            meta,
         })?;
-        if let Some(priority) = body.priority {
+        if let Some(priority) = verify.priority {
             self.inner.store.update_account(
                 &id,
                 AccountPatch {
@@ -1319,26 +1692,60 @@ impl Surface {
             )?;
         }
         self.rebuild()?;
-        let _ = self.sync_catalog(Some(&provider_id)).await;
-        let row = self
-            .inner
-            .store
-            .list_accounts()?
-            .into_iter()
-            .find(|row| row.id == id)
-            .ok_or_else(|| ApiError::not_found(&id.0))?;
-        Ok(self.account_value(&row, None))
+        let _ = self.sync_catalog(Some(&verify.provider)).await;
+        Ok((id, updated))
     }
 
-    pub fn patch_account(&self, id: &str, body: Value) -> Result<Value, ApiError> {
+    pub async fn patch_account(&self, id: &str, body: Value) -> Result<Value, ApiError> {
         let body: PatchAccount = serde_json::from_value(body)
             .map_err(|error| ApiError::invalid(format!("invalid patch: {error}")))?;
+        let account_id = AccountId(id.to_string());
+        let account = self.inner.store.load_account(&account_id)?;
+        let mut meta_patch = serde_json::Map::new();
+        if let Some(models) = &body.models {
+            if account.provider != "commandcode" {
+                return Err(ApiError::invalid(
+                    "models is only available for commandcode accounts",
+                ));
+            }
+            if models.iter().any(|model| model.trim().is_empty()) {
+                return Err(ApiError::invalid("models must not contain an empty id"));
+            }
+            let provider = self
+                .provider("commandcode")
+                .ok_or_else(|| ApiError::unsupported("commandcode is not enabled"))?;
+            let catalog = tokio::time::timeout(PROBE_TIMEOUT, provider.catalog(&account))
+                .await
+                .map_err(|_| {
+                    ApiError::new(504, "upstream_timeout", "the upstream did not answer")
+                })??;
+            if let Some(unknown) = models
+                .iter()
+                .find(|model| !catalog.iter().any(|known| &known.id == *model))
+            {
+                return Err(ApiError::new(
+                    400,
+                    "unknown_model",
+                    format!("the Command Code catalog has no model `{unknown}`"),
+                ));
+            }
+            meta_patch.insert("models".to_string(), json!(models));
+        }
+        if let Some(auto_ad) = body.auto_ad {
+            if account.provider != "freepi" {
+                return Err(ApiError::invalid(
+                    "auto_ad is only available for freepi accounts",
+                ));
+            }
+            meta_patch.insert("auto_ad".to_string(), json!(auto_ad));
+        }
         let mut patch = AccountPatch {
             label: body.label.map(Some),
             group: body.group.map(Some),
             priority: body.priority,
             plan: body.plan.map(Some),
             proxy_url: body.proxy_url.map(Some),
+            meta_patch: (!meta_patch.is_empty()).then_some(Value::Object(meta_patch)),
             ..AccountPatch::default()
         };
         if let Some(status) = body.status.as_deref() {
@@ -1358,7 +1765,6 @@ impl Surface {
                 }
             }
         }
-        let account_id = AccountId(id.to_string());
         self.inner.store.update_account(&account_id, patch)?;
         self.rebuild()?;
         let row = self
@@ -1377,6 +1783,26 @@ impl Surface {
             .delete_account(&AccountId(id.to_string()))?;
         self.rebuild()?;
         Ok(())
+    }
+
+    /// A manual credential rotation through the provider (Gemini cookies). Other providers
+    /// answer 400 `unsupported` through the default `Provider::rotate_credential`.
+    pub async fn rotate_account(&self, id: &str) -> Result<Value, ApiError> {
+        let account_id = AccountId(id.to_string());
+        let account = self.inner.store.load_account(&account_id)?;
+        let provider = self
+            .provider(&account.provider)
+            .ok_or_else(|| ApiError::invalid(format!("unknown provider `{}`", account.provider)))?;
+        provider.rotate_credential(&account).await?;
+        let quotas: HashMap<AccountId, Quota> = self.inner.store.quotas()?.into_iter().collect();
+        let row = self
+            .inner
+            .store
+            .list_accounts()?
+            .into_iter()
+            .find(|row| row.id == account_id)
+            .ok_or_else(|| ApiError::not_found(id))?;
+        Ok(self.account_value(&row, quotas.get(&account_id)))
     }
 
     pub async fn probe_account(&self, id: &str) -> Result<Value, ApiError> {
@@ -1477,6 +1903,50 @@ impl Surface {
                 "this sign-in opens a Chrome window on the OneBridge host, so it is only available from the Mac dashboard; sign in from the Mac (or the `onebridge login` command there), or paste a credential here",
             ));
         }
+        // The flow always runs here; only the finished credential is forwarded. An unknown
+        // peer is a dashboard mistake, not a failed login (PRD §5.6.3).
+        let target_peer = body
+            .target_peer
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let target_account = body
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        if let Some(target_id) = &target_account {
+            let account = self
+                .inner
+                .store
+                .load_account(&AccountId(target_id.clone()))?;
+            if account.provider != provider_id {
+                return Err(ApiError::invalid(format!(
+                    "account `{target_id}` belongs to `{}`, not `{provider_id}`",
+                    account.provider
+                )));
+            }
+            if target_peer.is_some() {
+                return Err(ApiError::invalid(
+                    "target_peer cannot be combined with account_id",
+                ));
+            }
+        }
+        if let Some(peer_id) = &target_peer {
+            match self.inner.store.peer(peer_id) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err(ApiError::new(
+                        404,
+                        "peer_not_found",
+                        format!("unknown peer `{peer_id}`"),
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         let attempt = loginer
             .start(ob_core::login::LoginStart {
                 label: body.label.clone(),
@@ -1523,6 +1993,8 @@ impl Surface {
                     label: body.label.clone(),
                     group: body.group.clone(),
                     proxy_url: body.proxy_url.clone(),
+                    target_peer: target_peer.clone(),
+                    target_account_id: target_account.clone(),
                 },
             );
         }
@@ -1550,6 +2022,8 @@ impl Surface {
             "connect_url": connect_url,
             "expires_at_ms": attempt.expires_at_ms,
             "interval_ms": LOGIN_INTERVAL_MS,
+            "target_peer": target_peer,
+            "account_id": target_account,
         }))
     }
 
@@ -1599,9 +2073,139 @@ impl Surface {
                     return;
                 }
                 ob_core::login::LoginState::Done(credential) => {
-                    let proxy = lock(&self.inner.logins)
-                        .get(&id)
-                        .and_then(|entry| entry.proxy_url.clone());
+                    let (proxy, label, group, target_peer, target_account) = {
+                        let logins = lock(&self.inner.logins);
+                        let Some(entry) = logins.get(&id) else {
+                            return;
+                        };
+                        (
+                            entry.proxy_url.clone(),
+                            entry.label.clone(),
+                            entry.group.clone(),
+                            entry.target_peer.clone(),
+                            entry.target_account_id.clone(),
+                        )
+                    };
+                    let name = label
+                        .clone()
+                        .filter(|label| !label.trim().is_empty())
+                        .unwrap_or_else(|| credential.identity.clone());
+                    // Re-login of an existing account: same provider and identity, then the
+                    // credential replaces the row instead of creating another (PRD §7).
+                    if let Some(target_id) = target_account {
+                        let account_id = AccountId(target_id.clone());
+                        let account = match self.inner.store.load_account(&account_id) {
+                            Ok(account) => account,
+                            Err(_) => {
+                                self.finish_login(
+                                    &id,
+                                    "failed",
+                                    None,
+                                    Some((
+                                        "not_found".into(),
+                                        format!("account `{target_id}` no longer exists"),
+                                    )),
+                                );
+                                return;
+                            }
+                        };
+                        if account.provider != provider_id {
+                            self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some((
+                                    "account_mismatch".into(),
+                                    format!(
+                                        "account `{target_id}` belongs to `{}`",
+                                        account.provider
+                                    ),
+                                )),
+                            );
+                            return;
+                        }
+                        let known = self
+                            .inner
+                            .store
+                            .account_identity(&account_id)
+                            .ok()
+                            .flatten();
+                        if let Some(known) = known
+                            && !known
+                                .trim()
+                                .eq_ignore_ascii_case(credential.identity.trim())
+                        {
+                            self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some((
+                                    "identity_mismatch".into(),
+                                    format!(
+                                        "the account belongs to {known}, but the upstream signed in as {}",
+                                        credential.identity
+                                    ),
+                                )),
+                            );
+                            return;
+                        }
+                        if let Err(error) = loginer.verify(&credential, proxy.as_deref()).await {
+                            self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some((error.envelope_code(), error.message)),
+                            );
+                            return;
+                        }
+                        if let Err(error) = self.inner.store.replace_account_credential(
+                            &account_id,
+                            &credential.secret,
+                            &credential.meta,
+                            Some(credential.identity.as_str()),
+                        ) {
+                            self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some(("internal_error".into(), error.to_string())),
+                            );
+                            return;
+                        }
+                        if let Err(error) = self.rebuild() {
+                            warn!(error = %error.message, "router rebuild after re-login failed");
+                        }
+                        let _ = self.sync_catalog(Some(&provider_id)).await;
+                        self.finish_login(&id, "done", Some(target_id), None);
+                        return;
+                    }
+                    // A peer-targeted login is verified on the receiving host, from its own
+                    // egress; this host only relays the in-memory credential and keeps no
+                    // copy (PRD §5.6.3, §8).
+                    if let Some(peer_id) = target_peer {
+                        match self
+                            .forward_login(
+                                ForwardedLogin {
+                                    peer_id,
+                                    provider_id: provider_id.clone(),
+                                    name,
+                                    label,
+                                    group,
+                                    proxy_url: proxy,
+                                },
+                                &credential,
+                            )
+                            .await
+                        {
+                            Ok(account_id) => {
+                                self.finish_login(&id, "done", Some(account_id), None)
+                            }
+                            Err((code, message)) => {
+                                self.finish_login(&id, "failed", None, Some((code, message)))
+                            }
+                        }
+                        return;
+                    }
                     if let Err(error) = loginer.verify(&credential, proxy.as_deref()).await {
                         self.finish_login(
                             &id,
@@ -1611,17 +2215,6 @@ impl Surface {
                         );
                         return;
                     }
-                    let (label, group) = {
-                        let logins = lock(&self.inner.logins);
-                        let Some(entry) = logins.get(&id) else {
-                            return;
-                        };
-                        (entry.label.clone(), entry.group.clone())
-                    };
-                    let name = label
-                        .clone()
-                        .filter(|label| !label.trim().is_empty())
-                        .unwrap_or_else(|| credential.identity.clone());
                     let account = NewAccount {
                         provider: provider_id.clone(),
                         name,
@@ -1657,6 +2250,82 @@ impl Surface {
                     return;
                 }
             }
+        }
+    }
+
+    /// Sends a finished credential to the peer's `POST /api/admin/accounts/import`. The
+    /// secret travels only in this request body; the sending host never stores or logs it.
+    /// Returns the account id on the peer, or `(error code, message)` for the login status.
+    async fn forward_login(
+        &self,
+        forward: ForwardedLogin,
+        credential: &ob_core::login::NewCredential,
+    ) -> Result<String, (String, String)> {
+        let ForwardedLogin {
+            peer_id,
+            provider_id,
+            name,
+            label,
+            group,
+            proxy_url,
+        } = forward;
+        let secret = std::str::from_utf8(credential.secret.expose())
+            .map(str::to_string)
+            .map_err(|_| {
+                (
+                    "peer_rejected".to_string(),
+                    "the credential is not a text value the peer can import".to_string(),
+                )
+            })?;
+        let mut meta = credential.meta.clone();
+        if !meta.is_object() {
+            meta = json!({});
+        }
+        if let Value::Object(map) = &mut meta {
+            map.insert("identity".to_string(), json!(credential.identity));
+        }
+        let body = json!({
+            "provider": provider_id,
+            "secret": secret,
+            "name": name,
+            "label": label,
+            "group": group,
+            "proxy_url": proxy_url,
+            "meta": meta,
+        });
+        let payload = serde_json::to_vec(&body).map_err(|error| {
+            (
+                "internal_error".to_string(),
+                format!("could not encode the import: {error}"),
+            )
+        })?;
+        match crate::peers::import(&self.inner.store, &peer_id, Bytes::from(payload)).await {
+            Ok(answer) if (200..300).contains(&answer.status) => {
+                let value: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
+                value
+                    .pointer("/account/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| {
+                        (
+                            "peer_rejected".to_string(),
+                            "the peer accepted the credential but returned no account".to_string(),
+                        )
+                    })
+            }
+            Ok(answer) => {
+                // A 5xx is the peer's own failure, not a judgement of the credential.
+                let code = if answer.status >= 500 {
+                    "peer_unreachable"
+                } else {
+                    "peer_rejected"
+                };
+                Err((code.to_string(), peer_error_message(&answer.body)))
+            }
+            Err(_) => Err((
+                "peer_unreachable".to_string(),
+                "the peer did not answer".to_string(),
+            )),
         }
     }
 
@@ -1732,8 +2401,12 @@ impl Surface {
         }
         let logins = lock(&self.inner.logins);
         let entry = logins.get(id).ok_or_else(|| ApiError::not_found(id))?;
-        let mut out = json!({"id": id, "state": entry.state});
-        if let Some(account_id) = &entry.account_id {
+        let mut out = json!({"id": id, "state": entry.state, "target_peer": entry.target_peer});
+        if let Some(account_id) = entry
+            .account_id
+            .as_ref()
+            .or(entry.target_account_id.as_ref())
+        {
             out["account_id"] = json!(account_id);
         }
         if let Some((code, message)) = &entry.error {
@@ -1767,25 +2440,88 @@ impl Surface {
 
     pub fn models_json(&self, provider: Option<&str>) -> Result<Value, ApiError> {
         let rows = self.inner.store.list_models(provider)?;
-        let out: Vec<Value> = rows
+        Ok(Value::Array(rows.iter().map(model_json).collect()))
+    }
+
+    /// Manual override (PRD §5.6.2): validate, save, and push the effective catalog into the
+    /// router so routing caps agree with what the dashboard shows.
+    pub fn patch_model_override(
+        &self,
+        provider: &str,
+        model: &str,
+        body: Value,
+    ) -> Result<Value, ApiError> {
+        if !self.provider_known(provider) {
+            return Err(ApiError::not_found(provider));
+        }
+        let Some(input) = body.as_object() else {
+            return Err(ApiError::invalid("the patch must be an object"));
+        };
+        for key in input.keys() {
+            if !matches!(key.as_str(), "display" | "context" | "caps") {
+                return Err(ApiError::invalid(format!(
+                    "unknown model field `{key}`; use display, context or caps"
+                )));
+            }
+        }
+        if let Some(display) = input.get("display")
+            && !display.is_null()
+            && !display.is_string()
+        {
+            return Err(ApiError::invalid("display must be a string or null"));
+        }
+        if let Some(context) = input.get("context")
+            && !context.is_null()
+            && !context
+                .as_u64()
+                .is_some_and(|value| value <= u64::from(u32::MAX))
+        {
+            return Err(ApiError::invalid("context must be a whole number or null"));
+        }
+        if let Some(caps) = input.get("caps") {
+            let Some(caps) = caps.as_object() else {
+                return Err(ApiError::invalid("caps must be an object"));
+            };
+            for (key, value) in caps {
+                if !matches!(key.as_str(), "tools" | "vision" | "reasoning") {
+                    return Err(ApiError::invalid(format!(
+                        "unknown capability `{key}`; use tools, vision or reasoning"
+                    )));
+                }
+                if !value.is_null()
+                    && serde_json::from_value::<ob_core::Cap>(value.clone()).is_err()
+                {
+                    return Err(ApiError::invalid(format!(
+                        "capability `{key}` must be yes, no, unknown or null"
+                    )));
+                }
+            }
+        }
+        self.inner
+            .store
+            .upsert_model_override(provider, model, &body)?;
+        let catalog = self.inner.store.router_models(provider)?;
+        self.router().set_catalog(provider, catalog);
+        self.refresh_gone_models()?;
+        let row = self
+            .inner
+            .store
+            .list_models(Some(provider))?
             .into_iter()
-            .map(|row| {
-                let caps = caps_json(&row.caps);
-                json!({
-                    "id": format!("{}/{}", row.provider, row.id),
-                    "provider": row.provider,
-                    "upstream_id": row.id,
-                    "display": row.display,
-                    "context": row.context,
-                    "caps": caps,
-                    "status": model_status(&row),
-                    "new": row.state == "new",
-                    "gone": row.state == "gone",
-                    "last_seen_ms": row.last_seen_at_ms,
-                })
-            })
-            .collect();
-        Ok(Value::Array(out))
+            .find(|row| row.id == model)
+            .ok_or_else(|| ApiError::not_found(model))?;
+        Ok(model_json(&row))
+    }
+
+    pub fn delete_model_override(&self, provider: &str, model: &str) -> Result<(), ApiError> {
+        if !self.provider_known(provider) {
+            return Err(ApiError::not_found(provider));
+        }
+        self.inner.store.delete_model_override(provider, model)?;
+        let catalog = self.inner.store.router_models(provider)?;
+        self.router().set_catalog(provider, catalog);
+        self.refresh_gone_models()?;
+        Ok(())
     }
 
     /// Sync one provider or every live one. Returns `{added, removed, total}` (PRD §5.6.2).
@@ -1912,6 +2648,7 @@ impl Surface {
             model: query.model.clone(),
             account_id: query.account_id.clone(),
             status_text: query.status.clone(),
+            error_code: query.error_code.clone(),
             q: query.q.clone(),
             key_id: query.key_id.clone(),
             limit,
@@ -1936,6 +2673,44 @@ impl Surface {
             None
         };
         Ok(json!({"items": items, "next_cursor": next_cursor}))
+    }
+
+    /// Filter dropdown values from the last 30 days of requests (dashboard contract).
+    pub fn request_facets(&self) -> Result<Value, ApiError> {
+        let facets = self
+            .inner
+            .store
+            .request_facets(now_ms() - 30 * 86_400_000)?;
+        let accounts = self.inner.store.list_accounts()?;
+        let names: HashMap<String, (String, String)> = accounts
+            .into_iter()
+            .map(|row| (row.id.0, (row.name, row.provider)))
+            .collect();
+        let account_items: Vec<Value> = facets
+            .accounts
+            .iter()
+            .map(|(id, provider)| {
+                let name = names
+                    .get(id)
+                    .map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| id.clone());
+                json!({"id": id, "name": name, "provider": provider})
+            })
+            .collect();
+        let keys = self.key_names();
+        let key_items: Vec<Value> = facets
+            .keys
+            .iter()
+            .map(|id| {
+                let name = keys.get(id).cloned().unwrap_or_else(|| id.clone());
+                json!({"id": id, "name": name})
+            })
+            .collect();
+        Ok(json!({
+            "accounts": account_items,
+            "keys": key_items,
+            "error_codes": facets.error_codes,
+        }))
     }
 
     pub fn admin_request(&self, id: &str) -> Result<Value, ApiError> {
@@ -2036,7 +2811,7 @@ impl Surface {
         let daily: Vec<Value> = self
             .inner
             .store
-            .usage_days(days, provider)?
+            .usage_days_at(days, provider, self.inner.utc_offset_minutes)?
             .into_iter()
             .map(|day| {
                 json!({
@@ -2515,13 +3290,17 @@ impl Surface {
                     .unwrap_or_else(|| json!({}));
                 let mut out = serde_json::Map::new();
                 if let Value::Object(map) = stored {
-                    for (provider, value) in map {
-                        let url = value.get("proxy_url").and_then(Value::as_str).unwrap_or("");
+                    for provider in map.keys() {
+                        // The URL itself lives in the sealed settings row, never in `egress`.
+                        let secret = self
+                            .inner
+                            .store
+                            .secret_setting(&format!("egress.{provider}"))?;
                         out.insert(
-                            provider,
+                            provider.clone(),
                             json!({
-                                "proxy_url_set": !url.is_empty(),
-                                "proxy_url_hint": (!url.is_empty()).then(|| last4(url)),
+                                "proxy_url_set": secret.is_some(),
+                                "proxy_url_hint": secret.as_ref().and_then(secret_hint),
                             }),
                         );
                     }
@@ -2543,6 +3322,10 @@ impl Surface {
                     "chat_id": stored.get("chat_id").cloned().unwrap_or(json!("")),
                     "bot_token_set": token.is_some(),
                     "bot_token_hint": hint,
+                    "quota_low_percent": stored
+                        .get("quota_low_percent")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(10.0),
                 }))
             }
             "r2" => {
@@ -2554,9 +3337,45 @@ impl Surface {
                     .flatten()
                     .unwrap_or_else(|| json!({}));
                 let secret = self.inner.store.secret_setting("r2.secret_access_key")?;
-                let mut out = stored;
-                out["secret_set"] = json!(secret.is_some());
-                Ok(out)
+                let mut out = serde_json::Map::new();
+                out.insert(
+                    "enabled".to_string(),
+                    json!(
+                        stored
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                    ),
+                );
+                for field in ["account_id", "bucket", "access_key_id"] {
+                    out.insert(
+                        field.to_string(),
+                        json!(stored.get(field).and_then(Value::as_str).unwrap_or("")),
+                    );
+                }
+                out.insert(
+                    "prefix".to_string(),
+                    json!(
+                        stored
+                            .get("prefix")
+                            .and_then(Value::as_str)
+                            .unwrap_or("onebridge/")
+                    ),
+                );
+                out.insert(
+                    "keep_days".to_string(),
+                    json!(
+                        stored
+                            .get("keep_days")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(30)
+                    ),
+                );
+                out.insert("secret_set".to_string(), json!(secret.is_some()));
+                if let Some(hint) = secret.as_ref().and_then(secret_hint) {
+                    out.insert("secret_hint".to_string(), json!(hint));
+                }
+                Ok(Value::Object(out))
             }
             "agy" => {
                 let stored = self
@@ -2680,7 +3499,12 @@ impl Surface {
                 for (provider, value) in input {
                     match value.get("proxy_url") {
                         Some(Value::Null) => {
-                            stored[&provider] = Value::Null;
+                            self.inner
+                                .store
+                                .delete_secret_setting(&format!("egress.{provider}"))?;
+                            if let Some(map) = stored.as_object_mut() {
+                                map.remove(&provider);
+                            }
                         }
                         Some(Value::String(url)) => {
                             let url = url.trim();
@@ -2693,7 +3517,11 @@ impl Surface {
                                     "proxy_url for `{provider}` must be an http(s) or socks5 URL"
                                 )));
                             }
-                            stored[&provider] = json!({"proxy_url": url});
+                            self.inner.store.set_secret_setting(
+                                &format!("egress.{provider}"),
+                                &Secret::new(url.as_bytes().to_vec()),
+                            )?;
+                            stored[&provider] = json!({});
                         }
                         _ => {
                             return Err(ApiError::invalid(format!(
@@ -2734,6 +3562,15 @@ impl Surface {
                         "telegram.bot_token",
                         &Secret::new(token.trim().as_bytes().to_vec()),
                     )?;
+                }
+                if let Some(percent) = body.get("quota_low_percent") {
+                    let Some(percent) = percent.as_f64() else {
+                        return Err(ApiError::invalid("quota_low_percent must be a number"));
+                    };
+                    if !(1.0..=50.0).contains(&percent) {
+                        return Err(ApiError::invalid("quota_low_percent must be 1..50"));
+                    }
+                    stored["quota_low_percent"] = json!(percent);
                 }
                 self.inner.store.set_setting("telegram", &stored)?;
                 Ok(())
@@ -2932,6 +3769,31 @@ impl Surface {
     }
 
     /// `GET /api/admin/system` (manage contract): version, uptime, database, doctor checks.
+    pub async fn import_sources(&self) -> Result<Value, ApiError> {
+        let importer = self
+            .inner
+            .importer
+            .as_ref()
+            .ok_or_else(|| ApiError::unsupported("legacy import is not available here"))?;
+        importer.sources().await.map_err(ApiError::internal)
+    }
+
+    pub async fn run_import(
+        &self,
+        sources: Option<Vec<String>>,
+        activate: bool,
+    ) -> Result<Value, ApiError> {
+        let importer = self
+            .inner
+            .importer
+            .as_ref()
+            .ok_or_else(|| ApiError::unsupported("legacy import is not available here"))?;
+        importer
+            .run(sources, activate)
+            .await
+            .map_err(ApiError::internal)
+    }
+
     pub fn system_json(&self) -> Value {
         let path = self.inner.store.db_path();
         let home = path
@@ -2968,6 +3830,14 @@ impl Surface {
                     "detail": format!("{live} provider(s) live"),
                 },
             ],
+            "server": {
+                "bind": self.inner.server.bind,
+                "port": self.inner.server.port,
+                "admin_key_set": self.inner.server.admin_key_set,
+                "admin_key_origin": self.inner.server.admin_key_origin,
+                "master_key_source": self.inner.server.master_key_source,
+                "master_key_file": self.inner.server.master_key_file,
+            },
         })
     }
 
@@ -2975,52 +3845,15 @@ impl Surface {
     // System prompts (PRD §5.16)
     // -------------------------------------------------------------------------------------
 
-    /// Picks the prompt for this request: model, then combo/auto, then provider (PRD §5.16).
-    /// Returns the row and the rendered text.
+    /// Picks the prompt for this request: the attempt's model, then the combo/auto the
+    /// client asked for, then the attempt's provider (PRD §5.16). Returns the row and the
+    /// rendered text. The router calls the same rule per attempt through [`StorePromptHook`].
     pub fn resolve_prompt(
         &self,
-        requested: &str,
+        requested: &Target,
         target: &Target,
     ) -> Result<Option<(SystemPromptRow, String)>, ApiError> {
-        let prompts = self.inner.store.list_system_prompts(None, None)?;
-        let enabled = |row: &&SystemPromptRow| row.enabled;
-        let pick = |kind: &str, name: &str| {
-            prompts
-                .iter()
-                .find(|row| row.target_kind == kind && row.target == name)
-                .filter(enabled)
-        };
-        let found = if target.provider == "combo" {
-            pick("combo", &target.model)
-        } else if requested.starts_with("auto/") || target.provider == "auto" {
-            pick("auto", requested)
-                .or_else(|| pick("auto", &target.model))
-                .or_else(|| pick("provider", &target.provider))
-        } else {
-            let canonical = format!("{}/{}", target.provider, target.model);
-            pick("model", &canonical)
-                .or_else(|| pick("model", &target.model))
-                .or_else(|| pick("provider", &target.provider))
-        };
-        let Some(row) = found else {
-            return Ok(None);
-        };
-        let text = render_prompt(&row.text, &target.model, &target.provider);
-        Ok(Some((row.clone(), text)))
-    }
-
-    /// Applies [`resolve_prompt`] to the request messages and returns `(prompt_id, version)`.
-    pub fn apply_prompt(
-        &self,
-        request: &mut ChatRequest,
-        requested: &str,
-        target: &Target,
-    ) -> Result<Option<(String, i64)>, ApiError> {
-        let Some((row, text)) = self.resolve_prompt(requested, target)? else {
-            return Ok(None);
-        };
-        apply_prompt_text(&mut request.messages, &row.mode, &text);
-        Ok(Some((row.id, row.version)))
+        resolve_prompt_from(&self.inner.store, requested, target)
     }
 
     pub async fn test_model(&self, model: &str) -> Value {
@@ -3157,6 +3990,23 @@ impl Surface {
                     surface: self.clone(),
                 }),
             },
+            JobSpec {
+                name: "freepi_ads",
+                every: FREEPI_AD_EVERY,
+                timeout: Duration::from_secs(10 * 60),
+                job: Arc::new(FreepiAdJob {
+                    surface: self.clone(),
+                }),
+            },
+            JobSpec {
+                name: "pool_eta",
+                every: POOL_ETA_EVERY,
+                timeout: Duration::from_secs(30),
+                job: Arc::new(PoolEtaJob {
+                    surface: self.clone(),
+                    alerted: Mutex::new(HashSet::new()),
+                }),
+            },
         ]
     }
 
@@ -3204,6 +4054,160 @@ impl Job for CatalogSyncJob {
 
 struct QuotaSyncJob {
     surface: Surface,
+}
+
+/// Reports one FreePi ad for each account used in the last 30 minutes with auto-ad on
+/// (PRD §5.10). The provider owns the 10 s throttle and the auto-ad switches.
+struct FreepiAdJob {
+    surface: Surface,
+}
+
+#[async_trait]
+impl Job for FreepiAdJob {
+    async fn run(&self) -> Result<(), ChatError> {
+        let accounts = self
+            .surface
+            .inner
+            .store
+            .list_accounts()
+            .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?;
+        for row in accounts.iter().filter(|row| {
+            row.provider == "freepi"
+                && !row.disabled
+                && row.status == AccountStatus::Active
+                && self
+                    .surface
+                    .router()
+                    .used_within(&row.id, Duration::from_secs(30 * 60))
+        }) {
+            let account = self
+                .surface
+                .inner
+                .store
+                .load_account(&row.id)
+                .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?;
+            let Some(provider) = self.surface.provider("freepi") else {
+                return Ok(());
+            };
+            // A little jitter keeps several accounts from asking for ads in the same instant.
+            let jitter = (now_ms() as u64) % 30_000;
+            tokio::time::sleep(Duration::from_millis(jitter)).await;
+            if provider.scheduled_account_task(&account).await {
+                self.surface.emit(
+                    Level::Info,
+                    "freepi.ad_reported",
+                    Some("freepi"),
+                    Some(row.id.clone()),
+                    format!("ad impression reported for {}", row.name),
+                    json!({"account_id": row.id.0, "account": row.name}),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Emits `provider.pool_eta` once when every account of a provider is forecast to run dry
+/// inside the hour (PRD §5.16). Recovery clears the marker so a later dip alerts again.
+struct PoolEtaJob {
+    surface: Surface,
+    alerted: Mutex<HashSet<String>>,
+}
+
+#[async_trait]
+impl Job for PoolEtaJob {
+    async fn run(&self) -> Result<(), ChatError> {
+        let accounts: Vec<(AccountId, String)> = self
+            .surface
+            .inner
+            .store
+            .list_accounts()
+            .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?
+            .into_iter()
+            .filter(|row| !row.disabled && row.status == AccountStatus::Active)
+            .map(|row| (row.id, row.provider))
+            .collect();
+        let quotas: HashMap<AccountId, Quota> = self
+            .surface
+            .inner
+            .store
+            .quotas()
+            .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?
+            .into_iter()
+            .collect();
+        let now = tokio::time::Instant::now();
+        let at_ms = now_ms();
+        let forecast = lock(&self.surface.inner.forecast);
+        let etas = pool_etas(&accounts, &quotas, &forecast, now, at_ms);
+        drop(forecast);
+        let mut alerted = lock(&self.alerted);
+        for (provider, eta_ms) in etas {
+            if eta_ms <= at_ms + POOL_ETA_HORIZON_MS {
+                if alerted.insert(provider.clone()) {
+                    self.surface.emit(
+                        Level::Warn,
+                        "provider.pool_eta",
+                        Some(&provider),
+                        None,
+                        format!(
+                            "pool {provider} is forecast to run dry in {}",
+                            (eta_ms - at_ms) / 60_000
+                        ),
+                        json!({"provider": provider, "eta_ms": eta_ms}),
+                    );
+                }
+            } else {
+                alerted.remove(&provider);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Earliest time each account's usable quota empties, then the latest across the provider:
+/// the pool is dry only once every account is dry. A provider with an account that has no
+/// forecast is left out, because the pool is not known to run dry.
+fn pool_etas(
+    accounts: &[(AccountId, String)],
+    quotas: &HashMap<AccountId, Quota>,
+    forecast: &HashMap<AccountId, HashMap<String, Vec<Sample>>>,
+    now: tokio::time::Instant,
+    at_ms: i64,
+) -> Vec<(String, i64)> {
+    let mut pools: HashMap<String, Option<i64>> = HashMap::new();
+    for (id, provider) in accounts {
+        let eta = quotas.get(id).and_then(|quota| {
+            let buckets = forecast.get(id)?;
+            let mut earliest: Option<i64> = None;
+            let mut measured = false;
+            for bucket in quota.buckets.iter().filter(|bucket| !bucket.synthetic) {
+                let Some(samples) = buckets.get(&bucket.bucket) else {
+                    continue;
+                };
+                measured = true;
+                let Some(eta) = eta_exhausted(samples, now) else {
+                    continue;
+                };
+                let eta_ms = at_ms + eta.saturating_duration_since(now).as_millis() as i64;
+                if bucket.reset_at_ms.is_some_and(|reset| reset <= eta_ms) {
+                    continue;
+                }
+                earliest = Some(earliest.map_or(eta_ms, |value| value.min(eta_ms)));
+            }
+            measured.then_some(earliest).flatten()
+        });
+        let slot = pools.entry(provider.clone()).or_insert(Some(0));
+        *slot = match (*slot, eta) {
+            (Some(left), Some(right)) => Some(left.max(right)),
+            _ => None,
+        };
+    }
+    let mut out: Vec<(String, i64)> = pools
+        .into_iter()
+        .filter_map(|(provider, eta)| eta.map(|eta| (provider, eta)))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 #[async_trait]
@@ -3322,10 +4326,89 @@ struct AddAccount {
     proxy_url: Option<String>,
 }
 
+/// `POST /api/admin/accounts/import` body (PRD §5.6.3). `secret` is the raw credential as
+/// the provider's importer or login accepts it; `meta` may carry the upstream identity the
+/// sending host learned.
+#[derive(Default, Deserialize)]
+struct ImportAccount {
+    provider: String,
+    #[serde(default)]
+    secret: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    proxy_url: Option<String>,
+    #[serde(default)]
+    meta: Option<Value>,
+}
+
+/// A finished login on its way to a peer: everything the import body carries except the
+/// credential itself.
+struct ForwardedLogin {
+    peer_id: String,
+    provider_id: String,
+    name: String,
+    label: Option<String>,
+    group: Option<String>,
+    proxy_url: Option<String>,
+}
+
+/// Everything [`Surface::verify_and_upsert`] needs; cloneable so an import can retry the
+/// read-only verification once.
+#[derive(Clone)]
+struct AccountVerify {
+    provider: String,
+    name: String,
+    label: Option<String>,
+    group: Option<String>,
+    plan: Option<String>,
+    priority: Option<i32>,
+    proxy_url: Option<String>,
+    secret: Secret,
+    identity: Option<String>,
+    meta: Value,
+    timeout: Duration,
+}
+
+/// First non-empty string among `keys`, for the identity fields a peer may send.
+fn meta_text(meta: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        meta.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// The peer's own error message from an import answer; never the raw body, which could echo
+/// the credential back.
+fn peer_error_message(body: &[u8]) -> String {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "the peer refused the account".to_string())
+}
+
 #[derive(Default, Deserialize)]
 struct PatchAccount {
     #[serde(default)]
     label: Option<String>,
+    /// Command Code's selected model set (PRD §7 account actions).
+    #[serde(default)]
+    models: Option<Vec<String>>,
+    /// FreePi's per-account ad switch; the provider setting stays the default.
+    #[serde(default)]
+    auto_ad: Option<bool>,
     #[serde(default)]
     group: Option<String>,
     #[serde(default)]
@@ -3347,6 +4430,12 @@ struct StartLogin {
     group: Option<String>,
     #[serde(default)]
     proxy_url: Option<String>,
+    /// Peer id that receives the finished credential; empty saves locally.
+    #[serde(default)]
+    target_peer: Option<String>,
+    /// Log in again: replace this account's credential instead of adding a row.
+    #[serde(default)]
+    account_id: Option<String>,
 }
 
 /// Query parameters of `GET /api/admin/accounts`.
@@ -3357,11 +4446,13 @@ pub struct AccountQuery {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
     pub q: Option<String>,
 }
 
 pub fn account_json(row: &AccountRow, quota: Option<&Quota>) -> Value {
-    account_json_full(row, quota, &HashMap::new(), false)
+    account_json_full(row, quota, &HashMap::new(), false, None)
 }
 
 fn account_json_full(
@@ -3369,6 +4460,7 @@ fn account_json_full(
     quota: Option<&Quota>,
     forecasts: &HashMap<String, i64>,
     linked_to_agy: bool,
+    cooldown: Option<(i64, Option<String>)>,
 ) -> Value {
     let details = public_details(&row.meta);
     let buckets: Vec<Value> = quota
@@ -3413,12 +4505,18 @@ fn account_json_full(
     if linked_to_agy {
         value["linked_to_agy"] = json!(true);
     }
+    if let Some((until_ms, reason)) = cooldown {
+        value["cooldown_until_ms"] = json!(until_ms);
+        if let Some(reason) = reason {
+            value["cooldown_reason"] = json!(reason);
+        }
+    }
     value
 }
 
 /// Only facts a dashboard card shows. Session ids, cookies and tokens never leave the store.
 fn public_details(meta: &Value) -> Value {
-    const PUBLIC: [&str; 8] = [
+    const PUBLIC: [&str; 9] = [
         "handle",
         "email",
         "tier",
@@ -3426,6 +4524,7 @@ fn public_details(meta: &Value) -> Value {
         "in_flight",
         "token_expires_ms",
         "auto_ad",
+        "models",
         "plan",
     ];
     let mut out = serde_json::Map::new();
@@ -3437,6 +4536,24 @@ fn public_details(meta: &Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// One catalog row as the dashboard shows it; the effective values already include an
+/// override, and `overridden` says whether one exists.
+pub fn model_json(row: &ob_store::ModelRow) -> Value {
+    json!({
+        "id": format!("{}/{}", row.provider, row.id),
+        "provider": row.provider,
+        "upstream_id": row.id,
+        "display": row.display,
+        "context": row.context,
+        "caps": caps_json(&row.caps),
+        "status": model_status(row),
+        "new": row.state == "new",
+        "gone": row.state == "gone",
+        "overridden": row.overridden,
+        "last_seen_ms": row.last_seen_at_ms,
+    })
 }
 
 pub fn caps_json(caps: &ob_core::Caps) -> Value {
@@ -3663,6 +4780,8 @@ pub struct RequestQuery {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
     pub q: Option<String>,
     #[serde(default)]
     pub cursor: Option<String>,
@@ -3748,6 +4867,55 @@ fn parse_cursor(cursor: &str) -> Option<(i64, String)> {
 }
 
 /// Lower median of the samples; `None` when nothing was measured.
+/// Applies the owner's system prompt to each router attempt (PRD §5.16).
+struct StorePromptHook {
+    store: ob_store::Store,
+}
+
+impl ob_router::PromptHook for StorePromptHook {
+    fn prepare(
+        &self,
+        request: &mut ChatRequest,
+        requested: &Target,
+        target: &Target,
+    ) -> Option<(String, i64)> {
+        let (row, text) = resolve_prompt_from(&self.store, requested, target)
+            .ok()
+            .flatten()?;
+        apply_prompt_text(&mut request.messages, &row.mode, &text);
+        Some((row.id, row.version))
+    }
+}
+
+/// Precedence: the attempt's model, then the requested combo/auto, then the attempt's
+/// provider (PRD §5.16).
+fn resolve_prompt_from(
+    store: &ob_store::Store,
+    requested: &Target,
+    target: &Target,
+) -> Result<Option<(SystemPromptRow, String)>, ApiError> {
+    let prompts = store.list_system_prompts(None, None)?;
+    let pick = |kind: &str, name: &str| {
+        prompts
+            .iter()
+            .find(|row| row.target_kind == kind && row.target == name && row.enabled)
+    };
+    let found = pick("model", &format!("{}/{}", target.provider, target.model))
+        .or_else(|| pick("model", &target.model))
+        .or_else(|| match requested.provider.as_str() {
+            "combo" => pick("combo", &requested.model),
+            "auto" => pick("auto", &format!("auto/{}", requested.model))
+                .or_else(|| pick("auto", &requested.model)),
+            _ => None,
+        })
+        .or_else(|| pick("provider", &target.provider));
+    let Some(row) = found else {
+        return Ok(None);
+    };
+    let text = render_prompt(&row.text, &target.model, &target.provider);
+    Ok(Some((row.clone(), text)))
+}
+
 fn percentile_50(samples: &mut [u32]) -> Option<u32> {
     if samples.is_empty() {
         return None;
@@ -4109,5 +5277,90 @@ mod peer_url_tests {
         assert!(!peer_url_allowed("http://169.254.169.254"));
         assert!(!peer_url_allowed("https://[fe80::1]"));
         assert!(!peer_url_allowed("ftp://127.0.0.1"));
+    }
+}
+
+#[cfg(test)]
+mod pool_eta_tests {
+    use super::*;
+    use ob_core::{AccountId, Quota, QuotaBucket};
+
+    fn quota(bucket: &str, remaining: f64, reset_at_ms: Option<i64>) -> Quota {
+        Quota {
+            buckets: vec![QuotaBucket {
+                bucket: bucket.to_string(),
+                group: None,
+                remaining,
+                total: Some(1.0),
+                reset_at_ms,
+                synthetic: false,
+            }],
+        }
+    }
+
+    fn samples(now: tokio::time::Instant) -> Vec<Sample> {
+        vec![
+            Sample {
+                at: now - Duration::from_secs(600),
+                remaining: 1.0,
+            },
+            Sample {
+                at: now,
+                remaining: 0.9,
+            },
+        ]
+    }
+
+    #[test]
+    fn the_pool_is_dry_only_when_every_account_is_forecast_to_empty() {
+        let now = tokio::time::Instant::now();
+        let at = now_ms();
+        let a = AccountId("a".to_string());
+        let b = AccountId("b".to_string());
+        let accounts = vec![(a.clone(), "p".to_string()), (b.clone(), "p".to_string())];
+        let quotas = HashMap::from([
+            (a.clone(), quota("day", 0.9, None)),
+            (b.clone(), quota("day", 0.9, None)),
+        ]);
+        let mut forecast = HashMap::from([(
+            a.clone(),
+            HashMap::from([("day".to_string(), samples(now))]),
+        )]);
+        // `a` empties in 5400 s; `b` empties in 1800 s, so the pool lasts 5400 s.
+        forecast.insert(
+            b.clone(),
+            HashMap::from([(
+                "day".to_string(),
+                vec![
+                    Sample {
+                        at: now - Duration::from_secs(600),
+                        remaining: 0.8,
+                    },
+                    Sample {
+                        at: now,
+                        remaining: 0.6,
+                    },
+                ],
+            )]),
+        );
+        let etas = pool_etas(&accounts, &quotas, &forecast, now, at);
+        assert_eq!(etas.len(), 1, "{etas:?}");
+        assert_eq!(etas[0].0, "p");
+        assert_eq!(etas[0].1, at + 5_400_000);
+
+        // One account without a forecast makes the pool ETA unknown.
+        forecast.remove(&b);
+        assert!(pool_etas(&accounts, &quotas, &forecast, now, at).is_empty());
+
+        // A bucket that resets before it empties never exhausts.
+        forecast.insert(
+            b.clone(),
+            HashMap::from([("day".to_string(), samples(now))]),
+        );
+        let reset_quotas = HashMap::from([
+            (a, quota("day", 0.9, None)),
+            (b, quota("day", 0.9, Some(at + 60_000))),
+        ]);
+        assert!(pool_etas(&accounts, &reset_quotas, &forecast, now, at).is_empty());
     }
 }

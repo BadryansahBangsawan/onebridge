@@ -241,6 +241,18 @@ impl Loginer for FreepiProvider {
                 ChatError::new(Kind::Auth, "FreePi credential has no token")
                     .with_code("missing_token")
             })?;
+        self.verify_token(token, proxy_url).await
+    }
+}
+
+impl FreepiProvider {
+    /// The `/me` check shared by the login flow and `Provider::check_credential`
+    /// (PRD §5.6.3): a 2xx answer with `ok != false` proves the token, 401/403 rejects it.
+    pub(crate) async fn verify_token(
+        &self,
+        token: &str,
+        proxy_url: Option<&str>,
+    ) -> Result<(), ChatError> {
         let client = self.inner.client_for_proxy(proxy_url)?;
         let (status, raw) = get_json(
             &client,
@@ -275,9 +287,7 @@ impl Loginer for FreepiProvider {
         }
         Ok(())
     }
-}
 
-impl FreepiProvider {
     fn login_timeout(&self) -> Duration {
         self.inner.cfg.http.header_timeout.min(LOGIN_TIMEOUT)
     }

@@ -14,8 +14,11 @@ function NotFound() {
   }, []);
   return (
     <main className="grid min-h-dvh place-items-center p-6">
-      <div className="flex flex-col items-center text-center">
-        <Mark size={40} />
+      <div className="panel flex w-full max-w-[400px] flex-col items-center p-7 text-center">
+        <div className="flex items-center gap-2.5">
+          <Mark size={36} />
+          <span className="rounded-lg bg-panel-2 px-2 py-0.5 text-xs font-semibold text-fg-2 num">404</span>
+        </div>
         <h1 className="mt-6 text-2xl font-semibold">This page doesn't exist</h1>
         <p className="mt-2 text-sm text-fg-2">The link may be old, or the address has a typo.</p>
         <Link

@@ -121,6 +121,11 @@ pub fn plan(options: &Options) -> Vec<Planned> {
     planned
 }
 
+/// The file the dashboard's import page names for this source.
+pub fn survey_path(options: &Options) -> PathBuf {
+    credentials_path(options)
+}
+
 fn credentials_path(options: &Options) -> PathBuf {
     if let Some(path) = options.explicit_file(Source::Freepi) {
         return path;

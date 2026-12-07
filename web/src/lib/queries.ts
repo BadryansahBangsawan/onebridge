@@ -8,11 +8,22 @@ import {
   type SettingsMap,
 } from "./api";
 
+/** Always reads the local host's capabilities so auth and shell boot never depend on a peer. */
 export const capabilitiesQuery = queryOptions({
   queryKey: ["capabilities"],
-  queryFn: api.capabilities,
+  queryFn: api.localCapabilities,
   staleTime: 60_000,
 });
+
+/** Reads a peer's capabilities through the proxy; fails fast when the peer is unreachable. */
+export function peerCapabilitiesQuery(peerId: string) {
+  return queryOptions({
+    queryKey: ["peer-capabilities", peerId],
+    queryFn: () => api.peerCapabilities(peerId),
+    staleTime: 30_000,
+    retry: false,
+  });
+}
 
 export const keysQuery = queryOptions({ queryKey: ["keys"], queryFn: api.keys.list });
 
@@ -105,3 +116,10 @@ export function requestsQuery(filters: RequestFilters) {
     staleTime: 5_000,
   });
 }
+
+/** Last-30-day accounts, keys and error codes for the Logs filter dropdowns. */
+export const requestFacetsQuery = queryOptions({
+  queryKey: ["request-facets"],
+  queryFn: api.requests.facets,
+  staleTime: 30_000,
+});

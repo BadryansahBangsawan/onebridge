@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
-import type { R2Settings, RetentionSettings, TelegramSettings } from "../../lib/api";
+import type { R2Settings, RetentionSettings } from "../../lib/api";
 import {
+  DEFAULT_R2_SETTINGS,
   egressProviders,
   egressWrite,
   formatBytes,
   formatUptime,
   intError,
+  normalizeR2,
+  normalizeTelegram,
   peerUrlError,
   proxyUrlError,
   r2Body,
@@ -13,6 +16,7 @@ import {
   retentionErrors,
   secretWrite,
   telegramBody,
+  telegramErrors,
 } from "./form";
 
 const retention: RetentionSettings = { request_days: 14, events_days: 14, backup_keep: 7 };
@@ -79,20 +83,42 @@ describe("egress", () => {
   });
 });
 
-describe("telegramBody", () => {
-  const settings: TelegramSettings = {
+describe("telegram", () => {
+  const settings = normalizeTelegram({
     enabled: true,
     chat_id: " 42 ",
     bot_token_set: true,
     bot_token_hint: "abcd",
-  };
-
-  it("leaves the token out when the field is blank", () => {
-    expect(telegramBody(settings, "")).toEqual({ enabled: true, chat_id: "42" });
   });
 
-  it("sends a typed token", () => {
-    expect(telegramBody(settings, "123:abc")).toMatchObject({ bot_token: "123:abc" });
+  it("defaults quota_low_percent to 10 when absent and validates 1–50", () => {
+    expect(settings.quota_low_percent).toBe(10);
+    expect(telegramErrors(settings)).toEqual({});
+    expect(telegramErrors({ ...settings, quota_low_percent: 1 })).toEqual({});
+    expect(telegramErrors({ ...settings, quota_low_percent: 50 })).toEqual({});
+    expect(telegramErrors({ ...settings, quota_low_percent: 0 })).toEqual({
+      quota_low_percent: "Between 1 and 50.",
+    });
+    expect(telegramErrors({ ...settings, quota_low_percent: 51 })).toEqual({
+      quota_low_percent: "Between 1 and 50.",
+    });
+  });
+
+  it("leaves the token out when the field is blank and includes quota_low_percent", () => {
+    expect(telegramBody(settings, "")).toEqual({
+      enabled: true,
+      chat_id: "42",
+      quota_low_percent: 10,
+    });
+  });
+
+  it("sends a typed token and custom quota_low_percent", () => {
+    expect(telegramBody({ ...settings, quota_low_percent: 25 }, "123:abc")).toEqual({
+      enabled: true,
+      chat_id: "42",
+      quota_low_percent: 25,
+      bot_token: "123:abc",
+    });
   });
 });
 
@@ -124,6 +150,34 @@ describe("r2", () => {
     });
     expect(r2Body(r2, "")).not.toHaveProperty("secret_access_key");
     expect(r2Body(r2, "sec")).toMatchObject({ secret_access_key: "sec" });
+  });
+
+  it("normalizes a partial unconfigured server payload ({secret_set: false}) with the full R2 default shape", () => {
+    const normalized = normalizeR2({ secret_set: false });
+    expect(normalized).toEqual(DEFAULT_R2_SETTINGS);
+    expect(normalized).toEqual({
+      enabled: false,
+      account_id: "",
+      bucket: "",
+      access_key_id: "",
+      secret_set: false,
+      secret_hint: undefined,
+      prefix: "onebridge/",
+      keep_days: 30,
+    });
+    expect(r2Errors(normalized)).toEqual({});
+    expect(r2Body(normalized, "")).toEqual({
+      enabled: false,
+      account_id: "",
+      bucket: "",
+      access_key_id: "",
+      prefix: "onebridge/",
+      keep_days: 30,
+    });
+  });
+
+  it("preserves an explicitly empty prefix when returned by the server", () => {
+    expect(normalizeR2({ ...DEFAULT_R2_SETTINGS, prefix: "" }).prefix).toBe("");
   });
 });
 

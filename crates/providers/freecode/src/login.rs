@@ -251,14 +251,30 @@ impl Loginer for FreecodeProvider {
 
     async fn verify(&self, cred: &NewCredential, proxy_url: Option<&str>) -> Result<(), ChatError> {
         let credential = Credential::parse(&cred.secret)?;
+        self.verify_credential(&credential, &cred.identity, &cred.meta, proxy_url)
+            .await
+    }
+}
+
+impl FreecodeProvider {
+    /// Proves a credential against the cheapest authenticated endpoint this provider
+    /// already calls (funded models). Shared by the login flow and
+    /// `Provider::check_credential` (PRD §5.6.3).
+    pub(crate) async fn verify_credential(
+        &self,
+        credential: &Credential,
+        identity_hint: &str,
+        meta: &Value,
+        proxy_url: Option<&str>,
+    ) -> Result<(), ChatError> {
         let api_url = if credential.api_url.is_empty() {
             self.cfg.api_url.clone()
         } else {
             credential.api_url.clone()
         };
-        let installation = identity::installation_from_meta(&cred.meta)
-            .unwrap_or_else(|| identity::derived_installation(&cred.identity));
-        let machine = cred.meta.get("machine_identity").and_then(Value::as_str);
+        let installation = identity::installation_from_meta(meta)
+            .unwrap_or_else(|| identity::derived_installation(identity_hint));
+        let machine = meta.get("machine_identity").and_then(Value::as_str);
         let headers = identity::headers(&self.cfg.client_version, &installation, machine);
         let url = format!("{api_url}/api/workspace/funded-models");
         let response = self

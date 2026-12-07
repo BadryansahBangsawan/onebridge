@@ -1679,12 +1679,14 @@ impl McpServer {
                     // The admin contract pauses by status; `disabled` is not patched directly.
                     self.surface
                         .patch_account(id, json!({"status": "paused"}))
+                        .await
                         .map_err(|error| error.message)?;
                     out.push(json!({"id": id, "status": "paused"}));
                 }
                 "resume" => {
                     self.surface
                         .patch_account(id, json!({"status": "active"}))
+                        .await
                         .map_err(|error| error.message)?;
                     out.push(json!({"id": id, "status": "active"}));
                 }
@@ -1700,6 +1702,7 @@ impl McpServer {
                     let value = self
                         .surface
                         .patch_account(id, json!({"priority": priority}))
+                        .await
                         .map_err(|error| error.message)?;
                     out.push(json!({"id": id, "account": value}));
                 }

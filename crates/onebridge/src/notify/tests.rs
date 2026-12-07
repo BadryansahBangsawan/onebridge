@@ -365,6 +365,22 @@ fn dedupe_window_is_one_hour() {
 #[tokio::test]
 async fn worker_reads_the_event_bus() {
     let fixture = fixture();
+    // A second active account keeps the derived provider health at "limited", so this test
+    // counts the cooling message alone; provider:down has its own test.
+    fixture
+        .store
+        .upsert_account(NewAccount {
+            provider: "freepi".to_string(),
+            name: "secondary".to_string(),
+            identity: None,
+            label: None,
+            group: None,
+            plan: None,
+            proxy_url: None,
+            secret: Secret::new(b"session-2".to_vec()),
+            meta: json!({}),
+        })
+        .expect("second account");
     let notifier = notifier(&fixture);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(notifier.run(stop_rx));
@@ -454,4 +470,74 @@ fn telegram_errors_never_show_the_url_or_token() {
         assert!(!text.contains("123:abc"), "{text}");
         assert!(!text.contains("api.telegram.org"), "{text}");
     }
+}
+
+#[tokio::test]
+async fn provider_down_pool_eta_and_backup_failure_use_their_own_keys() {
+    let fixture = fixture();
+    let notifier = notifier(&fixture);
+    let down = |health: &str| Event {
+        ts_ms: now_ms(),
+        level: Level::Error,
+        kind: "provider.health".to_string(),
+        provider: Some("freepi".to_string()),
+        account_id: None,
+        request_id: None,
+        message: format!("provider freepi is {health}"),
+        data: json!({"id": "freepi", "health": health}),
+    };
+    // Only the transition into down alerts; a repeated down event is quiet.
+    notifier.handle(&down("healthy")).await;
+    notifier.handle(&down("down")).await;
+    notifier.handle(&down("down")).await;
+    assert_eq!(fixture.api.sent().len(), 1, "{:?}", fixture.api.sent());
+    assert!(fixture.api.sent()[0].1.contains("freepi"));
+    assert!(fixture.state.sent_at("provider:down:freepi").is_some());
+
+    let eta = Event {
+        ts_ms: now_ms(),
+        level: Level::Warn,
+        kind: "provider.pool_eta".to_string(),
+        provider: Some("gemini".to_string()),
+        account_id: None,
+        request_id: None,
+        message: "pool gemini is running dry".to_string(),
+        data: json!({"provider": "gemini", "eta_ms": now_ms() + 20 * 60_000}),
+    };
+    notifier.handle(&eta).await;
+    assert_eq!(fixture.api.sent().len(), 2);
+    assert!(fixture.state.sent_at("pool:eta:gemini").is_some());
+    assert!(
+        fixture.api.sent()[1].1.contains("20m"),
+        "{:?}",
+        fixture.api.sent()
+    );
+
+    let backup = Event {
+        ts_ms: now_ms(),
+        level: Level::Error,
+        kind: "job.failed".to_string(),
+        provider: None,
+        account_id: None,
+        request_id: None,
+        message: "backup: failed: disk full".to_string(),
+        data: json!({"job": "backup"}),
+    };
+    notifier.handle(&backup).await;
+    assert_eq!(fixture.api.sent().len(), 3);
+    assert!(fixture.state.sent_at("backup:failed").is_some());
+    assert!(
+        fixture.api.sent()[2].1.contains("disk full"),
+        "{:?}",
+        fixture.api.sent()
+    );
+
+    // Other job failures are not backup alerts.
+    let rollup = Event {
+        data: json!({"job": "rollup"}),
+        kind: "job.failed".to_string(),
+        ..backup.clone()
+    };
+    notifier.handle(&rollup).await;
+    assert_eq!(fixture.api.sent().len(), 3);
 }

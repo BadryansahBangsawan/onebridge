@@ -1,8 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Route, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { type FormEvent, useState } from "react";
 import { type Alias, type AliasKind, ApiError, api, type NewAlias, type Provider } from "../../lib/api";
 import { aliasesQuery, providersQuery } from "../../lib/queries";
+import { useOnce } from "../../lib/useOnce";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Dialog } from "../../ui/Dialog";
@@ -167,8 +168,15 @@ function AddAliasDialog({
     mutationFn: (body: NewAlias) => api.aliases.create(body),
     onSuccess: onSaved,
   });
+  const send = useOnce((body: NewAlias) => create.mutateAsync(body));
 
   const duplicate = create.error instanceof ApiError && create.error.code === "alias_exists";
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    setTouched(true);
+    if (!errors.from && !errors.to) void send(aliasBody(draft));
+  }
 
   return (
     <Dialog
@@ -188,19 +196,17 @@ function AddAliasDialog({
           </Button>
           <Button
             variant="primary"
+            type="submit"
+            form="add-alias-form"
             disabled={create.isPending}
             busy={create.isPending}
-            onClick={() => {
-              setTouched(true);
-              if (!errors.from && !errors.to) create.mutate(aliasBody(draft));
-            }}
           >
             {create.isPending ? "Saving…" : "Add alias"}
           </Button>
         </>
       }
     >
-      <div className="flex flex-col gap-4">
+      <form id="add-alias-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
         <Field label="Kind" hint="Model aliases map one model id to another; prefix aliases map a namespace.">
           {({ id }) => (
             <Select
@@ -260,14 +266,14 @@ function AddAliasDialog({
             <>
               <TextInput
                 id={id}
-                list={id}
+                list={`${id}-providers`}
                 value={draft.provider}
                 onChange={(e) => setDraft({ ...draft, provider: e.target.value })}
                 autoComplete="off"
                 spellCheck={false}
                 placeholder="gemini"
               />
-              <datalist id={id}>
+              <datalist id={`${id}-providers`}>
                 {providers.map((p) => (
                   <option key={p.id} value={p.kind} />
                 ))}
@@ -286,7 +292,7 @@ function AddAliasDialog({
             {errorText(create.error)}
           </p>
         )}
-      </div>
+      </form>
     </Dialog>
   );
 }

@@ -376,3 +376,56 @@ async fn two_parallel_errors_report_one_ad() {
         1
     );
 }
+
+#[tokio::test]
+async fn auto_ad_can_be_turned_off_without_a_restart() {
+    let upstream = FakeUpstream::start(vec![ads_needed("live-off-model")])
+        .await
+        .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_config| {});
+    let acc = account("acc-live", "t", json!({"session_id": "s"}));
+    freepi.apply_settings(&json!({"auto_ad": false}));
+
+    let error = match freepi
+        .chat(&acc, request("live-off-model", true, false))
+        .await
+    {
+        Ok(_) => panic!("auto_ad off must surface ads_required"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert!(
+        !upstream
+            .requests()
+            .iter()
+            .any(|request| request.path.starts_with("/ads"))
+    );
+}
+
+#[tokio::test]
+async fn the_scheduled_job_reports_one_ad_for_a_used_account() {
+    let pixel = pixel_upstream().await;
+    let upstream = FakeUpstream::start(ad_chain(&pixel)).await.unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_config| {});
+    let acc = account("acc-scheduled", "t", json!({"session_id": "s"}));
+
+    assert!(freepi.scheduled_account_task(&acc).await);
+    // The 10 s throttle turns the second call into a no-op without another upstream request.
+    assert!(freepi.scheduled_account_task(&acc).await);
+    let ads: Vec<_> = upstream
+        .requests()
+        .into_iter()
+        .filter(|request| request.path.starts_with("/ads"))
+        .collect();
+    assert_eq!(
+        ads.len(),
+        2,
+        "one /ads/next and one /ads/impression: {ads:?}"
+    );
+
+    let off = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
+        config.auto_ad = false;
+    });
+    let other = account("acc-scheduled-off", "t", json!({"session_id": "s2"}));
+    assert!(!off.scheduled_account_task(&other).await);
+}

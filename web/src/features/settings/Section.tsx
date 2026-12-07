@@ -43,13 +43,15 @@ export function FormFooter({
   error,
   disabled,
   label = "Save",
+  submit = false,
 }: {
-  onSave: () => void;
+  onSave?: () => void;
   pending: boolean;
   saved: boolean;
   error: unknown;
   disabled?: boolean;
   label?: string;
+  submit?: boolean;
 }) {
   return (
     <div className="mt-4 flex flex-wrap items-center justify-end gap-3 border-t border-line pt-4">
@@ -63,7 +65,13 @@ export function FormFooter({
           {errorText(error)}
         </span>
       )}
-      <Button variant="primary" onClick={onSave} disabled={disabled || pending} busy={pending}>
+      <Button
+        variant="primary"
+        type={submit ? "submit" : "button"}
+        onClick={submit ? undefined : onSave}
+        disabled={disabled || pending}
+        busy={pending}
+      >
         {pending ? "Saving…" : label}
       </Button>
     </div>

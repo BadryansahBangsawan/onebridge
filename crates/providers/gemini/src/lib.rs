@@ -326,6 +326,73 @@ impl GeminiProvider {
 }
 
 impl GeminiProvider {
+    /// Rotates this account's cookies now, through the same two paths the scheduled job uses
+    /// (PRD §7 account action). Saves the new credential through the sink and updates the
+    /// provider's in-memory jar.
+    pub async fn rotate_account(&self, account: &Account) -> Result<(), ChatError> {
+        let client = self.inner.clients.get(account.proxy_url.as_deref())?;
+        let mut credential = Credential::from_account(account)?;
+        let before = credential.jar.header();
+        // A manual click must not be swallowed by the 60 s sentinel gate.
+        self.inner.rotator.allow_now(account.id.0.as_str());
+        let now = Instant::now();
+        let rotation = self
+            .inner
+            .rotator
+            .rotate(
+                &client,
+                &self.inner.config.rotate_post_url,
+                &self.inner.config.rotate_page_url,
+                account.id.0.as_str(),
+                &mut credential.jar,
+                now,
+            )
+            .await?;
+        if let Some(401 | 403) = rotation.status {
+            return Err(ChatError::new(
+                Kind::Auth,
+                "gemini rejected the cookie rotation; sign in again",
+            )
+            .with_code("upstream_auth_error"));
+        }
+        if rotation.status == Some(429) {
+            return Err(
+                ChatError::new(Kind::RateLimit, "gemini throttled the rotation")
+                    .with_code("rate_limited")
+                    .with_retry_after(rotation.retry_after.unwrap_or(Duration::from_secs(30))),
+            );
+        }
+        let changed = rotation.rotated || credential.jar.header() != before;
+        if changed {
+            if let Some(sink) = &self.inner.sink {
+                sink.save(&account.id, credential.to_secret(), None)
+                    .await
+                    .map_err(|error| {
+                        ChatError::new(
+                            Kind::Upstream,
+                            format!("rotated cookies could not be saved: {}", error.message),
+                        )
+                        .with_code("save_failed")
+                    })?;
+            }
+            let state = self
+                .inner
+                .accounts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&account.id)
+                .cloned();
+            if let Some(state) = state {
+                *state.credential.write().unwrap_or_else(|e| e.into_inner()) = credential.clone();
+                *state
+                    .next_rotate_due
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(now + rotation.next_interval);
+            }
+        }
+        Ok(())
+    }
+
     /// Runs a grounded web search as a temporary Gemini chat so the research thread never
     /// lands in the account's conversation list and never enters the continuation cache.
     /// `model` empty means the account's first catalog entry (the router can pass an override).
@@ -831,6 +898,10 @@ impl GeminiProvider {
 impl Provider for GeminiProvider {
     fn id(&self) -> &str {
         "gemini"
+    }
+
+    async fn rotate_credential(&self, acc: &Account) -> Result<(), ChatError> {
+        self.rotate_account(acc).await
     }
 
     async fn models(&self, account: &Account) -> Result<Vec<Model>, ChatError> {

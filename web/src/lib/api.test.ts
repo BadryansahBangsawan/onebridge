@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api } from "./api";
+import { ApiError, adminPath, api, getActivePeer, setActivePeer } from "./api";
 
 function reply(status: number, body?: unknown, headers: Record<string, string> = {}) {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -8,7 +8,11 @@ function reply(status: number, body?: unknown, headers: Record<string, string> =
   });
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  setActivePeer(null);
+  localStorage.clear();
+  vi.unstubAllGlobals();
+});
 
 describe("api", () => {
   it("returns parsed JSON on success", async () => {
@@ -87,20 +91,40 @@ describe("api", () => {
     await api.providers.test("nexa");
     expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/providers/nexa/test");
     expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({});
+
+    await api.providers.testAll();
+    expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/admin/test-all");
+    expect(fetchMock.mock.calls[2]?.[1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({});
+
+    await api.providers.testAll(["freepi", "gemini"]);
+    expect(fetchMock.mock.calls[3]?.[0]).toBe("/api/admin/test-all");
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toEqual({
+      providers: ["freepi", "gemini"],
+    });
   });
 
-  it("drives the login flow endpoints", async () => {
+  it("drives the login flow endpoints including target_peer and peer account creation", async () => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
-      reply(200, { id: "l1", state: "pending" }),
+      reply(200, { id: "l1", state: "pending", target_peer: "p1" }),
     );
     vi.stubGlobal("fetch", fetchMock);
-    await api.loginFlows.start({ provider: "freecode", label: "work" });
+    await api.loginFlows.start({ provider: "freecode", label: "work", target_peer: "p1" });
     expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/admin/login/start");
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      provider: "freecode",
+      label: "work",
+      target_peer: "p1",
+    });
     await api.loginFlows.poll("l1");
     expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/login/l1");
     await api.loginFlows.cancel("l1");
     expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/admin/login/l1");
     expect(fetchMock.mock.calls[2]?.[1]?.method).toBe("DELETE");
+
+    await api.accounts.create({ provider: "commandcode", name: "cc1", secret: "user_123" }, "p1");
+    expect(fetchMock.mock.calls[3]?.[0]).toBe("/api/admin/peers/p1/accounts");
+    expect(fetchMock.mock.calls[3]?.[1]?.method).toBe("POST");
   });
 
   it("syncs models and keeps the upstream error code", async () => {
@@ -112,17 +136,28 @@ describe("api", () => {
     expect(err).toMatchObject({ status: 400, code: "invalid_request" });
   });
 
-  it("builds the request log query with cursor, filters and limit", async () => {
+  it("builds the request log query with cursor, filters, error_code and facets", async () => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
       reply(200, { items: [], next_cursor: null }),
     );
     vi.stubGlobal("fetch", fetchMock);
-    await api.requests.list({ provider: "gemini", status: "error", q: "slow", limit: 100, cursor: "c2" });
+    await api.requests.list({
+      provider: "gemini",
+      status: "error",
+      error_code: "rate_limited",
+      account_id: "acc-1",
+      key_id: "key-1",
+      q: "slow",
+      limit: 100,
+      cursor: "c2",
+    });
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      "/api/admin/requests?provider=gemini&status=error&q=slow&cursor=c2&limit=100",
+      "/api/admin/requests?provider=gemini&account_id=acc-1&key_id=key-1&status=error&error_code=rate_limited&q=slow&cursor=c2&limit=100",
     );
     await api.requests.get("req/1");
     expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/requests/req%2F1");
+    await api.requests.facets();
+    expect(fetchMock.mock.calls[2]?.[0]).toBe("/api/admin/requests/facets");
   });
 
   it("asks usage for the selected window and provider", async () => {
@@ -208,5 +243,94 @@ describe("api", () => {
     expect(init.method).toBe("POST");
     expect(new Headers(init.headers).get("content-type")).toBe("application/json");
     expect(JSON.parse(String(init.body))).toEqual({ admin_key: "secret" });
+  });
+
+  it("routes /api/admin/* through the active peer proxy, persists in localStorage, and keeps local-only endpoints unproxied", async () => {
+    const fetchMock = vi.fn(async (path: string, _init?: RequestInit) =>
+      reply(
+        200,
+        path === "/api/admin/peers"
+          ? [
+              {
+                id: "peer/bb",
+                name: "bbserver",
+                url: "http://127.0.0.1:20196",
+                admin_key_hint: "1234",
+                cf_client_id_set: false,
+                status: "healthy",
+              },
+            ]
+          : {},
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(getActivePeer()).toBeNull();
+    setActivePeer("peer/bb");
+    expect(getActivePeer()).toBe("peer/bb");
+    expect(localStorage.getItem("ob.host.peer")).toBe("peer/bb");
+    expect(adminPath("/api/admin/overview")).toBe("/api/admin/peers/peer%2Fbb/overview");
+
+    await api.overview();
+    await api.accounts.list({ provider: "gemini" });
+    await api.capabilities();
+    await api.localCapabilities();
+    const peers = await api.peers.list();
+    expect(peers[0]?.status).toBe("ok");
+    await api.logout();
+
+    expect(fetchMock.mock.calls.map(([p]) => p)).toEqual([
+      "/api/admin/peers/peer%2Fbb/overview",
+      "/api/admin/peers/peer%2Fbb/accounts?provider=gemini",
+      "/api/admin/peers/peer%2Fbb/capabilities",
+      "/api/admin/capabilities",
+      "/api/admin/peers",
+      "/api/admin/session",
+    ]);
+
+    // Existing peer-prefixed calls are never double-prefixed.
+    await api.accounts.create({ provider: "commandcode", name: "cc1", secret: "user_1" }, "peer/bb");
+    expect(fetchMock.mock.calls[6]?.[0]).toBe("/api/admin/peers/peer%2Fbb/accounts");
+
+    setActivePeer(null);
+    expect(localStorage.getItem("ob.host.peer")).toBeNull();
+    await api.overview();
+    expect(fetchMock.mock.calls[7]?.[0]).toBe("/api/admin/overview");
+  });
+
+  it("supports account rotate, commandcode models patch, and freepi auto_ad patch", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => reply(200, { id: "a1" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.accounts.rotate("a/1");
+    expect(fetchMock.mock.calls[0]).toEqual([
+      "/api/admin/accounts/a%2F1/rotate",
+      expect.objectContaining({ method: "POST" }),
+    ]);
+
+    await api.accounts.update("a1", { models: ["deepseek/deepseek-v4-pro"] });
+    expect(fetchMock.mock.calls[1]).toEqual([
+      "/api/admin/accounts/a1",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ models: ["deepseek/deepseek-v4-pro"] }),
+      }),
+    ]);
+
+    await api.accounts.update("a2", { auto_ad: true });
+    expect(fetchMock.mock.calls[2]).toEqual([
+      "/api/admin/accounts/a2",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ auto_ad: true }),
+      }),
+    ]);
+
+    await api.loginFlows.start({ provider: "freepi", account_id: "acc-fp-1" });
+    expect(fetchMock.mock.calls[3]?.[0]).toBe("/api/admin/login/start");
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toEqual({
+      provider: "freepi",
+      account_id: "acc-fp-1",
+    });
   });
 });
