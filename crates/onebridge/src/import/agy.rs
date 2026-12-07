@@ -5,6 +5,7 @@
 //! `models.json` is the agy catalog and is re-read by `ob-agy`; it is not account state.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use ob_core::Secret;
 use ob_store::NewAccount;
@@ -38,6 +39,13 @@ struct Profile {
     added_at: Option<String>,
     #[serde(default)]
     last_used: Option<String>,
+}
+
+/// The directory the dashboard's import page names for this source.
+pub fn survey_path(options: &Options) -> PathBuf {
+    options
+        .state_dir(Source::Agy, "AGYP_HOME", ".agy-profiler")
+        .join("profiles.json")
 }
 
 pub fn plan(options: &Options) -> Vec<Planned> {

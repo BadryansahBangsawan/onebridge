@@ -87,6 +87,11 @@ pub fn plan(options: &Options) -> Vec<Planned> {
     planned
 }
 
+/// The file the dashboard's import page names for this source.
+pub fn survey_path(options: &Options) -> PathBuf {
+    local_auth_path(options)
+}
+
 fn local_auth_path(options: &Options) -> PathBuf {
     if let Some(path) = options.explicit_file(Source::Commandcode) {
         return path;

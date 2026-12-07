@@ -302,6 +302,17 @@ pub(crate) async fn create_key(
         .into_response())
 }
 
+pub(crate) async fn rotate_key(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Response> {
+    let (key, token) = ctx.store.rotate_api_key(&id).map_err(store_error)?;
+    let token = token
+        .expose_str()
+        .ok_or_else(|| store_error(StoreError::Seal))?;
+    Ok(Json(json!({"key": key, "token": token})))
+}
+
 pub(crate) async fn revoke_key(
     State(ctx): State<Ctx>,
     Path(id): Path<String>,

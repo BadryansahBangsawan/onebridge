@@ -428,10 +428,17 @@ impl Notifier {
         }
         let threshold = self
             .store
-            .setting("telegram.quota_low_percent")
+            .setting("telegram")
             .ok()
             .flatten()
-            .and_then(|value| value.as_f64())
+            .and_then(|value| value.get("quota_low_percent").and_then(Value::as_f64))
+            .or_else(|| {
+                self.store
+                    .setting("telegram.quota_low_percent")
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.as_f64())
+            })
             .unwrap_or(10.0)
             / 100.0;
         let accounts = match self.store.list_accounts() {

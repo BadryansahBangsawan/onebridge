@@ -140,11 +140,15 @@ pub(crate) async fn patch_account(
     Path(id): Path<String>,
     AdminJson(body): AdminJson<Value>,
 ) -> Response {
-    result(ctx.surface.patch_account(&id, body), false)
+    result(ctx.surface.patch_account(&id, body).await, false)
 }
 
 pub(crate) async fn delete_account(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
     empty(ctx.surface.delete_account(&id))
+}
+
+pub(crate) async fn rotate_account(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
+    result(ctx.surface.rotate_account(&id).await, false)
 }
 
 pub(crate) async fn probe_account(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
@@ -209,6 +213,24 @@ pub(crate) struct SyncBody {
     provider: Option<String>,
 }
 
+pub(crate) async fn patch_model(
+    State(ctx): State<Ctx>,
+    Path((provider, model)): Path<(String, String)>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    result(
+        ctx.surface.patch_model_override(&provider, &model, body),
+        false,
+    )
+}
+
+pub(crate) async fn delete_model_override(
+    State(ctx): State<Ctx>,
+    Path((provider, model)): Path<(String, String)>,
+) -> Response {
+    empty(ctx.surface.delete_model_override(&provider, &model))
+}
+
 pub(crate) async fn sync_models(
     State(ctx): State<Ctx>,
     AdminJson(body): AdminJson<SyncBody>,
@@ -241,6 +263,29 @@ pub(crate) async fn list_requests(
     Query(query): Query<RequestQuery>,
 ) -> Response {
     result(ctx.surface.admin_requests(&query), false)
+}
+
+pub(crate) async fn import_sources(State(ctx): State<Ctx>) -> Response {
+    result(ctx.surface.import_sources().await, false)
+}
+
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct ImportBody {
+    #[serde(default)]
+    sources: Option<Vec<String>>,
+    /// Import gsb accounts active (cut-over only; the default pauses them).
+    #[serde(default)]
+    activate: bool,
+}
+
+pub(crate) async fn run_import(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<ImportBody>,
+) -> Response {
+    result(
+        ctx.surface.run_import(body.sources, body.activate).await,
+        false,
+    )
 }
 
 pub(crate) async fn request_facets(State(ctx): State<Ctx>) -> Response {

@@ -24,6 +24,12 @@ use crate::config::Config;
 
 pub use util::{Options, Source};
 
+/// Why a freshly imported gsb account is paused. The cookie jar is still being rotated by
+/// gemini-stealth-bridge; two rotators logging the same account out is the failure this
+/// prevents (owner hard rule).
+pub const GSB_PAUSED_REASON: &str =
+    "imported from gsb: resume after gemini-stealth-bridge is stopped";
+
 /// One account the import would write, plus the owner-facing flags the store keeps outside
 /// `NewAccount`.
 pub struct PlannedAccount {
@@ -126,6 +132,140 @@ impl Report {
     }
 }
 
+/// One source as the dashboard's import page lists it.
+pub struct SourceSurvey {
+    pub id: &'static str,
+    pub path: PathBuf,
+    pub found: bool,
+    pub accounts: usize,
+}
+
+/// What exists on this host, without writing anything. Reuses each source's own planner, so
+/// the count matches what an import would actually write.
+pub fn survey(options: &Options) -> Vec<SourceSurvey> {
+    Source::ALL
+        .into_iter()
+        .map(|source| {
+            let planned = plan_source(source, options);
+            let accounts = planned
+                .iter()
+                .filter(|plan| matches!(plan, Planned::Account(_)))
+                .count();
+            let path = match source {
+                Source::Gsb => gsb::survey_path(options),
+                Source::Freecode => freecode::survey_path(options),
+                Source::Freepi => freepi::survey_path(options),
+                Source::Commandcode => commandcode::survey_path(options),
+                Source::Agy => agy::survey_path(options),
+            };
+            SourceSurvey {
+                id: source.id(),
+                found: path.exists() || accounts > 0,
+                path,
+                accounts,
+            }
+        })
+        .collect()
+}
+
+/// HTTP adapter for the dashboard: the same `run`/`survey` as `onebridge import`, reading
+/// this host's home only. The process environment is passed in as the CLI does.
+pub struct HttpImporter {
+    store: Store,
+    home: PathBuf,
+}
+
+impl HttpImporter {
+    pub fn new(store: Store, home: PathBuf) -> Self {
+        Self { store, home }
+    }
+
+    fn options(&self) -> Options {
+        Options {
+            only: None,
+            dry_run: false,
+            activate: false,
+            path: None,
+            home: self.home.clone(),
+            env: std::env::vars().collect(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ob_server::surface::ImportRunner for HttpImporter {
+    async fn sources(&self) -> Result<serde_json::Value, String> {
+        let options = self.options();
+        let surveys = tokio::task::spawn_blocking(move || survey(&options))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({
+            "sources": surveys
+                .iter()
+                .map(|source| serde_json::json!({
+                    "id": source.id,
+                    "path": source.path.display().to_string(),
+                    "found": source.found,
+                    "accounts": source.accounts,
+                }))
+                .collect::<Vec<_>>(),
+        }))
+    }
+
+    async fn run(
+        &self,
+        sources: Option<Vec<String>>,
+        activate: bool,
+    ) -> Result<serde_json::Value, String> {
+        let store = self.store.clone();
+        let options = self.options();
+        tokio::task::spawn_blocking(move || {
+            let mut requested = Vec::new();
+            let mut skipped = Vec::new();
+            match sources {
+                None => requested.extend(Source::ALL),
+                Some(list) => {
+                    for id in list {
+                        match id.parse::<Source>() {
+                            Ok(source) => requested.push(source),
+                            Err(_) => skipped.push(serde_json::json!({
+                                "source": id,
+                                "reason": "unknown source",
+                            })),
+                        }
+                    }
+                }
+            }
+            let mut imported = Vec::new();
+            for source in requested {
+                let mut run_options = options.clone();
+                run_options.only = Some(source);
+                run_options.activate = activate;
+                let report = run(Some(&store), &run_options).map_err(|error| error.to_string())?;
+                for entry in report.entries {
+                    match entry.outcome {
+                        Outcome::Added | Outcome::Updated => imported.push(serde_json::json!({
+                            "provider": entry.provider,
+                            "name": entry.name,
+                            "updated": entry.outcome == Outcome::Updated,
+                        })),
+                        Outcome::Skipped => skipped.push(serde_json::json!({
+                            "source": entry.source.id(),
+                            "reason": entry.reason.unwrap_or_default(),
+                        })),
+                    }
+                }
+            }
+            Ok::<_, String>(serde_json::json!({
+                "imported": imported,
+                "skipped": skipped,
+            }))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
 /// Runs the import. `store` is `None` only for a dry run in a home that has no database yet;
 /// in that case every planned account is reported as a would-be addition.
 pub fn run(store: Option<&Store>, options: &Options) -> Result<Report> {
@@ -182,6 +322,13 @@ fn apply(
         }
         Planned::Account(account) => {
             let outcome = classify(existing, &account.new);
+            // A gsb row that already exists keeps whatever status it has; only a new row is
+            // paused by the safety default below.
+            let previous = existing.iter().find(|row| {
+                row.provider == account.new.provider
+                    && (row.name == account.new.name
+                        || identity_matches(row, account.new.identity.as_deref()))
+            });
             report.entries.push(Entry {
                 source: account.source,
                 provider: account.new.provider.clone(),
@@ -205,8 +352,25 @@ fn apply(
                 patch.disabled = Some(true);
                 has_flags = true;
             }
+            // Re-import keeps an existing gsb account's status even though upsert_account
+            // clears health failures; disabled/quarantined from gsb still apply below.
+            if account.source == Source::Gsb
+                && let Some(previous) = previous
+                && !account.disabled
+                && account.quarantine.is_none()
+            {
+                patch.status = Some((previous.status, previous.status_reason.clone()));
+                has_flags = true;
+            }
             if let Some(reason) = account.quarantine {
                 patch.status = Some((AccountStatus::Quarantined, Some(reason)));
+                has_flags = true;
+            } else if account.source == Source::Gsb
+                && outcome == Outcome::Added
+                && !options.activate
+                && !account.disabled
+            {
+                patch.status = Some((AccountStatus::Paused, Some(GSB_PAUSED_REASON.into())));
                 has_flags = true;
             }
             if let Some(priority) = account.priority {
@@ -248,7 +412,13 @@ fn identity_matches(row: &AccountRow, identity: Option<&str>) -> bool {
 }
 
 /// The CLI entry point: resolves config, opens the store, prints the report.
-pub fn run_cli(cli: &Cli, from: &str, dry_run: bool, path: Option<PathBuf>) -> Result<()> {
+pub fn run_cli(
+    cli: &Cli,
+    from: &str,
+    dry_run: bool,
+    path: Option<PathBuf>,
+    activate: bool,
+) -> Result<()> {
     let only = if from.eq_ignore_ascii_case("all") {
         None
     } else {
@@ -261,6 +431,7 @@ pub fn run_cli(cli: &Cli, from: &str, dry_run: bool, path: Option<PathBuf>) -> R
     let options = Options {
         only,
         dry_run,
+        activate,
         path,
         home,
         env: std::env::vars().collect::<BTreeMap<_, _>>(),
@@ -316,6 +487,7 @@ mod tests {
             Options {
                 only,
                 dry_run: false,
+                activate: false,
                 path: None,
                 home: self.home.clone(),
                 env: BTreeMap::new(),
@@ -415,6 +587,53 @@ mod tests {
     }
 
     #[test]
+    fn gsb_accounts_are_paused_until_the_bridge_is_stopped() {
+        let fixture = Fixture::new();
+        fixture.write(
+            ".gemini-stealth-bridge/accounts/alpha.json",
+            r#"{"email":"alpha@example.com","cookies":"SID=paused-cookie"}"#,
+        );
+        let options = fixture.options(Some(Source::Gsb));
+        run(Some(&fixture.store), &options).unwrap();
+        let row = fixture.accounts().pop().unwrap();
+        assert_eq!(row.status, AccountStatus::Paused);
+        assert_eq!(
+            row.status_reason.as_deref(),
+            Some("imported from gsb: resume after gemini-stealth-bridge is stopped")
+        );
+
+        // The owner resumes it, then re-imports: the current status stays.
+        fixture
+            .store
+            .update_account(
+                &row.id,
+                ob_store::AccountPatch {
+                    status: Some((AccountStatus::Active, None)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        run(Some(&fixture.store), &options).unwrap();
+        let row = fixture.accounts().pop().unwrap();
+        assert_eq!(row.status, AccountStatus::Active);
+        assert_eq!(row.status_reason, None);
+
+        // --activate is for the cut-over: a fresh import lands active.
+        let fixture = Fixture::new();
+        fixture.write(
+            ".gemini-stealth-bridge/accounts/alpha.json",
+            r#"{"email":"alpha@example.com","cookies":"SID=active-cookie"}"#,
+        );
+        let mut options = fixture.options(Some(Source::Gsb));
+        options.activate = true;
+        run(Some(&fixture.store), &options).unwrap();
+        assert_eq!(
+            fixture.accounts().pop().unwrap().status,
+            AccountStatus::Active
+        );
+    }
+
+    #[test]
     fn gsb_keeps_disabled_and_quarantined_state() {
         let fixture = Fixture::new();
         fixture.write(
@@ -451,6 +670,22 @@ mod tests {
         let second = run(Some(&fixture.store), &options).unwrap();
         assert_eq!(second.counts(), (0, 2, 0));
         assert_eq!(fixture.accounts().len(), 2);
+    }
+
+    #[test]
+    fn other_sources_still_import_active() {
+        let fixture = Fixture::new();
+        fixture.write(
+            ".commandcode/auth.json",
+            r#"{"api_key":"user_test","models":["cmd-model"]}"#,
+        );
+        let mut options = fixture.options(Some(Source::Commandcode));
+        options.activate = false;
+        run(Some(&fixture.store), &options).unwrap();
+        assert_eq!(
+            fixture.accounts().pop().unwrap().status,
+            AccountStatus::Active
+        );
     }
 
     #[test]
@@ -722,5 +957,94 @@ mod tests {
         options.path = Some(root);
         run(Some(&fixture.store), &options).unwrap();
         assert_eq!(fixture.accounts().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use ob_server::surface::ImportRunner;
+    use std::collections::BTreeMap;
+
+    fn options(home: &std::path::Path) -> Options {
+        Options {
+            only: None,
+            dry_run: false,
+            activate: false,
+            path: None,
+            home: home.to_path_buf(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    fn store(dir: &std::path::Path) -> Store {
+        let key = ob_store::MasterKey::load_or_create(ob_store::MasterKeySource::File(
+            &dir.join("master.key"),
+        ))
+        .expect("master key");
+        Store::open(&dir.join("onebridge.db"), key).expect("store")
+    }
+
+    #[test]
+    fn survey_reads_a_temp_home_and_never_the_owner_files() {
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(home.path().join(".commandcode")).expect("dir");
+        std::fs::write(
+            home.path().join(".commandcode/auth.json"),
+            r#"{"api_key":"user_test","models":["cmd-model"]}"#,
+        )
+        .expect("auth");
+        let surveys = survey(&options(home.path()));
+        let commandcode = surveys
+            .iter()
+            .find(|source| source.id == "commandcode")
+            .expect("commandcode survey");
+        assert!(commandcode.found);
+        assert_eq!(commandcode.accounts, 1);
+        assert!(
+            commandcode.path.ends_with(".commandcode/auth.json"),
+            "{:?}",
+            commandcode.path
+        );
+        let gsb = surveys
+            .iter()
+            .find(|source| source.id == "gsb")
+            .expect("gsb survey");
+        assert!(!gsb.found);
+    }
+
+    #[tokio::test]
+    async fn http_import_reuses_the_cli_path_and_updates_instead_of_duplicating() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("home");
+        std::fs::create_dir_all(home.path().join(".commandcode")).expect("dir");
+        std::fs::write(
+            home.path().join(".commandcode/auth.json"),
+            r#"{"api_key":"user_test","models":["cmd-model"]}"#,
+        )
+        .expect("auth");
+        let importer = HttpImporter::new(store(dir.path()), home.path().to_path_buf());
+
+        let first = importer
+            .run(Some(vec!["commandcode".to_string()]), false)
+            .await
+            .expect("first import");
+        assert_eq!(first["imported"][0]["provider"], "commandcode", "{first}");
+        assert_eq!(first["imported"][0]["updated"], false, "{first}");
+
+        let second = importer
+            .run(Some(vec!["commandcode".to_string()]), false)
+            .await
+            .expect("second import");
+        assert_eq!(second["imported"][0]["updated"], true, "{second}");
+
+        let unknown = importer
+            .run(Some(vec!["nope".to_string()]), false)
+            .await
+            .expect("unknown source");
+        assert_eq!(
+            unknown["skipped"][0]["reason"], "unknown source",
+            "{unknown}"
+        );
     }
 }
