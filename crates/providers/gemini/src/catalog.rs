@@ -40,6 +40,7 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub display: String,
+    pub description: String,
     pub aliases: Vec<String>,
     pub model_number: i32,
     pub capacity: i32,
@@ -123,6 +124,27 @@ pub async fn fetch_models(
     parse_models(&payload)
 }
 
+/// Derives `(capacity, capacity_field)` from `otAQ7b` field 16 (`tierFlags`) and field 17
+/// (`capFlags`), matching gsb `ComputeCapacity` (`internal/gemini/models.go:329`).
+pub fn compute_capacity(tier_flags: &[i32], cap_flags: &[i32]) -> (i32, i32) {
+    if tier_flags.contains(&21) {
+        return (1, 13);
+    }
+    if tier_flags.contains(&22) {
+        return (2, 13);
+    }
+    if cap_flags.contains(&115) {
+        return (4, 12);
+    }
+    if tier_flags.contains(&16) || cap_flags.contains(&106) {
+        return (3, 12);
+    }
+    if tier_flags.contains(&8) || cap_flags.contains(&19) {
+        return (2, 12);
+    }
+    (1, 12)
+}
+
 /// Parses the `otAQ7b` payload. `p[15]` is the model list, `p[16]/p[17]` the tier flags and
 /// `p[24]` the thinking policy (`client.go:1360`).
 pub fn parse_models(payload: &Value) -> Result<Vec<ModelInfo>, ChatError> {
@@ -138,13 +160,21 @@ pub fn parse_models(payload: &Value) -> Result<Vec<ModelInfo>, ChatError> {
     if raw_models.is_empty() {
         return Err(malformed("model registry list is empty"));
     }
+    if let Some(v) = array.get(16)
+        && !v.is_null()
+        && !v.is_array()
+    {
+        return Err(malformed("model registry tier flags are not an array"));
+    }
+    if let Some(v) = array.get(17)
+        && !v.is_null()
+        && !v.is_array()
+    {
+        return Err(malformed("model registry cap flags are not an array"));
+    }
     let tier_flags = ints(array.get(16));
     let cap_flags = ints(array.get(17));
-    let capacity = if tier_flags.contains(&8) || cap_flags.contains(&19) {
-        2
-    } else {
-        1
-    };
+    let (capacity, capacity_field) = compute_capacity(&tier_flags, &cap_flags);
     let policy = parse_thinking_policy(array.get(24));
     let policy_known = !policy.is_empty();
 
@@ -190,10 +220,11 @@ pub fn parse_models(payload: &Value) -> Result<Vec<ModelInfo>, ChatError> {
             } else {
                 display
             },
+            description,
             aliases,
             model_number,
             capacity,
-            capacity_field: 12,
+            capacity_field,
             thinking_levels,
         });
     }
@@ -792,6 +823,7 @@ mod tests {
             id: "auto1".into(),
             name,
             display: "Auto".into(),
+            description: "Adapts to your needs".into(),
             aliases,
             model_number: 1,
             capacity: 1,
@@ -853,5 +885,30 @@ mod tests {
         assert_eq!(five.remaining, 500.0);
         assert_eq!(week.total, 48384.0);
         assert_eq!(week.remaining, 40000.0);
+    }
+
+    #[test]
+    fn compute_capacity_maps_every_gsb_tier_and_cap_flag() {
+        let cases: &[(&[i32], &[i32], i32, i32)] = &[
+            (&[21], &[115], 1, 13),
+            (&[22], &[115], 2, 13),
+            (&[16], &[115], 4, 12),
+            (&[16], &[], 3, 12),
+            (&[], &[106], 3, 12),
+            (&[8], &[], 2, 12),
+            (&[], &[19], 2, 12),
+            (&[], &[], 1, 12),
+        ];
+        for (tier_flags, cap_flags, want_cap, want_field) in cases {
+            let mut payload = registry_payload();
+            payload.as_array_mut().unwrap()[16] = json!(tier_flags);
+            payload.as_array_mut().unwrap()[17] = json!(cap_flags);
+            let models = parse_models(&payload).unwrap();
+            assert_eq!(
+                (models[0].capacity, models[0].capacity_field),
+                (*want_cap, *want_field),
+                "tier={tier_flags:?} cap={cap_flags:?}"
+            );
+        }
     }
 }

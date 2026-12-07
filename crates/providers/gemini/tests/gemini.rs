@@ -1192,3 +1192,55 @@ async fn a_raw_cookie_header_is_accepted_and_sent_canonically() {
         "SID=si; SAPISID=s; OSID=o; __Secure-1PSID=p"
     );
 }
+
+#[tokio::test]
+async fn expired_catalog_cache_refreshes_on_next_chat() {
+    let mut refreshed_payload = models_payload();
+    refreshed_payload.as_array_mut().unwrap()[16] = json!([22]);
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", batch_path("otAQ7b"), 200)
+            .chunk(batch_body("otAQ7b", &refreshed_payload), 0),
+        stream_fixture(
+            100_001,
+            &answer_inner("Hi", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        catalog_ttl: Duration::from_millis(15),
+        header_timeout: Duration::from_secs(5),
+        idle_timeout: Duration::from_secs(5),
+        no_frame_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _ = collect(
+        provider
+            .chat(&account, normal_request("gemini-4-hydrogen"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let stream = upstream
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "POST" && r.path.starts_with(STREAM_PATH))
+        .unwrap();
+    let model_hdr: Value =
+        serde_json::from_str(stream.headers.get("x-goog-ext-525001261-jspb").unwrap()).unwrap();
+    assert_eq!(
+        model_hdr.as_array().unwrap().len(),
+        18,
+        "refreshed catalog with tierFlag 22 sends the 18-slot field-13 capacity header"
+    );
+    assert_eq!(model_hdr[12], 2);
+}

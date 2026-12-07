@@ -514,6 +514,7 @@ mod tests {
             id: "954c0abcba24364".to_string(),
             name: "gemini-4-hydrogen".to_string(),
             display: "4 Hydrogen".to_string(),
+            description: "4 Hydrogen".to_string(),
             aliases: vec!["gemini-hydrogen".to_string()],
             model_number: 4,
             capacity: 2,
@@ -655,11 +656,25 @@ mod tests {
     fn model_header_carries_id_capacity_and_fsid() {
         let header = model_header(&model(), 2, "fsid_123");
         let parsed: Value = serde_json::from_str(&header).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 17);
         assert_eq!(parsed[4], "954c0abcba24364");
         assert_eq!(parsed[11], 2);
         assert_eq!(parsed[14], 4);
         assert_eq!(parsed[15], 2);
         assert_eq!(parsed[16], "fsid_123");
+
+        let mut field13 = model();
+        field13.capacity = 2;
+        field13.capacity_field = 13;
+        let header13 = model_header(&field13, 4, "fsid_123");
+        let parsed13: Value = serde_json::from_str(&header13).unwrap();
+        assert_eq!(parsed13.as_array().unwrap().len(), 18);
+        assert_eq!(parsed13[4], "954c0abcba24364");
+        assert!(parsed13[11].is_null());
+        assert_eq!(parsed13[12], 2);
+        assert_eq!(parsed13[15], 4);
+        assert_eq!(parsed13[16], 4);
+        assert_eq!(parsed13[17], "fsid_123");
     }
 
     #[test]

@@ -287,7 +287,8 @@ impl GeminiProvider {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            && (fetched.elapsed() < self.inner.config.catalog_ttl || !models.is_empty())
+            && fetched.elapsed() < self.inner.config.catalog_ttl
+            && !models.is_empty()
         {
             return Ok(models.clone());
         }

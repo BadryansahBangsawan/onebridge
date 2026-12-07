@@ -1039,6 +1039,7 @@ mod tests {
             id: "954c0abcba24364".to_string(),
             name: "gemini-4-hydrogen".to_string(),
             display: "4 Hydrogen".to_string(),
+            description: "4 Hydrogen".to_string(),
             aliases: vec!["gemini-hydrogen".to_string()],
             model_number: 4,
             capacity: 2,
