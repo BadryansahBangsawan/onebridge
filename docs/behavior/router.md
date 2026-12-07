@@ -106,5 +106,5 @@ The router has no model `state`, so the server pushes only active models (or `ne
   - `daily_cap` and the proxy daily codes: the account cools for paid models only; `free_unlimited` models keep running.
   - `global_cap`: the provider pauses until the reset (`retry_after`, else 60 s); siblings are not tried.
   - `ip_blocked` / `region_unavailable`: every FreePi account on the same egress (its `proxy_url`, or the one shared direct egress) pauses; accounts on another proxy keep serving.
-  - These scopes apply to FreePi only. The free lane also reports `region_unavailable`, but there it refuses one model, so it stays a normal per-account+model cooldown.
-- Tests `credits.rs::freepi_*` and `region_and_global_codes_from_other_providers_do_not_pause_siblings`.
+  - These scopes apply to FreePi only, the account-wide hourly and daily cooldowns included: the same codes from another provider cool only that account+model. The free lane also reports `region_unavailable`, but there it refuses one model, so it stays a normal per-account+model cooldown.
+- Tests `credits.rs::freepi_*`, `region_and_global_codes_from_other_providers_do_not_pause_siblings` and `account_limit_codes_from_other_providers_cool_only_the_model`.
