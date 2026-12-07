@@ -714,3 +714,36 @@ async fn router_filters_by_account_allowlist_uses_plan_priority_and_cools_only_p
     assert_eq!(routed.account.0, "a");
     support::collect(routed.stream).await;
 }
+
+#[tokio::test]
+async fn router_uses_provider_plan_priority_when_the_account_priority_is_unset() {
+    let provider = Arc::new(AllowlistProvider {
+        id: "commandcode".to_string(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut first = support::account("first", "commandcode");
+    first.plan = Some("pro".to_string()); // preset 5
+    first.meta = serde_json::json!({"models": ["m"]});
+    let mut second = support::account("second", "commandcode");
+    second.plan = Some("go".to_string()); // preset 7, must win despite being listed later
+    second.meta = serde_json::json!({"models": ["m"]});
+
+    let (router, _) = support::router_with(
+        RouterConfig::default(),
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![first, second],
+    );
+    let routed = router
+        .chat(
+            &Target {
+                provider: "commandcode".to_string(),
+                model: "m".to_string(),
+            },
+            &AccountFilter::Any,
+            request("m"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "second");
+    support::collect(routed.stream).await;
+}
