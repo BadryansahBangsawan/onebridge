@@ -118,6 +118,8 @@ async fn post_json(
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header(reqwest::header::USER_AGENT, config.user_agent())
+        .header("X-Client-Name", "antigravity")
+        .header("X-Client-Version", &config.version)
         .json(body)
         .build()
         .map_err(ob_core::http::from_reqwest_error)?;

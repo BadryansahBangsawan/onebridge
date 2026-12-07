@@ -1273,3 +1273,134 @@ async fn models_quota_and_onboarding_refresh_reactively_on_401_and_rotate_honors
     // retain_accounts drops removed accounts cleanly.
     provider.retain_accounts(&[]);
 }
+
+#[tokio::test]
+async fn onboarding_sends_client_headers_persists_project_and_skips_pending_cache() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .chunk(r#"{"cloudaicompanionProject":"proj-persisted"}"#, 0),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            std::fs::read_to_string("tests/fixtures/available-models.json").unwrap(),
+            0,
+        ),
+        // Two separate "pending" import accounts must not share project_cache.
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .chunk(r#"{"cloudaicompanionProject":"proj-pending-a"}"#, 0),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(r#"{"models":{}}"#, 0),
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .chunk(r#"{"cloudaicompanionProject":"proj-pending-b"}"#, 0),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(r#"{"models":{}}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let sink = shared_sink();
+    let provider = make_provider(&upstream)
+        .await
+        .with_credential_sink(sink.clone());
+
+    let mut secret: Value = serde_json::from_str(&credential("tok", 3_600_000)).unwrap();
+    secret.as_object_mut().unwrap().remove("project_id");
+    let mut account = make_account(&secret.to_string());
+    account.meta = json!({});
+    provider.models(&account).await.unwrap();
+
+    let lca = &upstream.requests()[0];
+    assert_eq!(
+        lca.headers.get("x-client-name").map(String::as_str),
+        Some("antigravity")
+    );
+    assert_eq!(
+        lca.headers.get("x-client-version").map(String::as_str),
+        Some("1.5.9")
+    );
+
+    {
+        let saved = sink.saved.lock().unwrap();
+        assert_eq!(saved.len(), 1, "discovered project_id must be persisted");
+        assert_eq!(
+            saved[0]
+                .2
+                .as_ref()
+                .and_then(|m| m.get("project_id"))
+                .and_then(Value::as_str),
+            Some("proj-persisted")
+        );
+    }
+
+    let mut pending_a = account.clone();
+    pending_a.id = AccountId("pending".to_string());
+    let mut pending_b = account.clone();
+    pending_b.id = AccountId("pending".to_string());
+    provider.models(&pending_a).await.unwrap();
+    provider.models(&pending_b).await.unwrap();
+
+    let fetch_bodies: Vec<Value> = upstream
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/v1internal:fetchAvailableModels")
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(fetch_bodies[1]["project"], "proj-pending-a");
+    assert_eq!(fetch_bodies[2]["project"], "proj-pending-b");
+}
+
+#[tokio::test]
+async fn catalog_filters_internal_extracts_caps_weekly_proto3_zero_and_throttles_quota() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        // 1. models(): filters isInternal:true and extracts supportsImages / supportsThinking
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            r#"{"models":{
+                "gemini-4-neon":{"displayName":"Neon","maxInputTokens":128000,"supportsImages":true,"supportsThinking":true},
+                "internal-hidden":{"displayName":"Hidden","isInternal":true,"quotaInfo":{"remainingFraction":0.9}}
+            }}"#,
+            0,
+        ),
+        // 2. quota(): weekly fallback with Proto3 omitted remainingFraction + future resetTime -> 0.0,
+        //    and unmetered bucket (no fraction, no future reset) skipped.
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(r#"{"models":{}}"#, 0),
+        Fixture::new("POST", "/v1internal:retrieveUserQuotaSummary", 200).chunk(
+            r#"{"groups":[{"displayName":"Gemini","buckets":[
+                {"bucketId":"weekly","displayName":"Weekly","window":"weekly","resetTime":"2099-01-01T00:00:00Z"},
+                {"bucketId":"5h","displayName":"Five Hour","window":"5h"}
+            ]}]}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("tok", 3_600_000));
+
+    let models = provider.models(&account).await.unwrap();
+    assert_eq!(
+        models.len(),
+        1,
+        "isInternal model must be filtered out: {models:?}"
+    );
+    assert_eq!(models[0].id, "gemini-4-neon");
+    assert_eq!(models[0].caps.vision, ob_core::Cap::Yes);
+    assert_eq!(models[0].caps.reasoning, ob_core::Cap::Yes);
+
+    let quota1 = provider.quota(&account).await.unwrap();
+    assert_eq!(
+        quota1.buckets.len(),
+        1,
+        "unmetered bucket without fraction or future reset must be skipped: {:?}",
+        quota1.buckets
+    );
+    assert_eq!(quota1.buckets[0].bucket, "week");
+    assert_eq!(
+        quota1.buckets[0].remaining, 0.0,
+        "proto3 omitted remainingFraction with future resetTime means 0%"
+    );
+
+    // Calling quota() again immediately reuses the 30 s cache instead of hitting upstream again.
+    let before = upstream.requests().len();
+    let quota2 = provider.quota(&account).await.unwrap();
+    assert_eq!(quota2.buckets.len(), 1);
+    assert_eq!(
+        upstream.requests().len(),
+        before,
+        "quota refresh must be throttled to at most once per 30 s per account"
+    );
+}

@@ -44,6 +44,7 @@ pub struct AntigravityProvider {
     /// it superseded so concurrent stale snapshots (including concurrent 401s) share one POST.
     refreshed: Mutex<HashMap<AccountId, CachedRefresh>>,
     project_cache: Mutex<HashMap<AccountId, (String, Instant, bool)>>,
+    quota_cache: Mutex<HashMap<AccountId, (Quota, Instant)>>,
     model_misses: Mutex<HashMap<(AccountId, String), i64>>,
     pub(crate) login: login::LoginStore,
 }
@@ -63,6 +64,7 @@ impl AntigravityProvider {
             refresh_locks: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashMap::new()),
             project_cache: Mutex::new(HashMap::new()),
+            quota_cache: Mutex::new(HashMap::new()),
             model_misses: Mutex::new(HashMap::new()),
             login: Default::default(),
         };
@@ -379,12 +381,14 @@ impl AntigravityProvider {
             return Ok(project.to_string());
         }
         let now = Instant::now();
-        if let Some((cached, at, missing)) = self
-            .project_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&account.id)
-            .cloned()
+        let is_pending = account.id.0 == "pending";
+        if !is_pending
+            && let Some((cached, at, missing)) = self
+                .project_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&account.id)
+                .cloned()
         {
             let fresh = (at.elapsed().as_millis() as i64) < PROJECT_MISS_TTL_MS;
             if missing && fresh {
@@ -403,16 +407,37 @@ impl AntigravityProvider {
         )
         .await?;
         if outcome.missing {
+            if !is_pending {
+                self.project_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(account.id.clone(), (String::new(), now, true));
+            }
+            return Err(missing_project_error());
+        }
+        if !is_pending {
             self.project_cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(account.id.clone(), (String::new(), now, true));
-            return Err(missing_project_error());
+                .insert(account.id.clone(), (outcome.project_id.clone(), now, false));
+            if let Some(sink) = &self.sink {
+                let mut updated = credential.clone();
+                updated.project_id = Some(outcome.project_id.clone());
+                let mut meta = serde_json::Map::new();
+                meta.insert(
+                    "project_id".to_string(),
+                    Value::String(outcome.project_id.clone()),
+                );
+                if let Some(email) = updated.email.clone() {
+                    meta.insert("email".to_string(), Value::String(email));
+                }
+                if let Ok(secret) = updated.secret() {
+                    let _ = sink
+                        .save(&account.id, secret, Some(Value::Object(meta)))
+                        .await;
+                }
+            }
         }
-        self.project_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(account.id.clone(), (outcome.project_id.clone(), now, false));
         Ok(outcome.project_id)
     }
 
@@ -697,6 +722,20 @@ impl Provider for AntigravityProvider {
         if self.is_leased(account) {
             return Err(leased_error());
         }
+        let is_pending = account.id.0 == "pending";
+        if !is_pending && !self.config.quota_cache_ttl.is_zero() {
+            let cached = self
+                .quota_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&account.id)
+                .cloned();
+            if let Some((quota, fetched_at)) = cached
+                && fetched_at.elapsed() < self.config.quota_cache_ttl
+            {
+                return Ok(quota);
+            }
+        }
         let client = self.client_for(account.proxy_url.as_deref())?;
         let mut credential = self.fresh_credential(account, &client).await?;
         let project = self
@@ -705,7 +744,14 @@ impl Provider for AntigravityProvider {
         let available = self
             .fetch_available_with_refresh(account, &mut credential, &client, &project)
             .await?;
-        Ok(crate::catalog::quota_from(available))
+        let quota = crate::catalog::quota_from(available);
+        if !is_pending && !self.config.quota_cache_ttl.is_zero() {
+            self.quota_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(account.id.clone(), (quota.clone(), Instant::now()));
+        }
+        Ok(quota)
     }
 
     async fn rotate_credential(&self, account: &Account) -> Result<(), ChatError> {
@@ -731,6 +777,10 @@ impl Provider for AntigravityProvider {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|id, _| live.contains(id));
         self.project_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id, _| live.contains(id));
+        self.quota_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|id, _| live.contains(id));
