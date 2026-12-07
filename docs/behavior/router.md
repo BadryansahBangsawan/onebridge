@@ -96,3 +96,15 @@ The router has no model `state`, so the server pushes only active models (or `ne
 - Smooth drain: the runtime keeps one hour of quota readings per bucket; an account forecast (via `forecast::eta_exhausted`) to run out within 15 minutes and before its reset is demoted in `sort_candidates` (`rotate`, `lru`, `fill-first`, `priority`; sticky is unchanged). Tests: `forecast.rs::an_account_forecast_to_exhaust_before_its_reset_is_demoted`, `an_account_that_resets_before_the_forecast_is_not_demoted`.
 - `ModelStats` gained `ttft_p95_ms`, which the server's 60 s stats tick fills from the request log; a model with no measurement uses the 30 s fallback.
 - The FreePi credit keys are duplicated from `crates/providers/freepi/src/meta.rs::has_credits`; keep them in step.
+
+## Provider hooks and FreePi limit scopes (2026-12-08, v0.1.8)
+
+- `Provider::account_supports_model(account, model)` filters accounts before admission (default: every model). When no account in scope enables the model the router answers 400 `invalid_request` without calling upstream. Command Code uses it for its per-account model set.
+- `Provider::account_priority(account)` replaces the row priority under `Strategy::Priority` (default: the row's `priority`). Command Code derives it from the plan when the row has none, and defaults to `Strategy::Priority`.
+- FreePi account-limit codes have their own scope (PRD §5.6.1) on top of the per-account+model cooldown ladder:
+  - `hourly_ceiling` / `rolling_cap`: the whole account cools, so another model does not touch it.
+  - `daily_cap` and the proxy daily codes: the account cools for paid models only; `free_unlimited` models keep running.
+  - `global_cap`: the provider pauses until the reset (`retry_after`, else 60 s); siblings are not tried.
+  - `ip_blocked` / `region_unavailable`: every FreePi account on the same egress (its `proxy_url`, or the one shared direct egress) pauses; accounts on another proxy keep serving.
+  - These scopes apply to FreePi only. The free lane also reports `region_unavailable`, but there it refuses one model, so it stays a normal per-account+model cooldown.
+- Tests `credits.rs::freepi_*` and `region_and_global_codes_from_other_providers_do_not_pause_siblings`.
