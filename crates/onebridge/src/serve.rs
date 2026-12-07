@@ -1021,6 +1021,60 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_login_exists_on_the_mac_even_when_the_lane_is_off() {
+        // PRD §5.6.3: login is available for every built-in provider on the Mac even when
+        // the provider is not in ONEBRIDGE_PROVIDERS (login != serving inference). A Linux
+        // host has neither a browser nor the direct egress, so this only applies to macOS.
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let config = Config::from_layers(
+            &crate::config::Layers {
+                cli: std::collections::BTreeMap::new(),
+                env: std::collections::BTreeMap::new(),
+                file: std::collections::BTreeMap::new(),
+                settings: None,
+            },
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        assert!(!config.providers.value.iter().any(|id| id == "antigravity"));
+
+        struct NoSink;
+        #[async_trait::async_trait]
+        impl CredentialSink for NoSink {
+            async fn save(
+                &self,
+                _account: &AccountId,
+                _secret: Secret,
+                _meta_patch: Option<serde_json::Value>,
+            ) -> Result<(), ChatError> {
+                Ok(())
+            }
+        }
+
+        let media_store = Arc::new(ob_server::media::MediaStore::new(
+            dir.path().join("media"),
+            store.derive_key(b"test:media"),
+            1024,
+            Duration::from_secs(60),
+        ));
+        let media: Arc<dyn ob_gemini::media::MediaStore> =
+            Arc::new(GeminiMediaStore { store: media_store });
+        let events = Arc::new(EventBus::new(store.clone(), 16));
+        let built = build_providers(&config, &store, Arc::new(NoSink), events, media).unwrap();
+        assert!(
+            built
+                .builtins
+                .iter()
+                .any(|builtin| builtin.provider.id() == "antigravity"),
+            "the Mac must expose the Antigravity login flow even with the lane off"
+        );
+    }
+
+    #[test]
     fn pasted_credentials_are_inspected_without_a_network() {
         let gemini = GeminiImport
             .inspect(

@@ -1522,6 +1522,10 @@ async fn a_popup_login_is_refused_when_remote_or_without_a_browser() {
     );
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
+        value["error"]["code"], "browser_login_unavailable",
+        "{value}"
+    );
+    assert_eq!(
         provider.attempts.load(Ordering::SeqCst),
         0,
         "a remote dashboard must not open a Chrome window on the host"
