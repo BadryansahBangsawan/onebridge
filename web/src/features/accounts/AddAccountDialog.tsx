@@ -15,8 +15,8 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, api, type LoginStart, type NewAccount } from "../../lib/api";
-import { kindLabel } from "../../lib/entities";
+import { type Account, ApiError, api, type LoginStart, type NewAccount } from "../../lib/api";
+import { accountSecondary, accountTitle, kindLabel } from "../../lib/entities";
 import { loginPollQuery, peersQuery, providersQuery } from "../../lib/queries";
 import { formatCountdown } from "../../lib/useNow";
 import { useOnce } from "../../lib/useOnce";
@@ -42,6 +42,7 @@ export interface AddedAccountInfo {
   provider: string;
   hostName: string;
   targetPeer: string | null;
+  reloginName?: string;
 }
 
 interface ProviderChoice {
@@ -120,20 +121,23 @@ function defaultMethodFor(providerId: string, browserLogin: boolean): Method {
 export function AddAccountDialog({
   open,
   initialProvider,
+  reloginAccount = null,
   onClose,
   onAdded,
 }: {
   open: boolean;
   initialProvider?: string;
+  reloginAccount?: Account | null;
   onClose: () => void;
   onAdded?: (info: AddedAccountInfo) => void;
 }) {
   const qc = useQueryClient();
   const { caps, host } = useShell();
+  const isRelogin = reloginAccount !== null;
   const viewingPeer = Boolean(host?.isPeer);
-  const providers = useQuery({ ...providersQuery, enabled: open });
-  const peers = useQuery({ ...peersQuery, enabled: open && !viewingPeer });
-  const peerList = viewingPeer ? [] : (peers.data ?? []);
+  const providers = useQuery({ ...providersQuery, enabled: open && !isRelogin });
+  const peers = useQuery({ ...peersQuery, enabled: open && !viewingPeer && !isRelogin });
+  const peerList = viewingPeer || isRelogin ? [] : (peers.data ?? []);
 
   const { builtinChoices, compatChoices } = useMemo(() => {
     const registered = providers.data ? new Set(providers.data.map((p) => p.id)) : null;
@@ -159,13 +163,13 @@ export function AddAccountDialog({
 
   const allChoices = useMemo(() => [...builtinChoices, ...compatChoices], [builtinChoices, compatChoices]);
 
-  const [provider, setProvider] = useState(initialProvider || "gemini");
+  const [provider, setProvider] = useState(reloginAccount?.provider || initialProvider || "gemini");
   const [method, setMethod] = useState<Method>(() =>
-    defaultMethodFor(initialProvider || "gemini", caps.browser_login),
+    defaultMethodFor(reloginAccount?.provider || initialProvider || "gemini", caps.browser_login),
   );
-  const [name, setName] = useState("");
-  const [group, setGroup] = useState("");
-  const [label, setLabel] = useState("");
+  const [name, setName] = useState(reloginAccount?.name ?? "");
+  const [group, setGroup] = useState(reloginAccount?.group ?? "");
+  const [label, setLabel] = useState(reloginAccount?.label ?? "");
   const [secret, setSecret] = useState("");
   const [paste, setPaste] = useState("");
   const [proxy, setProxy] = useState("");
@@ -202,7 +206,8 @@ export function AddAccountDialog({
     mutationFn: () =>
       api.loginFlows.start({
         provider,
-        target_peer: targetPeer || undefined,
+        target_peer: isRelogin ? undefined : targetPeer || undefined,
+        account_id: reloginAccount?.id,
         label: name.trim() || label.trim() || undefined,
         group: group.trim() || undefined,
         proxy_url: proxy.trim() || undefined,
@@ -232,16 +237,16 @@ export function AddAccountDialog({
     createAccount.mutateAsync({ body, peerId: targetPeer || undefined }),
   );
 
-  function resetForm(target: string) {
-    setProvider(target);
-    setMethod(defaultMethodFor(target, caps.browser_login));
-    setName("");
-    setGroup("");
-    setLabel("");
+  function resetForm(target: string, relogin: Account | null = null) {
+    setProvider(relogin?.provider || target);
+    setMethod(defaultMethodFor(relogin?.provider || target, caps.browser_login));
+    setName(relogin?.name ?? "");
+    setGroup(relogin?.group ?? "");
+    setLabel(relogin?.label ?? "");
     setSecret("");
     setPaste("");
     setProxy("");
-    setPriority(0);
+    setPriority(relogin?.priority ?? 0);
     setTargetPeer("");
     setShowKey(false);
     setShowAdvanced(false);
@@ -258,8 +263,11 @@ export function AddAccountDialog({
     const justOpened = open && !prevOpen.current;
     prevOpen.current = open;
     if (!justOpened) return;
-    resetForm(initialProvider || builtinChoices[0]?.id || "gemini");
-  }, [open, initialProvider, builtinChoices, caps.browser_login]);
+    resetForm(
+      reloginAccount?.provider || initialProvider || builtinChoices[0]?.id || "gemini",
+      reloginAccount,
+    );
+  }, [open, initialProvider, reloginAccount, builtinChoices, caps.browser_login]);
 
   // If browser_login flips to false while the form is on the browser method, switch to paste without wiping state.
   useEffect(() => {
@@ -422,12 +430,24 @@ export function AddAccountDialog({
   );
 
   return (
-    <Dialog open={open} onClose={close} title="Add account" width={600} footer={formFooter}>
+    <Dialog
+      open={open}
+      onClose={close}
+      title={isRelogin ? "Log in again" : "Add account"}
+      subtitle={
+        reloginAccount
+          ? `Replace the credentials for ${accountTitle(reloginAccount)} (${accountSecondary(reloginAccount)}).`
+          : undefined
+      }
+      width={600}
+      footer={formFooter}
+    >
       {session ? (
         <SessionStep
           start={session}
           targetHostName={hostNameFor(session.target_peer ?? (targetPeer || null))}
           isPeerTarget={Boolean(session.target_peer ?? targetPeer)}
+          reloginLabel={reloginAccount ? accountTitle(reloginAccount) : null}
           onEnd={(notice) => {
             setSession(null);
             setLoginNotice(notice);
@@ -441,41 +461,54 @@ export function AddAccountDialog({
               provider: session.provider,
               hostName: hostNameFor(peerId),
               targetPeer: peerId,
+              reloginName: reloginAccount ? accountTitle(reloginAccount) : undefined,
             });
             finishAndClose();
           }}
         />
       ) : (
         <form id="add-account-form" onSubmit={submit} noValidate className="flex flex-col gap-5">
-          <fieldset className={`m-0 grid border-0 p-0 gap-2 ${gridCols}`} aria-label="Provider">
-            {builtinChoices.map((item) => {
-              const active = item.id === provider;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => selectProvider(item.id)}
-                  className={`flex h-[74px] flex-col items-center justify-center gap-1.5 rounded-[16px] border px-1.5 text-center transition-colors ${
-                    active
-                      ? `${item.accentBorder} ${item.accentBg}`
-                      : "border-line-2 bg-panel-2 hover:border-line-3"
-                  }`}
-                >
-                  <ProviderLogo kind={item.kind} name={item.label} size={30} />
-                  <span
-                    className={`max-w-full truncate text-[11.5px] tracking-[-0.01em] ${
-                      active ? "font-semibold text-fg" : "font-medium text-fg-2"
+          {reloginAccount ? (
+            <div className="flex items-center gap-3 rounded-[16px] border border-line-2 bg-panel-2 px-3.5 py-3">
+              <ProviderLogo kind={reloginAccount.provider} name={accountTitle(reloginAccount)} size={32} />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[14px] font-semibold text-fg">{accountTitle(reloginAccount)}</p>
+                <p className="truncate text-xs text-fg-3">
+                  {kindLabel(reloginAccount.provider)} · {accountSecondary(reloginAccount)}
+                </p>
+              </div>
+            </div>
+          ) : (
+            <fieldset className={`m-0 grid border-0 p-0 gap-2 ${gridCols}`} aria-label="Provider">
+              {builtinChoices.map((item) => {
+                const active = item.id === provider;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => selectProvider(item.id)}
+                    className={`flex h-[74px] flex-col items-center justify-center gap-1.5 rounded-[16px] border px-1.5 text-center transition-colors ${
+                      active
+                        ? `${item.accentBorder} ${item.accentBg}`
+                        : "border-line-2 bg-panel-2 hover:border-line-3"
                     }`}
                   >
-                    {item.label}
-                  </span>
-                </button>
-              );
-            })}
-          </fieldset>
+                    <ProviderLogo kind={item.kind} name={item.label} size={30} />
+                    <span
+                      className={`max-w-full truncate text-[11.5px] tracking-[-0.01em] ${
+                        active ? "font-semibold text-fg" : "font-medium text-fg-2"
+                      }`}
+                    >
+                      {item.label}
+                    </span>
+                  </button>
+                );
+              })}
+            </fieldset>
+          )}
 
-          {compatChoices.length > 0 && (
+          {!isRelogin && compatChoices.length > 0 && (
             <fieldset
               className="m-0 flex flex-wrap items-center gap-2 border-0 p-0"
               aria-label="Custom providers"
@@ -866,12 +899,14 @@ function SessionStep({
   start,
   targetHostName,
   isPeerTarget,
+  reloginLabel,
   onEnd,
   onDone,
 }: {
   start: LoginStart;
   targetHostName: string;
   isPeerTarget: boolean;
+  reloginLabel: string | null;
   onEnd: (notice: LoginNotice) => void;
   onDone: (targetPeer: string | null) => void;
 }) {
@@ -906,22 +941,31 @@ function SessionStep({
           ? "This attempt expired"
           : state === "cancelled"
             ? "Sign-in was cancelled"
-            : errCode === "peer_unreachable"
-              ? `Could not reach ${targetHostName}`
-              : errCode === "peer_rejected"
-                ? `${targetHostName} rejected the credentials`
-                : "Sign-in failed";
+            : errCode === "identity_mismatch"
+              ? "Different account signed in"
+              : errCode === "peer_unreachable"
+                ? `Could not reach ${targetHostName}`
+                : errCode === "peer_rejected"
+                  ? `${targetHostName} rejected the credentials`
+                  : "Sign-in failed";
+      const mismatchSuffix = "Nothing was changed — sign in with the same account and try again.";
       const detail =
-        errMessage ??
-        (state === "expired"
-          ? "The code or link timed out. Your details were kept — start again to get a fresh one."
-          : state === "cancelled"
-            ? "Your details were kept. Start again whenever you're ready."
-            : errCode === "peer_unreachable"
-              ? `Check that ${targetHostName} is online in Settings → Peers and try again.`
-              : errCode === "peer_rejected"
-                ? "Try setting a Proxy URL under Proxy and egress, then start again."
-                : "Start again to get a new code or link.");
+        errCode === "identity_mismatch"
+          ? errMessage
+            ? /nothing was changed/i.test(errMessage)
+              ? errMessage
+              : `${errMessage} ${mismatchSuffix}`
+            : `The account you signed in with does not match ${reloginLabel ?? "this account"}. ${mismatchSuffix}`
+          : (errMessage ??
+            (state === "expired"
+              ? "The code or link timed out. Your details were kept — start again to get a fresh one."
+              : state === "cancelled"
+                ? "Your details were kept. Start again whenever you're ready."
+                : errCode === "peer_unreachable"
+                  ? `Check that ${targetHostName} is online in Settings → Peers and try again.`
+                  : errCode === "peer_rejected"
+                    ? "Try setting a Proxy URL under Proxy and egress, then start again."
+                    : "Start again to get a new code or link."));
       onEnd({ state, title, detail, openProxy: errCode === "peer_rejected" });
     }
   }, [
@@ -931,6 +975,7 @@ function SessionStep({
     poll.data?.target_peer,
     start.target_peer,
     targetHostName,
+    reloginLabel,
     onDone,
     onEnd,
   ]);

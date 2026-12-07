@@ -55,6 +55,7 @@ export function AccountsPage() {
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [addingProvider, setAddingProvider] = useState<string | null>(null);
+  const [reloginAccount, setReloginAccount] = useState<Account | null>(null);
   const [addingOpen, setAddingOpen] = useState(false);
   const [managingId, setManagingId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<Account | null>(null);
@@ -72,6 +73,8 @@ export function AccountsPage() {
   useEffect(() => {
     setSelected(new Set());
     setManagingId(null);
+    setReloginAccount(null);
+    setAddingOpen(false);
     setDeleting(null);
     setBulkDelete(false);
     setBulkMessage(null);
@@ -188,7 +191,14 @@ export function AccountsPage() {
   }
 
   function openAdd(provider?: string) {
+    setReloginAccount(null);
     setAddingProvider(provider ?? null);
+    setAddingOpen(true);
+  }
+
+  function openRelogin(account: Account) {
+    setReloginAccount(account);
+    setAddingProvider(account.provider);
     setAddingOpen(true);
   }
 
@@ -284,8 +294,17 @@ export function AccountsPage() {
           className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-ok/25 bg-ok/10 px-3.5 py-2.5 text-[13px] text-ok"
         >
           <span>
-            <span className="font-semibold">{kindLabel(addedNotice.provider)}</span> account added to{" "}
-            <span className="font-semibold">{addedNotice.hostName}</span>.
+            {addedNotice.reloginName ? (
+              <>
+                <span className="font-semibold">{kindLabel(addedNotice.provider)}</span> session refreshed for{" "}
+                <span className="font-semibold">{addedNotice.reloginName}</span>.
+              </>
+            ) : (
+              <>
+                <span className="font-semibold">{kindLabel(addedNotice.provider)}</span> account added to{" "}
+                <span className="font-semibold">{addedNotice.hostName}</span>.
+              </>
+            )}
           </span>
           <button
             type="button"
@@ -423,7 +442,7 @@ export function AccountsPage() {
                     selected={selected.has(a.id)}
                     onSelect={(next) => toggle(a.id, next)}
                     onManage={() => setManagingId(a.id)}
-                    onRelogin={() => openAdd(a.provider)}
+                    onRelogin={() => openRelogin(a)}
                     onToggleAutoAd={
                       a.provider === "freepi" ? (next) => toggleAutoAd.mutate({ id: a.id, next }) : undefined
                     }
@@ -517,16 +536,19 @@ export function AccountsPage() {
       <AddAccountDialog
         open={addingOpen}
         initialProvider={addingProvider ?? undefined}
+        reloginAccount={reloginAccount}
         onAdded={(info) => setAddedNotice(info)}
         onClose={() => {
           setAddingOpen(false);
           setAddingProvider(null);
+          setReloginAccount(null);
         }}
       />
       <AccountActionsDialog
         account={managing}
         onClose={() => setManagingId(null)}
         onDelete={(a) => setDeleting(a)}
+        onRelogin={(a) => openRelogin(a)}
       />
       <ConfirmDialog
         open={deleting !== null}

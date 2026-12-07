@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { Capabilities, Provider } from "../../lib/api";
+import type { Account, Capabilities, Provider } from "../../lib/api";
 import { ShellContext } from "../shell/ShellContext";
 import { AddAccountDialog } from "./AddAccountDialog";
 
@@ -57,6 +57,7 @@ function renderDialog({
   browserLogin = false,
   hostName = "mac",
   initialProvider,
+  reloginAccount,
   onClose = vi.fn(),
   onAdded = vi.fn(),
   open = true,
@@ -65,8 +66,14 @@ function renderDialog({
   browserLogin?: boolean;
   hostName?: string;
   initialProvider?: string;
+  reloginAccount?: Account | null;
   onClose?: () => void;
-  onAdded?: (info: { provider: string; hostName: string; targetPeer: string | null }) => void;
+  onAdded?: (info: {
+    provider: string;
+    hostName: string;
+    targetPeer: string | null;
+    reloginName?: string;
+  }) => void;
   open?: boolean;
   qc?: QueryClient;
 } = {}) {
@@ -80,7 +87,13 @@ function renderDialog({
   const view = render(
     <QueryClientProvider client={qc}>
       <ShellContext.Provider value={{ caps, stream: "live", openDrawer: () => {}, openCommand: () => {} }}>
-        <AddAccountDialog open={open} initialProvider={initialProvider} onClose={onClose} onAdded={onAdded} />
+        <AddAccountDialog
+          open={open}
+          initialProvider={initialProvider}
+          reloginAccount={reloginAccount}
+          onClose={onClose}
+          onAdded={onAdded}
+        />
       </ShellContext.Provider>
     </QueryClientProvider>,
   );
@@ -579,5 +592,71 @@ describe("AddAccountDialog", () => {
     await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/bbserver rejected/i));
     expect(screen.getByRole("alert").textContent).toMatch(/proxy_url/i);
     expect(screen.getByLabelText("Proxy URL")).toBeTruthy();
+  });
+
+  it("sends account_id in relogin mode and displays identity_mismatch clearly without closing", async () => {
+    const existing: Account = {
+      id: "acc-fp-42",
+      provider: "freepi",
+      name: "fp-alice",
+      label: "Alice",
+      group: "main",
+      plan: "",
+      priority: 1,
+      status: "expired",
+      status_reason: "token expired",
+      quota: [],
+      details: { handle: "alice" },
+      proxy_url_set: false,
+      secret_hint: "abcd",
+      created_at_ms: 1700000000000,
+    };
+    let startBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/login/start" && init?.method === "POST") {
+          startBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(200, {
+            id: "fp-relogin-1",
+            provider: "freepi",
+            flow: "connect_url",
+            account_id: "acc-fp-42",
+            connect_url: "https://freepi.ai/connect#t=relogin",
+            confirm_code: "RELO-1234",
+            expires_at_ms: Date.now() + 300_000,
+            interval_ms: 500,
+          });
+        }
+        if (path === "/api/admin/login/fp-relogin-1") {
+          return jsonReply(200, {
+            id: "fp-relogin-1",
+            state: "failed",
+            account_id: "acc-fp-42",
+            error: {
+              code: "identity_mismatch",
+              message: "Signed in as @bob, expected @alice.",
+            },
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const onClose = vi.fn();
+    renderDialog({ reloginAccount: existing, onClose });
+
+    expect(screen.getByRole("heading", { name: "Log in again" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Gemini" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Sign in to FreePi/i }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toMatch(/Different account signed in/i),
+    );
+    expect(screen.getByRole("alert").textContent).toMatch(/Signed in as @bob, expected @alice/i);
+    expect(screen.getByRole("alert").textContent).toMatch(/Nothing was changed/i);
+    expect(startBody).toMatchObject({ provider: "freepi", account_id: "acc-fp-42" });
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

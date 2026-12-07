@@ -266,6 +266,25 @@ describe("AccountActionsDialog", () => {
     await waitFor(() => expect(patchBody).toEqual({ auto_ad: true }));
     await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
   });
+
+  it("offers Log in again for login-flow accounts and invokes onRelogin with the account", () => {
+    const gem = makeAccount("a-gem", "GemMain", "gemini");
+    const onRelogin = vi.fn();
+    const onClose = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog account={gem} onClose={onClose} onDelete={() => {}} onRelogin={onRelogin} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Log in again" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onRelogin).toHaveBeenCalledWith(gem);
+  });
 });
 
 describe("AccountCard", () => {

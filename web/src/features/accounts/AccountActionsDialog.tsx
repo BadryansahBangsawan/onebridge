@@ -6,6 +6,7 @@ import {
   Boxes,
   Check,
   Cookie,
+  LogIn,
   Pause,
   Play,
   RefreshCw,
@@ -39,14 +40,18 @@ function readAccountModels(account: Account | null): string[] {
   return out;
 }
 
+const RELOGIN_PROVIDERS = new Set(["gemini", "antigravity", "freepi", "freecode"]);
+
 export function AccountActionsDialog({
   account,
   onClose,
   onDelete,
+  onRelogin,
 }: {
   account: Account | null;
   onClose: () => void;
   onDelete: (account: Account) => void;
+  onRelogin?: (account: Account) => void;
 }) {
   const qc = useQueryClient();
   const a = account;
@@ -419,6 +424,12 @@ export function AccountActionsDialog({
                 rotate.mutate();
               },
             )}
+          {onRelogin &&
+            RELOGIN_PROVIDERS.has(a.provider) &&
+            action("Log in again", <LogIn size={15} />, () => {
+              onClose();
+              onRelogin(a);
+            })}
           {a.provider === "commandcode" &&
             action(
               "Choose models",

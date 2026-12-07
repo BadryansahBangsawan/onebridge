@@ -219,6 +219,8 @@ export interface LoginStart {
   flow: LoginFlow;
   /** Optional peer id when credentials will be forwarded to a peer after sign-in. */
   target_peer?: string | null;
+  /** Optional existing account id being re-authenticated in place. */
+  account_id?: string | null;
   /** Popup only: what the server is doing while the Chrome window is open. */
   message?: string | null;
   user_code?: string | null;
@@ -785,6 +787,7 @@ export const api = {
     start: (body: {
       provider: string;
       target_peer?: string;
+      account_id?: string;
       label?: string;
       group?: string;
       proxy_url?: string;

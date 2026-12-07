@@ -325,5 +325,12 @@ describe("api", () => {
         body: JSON.stringify({ auto_ad: true }),
       }),
     ]);
+
+    await api.loginFlows.start({ provider: "freepi", account_id: "acc-fp-1" });
+    expect(fetchMock.mock.calls[3]?.[0]).toBe("/api/admin/login/start");
+    expect(JSON.parse(String(fetchMock.mock.calls[3]?.[1]?.body))).toEqual({
+      provider: "freepi",
+      account_id: "acc-fp-1",
+    });
   });
 });
