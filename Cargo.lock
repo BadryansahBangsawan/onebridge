@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "ob-agy"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64",
  "fd-lock",
@@ -2083,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "ob-antigravity"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "base64",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "ob-commandcode"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "ob-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "axum",
@@ -2131,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "ob-freecode"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "base64",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "ob-freelane"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2165,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "ob-freepi"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "base64",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "ob-gemini"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "base64",
@@ -2199,7 +2199,7 @@ dependencies = [
 
 [[package]]
 name = "ob-openai-compat"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "futures",
@@ -2212,7 +2212,7 @@ dependencies = [
 
 [[package]]
 name = "ob-router"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "ob-server"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2255,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "ob-store"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -2287,7 +2287,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "onebridge"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "async-trait",
