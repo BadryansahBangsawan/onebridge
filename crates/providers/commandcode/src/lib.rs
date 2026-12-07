@@ -12,7 +12,7 @@ mod stream;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -20,8 +20,11 @@ use ob_core::http::{self, HttpOpts};
 use ob_core::{
     Account, ChatError, ChatEvent, ChatRequest, EventStream, Kind, Model, Provider, Quota,
 };
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap};
 use serde_json::Value;
+
+/// Upper bound on non-2xx error bodies so a noisy upstream cannot stall or OOM a worker.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 pub use catalog::CATALOG_PATH;
 
@@ -127,7 +130,9 @@ impl CommandcodeProvider {
                 .await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(status_error(status.as_u16()));
+            let headers = response.headers().clone();
+            let body = read_error_body(response, self.config.http.idle_timeout).await;
+            return Err(upstream_error(status.as_u16(), &headers, &body, api_key));
         }
         let body = tokio::time::timeout(self.config.http.idle_timeout, response.text())
             .await
@@ -160,7 +165,7 @@ impl Provider for CommandcodeProvider {
             .post(&self.config.check_url)
             .header(CONTENT_TYPE, "application/json")
             .header(AUTHORIZATION, bearer(credential.api_key()))
-            .header("x-cli-environment", &self.config.environment)
+            .header("x-cli-environment", "production")
             .header("x-command-code-version", &self.config.cli_version)
             .body("{}")
             .build()
@@ -172,7 +177,16 @@ impl Provider for CommandcodeProvider {
         match status {
             // An invalid key never reaches body validation; a valid key fails on the empty
             // body with 400/422 (or a quota check with 429), which proves it was accepted.
-            401 | 403 | 500..=599 => Err(status_error(status)),
+            401 | 403 | 500..=599 => {
+                let headers = response.headers().clone();
+                let body = read_error_body(response, self.config.http.idle_timeout).await;
+                Err(upstream_error(
+                    status,
+                    &headers,
+                    &body,
+                    credential.api_key(),
+                ))
+            }
             _ => Ok(()),
         }
     }
@@ -257,8 +271,14 @@ impl Provider for CommandcodeProvider {
         .await?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.bytes().await.map_err(http::from_reqwest_error)?;
-            return Err(upstream_error(status.as_u16(), &body, credential.api_key()));
+            let headers = response.headers().clone();
+            let body = read_error_body(response, self.config.http.idle_timeout).await;
+            return Err(upstream_error(
+                status.as_u16(),
+                &headers,
+                &body,
+                credential.api_key(),
+            ));
         }
 
         let raw = Box::pin(
@@ -339,6 +359,8 @@ fn status_error(status: u16) -> ChatError {
             .with_code("invalid_request"),
         401 => ChatError::new(Kind::Auth, "CommandCode rejected the credential")
             .with_code("invalid_credentials"),
+        402 => ChatError::new(Kind::Quota, "CommandCode account has insufficient credits")
+            .with_code("insufficient_credits"),
         403 => ChatError::new(Kind::Upstream, "CommandCode rejected the request")
             .with_code("upstream_forbidden"),
         429 => ChatError::new(Kind::RateLimit, "CommandCode rate limit exceeded")
@@ -352,15 +374,120 @@ fn status_error(status: u16) -> ChatError {
     error.with_status(status)
 }
 
+/// Reads at most [`MAX_ERROR_BODY_BYTES`] within `timeout`. Failure or truncation never hides
+/// the upstream HTTP status.
+async fn read_error_body(mut response: reqwest::Response, timeout: Duration) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(timeout, async {
+        while let Ok(Some(chunk)) = response.chunk().await {
+            let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(out.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = chunk.len().min(remaining);
+            out.extend_from_slice(&chunk[..take]);
+            if out.len() >= MAX_ERROR_BODY_BYTES {
+                break;
+            }
+        }
+    })
+    .await;
+    out
+}
+
 /// The upstream refusal with its own reason appended, so the request row explains a 400/403
-/// ("insufficient credits", "MODEL_NOT_IN_PLAN") instead of a bare code. The key is stripped
-/// if upstream ever echoes it.
-fn upstream_error(status: u16, body: &[u8], api_key: &[u8]) -> ChatError {
-    let mut error = status_error(status);
-    if let Some(message) = upstream_message(body) {
+/// ("insufficient credits", "MODEL_NOT_IN_PLAN") instead of a bare code. Credit exhaustion
+/// classifies as `Kind::Quota` (`insufficient_credits`) so `ob-router` cools down only
+/// `(account, model)` — keeping `:free` models active — and fails over to another account.
+/// The key is stripped if upstream ever echoes it.
+fn upstream_error(status: u16, headers: &HeaderMap, body: &[u8], api_key: &[u8]) -> ChatError {
+    let code = upstream_code(body);
+    let message = upstream_message(body);
+    let mut error = if status != 401 && is_insufficient_credits(code.as_deref(), message.as_deref())
+    {
+        ChatError::new(Kind::Quota, "CommandCode account has insufficient credits")
+            .with_code("insufficient_credits")
+            .with_status(status)
+    } else {
+        status_error(status)
+    };
+    if let Some(message) = message {
         error.message = format!("{}: {}", error.message, redact(&message, api_key));
     }
+    if let Some(delay) = retry_after(headers, body) {
+        error = error.with_retry_after(delay);
+    }
     error
+}
+
+pub(crate) fn is_insufficient_credits(code: Option<&str>, message: Option<&str>) -> bool {
+    if let Some(code) = code {
+        let lowered = code.trim().to_ascii_lowercase();
+        if matches!(
+            lowered.as_str(),
+            "insufficient_credits" | "credit_limit_exceeded" | "out_of_credits"
+        ) {
+            return true;
+        }
+    }
+    if let Some(message) = message {
+        let lowered = message.to_ascii_lowercase();
+        if lowered.contains("insufficient credits")
+            || lowered.contains("insufficient_credits")
+            || lowered.contains("out of credits")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn upstream_code(body: &[u8]) -> Option<String> {
+    let value = serde_json::from_slice::<Value>(body).ok()?;
+    value
+        .pointer("/error/code")
+        .or_else(|| value.get("code"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(str::to_string)
+}
+
+fn retry_after(headers: &HeaderMap, body: &[u8]) -> Option<Duration> {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+    {
+        return Some(Duration::from_millis(ms));
+    }
+    if let Some(secs) = headers
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+    {
+        return Some(Duration::from_secs(secs));
+    }
+    let value = serde_json::from_slice::<Value>(body).ok()?;
+    for pointer in [
+        "/error/retry_after_seconds",
+        "/error/retry_after",
+        "/error/retryAfter",
+        "/retry_after_seconds",
+        "/retry_after",
+        "/retryAfter",
+    ] {
+        if let Some(secs) = value
+            .pointer(pointer)
+            .and_then(Value::as_u64)
+            .filter(|secs| *secs > 0)
+        {
+            return Some(Duration::from_secs(secs));
+        }
+    }
+    None
 }
 
 fn upstream_message(body: &[u8]) -> Option<String> {
@@ -382,7 +509,7 @@ fn upstream_message(body: &[u8]) -> Option<String> {
     (!message.is_empty()).then(|| message.chars().take(500).collect())
 }
 
-fn redact(message: &str, api_key: &[u8]) -> String {
+pub(crate) fn redact(message: &str, api_key: &[u8]) -> String {
     let key = String::from_utf8_lossy(api_key);
     if key.is_empty() {
         return message.to_string();

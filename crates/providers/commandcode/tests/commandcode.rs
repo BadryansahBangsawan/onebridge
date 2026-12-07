@@ -433,6 +433,11 @@ async fn check_credential_reads_401_as_a_bad_key_and_a_body_error_as_accepted() 
     let error = provider.check_credential(&account).await.expect_err("401");
     assert_eq!(error.kind, Kind::Auth);
     assert_eq!(error.code.as_deref(), Some("invalid_credentials"));
+    assert!(
+        error.message.contains("UNAUTHORIZED"),
+        "expected upstream refusal in check error: {}",
+        error.message
+    );
 
     // A valid key gets past auth and fails on the intentionally empty body.
     provider
@@ -447,6 +452,10 @@ async fn check_credential_reads_401_as_a_bad_key_and_a_body_error_as_accepted() 
     assert_eq!(
         check.headers.get("authorization").map(String::as_str),
         Some("Bearer user_test")
+    );
+    assert_eq!(
+        check.headers.get("x-cli-environment").map(String::as_str),
+        Some("production")
     );
 }
 
@@ -589,7 +598,8 @@ async fn an_invalid_account_proxy_never_falls_back_to_direct() {
 
 #[tokio::test]
 async fn upstream_error_message_is_kept_and_redacted() {
-    // The real refusal for a key without credits is a 400 whose reason was previously lost.
+    // Insufficient credits on a paid model is a 400 upstream, but must classify as Quota
+    // so ob-router cools down only (account, model) and fails over while :free keeps working.
     let body = r#"{"success":false,"error":{"code":"BAD_REQUEST","status":400,"message":"You have insufficient credits to make this request. key=user_test"}}"#;
     let upstream = FakeUpstream::start(vec![
         Fixture::new("POST", GENERATE_PATH, 400)
@@ -604,9 +614,12 @@ async fn upstream_error_message_is_kept_and_redacted() {
         .await
         .err()
         .expect("the status is an error");
-    assert_eq!(error.kind, Kind::BadRequest);
-    assert_eq!(error.code.as_deref(), Some("invalid_request"));
+    assert_eq!(error.kind, Kind::Quota);
+    assert_eq!(error.code.as_deref(), Some("insufficient_credits"));
     assert_eq!(error.upstream_status, Some(400));
+    assert!(error.fails_over_account());
+    assert!(error.fails_over_step());
+    assert_eq!(error.http_status(), 429);
     assert!(
         error.message.contains("insufficient credits"),
         "{}",
@@ -614,6 +627,52 @@ async fn upstream_error_message_is_kept_and_redacted() {
     );
     assert!(error.message.contains("<redacted>"), "{}", error.message);
     assert!(!error.message.contains("user_test"), "{}", error.message);
+
+    // A plain 400 (not credit exhaustion) remains BadRequest so malformed client input
+    // never fails over or cools down the account.
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE_PATH, 400)
+            .header("content-type", "application/json")
+            .chunk(
+                r#"{"success":false,"error":{"code":"BAD_REQUEST","status":400,"message":"invalid temperature for key user_test"}}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let bad_req_provider = provider(&upstream);
+    let error = bad_req_provider
+        .chat(&account(&[("m", None)]), request("m"))
+        .await
+        .err()
+        .expect("400 bad request");
+    assert_eq!(error.kind, Kind::BadRequest);
+    assert_eq!(error.code.as_deref(), Some("invalid_request"));
+    assert!(!error.fails_over_account());
+    assert!(
+        error.message.contains("invalid temperature"),
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains("user_test"), "{}", error.message);
+
+    // HTTP 402 Payment Required maps to Quota / insufficient_credits too.
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE_PATH, 402)
+            .header("content-type", "application/json")
+            .chunk(r#"{"error":"payment required"}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let pay_provider = provider(&upstream);
+    let error = pay_provider
+        .chat(&account(&[("m", None)]), request("m"))
+        .await
+        .err()
+        .expect("402");
+    assert_eq!(error.kind, Kind::Quota);
+    assert_eq!(error.code.as_deref(), Some("insufficient_credits"));
+    assert_eq!(error.upstream_status, Some(402));
 
     // A plan refusal keeps its own reason too.
     let upstream = FakeUpstream::start(vec![
@@ -639,4 +698,26 @@ async fn upstream_error_message_is_kept_and_redacted() {
         "{}",
         error.message
     );
+}
+
+#[tokio::test]
+async fn rate_limit_honours_retry_after_header() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE_PATH, 429)
+            .header("retry-after", "45")
+            .header("content-type", "application/json")
+            .chunk(r#"{"error":{"message":"slow down"}}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(&upstream);
+    let error = provider
+        .chat(&account(&[("m", None)]), request("m"))
+        .await
+        .err()
+        .expect("429");
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert_eq!(error.code.as_deref(), Some("upstream_rate_limited"));
+    assert_eq!(error.retry_after, Some(Duration::from_secs(45)));
+    assert!(error.message.contains("slow down"), "{}", error.message);
 }
