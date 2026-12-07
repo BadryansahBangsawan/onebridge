@@ -37,3 +37,7 @@ Against the real Mac state: freecode, FreePi and Command Code each one account, 
 
 - `GET /api/admin/import/sources` lists this host's sources (`gsb`, `freecode`, `freepi`, `commandcode`, `agy`) with the path read (primary file, or the state folder for gsb/agy), whether it was found and how many accounts it holds. `POST /api/admin/import {sources?, activate?}` runs the same planners as the CLI and answers `{imported: [{provider, name, updated}], skipped: [{source, reason}]}`. Files are only read; re-running updates.
 - New accounts from gsb land `paused` with reason `imported from gsb: resume after gemini-stealth-bridge is stopped`, because gsb and OneBridge must never rotate the same cookie jar at once. `--activate` (CLI) or `activate: true` imports them active; use it only after `gemini-stealth-bridge` is stopped. A re-import keeps a status the owner already set; gsb `disabled`/`quarantined` still win. Tests `import::tests::gsb_accounts_are_paused_until_the_bridge_is_stopped`, `other_sources_still_import_active`.
+
+## Importing into a running instance (2026-12-07)
+
+`onebridge import` writes straight to the database; a running `onebridge serve` loads its account pool at start, so it serves CLI-imported accounts only after a restart (`sudo systemctl restart onebridge` on bbserver). The dashboard route `POST /api/admin/import` updates the running pool directly. After the restart, a provider whose catalog was empty needs a model sync (`POST /api/admin/models/sync`) before chats resolve.
