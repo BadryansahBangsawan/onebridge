@@ -40,4 +40,4 @@ Against the real Mac state: freecode, FreePi and Command Code each one account, 
 
 ## Importing into a running instance (2026-12-07)
 
-`onebridge import` writes straight to the database; a running `onebridge serve` loads its account pool at start, so it serves CLI-imported accounts only after a restart (`sudo systemctl restart onebridge` on bbserver). The dashboard route `POST /api/admin/import` updates the running pool directly. After the restart, a provider whose catalog was empty needs a model sync (`POST /api/admin/models/sync`) before chats resolve.
+`onebridge import` writes straight to the database; a running `onebridge serve` loads its account pool at start, so it serves CLI-imported accounts only after a restart (`sudo systemctl restart onebridge` on bbserver). Seen on bbserver: Gemini accounts imported with the CLI answered `no_active_account` until the restart. Whether the dashboard route `POST /api/admin/import` needs the same restart is not checked yet. After the restart, a provider whose catalog was empty needs a model sync (`POST /api/admin/models/sync`) before chats resolve.
