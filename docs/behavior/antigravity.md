@@ -26,6 +26,7 @@ Direct Cloud Code path copied from 9router-go into `crates/providers/antigravity
 ## Configuration
 
 - `ONEBRIDGE_EGRESS_ANTIGRAVITY`: provider egress (residential proxy); an account's `proxy_url` wins. `direct` only with `allow_direct` on the Mac.
+- On macOS the provider is always built, with `direct` egress unless `ONEBRIDGE_EGRESS_ANTIGRAVITY` is set, so Login with Google works while the lane is off; it serves requests only after it is enabled. On Linux (bbserver) it is built only when listed in `ONEBRIDGE_PROVIDERS` or given `ONEBRIDGE_EGRESS_ANTIGRAVITY` (test `serve::tests::antigravity_login_exists_on_the_mac_even_when_the_lane_is_off`).
 - `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`: the Antigravity CLI's OAuth client secret. It is not in the repository (secret scanners and push protection flag it); without it login and refresh fail with `oauth_client_secret_missing` before any network call. The client id defaults to the public CLI id (`ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID` overrides it).
 - `ONEBRIDGE_ANTIGRAVITY_VERSION` and the `cl`/platform values are configuration, not code.
 

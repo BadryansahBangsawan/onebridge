@@ -30,5 +30,6 @@ Also different: model and alias ids may contain `:`. `quota()` is empty for now 
 ## Review fixes (2026-12-07)
 
 - Upstream 400 and 422 map to `Kind::BadRequest` (`invalid_request`), so a bad client payload does not fail over or cool the account (`tests/commandcode.rs::upstream_status_maps_to_router_kinds`).
+- Key check (`check_credential`, 2026-12-07): the catalog endpoint is public (200 with no key), so it proves nothing. An empty `POST /provider/v1/chat/completions` with the key answers 401 for a bad key before body validation and 400/422/429 for a good one; 401/403/5xx are errors, anything else is accepted. `catalog()` returns the full upstream list; a key added from the dashboard starts with every catalog model selected. Tests `check_credential_reads_401_as_a_bad_key_and_a_body_error_as_accepted`, `catalog_returns_every_model_and_rejects_a_catalog_error`.
 - `account.proxy_url` is honoured per account for chat and catalog; an invalid URL is `Kind::Upstream` + `bad_proxy` and never falls back to direct (`an_invalid_account_proxy_never_falls_back_to_direct`).
 - A `role: tool` message without `name` takes `toolName` from the earlier assistant `tool_calls` entry with the same `tool_call_id` (`request::tests::tool_result_names_resolve_through_the_tool_call_id`).
