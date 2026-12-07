@@ -1018,6 +1018,92 @@ async fn provider_stats_cover_the_last_day() {
     assert!(idle["stats_24h"]["ttft_p50_ms"].is_null(), "{idle}");
 }
 
+#[tokio::test]
+async fn test_all_checks_every_eligible_provider_and_names_the_rest() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "model".to_string(),
+            },
+            ChatEvent::Delta("pong".to_string()),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            extra_providers: vec![("idle".to_string(), Vec::new())],
+            settings: vec![("provider.idle.enabled", json!(true))],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, value) =
+        admin_call(&harness, Method::POST, "/api/admin/test-all", Some(&json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let results = value["results"].as_array().unwrap();
+    let by_id = |id: &str| {
+        results
+            .iter()
+            .find(|entry| entry["provider"] == id)
+            .unwrap_or_else(|| panic!("missing {id} in {value}"))
+    };
+    let fake = by_id("fake");
+    assert_eq!(fake["ok"], true, "{fake}");
+    assert_eq!(fake["model"], "model", "{fake}");
+    assert!(fake["latency_ms"].is_u64(), "{fake}");
+    assert!(fake["error"].is_null(), "{fake}");
+    let idle = by_id("idle");
+    assert_eq!(idle["ok"], false, "{idle}");
+    assert_eq!(idle["error"], "no_active_account", "{idle}");
+
+    // An explicit list limits the run to the named providers.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/test-all",
+        Some(&json!({"providers": ["fake"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let results = value["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{value}");
+    assert_eq!(results[0]["provider"], "fake");
+}
+
+#[tokio::test]
+async fn account_json_exposes_the_router_cooldown() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Error(ChatError::new(Kind::RateLimit, "slow down").with_code("rate_limited")),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+
+    let (status, value) = admin_call(&harness, Method::GET, "/api/admin/accounts", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let row = &value.as_array().unwrap()[0];
+    let until = row["cooldown_until_ms"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("no cooldown in {row}"));
+    assert!(until > now_ms(), "{row}");
+    assert_eq!(row["cooldown_reason"], "rate_limited", "{row}");
+}
+
 fn quota_bucket(remaining: f64) -> QuotaBucket {
     QuotaBucket {
         bucket: "5h".to_string(),

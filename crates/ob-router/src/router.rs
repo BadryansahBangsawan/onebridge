@@ -278,6 +278,16 @@ impl Router {
     }
 
     /// Push the latest quota snapshot of one account.
+    /// In-memory cooldown for one account: the latest `(epoch_ms, upstream code)` across
+    /// its model cooldowns, or `None` when it is not cooling. Dashboard account JSON only.
+    pub fn cooldown(&self, account: &AccountId) -> Option<(i64, Option<String>)> {
+        let snapshot = self.accounts.load();
+        snapshot
+            .by_id
+            .get(account)
+            .and_then(|runtime| runtime.cooldown_snapshot(Instant::now()))
+    }
+
     pub fn set_quota(&self, account: &AccountId, quota: Quota) {
         if let Some(runtime) = self.accounts.load().by_id.get(account) {
             runtime.set_quota(quota);

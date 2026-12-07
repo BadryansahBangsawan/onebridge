@@ -96,6 +96,19 @@ pub(crate) async fn test_provider(
     ok(ctx.surface.test_provider(&id, body.model.as_deref()).await)
 }
 
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct TestAllBody {
+    #[serde(default)]
+    providers: Vec<String>,
+}
+
+pub(crate) async fn test_all(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<TestAllBody>,
+) -> Response {
+    result(ctx.surface.test_all(body.providers).await, false)
+}
+
 // --- accounts -----------------------------------------------------------------------------
 
 pub(crate) async fn list_accounts(

@@ -383,6 +383,7 @@ impl Surface {
             quota,
             &self.forecasts(&row.id),
             self.linked_to_agy(row),
+            self.router().cooldown(&row.id),
         )
     }
 
@@ -730,6 +731,108 @@ impl Surface {
             out.push(self.instance_provider_json(&row, &accounts, &models, &stats));
         }
         Ok(Value::Array(out))
+    }
+
+    /// Runs the provider check for every enabled provider with an active account, at most
+    /// four at a time with a 30 s cap each (dashboard contract). Providers that cannot be
+    /// checked are still listed, with the reason in `error`.
+    pub async fn test_all(&self, only: Vec<String>) -> Result<Value, ApiError> {
+        struct Candidate {
+            id: String,
+            status: Option<&'static str>,
+        }
+        let accounts = self.inner.store.list_accounts()?;
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for builtin in &self.inner.builtin {
+            let id = builtin.provider.id().to_string();
+            let enabled = match self
+                .inner
+                .store
+                .setting(&format!("provider.{id}.enabled"))?
+            {
+                Some(Value::Bool(value)) => value,
+                _ => lock(&self.inner.enabled).contains(&id),
+            };
+            let shared_active = builtin
+                .provider
+                .shared_account()
+                .is_some_and(|account| account.status == AccountStatus::Active);
+            let active = shared_active
+                || accounts.iter().any(|row| {
+                    row.provider == id && !row.disabled && row.status == AccountStatus::Active
+                });
+            let status = (!enabled)
+                .then_some("disabled")
+                .or((!active).then_some("no_active_account"));
+            candidates.push(Candidate { id, status });
+        }
+        for row in self.inner.store.provider_instances()? {
+            let active = accounts.iter().any(|account| {
+                account.provider == row.id
+                    && !account.disabled
+                    && account.status == AccountStatus::Active
+            });
+            let status = row
+                .disabled
+                .then_some("disabled")
+                .or((!active).then_some("no_active_account"));
+            candidates.push(Candidate {
+                id: row.id,
+                status,
+            });
+        }
+        if !only.is_empty() {
+            let mut selected = Vec::new();
+            for id in &only {
+                match candidates.iter().find(|candidate| &candidate.id == id) {
+                    Some(candidate) => selected.push(Candidate {
+                        id: candidate.id.clone(),
+                        status: candidate.status,
+                    }),
+                    None => selected.push(Candidate {
+                        id: id.clone(),
+                        status: Some("not_found"),
+                    }),
+                }
+            }
+            candidates = selected;
+        }
+        let results = futures::stream::iter(candidates.into_iter().map(|candidate| async move {
+            let Some(reason) = candidate.status else {
+                let checked = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    self.test_provider(&candidate.id, None),
+                )
+                .await;
+                let value = match checked {
+                    Ok(value) => value,
+                    Err(_) => json!({
+                        "ok": false,
+                        "model": Value::Null,
+                        "latency_ms": 30_000,
+                        "error": {"code": "timeout", "message": "the provider did not answer in 30 s"},
+                    }),
+                };
+                return json!({
+                    "provider": candidate.id,
+                    "ok": value["ok"].as_bool().unwrap_or(false),
+                    "model": value["model"].clone(),
+                    "latency_ms": value["latency_ms"].clone(),
+                    "error": value["error"]["code"].as_str(),
+                });
+            };
+            json!({
+                "provider": candidate.id,
+                "ok": false,
+                "model": Value::Null,
+                "latency_ms": Value::Null,
+                "error": reason,
+            })
+        }))
+        .buffer_unordered(4)
+        .collect::<Vec<Value>>()
+        .await;
+        Ok(json!({ "results": results }))
     }
 
     /// Per-provider request counts, error counts and TTFT p50 over the last 24 hours.
@@ -3407,7 +3510,7 @@ pub struct AccountQuery {
 }
 
 pub fn account_json(row: &AccountRow, quota: Option<&Quota>) -> Value {
-    account_json_full(row, quota, &HashMap::new(), false)
+    account_json_full(row, quota, &HashMap::new(), false, None)
 }
 
 fn account_json_full(
@@ -3415,6 +3518,7 @@ fn account_json_full(
     quota: Option<&Quota>,
     forecasts: &HashMap<String, i64>,
     linked_to_agy: bool,
+    cooldown: Option<(i64, Option<String>)>,
 ) -> Value {
     let details = public_details(&row.meta);
     let buckets: Vec<Value> = quota
@@ -3458,6 +3562,12 @@ fn account_json_full(
     });
     if linked_to_agy {
         value["linked_to_agy"] = json!(true);
+    }
+    if let Some((until_ms, reason)) = cooldown {
+        value["cooldown_until_ms"] = json!(until_ms);
+        if let Some(reason) = reason {
+            value["cooldown_reason"] = json!(reason);
+        }
     }
     value
 }

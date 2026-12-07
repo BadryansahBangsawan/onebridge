@@ -34,6 +34,8 @@ pub(crate) struct Cooldown {
     pub until: Instant,
     /// Ladder index already consumed; the next failure moves one step down.
     pub step: usize,
+    /// Upstream error code that opened the cooldown, for the dashboard.
+    pub reason: Option<String>,
 }
 
 pub(crate) struct State {
@@ -280,6 +282,7 @@ impl Runtime {
                 Cooldown {
                     until: now + duration,
                     step,
+                    reason: err.code.clone(),
                 },
             );
             Some(FailureSnapshot {
@@ -292,6 +295,19 @@ impl Runtime {
             None
         };
         (snapshot, change)
+    }
+
+    /// The active cooldown that clears last, as `(epoch_ms, upstream code)`, so account JSON
+    /// can show when the account is fully out of cooldown. `None` when nothing is cooling.
+    pub(crate) fn cooldown_snapshot(&self, now: Instant) -> Option<(i64, Option<String>)> {
+        let state = lock(&self.state);
+        let latest = state
+            .cooldowns
+            .values()
+            .filter(|cooldown| cooldown.until > now)
+            .max_by(|a, b| a.until.cmp(&b.until))?;
+        let until_ms = now_ms() + latest.until.duration_since(now).as_millis() as i64;
+        Some((until_ms, latest.reason.clone()))
     }
 
     /// The answer committed: this account serves the model again.
