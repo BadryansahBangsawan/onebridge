@@ -15,7 +15,7 @@
 #   4. Keeps the running binary as onebridge.prev, then `mv -f` in the same
 #      directory (rename(2), so a running process never hits ETXTBSY).
 #   5. Restarts the unit and polls http://127.0.0.1:20140/readyz every second for
-#      30 s. On failure: restore onebridge.prev, restart, print the last 50 log
+#      30 s (180 s on the Mac, for the Keychain prompt). On failure: restore onebridge.prev, restart, print the last 50 log
 #      lines and exit non-zero.
 #
 # First install is manual; this script only swaps binaries.
@@ -53,7 +53,9 @@
 #   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.onebridge.plist
 #   curl -fsS 127.0.0.1:20140/readyz
 #   # The master key lives in the macOS Keychain (service onebridge), created on
-#   # first start; no ONEBRIDGE_MASTER_KEY_FILE needed.
+#   # first start; no ONEBRIDGE_MASTER_KEY_FILE needed (owner choice 2026-12-07).
+#   # Every new release binary is a new ad-hoc signature, so its first start waits
+#   # on a Keychain prompt: approve it with "Always Allow"; `deploy mac` waits 180 s.
 #
 # Requires: gh (authenticated), curl, tar, ssh (bbserver target only).
 # Environment: ONEBRIDGE_DEPLOY_PORT (default 20140), ONEBRIDGE_SSH_HOST
@@ -131,12 +133,16 @@ rollback() {
   dump_logs
 }
 
-# Wait for /readyz for 30 s. On bbserver one SSH session runs the whole loop, so
+# Wait for /readyz: 30 s on bbserver, 180 s on the Mac. On bbserver one SSH session runs the whole loop, so
 # a slow link cannot stretch the wait past the deadline.
 wait_ready() {
   if [ "$TARGET" = mac ]; then
-    for _ in $(seq 1 30); do
-      if curl -fsS -o /dev/null "http://127.0.0.1:${PORT}/readyz"; then
+    # A release binary is ad-hoc signed, so macOS treats each version as a new app and
+    # asks before it may read the master key from the Keychain. Startup blocks on that
+    # dialog; give the owner time to approve it ("Always Allow").
+    echo 'deploy: approve the macOS Keychain prompt for onebridge ("Always Allow") if it appears' >&2
+    for _ in $(seq 1 180); do
+      if curl -fsS -o /dev/null "http://127.0.0.1:${PORT}/readyz" 2>/dev/null; then
         return 0
       fi
       sleep 1
@@ -257,5 +263,5 @@ if wait_ready; then
   NEEDS_ROLLBACK=0
   echo "deploy: /readyz is up; $(run "'$APP_DIR/onebridge' --version") is live on $TARGET"
 else
-  fail '/readyz did not report ready within 30 s'
+  fail '/readyz did not report ready in time'
 fi
