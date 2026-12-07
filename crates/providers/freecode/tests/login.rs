@@ -161,3 +161,107 @@ async fn check_credential_proves_the_access_token_against_funded_models() {
         "a rejected access token must not trigger a refresh"
     );
 }
+
+#[tokio::test]
+async fn login_poller_encodes_grant_type_and_reuses_device_code_nonce() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        fixture("device_code.json").header("dpop-nonce", "start-nonce-1"),
+        fixture("token_done.json"),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+
+    let attempt = provider.start(start()).await.unwrap();
+    let _credential = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if let LoginState::Done(credential) = provider.poll(&attempt.id).await {
+                return credential;
+            }
+        }
+    })
+    .await
+    .expect("login finished");
+
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 2);
+    let poll_body = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        poll_body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"),
+        "device_code grant_type must be form-encoded like the real CLI: {poll_body}"
+    );
+    let dpop_claims: Value = serde_json::from_slice(
+        &URL_SAFE_NO_PAD
+            .decode(requests[1].headers["dpop"].split('.').nth(1).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        dpop_claims["nonce"], "start-nonce-1",
+        "poller should reuse the dpop-nonce learned during device/code"
+    );
+}
+
+#[tokio::test]
+async fn login_rejects_empty_refresh_token_and_headerless_nonce_error() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        fixture("device_code.json"),
+        ob_core::testkit::Fixture::new("POST", "/api/auth/oauth2/token", 200)
+            .header("content-type", "application/json")
+            .chunk(
+                r#"{"access_token":"tok","refresh_token":"","expires_in":3600}"#,
+                0,
+            ),
+        fixture("device_code.json"),
+        ob_core::testkit::Fixture::new("POST", "/api/auth/oauth2/token", 400)
+            .header("content-type", "application/json")
+            .chunk(
+                r#"{"error":"use_dpop_nonce","error_description":"missing nonce"}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+
+    // Empty refresh_token must fail the attempt, not produce an unparseable credential.
+    let attempt1 = provider.start(start()).await.unwrap();
+    let err1 = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            match provider.poll(&attempt1.id).await {
+                LoginState::Pending => continue,
+                LoginState::Failed(err) => return err,
+                LoginState::Done(_) => panic!("empty refresh_token must not succeed"),
+            }
+        }
+    })
+    .await
+    .expect("attempt1 settled");
+    assert_eq!(err1.kind, Kind::Upstream);
+
+    // 400 use_dpop_nonce without a dpop-nonce response header must not retry blindly.
+    let attempt2 = provider.start(start()).await.unwrap();
+    let err2 = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            match provider.poll(&attempt2.id).await {
+                LoginState::Pending => continue,
+                LoginState::Failed(err) => return err,
+                LoginState::Done(_) => panic!("headerless use_dpop_nonce must not succeed"),
+            }
+        }
+    })
+    .await
+    .expect("attempt2 settled");
+    assert_eq!(err2.code.as_deref(), Some("use_dpop_nonce"));
+    let poll_calls = upstream
+        .requests()
+        .iter()
+        .filter(|r| r.path == "/api/auth/oauth2/token")
+        .count();
+    assert_eq!(poll_calls, 2, "one poll per attempt, no blind nonce retry");
+}

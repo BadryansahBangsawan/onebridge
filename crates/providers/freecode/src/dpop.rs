@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -191,10 +191,9 @@ fn encode_error(error: serde_json::Error) -> ChatError {
 
 /// Remembers the `dpop-nonce` an origin handed out so the next proof can echo it.
 /// Nonces are only ever learned from a response, never guessed.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct NonceCache {
-    origin: Mutex<HashMap<String, String>>,
-    create_at: Mutex<HashMap<String, SystemTime>>,
+    entries: Arc<Mutex<HashMap<String, (String, SystemTime)>>>,
 }
 
 /// Nonces are rotated by the server; reusing a stale one just costs a retry, so
@@ -208,11 +207,12 @@ impl NonceCache {
 
     pub fn get(&self, url: &str) -> Option<String> {
         let origin = origin_of(url);
-        let created = *lock(&self.create_at).get(&origin)?;
+        let entries = lock(&self.entries);
+        let (nonce, created) = entries.get(&origin)?;
         if created.elapsed().unwrap_or_default() > NONCE_MAX_AGE {
             return None;
         }
-        lock(&self.origin).get(&origin).cloned()
+        Some(nonce.clone())
     }
 
     pub fn set(&self, url: &str, nonce: &str) {
@@ -220,8 +220,7 @@ impl NonceCache {
             return;
         }
         let origin = origin_of(url);
-        lock(&self.origin).insert(origin.clone(), nonce.to_string());
-        lock(&self.create_at).insert(origin, SystemTime::now());
+        lock(&self.entries).insert(origin, (nonce.to_string(), SystemTime::now()));
     }
 }
 

@@ -77,6 +77,7 @@ struct Attempt {
     id: String,
     expires_at_ms: i64,
     cancelled: AtomicBool,
+    cancel_notify: tokio::sync::Notify,
     state: Mutex<AttemptState>,
 }
 
@@ -185,6 +186,7 @@ impl Loginer for FreecodeProvider {
             id: random::hex(16),
             expires_at_ms: now_ms() + expiry.as_millis() as i64,
             cancelled: AtomicBool::new(false),
+            cancel_notify: tokio::sync::Notify::new(),
             state: Mutex::new(AttemptState::Pending),
         });
         self.attempts.insert(Arc::clone(&attempt));
@@ -198,6 +200,7 @@ impl Loginer for FreecodeProvider {
             interval,
             deadline_ms: attempt.expires_at_ms,
             headers,
+            nonces: self.nonces.clone(),
             installation,
             machine,
             auth_url: self.cfg.auth_url.clone(),
@@ -227,6 +230,7 @@ impl Loginer for FreecodeProvider {
         let state = attempt.state();
         if matches!(state, LoginState::Pending) && now_ms() >= attempt.expires_at_ms {
             attempt.cancelled.store(true, Ordering::SeqCst);
+            attempt.cancel_notify.notify_waiters();
             attempt.fail(ChatError::new(
                 Kind::Auth,
                 "device code expired before approval",
@@ -242,6 +246,7 @@ impl Loginer for FreecodeProvider {
     async fn cancel(&self, attempt_id: &str) {
         if let Some(attempt) = self.attempts.get(attempt_id) {
             attempt.cancelled.store(true, Ordering::SeqCst);
+            attempt.cancel_notify.notify_waiters();
             attempt.fail(ChatError::new(Kind::BadRequest, "login cancelled"));
         }
     }
@@ -319,6 +324,7 @@ struct Poller {
     interval: Duration,
     deadline_ms: i64,
     headers: Vec<(String, String)>,
+    nonces: NonceCache,
     installation: String,
     machine: Option<String>,
     auth_url: String,
@@ -330,9 +336,11 @@ struct Poller {
 impl Poller {
     async fn run(self) {
         let mut interval = self.interval;
-        let mut nonces = NonceCache::new();
         loop {
-            tokio::time::sleep(interval).await;
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {}
+                () = self.attempt.cancel_notify.notified() => return,
+            }
             if self.attempt.cancelled.load(Ordering::SeqCst) {
                 return;
             }
@@ -344,10 +352,11 @@ impl Poller {
                 return;
             }
             let form = format!(
-                "grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code={}&client_id=freecode-cli",
+                "grant_type={}&device_code={}&client_id=freecode-cli",
+                super::form_encode("urn:ietf:params:oauth:grant-type:device_code"),
                 super::form_encode(&self.device_code),
             );
-            let outcome = self.post_token(&form, &mut nonces).await;
+            let outcome = self.post_token(&form).await;
             match outcome {
                 Ok((status, body)) => {
                     if (200..300).contains(&status) {
@@ -393,13 +402,9 @@ impl Poller {
         }
     }
 
-    async fn post_token(
-        &self,
-        form: &str,
-        nonces: &mut NonceCache,
-    ) -> Result<(u16, Bytes), ChatError> {
+    async fn post_token(&self, form: &str) -> Result<(u16, Bytes), ChatError> {
         for attempt in 0..2 {
-            let nonce = nonces.get(&self.url);
+            let nonce = self.nonces.get(&self.url);
             let proof = dpop::proof(&self.private_jwk, "POST", &self.url, None, nonce.as_deref())?;
             let mut request = self
                 .client
@@ -417,20 +422,22 @@ impl Poller {
             let response =
                 ob_core::http::send_with_header_timeout(&self.client, request, self.header_timeout)
                     .await?;
-            if let Some(next) = response
+            let has_nonce = if let Some(next) = response
                 .headers()
                 .get("dpop-nonce")
                 .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty())
             {
-                nonces.set(&self.url, next);
-            }
+                self.nonces.set(&self.url, next);
+                true
+            } else {
+                false
+            };
             let status = response.status().as_u16();
-            let body = response
-                .bytes()
-                .await
-                .map_err(ob_core::http::from_reqwest_error)?;
+            let body = super::read_body_bounded(response, super::MAX_ERROR_BODY_BYTES).await?;
             if status == 400
                 && attempt == 0
+                && has_nonce
                 && String::from_utf8_lossy(&body).contains("use_dpop_nonce")
             {
                 continue;
@@ -447,7 +454,13 @@ impl Poller {
         let payload: TokenResponse = serde_json::from_slice(body).map_err(|error| {
             ChatError::new(Kind::Upstream, format!("parse token response: {error}"))
         })?;
-        if payload.access_token.is_empty() || payload.refresh_token.is_none() {
+        if payload.access_token.is_empty()
+            || payload
+                .refresh_token
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
+        {
             return Err(ChatError::new(
                 Kind::Upstream,
                 "token response is missing access_token or refresh_token",
@@ -544,6 +557,7 @@ mod tests {
             id: id.to_string(),
             expires_at_ms,
             cancelled: AtomicBool::new(false),
+            cancel_notify: tokio::sync::Notify::new(),
             state: Mutex::new(AttemptState::Pending),
         })
     }
