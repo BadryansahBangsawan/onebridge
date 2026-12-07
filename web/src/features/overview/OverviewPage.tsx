@@ -4,7 +4,7 @@ import { ArrowUpRight, ChevronRight, KeyRound, Radio, Search, TrendingDown, Tren
 import { type ReactNode, useState } from "react";
 import { formatMs, HEALTH_LABEL, HEALTH_TONE, kindColor, STRATEGY_LABEL } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
-import { compact, exact, formatClock, formatPercent } from "../../lib/observe";
+import { compact, exact, formatClock, formatPercent, totalTokens } from "../../lib/observe";
 import { overviewQuery, providersQuery, usageQuery } from "../../lib/queries";
 import { Button } from "../../ui/Button";
 import { AreaChart } from "../../ui/Chart";
@@ -154,10 +154,12 @@ export function OverviewPage() {
   const rangeUsage = range !== "24h" ? usage.data : undefined;
   const heroRequests = rangeUsage ? rangeUsage.totals.requests : o.today.requests;
   const heroTokens = rangeUsage
-    ? rangeUsage.totals.tokens_in +
-      rangeUsage.totals.tokens_out +
-      rangeUsage.totals.tokens_cached +
-      rangeUsage.totals.tokens_reasoning
+    ? totalTokens({
+        in: rangeUsage.totals.tokens_in,
+        out: rangeUsage.totals.tokens_out,
+        cached: rangeUsage.totals.tokens_cached,
+        reasoning: rangeUsage.totals.tokens_reasoning,
+      })
     : o.today.tokens;
   const heroErrorRate = rangeUsage ? rangeUsage.totals.error_rate : o.today.error_rate;
   const heroTtft = rangeUsage ? rangeUsage.totals.ttft_p50_ms : o.today.ttft_p50_ms;
@@ -323,12 +325,20 @@ export function OverviewPage() {
                   <li key={p.id}>
                     <Link
                       to="/providers"
-                      className="flex items-center gap-3.5 rounded-[14px] px-3 py-3 transition-colors hover:bg-panel-2"
+                      className="flex items-center gap-3.5 rounded-[14px] px-3 py-2.5 transition-colors hover:bg-panel-2"
                     >
-                      <ProviderLogo kind={kind} name={p.display} size={36} />
+                      <ProviderLogo kind={kind} name={p.display} size={34} />
                       <div className="min-w-0 flex-1 sm:w-[144px] sm:flex-none">
                         <p className="truncate text-[14px] font-semibold text-fg">{p.display}</p>
-                        <p className="mt-0.5 truncate text-[12px] text-fg-3">
+                        <div className="mt-1 sm:hidden">
+                          <SegmentBar
+                            ready={p.accounts_ready}
+                            total={p.accounts_total}
+                            color={color}
+                            height={6}
+                          />
+                        </div>
+                        <p className="mt-0.5 hidden truncate text-[12px] text-fg-3 sm:block">
                           {meta ? `Pool · ${STRATEGY_LABEL[meta.strategy].toLowerCase()}` : kind}
                         </p>
                       </div>
@@ -433,7 +443,7 @@ export function OverviewPage() {
                       {i < arr.length - 1 && <span aria-hidden className="my-1 w-px flex-1 bg-[#2a2a2f]" />}
                     </div>
                     <div className="min-w-0 flex-1 pb-4">
-                      <div className="flex items-baseline justify-between gap-3">
+                      <div className="flex items-baseline justify-between gap-4">
                         <p className="truncate text-[13px] font-medium text-fg">{e.message}</p>
                         <span className="shrink-0 text-[11px] text-fg-3 num">{formatClock(e.ts_ms)}</span>
                       </div>
