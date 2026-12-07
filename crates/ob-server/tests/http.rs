@@ -966,6 +966,58 @@ async fn admin_provider_crud_serves_an_instance_without_restart() {
     assert_eq!(value["data"][0]["id"], "fake/model");
 }
 
+#[tokio::test]
+async fn provider_stats_cover_the_last_day() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "model".to_string(),
+            },
+            ChatEvent::Delta("hi".to_string()),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            extra_providers: vec![("idle".to_string(), Vec::new())],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The request log is written asynchronously; the stats read the same rows.
+    wait_for_request(&harness).await;
+
+    let (status, value) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let providers = value.as_array().unwrap();
+    let fake = providers
+        .iter()
+        .find(|provider| provider["id"] == "fake")
+        .unwrap();
+    assert_eq!(fake["stats_24h"]["requests"], 1, "{fake}");
+    assert_eq!(fake["stats_24h"]["errors"], 0, "{fake}");
+    assert_eq!(fake["stats_24h"]["success_rate"], 1.0, "{fake}");
+    assert!(
+        fake["stats_24h"]["ttft_p50_ms"].is_u64(),
+        "expected a TTFT measurement: {fake}"
+    );
+    let idle = providers
+        .iter()
+        .find(|provider| provider["id"] == "idle")
+        .unwrap();
+    assert_eq!(idle["stats_24h"]["requests"], 0, "{idle}");
+    assert_eq!(idle["stats_24h"]["errors"], 0, "{idle}");
+    assert!(idle["stats_24h"]["success_rate"].is_null(), "{idle}");
+    assert!(idle["stats_24h"]["ttft_p50_ms"].is_null(), "{idle}");
+}
+
 fn quota_bucket(remaining: f64) -> QuotaBucket {
     QuotaBucket {
         bucket: "5h".to_string(),

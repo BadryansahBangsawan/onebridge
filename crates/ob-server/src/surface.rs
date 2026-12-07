@@ -721,14 +721,48 @@ impl Surface {
     pub fn providers_json(&self) -> Result<Value, ApiError> {
         let accounts = self.inner.store.list_accounts()?;
         let models = self.inner.store.list_models(None)?;
+        let stats = self.provider_stats_24h()?;
         let mut out = Vec::new();
         for builtin in &self.inner.builtin {
-            out.push(self.builtin_provider_json(builtin, &accounts, &models)?);
+            out.push(self.builtin_provider_json(builtin, &accounts, &models, &stats)?);
         }
         for row in self.inner.store.provider_instances()? {
-            out.push(self.instance_provider_json(&row, &accounts, &models));
+            out.push(self.instance_provider_json(&row, &accounts, &models, &stats));
         }
         Ok(Value::Array(out))
+    }
+
+    /// Per-provider request counts, error counts and TTFT p50 over the last 24 hours.
+    /// Bench traffic writes no `requests` rows, so it is not counted (PRD §5.16, §7).
+    fn provider_stats_24h(&self) -> Result<HashMap<String, Value>, ApiError> {
+        let since = now_ms() - 86_400_000;
+        let mut acc: HashMap<String, (i64, i64, Vec<u32>)> = HashMap::new();
+        for row in self.inner.store.request_stats_since(since)? {
+            let entry = acc.entry(row.provider).or_default();
+            entry.0 += 1;
+            if !row.ok {
+                entry.1 += 1;
+            }
+            if let Some(ttft) = row.ttft_ms {
+                entry.2.push(ttft);
+            }
+        }
+        Ok(acc
+            .into_iter()
+            .map(|(provider, (requests, errors, mut ttft))| {
+                let success_rate =
+                    (requests > 0).then(|| (requests - errors) as f64 / requests as f64);
+                (
+                    provider,
+                    json!({
+                        "requests": requests,
+                        "errors": errors,
+                        "success_rate": success_rate,
+                        "ttft_p50_ms": percentile_50(&mut ttft),
+                    }),
+                )
+            })
+            .collect())
     }
 
     fn builtin_provider_json(
@@ -736,6 +770,7 @@ impl Surface {
         builtin: &BuiltinProvider,
         accounts: &[AccountRow],
         models: &[ob_store::ModelRow],
+        stats: &HashMap<String, Value>,
     ) -> Result<Value, ApiError> {
         let id = builtin.provider.id().to_string();
         let enabled = match self
@@ -763,6 +798,7 @@ impl Surface {
             accounts,
             models,
             builtin.provider.shared_account().as_ref(),
+            stats.get(&id),
         ))
     }
 
@@ -771,6 +807,7 @@ impl Surface {
         row: &ProviderInstanceRow,
         accounts: &[AccountRow],
         models: &[ob_store::ModelRow],
+        stats: &HashMap<String, Value>,
     ) -> Value {
         self.provider_json(
             &row.id,
@@ -781,6 +818,7 @@ impl Surface {
             accounts,
             models,
             None,
+            stats.get(&row.id),
         )
     }
 
@@ -798,6 +836,7 @@ impl Surface {
         accounts: &[AccountRow],
         models: &[ob_store::ModelRow],
         shared: Option<&Account>,
+        stats: Option<&Value>,
     ) -> Value {
         let mine: Vec<&AccountRow> = accounts.iter().filter(|row| row.provider == id).collect();
         // The free lane serves without an account row; its shared account still counts.
@@ -845,6 +884,12 @@ impl Surface {
             },
             "settings": settings,
             "removable": removable,
+            "stats_24h": stats.cloned().unwrap_or_else(|| json!({
+                "requests": 0,
+                "errors": 0,
+                "success_rate": null,
+                "ttft_p50_ms": null,
+            })),
         })
     }
 
@@ -1001,7 +1046,8 @@ impl Surface {
         let _ = self.sync_catalog(Some(&id)).await;
         let accounts = self.inner.store.list_accounts()?;
         let models = self.inner.store.list_models(Some(&id))?;
-        Ok(self.instance_provider_json(&stored, &accounts, &models))
+        let stats = self.provider_stats_24h()?;
+        Ok(self.instance_provider_json(&stored, &accounts, &models, &stats))
     }
 
     pub async fn patch_provider(&self, id: &str, body: Value) -> Result<Value, ApiError> {
