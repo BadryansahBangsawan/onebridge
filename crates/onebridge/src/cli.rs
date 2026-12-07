@@ -65,6 +65,10 @@ pub enum Command {
         /// Scan this directory instead of the default state directories.
         #[arg(long)]
         path: Option<PathBuf>,
+        /// Import gsb accounts as active. Only after gemini-stealth-bridge is stopped: two
+        /// rotators on one cookie jar log the account out.
+        #[arg(long)]
+        activate: bool,
     },
     /// Log in to a provider through the local OneBridge instance (PRD §5.6.3).
     Login {
@@ -190,11 +194,18 @@ mod tests {
                 from,
                 dry_run,
                 path,
+                activate,
             } => {
                 assert_eq!(from, "freepi");
                 assert!(dry_run);
+                assert!(!activate);
                 assert_eq!(path.as_deref(), Some(std::path::Path::new("/tmp/old")));
             }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let cli = Cli::parse_from(["onebridge", "import", "--from", "gsb", "--activate"]);
+        match cli.command_or_serve() {
+            Command::Import { activate, .. } => assert!(activate),
             other => panic!("unexpected command: {other:?}"),
         }
     }

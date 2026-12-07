@@ -94,7 +94,8 @@ pub struct Assembly {
 #[async_trait]
 pub trait ImportRunner: Send + Sync {
     async fn sources(&self) -> Result<Value, String>;
-    async fn run(&self, sources: Option<Vec<String>>) -> Result<Value, String>;
+    /// `activate` imports gsb accounts active (the cut-over after the old bridge stops).
+    async fn run(&self, sources: Option<Vec<String>>, activate: bool) -> Result<Value, String>;
 }
 
 /// Bind address and where the admin/master keys come from. Never a key value.
@@ -3777,13 +3778,20 @@ impl Surface {
         importer.sources().await.map_err(ApiError::internal)
     }
 
-    pub async fn run_import(&self, sources: Option<Vec<String>>) -> Result<Value, ApiError> {
+    pub async fn run_import(
+        &self,
+        sources: Option<Vec<String>>,
+        activate: bool,
+    ) -> Result<Value, ApiError> {
         let importer = self
             .inner
             .importer
             .as_ref()
             .ok_or_else(|| ApiError::unsupported("legacy import is not available here"))?;
-        importer.run(sources).await.map_err(ApiError::internal)
+        importer
+            .run(sources, activate)
+            .await
+            .map_err(ApiError::internal)
     }
 
     pub fn system_json(&self) -> Value {

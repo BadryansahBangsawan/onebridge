@@ -273,13 +273,19 @@ pub(crate) async fn import_sources(State(ctx): State<Ctx>) -> Response {
 pub(crate) struct ImportBody {
     #[serde(default)]
     sources: Option<Vec<String>>,
+    /// Import gsb accounts active (cut-over only; the default pauses them).
+    #[serde(default)]
+    activate: bool,
 }
 
 pub(crate) async fn run_import(
     State(ctx): State<Ctx>,
     AdminJson(body): AdminJson<ImportBody>,
 ) -> Response {
-    result(ctx.surface.run_import(body.sources).await, false)
+    result(
+        ctx.surface.run_import(body.sources, body.activate).await,
+        false,
+    )
 }
 
 pub(crate) async fn request_facets(State(ctx): State<Ctx>) -> Response {

@@ -63,6 +63,9 @@ pub struct Options {
     /// Sources to scan. `None` means all of them.
     pub only: Option<Source>,
     pub dry_run: bool,
+    /// Import gsb accounts as active. Off by default: gemini-stealth-bridge may still be
+    /// running and rotating the same cookie jar (cut-over is explicit).
+    pub activate: bool,
     /// Explicit scan root from `--path`.
     pub path: Option<PathBuf>,
     /// The user's home directory; never guessed inside the core so tests can point it at a

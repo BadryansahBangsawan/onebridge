@@ -450,7 +450,7 @@ impl Notifier for RecordingNotifier {
 
 #[derive(Default)]
 struct FakeImport {
-    ran: Mutex<Vec<Option<Vec<String>>>>,
+    ran: Mutex<Vec<(Option<Vec<String>>, bool)>>,
 }
 
 #[async_trait]
@@ -462,8 +462,8 @@ impl ImportRunner for FakeImport {
         ]}))
     }
 
-    async fn run(&self, sources: Option<Vec<String>>) -> Result<Value, String> {
-        self.ran.lock().unwrap().push(sources);
+    async fn run(&self, sources: Option<Vec<String>>, activate: bool) -> Result<Value, String> {
+        self.ran.lock().unwrap().push((sources, activate));
         Ok(json!({
             "imported": [{"provider": "gemini", "name": "owner@example.test", "updated": false}],
             "skipped": [{"source": "agy", "reason": "no profiles"}],
@@ -3865,7 +3865,24 @@ async fn import_over_http_lists_sources_and_runs_the_shared_importer() {
     assert_eq!(value["skipped"][0]["source"], "agy", "{value}");
     assert_eq!(
         importer.ran.lock().unwrap().as_slice(),
-        &[Some(vec!["gsb".to_string()])]
+        &[(Some(vec!["gsb".to_string()]), false)]
+    );
+
+    // The cut-over flag reaches the shared importer.
+    let (status, _) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/import",
+        Some(&json!({"sources": ["gsb"], "activate": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        importer.ran.lock().unwrap().as_slice(),
+        &[
+            (Some(vec!["gsb".to_string()]), false),
+            (Some(vec!["gsb".to_string()]), true),
+        ]
     );
 }
 

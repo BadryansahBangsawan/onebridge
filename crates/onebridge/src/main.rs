@@ -77,7 +77,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             from,
             dry_run,
             path,
-        } => import::run_cli(&cli, &from, dry_run, path),
+            activate,
+        } => import::run_cli(&cli, &from, dry_run, path, activate),
         Command::Login { .. } => {
             init_tracing();
             login::run(&cli, login::args_from(cli.command_or_serve()))
