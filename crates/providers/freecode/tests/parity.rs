@@ -88,6 +88,21 @@ async fn stream_matches_the_old_bridge_translation() {
         32,
         "conversation id is 32 hex characters"
     );
+    let created_at = &request.headers["x-freecode-conversation-created-at"];
+    assert_eq!(
+        created_at.len(),
+        24,
+        "conversation timestamp must be YYYY-MM-DDTHH:MM:SS.mmmZ, got {created_at:?}"
+    );
+    assert!(
+        created_at.ends_with('Z') && !created_at.contains("Z."),
+        "conversation timestamp must not contain a doubled Z: {created_at:?}"
+    );
+    assert_eq!(
+        created_at.as_bytes()[19],
+        b'.',
+        "milliseconds separator at index 19: {created_at:?}"
+    );
 
     let body = body_of(request);
     assert_eq!(body["model"], "contract");

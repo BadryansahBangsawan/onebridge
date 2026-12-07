@@ -593,7 +593,7 @@ impl Provider for FreecodeProvider {
             ("x-freecode-conversation", random::hex(16)),
             (
                 "x-freecode-conversation-created-at",
-                format!("{}.000Z", cred::rfc3339_from_unix(unix_now())),
+                cred::rfc3339_millis_from_unix_ms(cred::unix_now_ms()),
             ),
         ];
         let response = self
