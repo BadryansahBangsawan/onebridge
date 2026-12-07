@@ -10,6 +10,7 @@ use ob_core::{
 use serde_json::Value;
 
 use crate::{
+    catalog::{is_opencode_free_id, split_effort_suffix},
     error,
     opencode::{ANONYMOUS_KEY, ensure_required_tools, sanitized_user_agent},
     stream,
@@ -18,8 +19,9 @@ use crate::{
 pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Which pool serves a OneBridge model id. `opencode/…` is OpenCode; every other id is
-/// Kilo, whose free ids (`kilo-auto/free`, …) carry no prefix (PRD §6.1).
+/// Which pool serves a OneBridge model id. `opencode/…` and bare OpenCode free ids
+/// (`iceman-free`, `big-pickle`, …) route to OpenCode; Kilo free ids (`kilo-auto/free`,
+/// `org/model:free`, …) route to Kilo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     OpenCode,
@@ -28,22 +30,47 @@ pub(crate) enum Target {
 
 impl Target {
     pub(crate) fn for_model(model: &str) -> (Self, &str) {
-        match model.strip_prefix("opencode/") {
-            Some(upstream) => (Target::OpenCode, upstream),
-            None => (Target::Kilo, model),
+        let (base, _) = split_effort_suffix(model);
+        if let Some(upstream) = base.strip_prefix("opencode/") {
+            return (Target::OpenCode, upstream);
         }
+        if is_opencode_free_id(base) {
+            return (Target::OpenCode, base);
+        }
+        (Target::Kilo, base)
     }
 }
 
 impl super::provider::Inner {
+    fn resolve_target<'a>(&self, model: &'a str) -> (Target, &'a str, Option<&'a str>) {
+        let (base, effort) = split_effort_suffix(model);
+        if let Some(upstream) = base.strip_prefix("opencode/") {
+            return (Target::OpenCode, upstream, effort);
+        }
+        if self.is_cached_kilo(base) {
+            return (Target::Kilo, base, effort);
+        }
+        if !base.contains('/') && (self.is_cached_opencode(base) || is_opencode_free_id(base)) {
+            return (Target::OpenCode, base, effort);
+        }
+        let (target, upstream) = Target::for_model(base);
+        (target, upstream, effort)
+    }
+
     pub(crate) async fn start_chat(
         &self,
         acc: &Account,
-        request: ChatRequest,
+        mut request: ChatRequest,
     ) -> Result<EventStream, ChatError> {
         let client = self.client_for(acc)?;
-        let (target, upstream_model) = Target::for_model(&request.model);
-        let body = self.request_body(&request, target, upstream_model)?;
+        let (target, upstream_model, suffix_effort) = self.resolve_target(&request.model);
+        let upstream_model = upstream_model.to_string();
+        if request.reasoning_effort.is_none()
+            && let Some(effort) = suffix_effort
+        {
+            request.reasoning_effort = Some(effort.to_string());
+        }
+        let body = self.request_body(&request, target, &upstream_model)?;
 
         let mut builder = client.post(match target {
             Target::OpenCode => self.cfg.opencode_chat_url.clone(),
@@ -192,6 +219,14 @@ mod tests {
     fn model_ids_pick_the_right_pool() {
         assert_eq!(
             Target::for_model("opencode/big-pickle"),
+            (Target::OpenCode, "big-pickle")
+        );
+        assert_eq!(
+            Target::for_model("iceman-free"),
+            (Target::OpenCode, "iceman-free")
+        );
+        assert_eq!(
+            Target::for_model("big-pickle(high)"),
             (Target::OpenCode, "big-pickle")
         );
         assert_eq!(
