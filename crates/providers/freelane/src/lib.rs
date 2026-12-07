@@ -14,7 +14,6 @@ mod stream;
 
 pub use config::FreelaneConfig;
 pub use eac::{
-    EacCredential, EacSignature, SealedShardRow, open_seal_dir, open_seal_from, open_seal_with,
-    sign_eac_request,
+    EacCredential, EacSignature, SealedShardRow, open_seal_from, open_seal_with, sign_eac_request,
 };
 pub use provider::{FreelaneProvider, ProbeReport, ProbeState};

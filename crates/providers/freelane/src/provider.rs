@@ -326,10 +326,7 @@ impl Inner {
         {
             return Some(token.trim().to_string());
         }
-        self.cfg
-            .eac_user_file
-            .as_deref()
-            .and_then(eac::read_eac_user_file)
+        None
     }
 
     /// Catalog with the last-good cache: an upstream failure never empties the picker.

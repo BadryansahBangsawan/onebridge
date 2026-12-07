@@ -1,13 +1,15 @@
 //! Endpoints and tuning for the free lane.
 
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 use ob_core::http::HttpOpts;
 
-use crate::eac::{EacCredential, open_seal_dir};
+use crate::eac::EacCredential;
 
 /// Provider configuration. The URL fields exist so tests can point the provider at a
 /// loopback upstream; production uses the defaults and optional `ONEBRIDGE_FREE_*` env vars.
+/// EAC credentials come only from the environment: the provider never reads another bridge's
+/// state or vault files at runtime (importing old state belongs to `onebridge import`).
 #[derive(Clone)]
 pub struct FreelaneConfig {
     /// Full OpenCode chat endpoint.
@@ -16,8 +18,6 @@ pub struct FreelaneConfig {
     pub kilo_base: String,
     /// Optional co-paid EAC lane credential (worker HMAC mode or direct bearer mode).
     pub eac: Option<EacCredential>,
-    /// Optional path to OFM's `eac-user.json` authorization file for EAC worker requests.
-    pub eac_user_file: Option<PathBuf>,
     /// Whether to pin OFM's private Caddy root CA on the EAC HTTP client (default true).
     pub eac_pin_root_ca: bool,
     /// User-Agent for OpenCode requests. Anything containing `deepseek-harness` is rewritten
@@ -35,7 +35,6 @@ impl Default for FreelaneConfig {
             opencode_chat_url: "https://opencode.ai/inference/v1/chat/completions".to_string(),
             kilo_base: "https://api.kilo.ai/api/gateway".to_string(),
             eac: None,
-            eac_user_file: None,
             eac_pin_root_ca: true,
             user_agent: "opencode/latest/2.0.26/cli".to_string(),
             probe_enabled: false,
@@ -57,7 +56,6 @@ impl std::fmt::Debug for FreelaneConfig {
             .field("opencode_chat_url", &self.opencode_chat_url)
             .field("kilo_base", &self.kilo_base)
             .field("eac", &self.eac)
-            .field("eac_user_file", &self.eac_user_file.is_some())
             .field("eac_pin_root_ca", &self.eac_pin_root_ca)
             .field("user_agent", &self.user_agent)
             .field("probe_enabled", &self.probe_enabled)
@@ -71,7 +69,9 @@ impl std::fmt::Debug for FreelaneConfig {
 
 impl FreelaneConfig {
     /// Builds configuration from `ONEBRIDGE_FREE_*` environment variables, falling back to
-    /// defaults. No secrets are hard-coded in the binary.
+    /// defaults. No secrets are hard-coded in the binary, and no file of an older bridge is
+    /// opened here: `ONEBRIDGE_FREE_EAC_BASE` plus a signing secret or API key is the whole
+    /// credential contract.
     pub fn from_env() -> Self {
         let mut config = Self::default();
         if let Some(url) = env_non_empty("ONEBRIDGE_FREE_OPENCODE_URL") {
@@ -79,9 +79,6 @@ impl FreelaneConfig {
         }
         if let Some(base) = env_non_empty("ONEBRIDGE_FREE_KILO_BASE") {
             config.kilo_base = base;
-        }
-        if let Some(user_file) = env_non_empty("ONEBRIDGE_FREE_EAC_USER_FILE") {
-            config.eac_user_file = Some(PathBuf::from(user_file));
         }
         let user_token = env_non_empty("ONEBRIDGE_FREE_EAC_USER_TOKEN");
         if let Some(base) = env_non_empty("ONEBRIDGE_FREE_EAC_BASE") {
@@ -98,16 +95,6 @@ impl FreelaneConfig {
                     api_key,
                 });
             }
-        } else if let Some(seal_dir) = env_non_empty("ONEBRIDGE_FREE_EAC_SEAL_DIR")
-            && let Some(mut cred) = open_seal_dir(std::path::Path::new(&seal_dir))
-        {
-            if let EacCredential::Worker {
-                user_token: slot, ..
-            } = &mut cred
-            {
-                *slot = user_token;
-            }
-            config.eac = Some(cred);
         }
         config
     }

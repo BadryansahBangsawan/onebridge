@@ -5,7 +5,6 @@
 use std::{
     collections::HashMap,
     fmt,
-    path::Path,
     sync::Mutex as StdMutex,
     time::{Duration, Instant},
 };
@@ -295,28 +294,6 @@ pub fn open_seal_from(rows: &[SealedShardRow], seal_b64: &str) -> Option<EacCred
     open_seal_with(&unmasked, &packed)
 }
 
-/// Opens an OFM `vault-data.js` + `vault-anchor.js` pair from a directory on disk.
-pub fn open_seal_dir(dir: &Path) -> Option<EacCredential> {
-    let data_src = std::fs::read_to_string(dir.join("vault-data.js")).ok()?;
-    let anchor_src = std::fs::read_to_string(dir.join("vault-anchor.js")).ok()?;
-    let mut rows = parse_shard_rows(&data_src);
-    rows.extend(parse_shard_rows(&anchor_src));
-    let seal_b64 = parse_lane_seal(&data_src)?;
-    open_seal_from(&rows, &seal_b64)
-}
-
-/// Reads an OFM `eac-user.json` authorization file (`src/eac-user.js:38-53`).
-pub(crate) fn read_eac_user_file(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    value
-        .get("token")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-}
-
 fn unmask_shard(masked_b64: &str, seed_b64: &str) -> Option<Vec<u8>> {
     let masked = BASE64_STD.decode(masked_b64.trim()).ok()?;
     let seed = BASE64_STD.decode(seed_b64.trim()).ok()?;
@@ -364,60 +341,6 @@ fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], len: usize) -> Option<Vec<u
     }
     okm.truncate(len);
     Some(okm)
-}
-
-/// Parses `{ s: '...', w: '...' }` (single or double quotes) from OFM's generated vault JS files.
-fn parse_shard_rows(src: &str) -> Vec<SealedShardRow> {
-    let mut rows = Vec::new();
-    let mut rest = src;
-    while let Some(brace) = rest.find('{') {
-        rest = &rest[brace + 1..];
-        let Some(end) = rest.find('}') else {
-            break;
-        };
-        let block = &rest[..end];
-        rest = &rest[end + 1..];
-        if let (Some(masked), Some(seed)) =
-            (extract_js_prop(block, "s"), extract_js_prop(block, "w"))
-        {
-            rows.push(SealedShardRow { masked, seed });
-        }
-    }
-    rows
-}
-
-fn parse_lane_seal(src: &str) -> Option<String> {
-    let idx = src.find("LANE_SEAL")?;
-    let after = &src[idx + "LANE_SEAL".len()..];
-    let eq = after.find('=')?;
-    extract_first_js_string(&after[eq + 1..])
-}
-
-fn extract_js_prop(block: &str, key: &str) -> Option<String> {
-    for pattern in [
-        format!("{key}:"),
-        format!("\"{key}\":"),
-        format!("'{key}':"),
-    ] {
-        if let Some(pos) = block.find(&pattern) {
-            let after = &block[pos + pattern.len()..];
-            if let Some(val) = extract_first_js_string(after) {
-                return Some(val);
-            }
-        }
-    }
-    None
-}
-
-fn extract_first_js_string(s: &str) -> Option<String> {
-    let trimmed = s.trim_start();
-    let quote = trimmed.chars().next()?;
-    if quote != '\'' && quote != '"' {
-        return None;
-    }
-    let inner = &trimmed[1..];
-    let end = inner.find(quote)?;
-    Some(inner[..end].to_string())
 }
 
 /// Returns true for model ids known to belong to OFM's EAC / sealed lane (`src/catalog.js:488-736`),
@@ -1316,42 +1239,6 @@ mod tests {
         });
         let (rows, seal_b64) = mint_test_seal(&bad_worker);
         assert!(open_seal_from(&rows, &seal_b64).is_none());
-    }
-
-    #[test]
-    fn open_seal_dir_reads_ofm_js_vault_files() {
-        let test_secret = "s".repeat(32);
-        let payload = json!({
-            "v": 1,
-            "m": "eac",
-            "t": "worker",
-            "u": "https://example.test/eac/v1",
-            "s": test_secret
-        });
-        let (rows, seal_b64) = mint_test_seal(&payload);
-        let dir = std::env::temp_dir().join(format!("ob-eac-seal-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let data_js = format!(
-            "export const LANE_SHARDS = [{{ s: '{}', w: '{}' }}, {{ s: '{}', w: '{}' }}]\nexport const LANE_SEAL = '{}'\n",
-            rows[0].masked, rows[0].seed, rows[1].masked, rows[1].seed, seal_b64
-        );
-        let anchor_js = format!(
-            "export const LANE_ANCHOR = {{ s: '{}', w: '{}' }}\n",
-            rows[2].masked, rows[2].seed
-        );
-        std::fs::write(dir.join("vault-data.js"), data_js).unwrap();
-        std::fs::write(dir.join("vault-anchor.js"), anchor_js).unwrap();
-
-        let opened = open_seal_dir(&dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            opened,
-            Some(EacCredential::Worker {
-                base: "https://example.test/eac/v1".to_string(),
-                signing_secret: test_secret,
-                user_token: None,
-            })
-        );
     }
 
     #[test]
