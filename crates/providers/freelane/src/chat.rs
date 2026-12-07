@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     catalog::{is_opencode_free_id, split_effort_suffix},
-    error,
+    eac, error,
     opencode::{ANONYMOUS_KEY, ensure_required_tools, sanitized_user_agent},
     stream,
 };
@@ -20,12 +20,14 @@ pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which pool serves a OneBridge model id. `opencode/…` and bare OpenCode free ids
-/// (`iceman-free`, `big-pickle`, …) route to OpenCode; Kilo free ids (`kilo-auto/free`,
-/// `org/model:free`, …) route to Kilo.
+/// (`iceman-free`, `big-pickle`, …) route to OpenCode; EAC / sealed models (`moonshotai/…`,
+/// `deepseek-ai/…`, `z-ai/…`, `amd/…`, dynamic EAC catalog) route to EAC; Kilo free ids
+/// (`kilo-auto/free`, `org/model:free`, …) route to Kilo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     OpenCode,
     Kilo,
+    Eac,
 }
 
 impl Target {
@@ -37,6 +39,9 @@ impl Target {
         if is_opencode_free_id(base) {
             return (Target::OpenCode, base);
         }
+        if eac::is_known_eac_model(base) {
+            return (Target::Eac, base);
+        }
         (Target::Kilo, base)
     }
 }
@@ -44,6 +49,9 @@ impl Target {
 impl super::provider::Inner {
     fn resolve_target<'a>(&self, model: &'a str) -> (Target, &'a str, Option<&'a str>) {
         let (base, effort) = split_effort_suffix(model);
+        if self.is_cached_eac(base) {
+            return (Target::Eac, base, effort);
+        }
         if let Some(upstream) = base.strip_prefix("opencode/") {
             return (Target::OpenCode, upstream, effort);
         }
@@ -62,7 +70,6 @@ impl super::provider::Inner {
         acc: &Account,
         mut request: ChatRequest,
     ) -> Result<EventStream, ChatError> {
-        let client = self.client_for(acc)?;
         let (target, upstream_model, suffix_effort) = self.resolve_target(&request.model);
         let upstream_model = upstream_model.to_string();
         if request.reasoning_effort.is_none()
@@ -70,28 +77,61 @@ impl super::provider::Inner {
         {
             request.reasoning_effort = Some(effort.to_string());
         }
-        let body = self.request_body(&request, target, &upstream_model)?;
 
-        let mut builder = client.post(match target {
-            Target::OpenCode => self.cfg.opencode_chat_url.clone(),
-            Target::Kilo => self.cfg.kilo_url("chat/completions"),
-        });
-        builder = builder
-            .header("content-type", "application/json")
-            .header("accept", "text/event-stream");
-        builder = match target {
-            Target::OpenCode => self.opencode_auth(builder, &request),
-            Target::Kilo => builder
-                .header("user-agent", "onebridge")
-                .header("http-referer", "https://kilo.ai/")
-                .header("x-title", "OneBridge"),
+        let (client, upstream) = if target == Target::Eac {
+            let Some(cred) = self.cfg.eac.as_ref() else {
+                return Err(ChatError::new(
+                    Kind::Upstream,
+                    "EAC model lane is not configured on this instance",
+                )
+                .with_code("lane_locked"));
+            };
+            let client = self.eac_client_for_proxy(acc.proxy_url.as_deref())?;
+            let body = self.request_body(&request, target, &upstream_model)?;
+            let url = format!("{}/chat/completions", cred.base());
+            let user_token = self.eac_user_token_for(acc);
+            let builder = eac::apply_eac_headers(
+                client.post(&url),
+                cred,
+                "POST",
+                &url,
+                &body,
+                user_token.as_deref(),
+            );
+            let req = builder.body(body).build().map_err(|error| {
+                ChatError::new(
+                    Kind::BadRequest,
+                    format!("could not build the EAC request: {error}"),
+                )
+            })?;
+            (client, req)
+        } else {
+            let client = self.client_for(acc)?;
+            let body = self.request_body(&request, target, &upstream_model)?;
+            let mut builder = client.post(match target {
+                Target::OpenCode => self.cfg.opencode_chat_url.clone(),
+                Target::Kilo => self.cfg.kilo_url("chat/completions"),
+                Target::Eac => unreachable!(),
+            });
+            builder = builder
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream");
+            builder = match target {
+                Target::OpenCode => self.opencode_auth(builder, &request),
+                Target::Kilo => builder
+                    .header("user-agent", "onebridge")
+                    .header("http-referer", "https://kilo.ai/")
+                    .header("x-title", "OneBridge"),
+                Target::Eac => unreachable!(),
+            };
+            let req = builder.body(body).build().map_err(|error| {
+                ChatError::new(
+                    Kind::BadRequest,
+                    format!("could not build the free lane request: {error}"),
+                )
+            })?;
+            (client, req)
         };
-        let upstream = builder.body(body).build().map_err(|error| {
-            ChatError::new(
-                Kind::BadRequest,
-                format!("could not build the free lane request: {error}"),
-            )
-        })?;
 
         let response =
             send_with_header_timeout(&client, upstream, self.cfg.http.header_timeout).await?;
@@ -102,7 +142,7 @@ impl super::provider::Inner {
                 .await
                 .unwrap_or_default();
             return Err(match target {
-                Target::OpenCode => error::map_upstream(status, &headers, &raw),
+                Target::OpenCode | Target::Eac => error::map_upstream(status, &headers, &raw),
                 Target::Kilo => error::map_kilo(status, &headers, &raw),
             });
         }
@@ -147,6 +187,8 @@ impl super::provider::Inner {
             if body.get("tool_choice") == Some(&Value::String("none".to_string())) {
                 body.remove("tool_choice");
             }
+        } else if target == Target::Eac {
+            eac::apply_eac_body_shaping(body, upstream_model, request.reasoning_effort.as_deref());
         }
         serde_json::to_vec(body).map_err(|error| {
             ChatError::new(

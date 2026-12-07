@@ -396,13 +396,12 @@ fn build_providers(
                 .and_then(serde_json::Value::as_bool)
         })
         .unwrap_or(false);
+    let mut freelane_config = ob_freelane::FreelaneConfig::from_env();
+    freelane_config.probe_enabled = probe_enabled;
+    freelane_config.http = http_for("free");
     let freelane = Arc::new(
-        ob_freelane::FreelaneProvider::new(ob_freelane::FreelaneConfig {
-            probe_enabled,
-            http: http_for("free"),
-            ..ob_freelane::FreelaneConfig::default()
-        })
-        .map_err(|error| anyhow::anyhow!("free lane provider: {error}"))?,
+        ob_freelane::FreelaneProvider::new(freelane_config)
+            .map_err(|error| anyhow::anyhow!("free lane provider: {error}"))?,
     );
     // Probe verdicts survive a restart: a model hidden by the last round stays hidden until
     // a probe passes again (PRD §5.6.1).
