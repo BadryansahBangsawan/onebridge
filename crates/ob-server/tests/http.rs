@@ -1584,6 +1584,123 @@ async fn a_popup_login_is_refused_when_remote_or_without_a_browser() {
 }
 
 #[tokio::test]
+async fn cancelling_a_pending_login_keeps_the_cancelled_state() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.fail_poll_after_cancel();
+    let harness = build_harness(Arc::clone(&provider), HarnessOptions::default()).await;
+
+    let req = json_request(
+        Method::POST,
+        "/api/admin/login/start",
+        &json!({"provider": "fake"}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let start: Value = serde_json::from_slice(&body).unwrap();
+    let id = start["id"].as_str().unwrap().to_string();
+
+    // Let the poll task read "pending" and start its 2 s sleep, so the DELETE lands while
+    // it is in flight instead of before the task ever runs.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let req = request(Method::DELETE, &format!("/api/admin/login/{id}"));
+    let (status, _, _) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // The polling loop sleeps 2 s; let it wake once so a late provider failure would land.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let req = request(Method::GET, &format!("/api/admin/login/{id}"));
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["state"], "cancelled", "{value}");
+}
+
+#[tokio::test]
+async fn a_command_code_key_is_checked_and_gets_an_initial_model_set() {
+    let provider = Arc::new(TestProvider::new("commandcode", Vec::new()));
+    provider.set_catalog(Err(ChatError::new(
+        Kind::Auth,
+        "CommandCode key was rejected",
+    )
+    .with_code("invalid_credentials")));
+    let harness = build_harness(Arc::clone(&provider), HarnessOptions::default()).await;
+
+    let req = json_request(
+        Method::POST,
+        "/api/admin/accounts",
+        &json!({"provider": "commandcode", "name": "bad", "secret": "user_bad_key"}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["error"]["code"], "credential_rejected", "{value}");
+    assert!(
+        harness.store.list_accounts().unwrap().is_empty(),
+        "a rejected key must not be saved"
+    );
+
+    provider.set_catalog(Ok(vec![Model {
+        id: "cc-one".to_string(),
+        display: None,
+        context: None,
+        caps: Default::default(),
+    }]));
+    let req = json_request(
+        Method::POST,
+        "/api/admin/accounts",
+        &json!({"provider": "commandcode", "name": "good", "secret": "user_good_key"}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let rows = harness.store.list_accounts().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].meta["models"][0]["name"], "cc-one",
+        "the pasted key must start with the catalog as its model set: {:?}",
+        rows[0].meta
+    );
+}
+
+#[tokio::test]
+async fn probing_an_account_fails_when_its_credential_is_rejected() {
+    let provider = Arc::new(TestProvider::new("commandcode", Vec::new()));
+    provider.set_catalog(Err(ChatError::new(
+        Kind::Auth,
+        "CommandCode key was rejected",
+    )
+    .with_code("invalid_credentials")));
+    let harness = build_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("commandcode", "cc", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let id = harness.store.list_accounts().unwrap()[0].id.0.clone();
+    let req = request(Method::POST, &format!("/api/admin/accounts/{id}/probe"));
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_GATEWAY,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_credentials", "{value}");
+}
+
+#[tokio::test]
 async fn admin_login_flow_happy_path_and_failure() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     provider.set_login(vec![LoginStep::Done], true);

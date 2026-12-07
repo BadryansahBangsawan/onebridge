@@ -1284,7 +1284,15 @@ impl Surface {
                 400,
                 "credential_rejected",
                 format!("the credential was rejected: {error}"),
-            ));
+            )
+        })?;
+        if is_commandcode {
+            imported.meta["models"] = json!(
+                models
+                    .iter()
+                    .map(|model| json!({"name": model.id}))
+                    .collect::<Vec<_>>()
+            );
         }
         let id = self.inner.store.upsert_account(NewAccount {
             provider: provider_id.clone(),
