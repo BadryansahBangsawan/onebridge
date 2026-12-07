@@ -186,6 +186,34 @@ async fn reasoning_fixture_keeps_reasoning_separate_from_content() {
 }
 
 #[tokio::test]
+async fn text_fixture_emits_usage_even_without_stream_options() {
+    let upstream = FakeUpstream::start(vec![ndjson_fixture("m", TEXT)])
+        .await
+        .unwrap();
+    let provider = provider(&upstream);
+    let account = account(&[("m", None)]);
+    // Non-stream JSON responses and request logs both read ChatEvent::Usage;
+    // ob-server handles stream_options.include_usage filtering on SSE output.
+    assert_eq!(
+        events(&provider, &account, request("m")).await,
+        vec![
+            ChatEvent::Start {
+                served_model: "m".into()
+            },
+            ChatEvent::Delta("Hel".into()),
+            ChatEvent::Delta("lo".into()),
+            ChatEvent::Usage(Usage {
+                input: 10,
+                output: 5,
+                cached: 2,
+                reasoning: 0,
+            }),
+            ChatEvent::Done(FinishReason::Stop),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn tool_fixture_deduplicates_the_final_tool_call() {
     let upstream = FakeUpstream::start(vec![ndjson_fixture("m", TOOL)])
         .await
@@ -216,9 +244,75 @@ async fn tool_fixture_deduplicates_the_final_tool_call() {
                 name: None,
                 arguments: "\"x\"}".into(),
             },
+            ChatEvent::Usage(Usage {
+                input: 2,
+                output: 3,
+                cached: 0,
+                reasoning: 0,
+            }),
             ChatEvent::Done(FinishReason::ToolCalls),
         ]
     );
+}
+
+#[tokio::test]
+async fn incremental_tool_call_backfills_missing_name_from_final_tool_call() {
+    let body = concat!(
+        r#"{"type":"tool-input-start","id":"call_1","toolName":""}"#,
+        "\n",
+        r#"{"type":"tool-input-delta","id":"call_1","delta":"{\"q\":\"x\"}"}"#,
+        "\n",
+        r#"{"type":"tool-call","toolCallId":"call_1","toolName":"lookup","input":{"q":"x"}}"#,
+        "\n",
+        r#"{"type":"finish","finishReason":"tool-calls"}"#,
+        "\n",
+    );
+    let upstream = FakeUpstream::start(vec![ndjson_fixture("m", body)])
+        .await
+        .unwrap();
+    let provider = provider(&upstream);
+    let account = account(&[("m", None)]);
+    assert_eq!(
+        events(&provider, &account, request("m")).await,
+        vec![
+            ChatEvent::Start {
+                served_model: "m".into()
+            },
+            ChatEvent::ToolCall {
+                index: 0,
+                id: Some("call_1".into()),
+                name: Some(String::new()),
+                arguments: String::new(),
+            },
+            ChatEvent::ToolCall {
+                index: 0,
+                id: None,
+                name: None,
+                arguments: "{\"q\":\"x\"}".into(),
+            },
+            ChatEvent::ToolCall {
+                index: 0,
+                id: None,
+                name: Some("lookup".into()),
+                arguments: String::new(),
+            },
+            ChatEvent::Done(FinishReason::ToolCalls),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stream_error_redacts_api_key_and_classifies_credit_exhaustion() {
+    let body = r#"{"type":"error","error":{"code":"BAD_REQUEST","message":"You have insufficient credits for user_test"}}"#;
+    let upstream = FakeUpstream::start(vec![ndjson_fixture("m", &format!("{body}\n"))])
+        .await
+        .unwrap();
+    let provider = provider(&upstream);
+    let error = stream_error(&provider, &account(&[("m", None)]), request("m")).await;
+    assert_eq!(error.kind, Kind::Quota);
+    assert_eq!(error.code.as_deref(), Some("insufficient_credits"));
+    assert!(error.message.contains("<redacted>"), "{}", error.message);
+    assert!(!error.message.contains("user_test"), "{}", error.message);
 }
 
 #[tokio::test]

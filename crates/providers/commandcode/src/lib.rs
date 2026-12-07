@@ -289,7 +289,7 @@ impl Provider for CommandcodeProvider {
         let bytes = http::with_idle_timeout(raw, self.config.http.idle_timeout);
         Ok(pump(
             bytes,
-            stream::Decoder::new(built.include_usage),
+            stream::Decoder::with_api_key(credential.api_key()),
             upstream_model,
         ))
     }
