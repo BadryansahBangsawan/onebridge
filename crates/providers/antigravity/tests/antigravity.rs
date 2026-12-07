@@ -774,3 +774,217 @@ async fn login_exchanges_code_and_reads_email() {
     assert!(body.contains("code=code-1"));
     assert!(body.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A1234%2Fcallback"));
 }
+
+#[tokio::test]
+async fn request_translation_preserves_schema_stop_format_thinking_and_dedupes_identity() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        stream_fixture(),
+        stream_fixture(),
+        stream_fixture(),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("tok", 3_600_000));
+
+    // 1. Existing Antigravity identity is not duplicated; schema `properties` gets no bogus
+    //    `type` field; named `tool_choice` maps to ANY + allowedFunctionNames (cloaked);
+    //    `stop` maps to stopSequences; `response_format.json_schema.schema` is unwrapped;
+    //    `thinking_budget` populates thinkingConfig.thinkingBudget.
+    let mut req = chat_request("gemini-3.8-flash");
+    req.messages.insert(
+        0,
+        Message {
+            role: Role::System,
+            content: json!(format!("{}\nExtra rule.", ob_antigravity::DEFAULT_SYSTEM)),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+    );
+    req.tools = Some(vec![json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "weather",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "nullable": true}
+                },
+                "required": ["city"],
+                "additionalProperties": false
+            }
+        }
+    })]);
+    req.tool_choice = Some(json!({
+        "type": "function",
+        "function": {"name": "get_weather"}
+    }));
+    req.stop = Some(json!(["END", "STOP"]));
+    req.response_format = Some(json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "weather_out",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "properties": {"temp": {"type": "number"}},
+                "additionalProperties": false
+            }
+        }
+    }));
+    req.extra.insert("thinking_budget".into(), json!(4096));
+    collect(provider.chat(&account, req).await.unwrap()).await;
+
+    // 2. `tool_choice: "none"` emits mode "NONE" and `reasoning_effort: "none"` does not enable HIGH thinking.
+    let mut req2 = chat_request("gemini-4-hydrogen");
+    req2.tools = Some(vec![json!({
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}
+    })]);
+    req2.tool_choice = Some(json!("none"));
+    req2.reasoning_effort = Some("none".to_string());
+    req2.stop = Some(json!("HALT"));
+    collect(provider.chat(&account, req2).await.unwrap()).await;
+
+    // 3. Empty `contents` (system-only message) does not panic with underflow.
+    let mut req3 = chat_request("gemini-4-hydrogen");
+    req3.messages = vec![Message {
+        role: Role::System,
+        content: json!("only system"),
+        name: None,
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+    }];
+    collect(provider.chat(&account, req3).await.unwrap()).await;
+
+    // 4. `Role::Tool` with `name` fallback when call id is absent from earlier turns.
+    let mut req4 = chat_request("gemini-4-hydrogen");
+    req4.tools = Some(vec![json!({
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}
+    })]);
+    req4.messages.push(Message {
+        role: Role::Tool,
+        content: json!("{\"ok\":true}"),
+        name: Some("get_weather".to_string()),
+        tool_calls: None,
+        tool_call_id: Some("call_orphan".to_string()),
+        reasoning_content: None,
+    });
+    collect(provider.chat(&account, req4).await.unwrap()).await;
+
+    let requests = upstream.requests();
+    let body1: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let sys_parts = body1["request"]["systemInstruction"]["parts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        sys_parts.len(),
+        1,
+        "Antigravity identity should not be prepended twice: {sys_parts:?}"
+    );
+    let props = body1["request"]["tools"][0]["functionDeclarations"][0]["parameters"]["properties"]
+        .as_object()
+        .unwrap();
+    assert!(
+        !props.contains_key("type"),
+        "clean_schema must not inject a phantom `type` property into `properties`: {props:?}"
+    );
+    assert_eq!(
+        body1["request"]["toolConfig"]["functionCallingConfig"],
+        json!({"mode": "ANY", "allowedFunctionNames": ["get_weather_ide"]})
+    );
+    assert_eq!(
+        body1["request"]["generationConfig"]["stopSequences"],
+        json!(["END", "STOP"])
+    );
+    assert_eq!(
+        body1["request"]["generationConfig"]["responseMimeType"],
+        "application/json"
+    );
+    assert_eq!(
+        body1["request"]["generationConfig"]["responseJsonSchema"]["properties"]["temp"]["type"],
+        "number"
+    );
+    assert!(
+        body1["request"]["generationConfig"]["responseJsonSchema"]
+            .get("name")
+            .is_none(),
+        "json_schema wrapper should be unwrapped"
+    );
+    assert_eq!(
+        body1["request"]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        4096
+    );
+    assert_eq!(
+        body1["request"]["generationConfig"]["maxOutputTokens"],
+        4096 + 8192
+    );
+
+    let body2: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(
+        body2["request"]["toolConfig"]["functionCallingConfig"]["mode"],
+        "NONE"
+    );
+    assert!(
+        body2["request"]["generationConfig"]
+            .get("thinkingConfig")
+            .is_none(),
+        "reasoning_effort=none must not set HIGH thinkingConfig: {}",
+        body2["request"]["generationConfig"]
+    );
+    assert_eq!(
+        body2["request"]["generationConfig"]["stopSequences"],
+        json!(["HALT"])
+    );
+
+    let body3: Value = serde_json::from_slice(&requests[2].body).unwrap();
+    assert!(body3["requestId"].as_str().unwrap().ends_with("/1"));
+
+    let body4: Value = serde_json::from_slice(&requests[3].body).unwrap();
+    assert_eq!(
+        body4["request"]["contents"][0]["parts"][1]["functionResponse"]["name"],
+        "get_weather_ide"
+    );
+}
+
+#[test]
+fn upstream_model_resolves_reasoning_tiers_and_parenthesized_suffixes() {
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-4-hydrogen", None),
+        "gemini-4-hydrogen-high"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-4-hydrogen", Some("low")),
+        "gemini-4-hydrogen-low"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-4-hydrogen", Some("medium")),
+        "gemini-4-hydrogen-medium"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-4-hydrogen", Some("xhigh")),
+        "gemini-4-hydrogen-high"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-3.8-flash", Some("high")),
+        "gemini-3.8-flash-high"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-4-hydrogen(low)", None),
+        "gemini-4-hydrogen-low"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-4-hydrogen(low)", Some("medium")),
+        "gemini-4-hydrogen-medium"
+    );
+    assert_eq!(
+        ob_antigravity::upstream_model("gemini-3.7-flash", Some("low")),
+        "gemini-3.7-flash-tiered"
+    );
+}

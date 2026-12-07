@@ -30,14 +30,17 @@ const DIRECT: &[(&str, &str)] = &[
     ("gemini-3-pro-low", "gemini-3.1-pro-low"),
 ];
 
-pub fn strip_suffix(model: &str) -> String {
+pub fn split_suffix(model: &str) -> (String, Option<String>) {
     let model = model.trim().to_ascii_lowercase();
     if let Some(index) = model.find('(')
         && model.ends_with(')')
     {
-        return model[..index].trim().to_string();
+        let base = model[..index].trim().to_string();
+        let inner = model[index + 1..model.len() - 1].trim().to_string();
+        let suffix = (!inner.is_empty()).then_some(inner);
+        return (base, suffix);
     }
-    model
+    (model, None)
 }
 
 /// `xhigh`/`max` fold onto high, `minimal` onto low.
@@ -52,15 +55,26 @@ pub fn tier(level: &str) -> String {
 /// The id of `family-tier`, when the family serves one id per tier.
 pub fn tier_variant(family: &str, tier: &str) -> Option<String> {
     let candidate = format!("{family}-{tier}");
-    for (known_family, resolved) in TIERED {
-        if candidate == *known_family || candidate == *resolved {
-            return Some((*resolved).to_string());
+    if let Some((_, resolved)) = DIRECT.iter().find(|(id, _)| *id == candidate) {
+        return Some((*resolved).to_string());
+    }
+    for (known_family, default_resolved) in TIERED {
+        if family == *known_family || candidate == *known_family || candidate == *default_resolved {
+            if default_resolved.ends_with("-tiered") {
+                return Some((*default_resolved).to_string());
+            }
+            if matches!(tier, "low" | "medium" | "high") {
+                let upstream_base = default_resolved
+                    .strip_suffix("-high")
+                    .or_else(|| default_resolved.strip_suffix("-medium"))
+                    .or_else(|| default_resolved.strip_suffix("-low"))
+                    .unwrap_or(default_resolved);
+                return Some(format!("{upstream_base}-{tier}"));
+            }
+            return Some((*default_resolved).to_string());
         }
     }
-    DIRECT
-        .iter()
-        .find(|(id, _)| *id == candidate)
-        .map(|(_, resolved)| (*resolved).to_string())
+    None
 }
 
 /// Resolves a model id to the one Cloud Code serves.
