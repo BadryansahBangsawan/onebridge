@@ -125,6 +125,16 @@ pub(crate) async fn add_account(
     result(ctx.surface.add_account(body).await, true)
 }
 
+pub(crate) async fn import_account(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    match ctx.surface.import_account(body).await {
+        Ok(value) => (StatusCode::CREATED, Json(value)).into_response(),
+        Err(error) => failure(error),
+    }
+}
+
 pub(crate) async fn patch_account(
     State(ctx): State<Ctx>,
     Path(id): Path<String>,

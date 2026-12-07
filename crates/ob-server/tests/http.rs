@@ -77,6 +77,8 @@ struct TestProvider {
     fail_poll_after_cancel: AtomicBool,
     catalog_result: Mutex<Option<Result<Vec<Model>, ChatError>>>,
     check_result: Mutex<Option<Result<(), ChatError>>>,
+    /// Fail this many `models()` calls first, to exercise import verification and its retry.
+    model_failures: AtomicUsize,
     quota: Mutex<Quota>,
 }
 
@@ -102,6 +104,7 @@ impl TestProvider {
             fail_poll_after_cancel: AtomicBool::new(false),
             catalog_result: Mutex::new(None),
             check_result: Mutex::new(None),
+            model_failures: AtomicUsize::new(0),
             quota: Mutex::new(Quota::default()),
         }
     }
@@ -128,6 +131,10 @@ impl TestProvider {
 
     fn fail_poll_after_cancel(&self) {
         self.fail_poll_after_cancel.store(true, Ordering::SeqCst);
+    }
+
+    fn fail_models(&self, times: usize) {
+        self.model_failures.store(times, Ordering::SeqCst);
     }
 
     fn with_shared_account(mut self) -> Self {
@@ -213,6 +220,11 @@ impl Provider for TestProvider {
     }
 
     async fn models(&self, _account: &Account) -> Result<Vec<Model>, ChatError> {
+        if self.model_failures.load(Ordering::SeqCst) > 0 {
+            self.model_failures.fetch_sub(1, Ordering::SeqCst);
+            return Err(ChatError::new(Kind::Auth, "the credential was rejected")
+                .with_code("credential_rejected"));
+        }
         Ok(self.models.clone())
     }
 
@@ -443,6 +455,7 @@ struct HarnessOptions {
     lease: Option<Arc<dyn AccountLease>>,
     notifier: Option<Arc<dyn Notifier>>,
     browser_login: bool,
+    host_name: String,
 }
 
 impl Default for HarnessOptions {
@@ -457,6 +470,7 @@ impl Default for HarnessOptions {
             lease: None,
             notifier: None,
             browser_login: true,
+            host_name: "test-host".to_string(),
         }
     }
 }
@@ -510,6 +524,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         cf_access: None,
         body_limit: 8 * 1024 * 1024,
         browser_login: options.browser_login,
+        host_name: options.host_name.clone(),
     };
     let app = ob_server::app(AppState {
         store: store.clone(),
@@ -3174,4 +3189,432 @@ async fn the_peer_proxy_forwards_with_the_sealed_key_and_guards_ssrf() {
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
     assert_eq!(value["error"]["code"], "peer_circuit_open");
+}
+
+// --- peer login and account import (PRD §5.6.3) -------------------------------------------
+
+async fn wait_login(harness: &Harness, id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, value) = admin_call(
+            harness,
+            Method::GET,
+            &format!("/api/admin/login/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        if value["state"] != "pending" {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "login never finished: {value}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Serves a harness on a real loopback port, so another instance can forward over HTTP.
+async fn serve_harness(harness: &Harness) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = harness.router.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{addr}")
+}
+
+async fn add_peer(harness: &Harness, name: &str, url: &str) -> String {
+    let (status, value) = admin_call(
+        harness,
+        Method::POST,
+        "/api/admin/peers",
+        Some(&json!({"name": name, "url": url, "admin_key": ADMIN_KEY})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    value["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn capabilities_report_the_host_name_and_login_carries_the_target_peer() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.set_login(Vec::new(), true);
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            host_name: "mac-test".to_string(),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, value) = admin_call(&harness, Method::GET, "/api/admin/capabilities", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["host_name"], "mac-test");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/login/start",
+        Some(&json!({"provider": "fake", "target_peer": "missing"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    assert_eq!(value["error"]["code"], "peer_not_found");
+
+    let peer_id = add_peer(&harness, "bbserver", "http://127.0.0.1:1").await;
+    let (status, start) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/login/start",
+        Some(&json!({"provider": "fake", "target_peer": peer_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    assert_eq!(start["target_peer"], peer_id);
+    let id = start["id"].as_str().unwrap().to_string();
+    let (_, status_body) = admin_call(
+        &harness,
+        Method::GET,
+        &format!("/api/admin/login/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status_body["state"], "pending");
+    assert_eq!(status_body["target_peer"], peer_id);
+    let (status, _) = admin_call(
+        &harness,
+        Method::DELETE,
+        &format!("/api/admin/login/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Omitted target_peer keeps today's local behaviour and reports null.
+    let (status, start) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/login/start",
+        Some(&json!({"provider": "fake"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    assert!(start["target_peer"].is_null(), "{start}");
+}
+
+#[tokio::test]
+async fn accounts_import_verifies_dedupes_and_never_echoes_the_secret() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let secret = "SID=live-import-secret-1234";
+
+    let (status, created) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts/import",
+        Some(&json!({
+            "provider": "fake",
+            "secret": secret,
+            "name": "imported",
+            "meta": {"identity": "user-1", "handle": "@one", "plan": "Pro"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["updated"], false);
+    assert_eq!(created["account"]["name"], "imported");
+    assert_eq!(created["account"]["plan"], "Pro");
+    assert_eq!(created["account"]["details"]["handle"], "@one");
+    assert!(!created.to_string().contains(secret), "{created}");
+    let account_id = created["account"]["id"].as_str().unwrap().to_string();
+
+    // Same upstream identity updates the same row, never a duplicate.
+    let (status, updated) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts/import",
+        Some(&json!({
+            "provider": "fake",
+            "secret": "SID=rotated-5678",
+            "name": "imported",
+            "meta": {"identity": "user-1"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{updated}");
+    assert_eq!(updated["updated"], true);
+    assert_eq!(updated["account"]["id"], account_id);
+    let (_, accounts) = admin_call(&harness, Method::GET, "/api/admin/accounts", None).await;
+    assert_eq!(accounts.as_array().unwrap().len(), 1);
+    assert!(!accounts.to_string().contains("rotated-5678"), "{accounts}");
+
+    // A different identity with the same name is refused rather than overwriting the first.
+    let (status, second) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts/import",
+        Some(&json!({
+            "provider": "fake",
+            "secret": "SID=second-9012",
+            "name": "imported",
+            "meta": {"identity": "user-2"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{second}");
+    assert_eq!(second["error"]["code"], "invalid_request", "{second}");
+    let (_, accounts) = admin_call(&harness, Method::GET, "/api/admin/accounts", None).await;
+    assert_eq!(accounts.as_array().unwrap().len(), 1);
+
+    // A distinct name is a new account; it overwrites nothing.
+    let (status, second) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts/import",
+        Some(&json!({
+            "provider": "fake",
+            "secret": "SID=second-9012",
+            "name": "imported-two",
+            "meta": {"identity": "user-2"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    assert_eq!(second["updated"], false);
+    assert_ne!(second["account"]["id"], account_id);
+    let (_, accounts) = admin_call(&harness, Method::GET, "/api/admin/accounts", None).await;
+    assert_eq!(accounts.as_array().unwrap().len(), 2);
+
+    // A credential the provider rejects saves nothing.
+    harness.provider.fail_models(10);
+    let (status, rejected) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts/import",
+        Some(&json!({
+            "provider": "fake",
+            "secret": "SID=rejected-3456",
+            "name": "rejected",
+            "meta": {"identity": "user-3"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "credential_rejected");
+    let (_, accounts) = admin_call(&harness, Method::GET, "/api/admin/accounts", None).await;
+    assert_eq!(accounts.as_array().unwrap().len(), 2);
+
+    // Shape errors are invalid_request, not credential_rejected.
+    for body in [
+        json!({"provider": "fake", "secret": "", "name": "x"}),
+        json!({"provider": "nope", "secret": "x", "name": "x"}),
+        json!({"provider": "fake", "secret": "x", "name": "x", "meta": "not-an-object"}),
+    ] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::POST,
+            "/api/admin/accounts/import",
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "invalid_request", "{value}");
+    }
+}
+
+#[tokio::test]
+async fn accounts_import_retries_once_after_a_transient_verification_failure() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    harness.provider.fail_models(1);
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts/import",
+        Some(&json!({
+            "provider": "fake",
+            "secret": "SID=one-bad-attempt",
+            "name": "retried",
+            "meta": {"identity": "user-retry"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(value["updated"], false);
+    assert_eq!(value["account"]["name"], "retried");
+}
+
+#[tokio::test]
+async fn an_import_uses_the_provider_importer_for_identity() {
+    let provider = Arc::new(TestProvider::with_model("gemini", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            importers: vec![("gemini".to_string(), Arc::new(EmailImporter))],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts/import",
+        Some(&json!({"provider": "gemini", "secret": "SID=...; SAPISID=..."})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(value["account"]["name"], "gemini@example.com");
+    assert_eq!(value["account"]["details"]["email"], "gemini@example.com");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts/import",
+        Some(&json!({"provider": "gemini", "secret": "bad", "name": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "credential_rejected");
+}
+
+#[tokio::test]
+async fn a_login_targeted_at_a_peer_saves_the_account_only_there() {
+    let peer_provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let peer = build_harness(peer_provider, HarnessOptions::default()).await;
+    let peer_url = serve_harness(&peer).await;
+
+    let host_provider = Arc::new(TestProvider::with_model("fake", "model"));
+    host_provider.set_login(vec![LoginStep::Done], true);
+    let host = build_harness(host_provider, HarnessOptions::default()).await;
+    let peer_id = add_peer(&host, "bbserver", &peer_url).await;
+
+    let (status, start) = admin_call(
+        &host,
+        Method::POST,
+        "/api/admin/login/start",
+        Some(&json!({"provider": "fake", "target_peer": peer_id, "group": "main"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    let id = start["id"].as_str().unwrap().to_string();
+    let done = wait_login(&host, &id).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["target_peer"], peer_id);
+    assert!(done["account_id"].is_string(), "{done}");
+
+    // The credential was verified and saved on the peer only.
+    assert!(host.store.list_accounts().unwrap().is_empty());
+    let peer_accounts = peer.store.load_accounts().unwrap();
+    assert_eq!(peer_accounts.len(), 1);
+    assert_eq!(peer_accounts[0].id.0, done["account_id"].as_str().unwrap());
+    assert_eq!(peer_accounts[0].name, "tester@example.test");
+    assert_eq!(peer_accounts[0].group.as_deref(), Some("main"));
+    assert_eq!(peer_accounts[0].plan.as_deref(), Some("Go"));
+    assert_eq!(peer_accounts[0].meta["handle"], "@tester");
+    assert_eq!(peer_accounts[0].secret.expose(), b"login-secret-5678");
+}
+
+#[tokio::test]
+async fn a_peer_rejection_fails_the_login_and_saves_nothing() {
+    let peer_provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let peer = build_harness(peer_provider, HarnessOptions::default()).await;
+    let peer_url = serve_harness(&peer).await;
+    peer.provider.fail_models(10);
+
+    let host_provider = Arc::new(TestProvider::with_model("fake", "model"));
+    host_provider.set_login(vec![LoginStep::Done], true);
+    let host = build_harness(host_provider, HarnessOptions::default()).await;
+    let peer_id = add_peer(&host, "bbserver", &peer_url).await;
+
+    let (status, start) = admin_call(
+        &host,
+        Method::POST,
+        "/api/admin/login/start",
+        Some(&json!({"provider": "fake", "target_peer": peer_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    let id = start["id"].as_str().unwrap().to_string();
+    let done = wait_login(&host, &id).await;
+    assert_eq!(done["state"], "failed", "{done}");
+    assert_eq!(done["error"]["code"], "peer_rejected", "{done}");
+    assert!(
+        done["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("rejected"),
+        "{done}"
+    );
+    assert!(host.store.list_accounts().unwrap().is_empty());
+    assert!(peer.store.list_accounts().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_unreachable_peer_fails_the_login() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = listener.local_addr().unwrap();
+    drop(listener);
+
+    let host_provider = Arc::new(TestProvider::with_model("fake", "model"));
+    host_provider.set_login(vec![LoginStep::Done], true);
+    let host = build_harness(host_provider, HarnessOptions::default()).await;
+    let peer_id = add_peer(&host, "down", &format!("http://{dead}")).await;
+
+    let (status, start) = admin_call(
+        &host,
+        Method::POST,
+        "/api/admin/login/start",
+        Some(&json!({"provider": "fake", "target_peer": peer_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    let id = start["id"].as_str().unwrap().to_string();
+    let done = wait_login(&host, &id).await;
+    assert_eq!(done["state"], "failed", "{done}");
+    assert_eq!(done["error"]["code"], "peer_unreachable", "{done}");
+    assert!(host.store.list_accounts().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn check_credential_rejects_a_bad_token_on_add_and_import() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            importers: vec![("fake".to_string(), Arc::new(EmailImporter))],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    harness.provider.set_check(Err(
+        ChatError::new(Kind::Auth, "the key was rejected").with_code("invalid_credentials")
+    ));
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "fake", "name": "bad", "secret": "bad-token"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "credential_rejected", "{value}");
+    assert!(harness.store.list_accounts().unwrap().is_empty());
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts/import",
+        Some(&json!({
+            "provider": "fake",
+            "name": "bad-import",
+            "secret": "bad-token",
+            "meta": {"identity": "bad"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "credential_rejected", "{value}");
+    assert!(harness.store.list_accounts().unwrap().is_empty());
 }

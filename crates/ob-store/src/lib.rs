@@ -477,7 +477,40 @@ impl Store {
             .collect()
     }
 
+    /// Whether `name` under `provider` is already used by a different upstream identity.
+    /// `POST /api/admin/accounts/import` rejects that instead of overwriting another account
+    /// (PRD §5.6.3: dedupe by identity, never another account overwritten).
+    pub fn account_name_conflict(
+        &self,
+        provider: &str,
+        name: &str,
+        identity: Option<&str>,
+    ) -> Result<bool> {
+        let provider = provider.to_string();
+        let name = name.to_string();
+        let identity = identity.map(str::to_string);
+        self.write(move |conn| {
+            let existing = conn
+                .query_row(
+                    "SELECT identity FROM accounts WHERE provider = ?1 AND name = ?2",
+                    params![provider, name],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            Ok(match existing {
+                None => false,
+                Some(found) => found != identity,
+            })
+        })
+    }
+
     pub fn upsert_account(&self, new: NewAccount) -> Result<AccountId> {
+        self.upsert_account_with_status(new).map(|(id, _)| id)
+    }
+
+    /// Like [`Store::upsert_account`], but reports whether an existing row was updated
+    /// (PRD §5.6.3: `POST /api/admin/accounts/import` answers `updated`).
+    pub fn upsert_account_with_status(&self, new: NewAccount) -> Result<(AccountId, bool)> {
         let sealer = Arc::clone(&self.inner.sealer);
         self.write(move |conn| {
             let existing = if let Some(identity) = new.identity.as_deref() {
@@ -526,7 +559,7 @@ impl Store {
                         id.0,
                     ],
                 )?;
-                Ok(id)
+                Ok((id, true))
             } else {
                 let id = AccountId(format!("acc_{}", random_text(12)));
                 let sealed = sealer.seal(&format!("account:{}", id.0), new.secret.expose())?;
@@ -553,7 +586,7 @@ impl Store {
                         now,
                     ],
                 )?;
-                Ok(id)
+                Ok((id, false))
             }
         })
     }

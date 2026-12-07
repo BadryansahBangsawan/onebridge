@@ -5,11 +5,11 @@
 
 mod common;
 
-use common::{RecordingSink, fixture, provider};
+use common::{FRESH, RecordingSink, account, fixture, provider};
 use ob_core::{
     Kind,
     login::{LoginFlow, LoginStart, LoginState},
-    provider::Loginer,
+    provider::{Loginer, Provider},
 };
 use serde_json::Value;
 
@@ -127,4 +127,37 @@ async fn an_unknown_attempt_is_reported_not_panicked() {
     let upstream = ob_core::testkit::FakeUpstream::start(vec![]).await.unwrap();
     let provider = provider(upstream.base_url(), RecordingSink::new());
     assert!(matches!(provider.poll("nope").await, LoginState::Failed(_)));
+}
+
+#[tokio::test]
+async fn check_credential_proves_the_access_token_against_funded_models() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        fixture("models.json").request_header("authorization", "DPoP good-token"),
+        ob_core::testkit::Fixture::new("GET", "/api/workspace/funded-models", 401)
+            .header("content-type", "application/json")
+            .chunk(r#"{"error":"unauthorized"}"#, 0)
+            .request_header("authorization", "DPoP bad-token"),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+
+    assert!(
+        provider
+            .check_credential(&account("good", "good-token", "refresh-1", FRESH))
+            .await
+            .is_ok()
+    );
+    let error = provider
+        .check_credential(&account("bad", "bad-token", "refresh-1", FRESH))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Auth);
+    assert!(
+        upstream
+            .requests()
+            .iter()
+            .all(|request| request.path == "/api/workspace/funded-models"),
+        "a rejected access token must not trigger a refresh"
+    );
 }

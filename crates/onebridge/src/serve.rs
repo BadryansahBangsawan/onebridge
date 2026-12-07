@@ -129,6 +129,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         cf_access,
         body_limit: BODY_LIMIT,
         browser_login: config.browser_login.value,
+        host_name: ob_server::host_name(),
     };
     let ready = Arc::new(AtomicBool::new(false));
 
