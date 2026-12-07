@@ -139,9 +139,9 @@ describe("LogsPage", () => {
     expect(params.get("key_id")).toBe("key-1");
     expect(params.get("error_code")).toBe("rate_limited");
 
-    // Request detail shows error code and cached/reasoning tokens.
-    await waitFor(() => expect(screen.getByText("Error code")).toBeTruthy());
-    expect(screen.getByText(/30 cached · 10 reasoning/i)).toBeTruthy();
+    // Request detail shows error code and cached/reasoning tokens. "Error code" is also the
+    // filter label, so wait for the detail itself: it reappears once the filtered list lands.
+    expect(await screen.findByText(/30 cached · 10 reasoning/i)).toBeTruthy();
 
     // Clear resets filters and URL search params.
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
