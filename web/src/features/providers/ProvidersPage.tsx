@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Activity, ArrowUpRight, GitBranch, Plug, Plus, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, type Provider, type TestAllItem } from "../../lib/api";
 import { combosQuery, providersQuery } from "../../lib/queries";
 import { Button } from "../../ui/Button";
@@ -9,11 +9,14 @@ import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
+import { useShell } from "../shell/ShellContext";
 import { AddProviderDialog } from "./AddProviderDialog";
 import { ProviderCard } from "./ProviderCard";
 import { ProviderSettingsDialog } from "./ProviderSettingsDialog";
 
 export function ProvidersPage() {
+  const { host } = useShell();
+  const hostKey = host?.peerId ?? "";
   const providers = useQuery(providersQuery);
   const combos = useQuery(combosQuery);
   const qc = useQueryClient();
@@ -23,6 +26,14 @@ export function ProvidersPage() {
   const [testAllRun, setTestAllRun] = useState(0);
   const [testResults, setTestResults] = useState<Record<string, TestAllItem>>({});
   const [testSummary, setTestSummary] = useState<{ passed: number; total: number } | null>(null);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset per-host test state and dialogs when switching hosts
+  useEffect(() => {
+    setConfiguring(null);
+    setDeleting(null);
+    setTestResults({});
+    setTestSummary(null);
+  }, [hostKey]);
 
   const testAll = useMutation({
     mutationFn: () => api.providers.testAll(),

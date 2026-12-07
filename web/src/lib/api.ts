@@ -640,7 +640,61 @@ export function isUnauthorized(err: unknown): boolean {
   return err instanceof ApiError && err.status === 401;
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+const ACTIVE_PEER_KEY = "ob.host.peer";
+
+function readStoredPeer(): string | null {
+  try {
+    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(ACTIVE_PEER_KEY) : null;
+    return raw?.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+let activePeerId: string | null = readStoredPeer();
+const peerListeners = new Set<() => void>();
+
+/** Currently selected peer id, or null when viewing the local host. */
+export function getActivePeer(): string | null {
+  return activePeerId;
+}
+
+/** Switches the active host for all dashboard admin requests and persists the choice. */
+export function setActivePeer(peerId: string | null): void {
+  const next = peerId?.trim() ? peerId.trim() : null;
+  if (next === activePeerId) return;
+  activePeerId = next;
+  try {
+    if (typeof localStorage !== "undefined") {
+      if (next) localStorage.setItem(ACTIVE_PEER_KEY, next);
+      else localStorage.removeItem(ACTIVE_PEER_KEY);
+    }
+  } catch {
+    // Ignore storage errors (private browsing, quota); in-memory selection still works.
+  }
+  for (const fn of peerListeners) fn();
+}
+
+export function subscribeActivePeer(fn: () => void): () => void {
+  peerListeners.add(fn);
+  return () => peerListeners.delete(fn);
+}
+
+/** Routes `/api/admin/*` through the peer proxy when a peer is active, skipping local-only paths. */
+export function adminPath(path: string, peerId: string | null = activePeerId): string {
+  if (!peerId || !path.startsWith("/api/admin/")) return path;
+  if (path === "/api/admin/session" || path.startsWith("/api/admin/session/")) return path;
+  if (path === "/api/admin/peers" || path.startsWith("/api/admin/peers/")) return path;
+  return `/api/admin/peers/${enc(peerId)}/${path.slice("/api/admin/".length)}`;
+}
+
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  opts: { local?: boolean } = {},
+): Promise<T> {
+  const target = opts.local ? path : adminPath(path);
   const init: RequestInit = { method, credentials: "same-origin", headers: { accept: "application/json" } };
   if (body !== undefined) {
     init.headers = { accept: "application/json", "content-type": "application/json" };
@@ -648,7 +702,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
   let res: Response;
   try {
-    res = await fetch(path, init);
+    res = await fetch(target, init);
   } catch {
     throw new ApiError(0, "network", "Can't reach OneBridge. Check that the service is running.");
   }
@@ -674,10 +728,19 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
 const enc = encodeURIComponent;
 
+function normalizePeer(p: Peer): Peer {
+  return (p.status as string) === "healthy" ? { ...p, status: "ok" } : p;
+}
+
 export const api = {
   capabilities: () => request<Capabilities>("GET", "/api/admin/capabilities"),
-  login: (adminKey: string) => request<void>("POST", "/api/admin/session", { admin_key: adminKey }),
-  logout: () => request<void>("DELETE", "/api/admin/session"),
+  localCapabilities: () =>
+    request<Capabilities>("GET", "/api/admin/capabilities", undefined, { local: true }),
+  peerCapabilities: (peerId: string) =>
+    request<Capabilities>("GET", `/api/admin/peers/${enc(peerId)}/capabilities`, undefined, { local: true }),
+  login: (adminKey: string) =>
+    request<void>("POST", "/api/admin/session", { admin_key: adminKey }, { local: true }),
+  logout: () => request<void>("DELETE", "/api/admin/session", undefined, { local: true }),
   keys: {
     list: () => request<ApiKey[]>("GET", "/api/admin/keys"),
     create: (name: string, scopes: Scope[]) =>
@@ -798,8 +861,8 @@ export const api = {
   },
   system: () => request<SystemInfo>("GET", "/api/admin/system"),
   peers: {
-    list: () => request<Peer[]>("GET", "/api/admin/peers"),
-    create: (body: NewPeer) => request<Peer>("POST", "/api/admin/peers", body),
+    list: async () => (await request<Peer[]>("GET", "/api/admin/peers")).map(normalizePeer),
+    create: async (body: NewPeer) => normalizePeer(await request<Peer>("POST", "/api/admin/peers", body)),
     remove: (id: string) => request<void>("DELETE", `/api/admin/peers/${enc(id)}`),
     test: (id: string) => request<PeerTest>("POST", `/api/admin/peers/${enc(id)}/test`),
   },

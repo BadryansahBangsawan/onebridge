@@ -23,6 +23,7 @@ import { PageHeader } from "../../ui/PageHeader";
 import { Segmented } from "../../ui/Segmented";
 import { Empty, ErrorState, Skeleton } from "../../ui/States";
 import { LiveBadge } from "../shell/LiveBadge";
+import { useShell } from "../shell/ShellContext";
 import {
   DEFAULT_LOG_SEARCH,
   fromDateTimeLocal,
@@ -50,6 +51,8 @@ const SELECT_CLASS =
   "h-8 shrink-0 rounded-full border border-line bg-panel pl-3 pr-7 text-[13px] font-medium text-fg focus:border-lime/50 focus:outline-none sm:h-[38px] sm:rounded-xl sm:pr-8 sm:font-normal sm:text-fg-2";
 
 export function LogsPage() {
+  const { host } = useShell();
+  const hostKey = host?.peerId ?? "";
   const [state, setState] = useState<LogSearchState>(() => parseLogSearchParams(window.location.search));
   const [searchInput, setSearchInput] = useState(() => parseLogSearchParams(window.location.search).q);
   const [live, setLive] = useState(true);
@@ -131,8 +134,12 @@ export function LogsPage() {
     [],
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: appliedKey is the serialised filter change
-  useEffect(() => setLiveRows([]), [appliedKey]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: appliedKey/hostKey reset live tail when filters or host change
+  useEffect(() => {
+    setLiveRows([]);
+    setSelected(null);
+    setMobileDetailOpen(false);
+  }, [appliedKey, hostKey]);
 
   const log = useInfiniteQuery({
     queryKey: ["requests", applied],

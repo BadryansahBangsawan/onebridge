@@ -129,10 +129,11 @@ export function AddAccountDialog({
   onAdded?: (info: AddedAccountInfo) => void;
 }) {
   const qc = useQueryClient();
-  const { caps } = useShell();
+  const { caps, host } = useShell();
+  const viewingPeer = Boolean(host?.isPeer);
   const providers = useQuery({ ...providersQuery, enabled: open });
-  const peers = useQuery({ ...peersQuery, enabled: open });
-  const peerList = peers.data ?? [];
+  const peers = useQuery({ ...peersQuery, enabled: open && !viewingPeer });
+  const peerList = viewingPeer ? [] : (peers.data ?? []);
 
   const { builtinChoices, compatChoices } = useMemo(() => {
     const registered = providers.data ? new Set(providers.data.map((p) => p.id)) : null;
@@ -188,7 +189,7 @@ export function AddAccountDialog({
     void qc.invalidateQueries({ queryKey: ["overview"] });
   };
 
-  const localHostName = caps.host_name?.trim() || "this host";
+  const localHostName = (viewingPeer ? host?.name : caps.host_name?.trim()) || "this host";
   const localOptionLabel = caps.host_name?.trim() ? `This host (${caps.host_name.trim()})` : "This host";
   const selectedPeer = peerList.find((p) => p.id === targetPeer) ?? null;
 

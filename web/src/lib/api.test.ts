@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api } from "./api";
+import { ApiError, adminPath, api, getActivePeer, setActivePeer } from "./api";
 
 function reply(status: number, body?: unknown, headers: Record<string, string> = {}) {
   return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -8,7 +8,11 @@ function reply(status: number, body?: unknown, headers: Record<string, string> =
   });
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  setActivePeer(null);
+  localStorage.clear();
+  vi.unstubAllGlobals();
+});
 
 describe("api", () => {
   it("returns parsed JSON on success", async () => {
@@ -239,5 +243,58 @@ describe("api", () => {
     expect(init.method).toBe("POST");
     expect(new Headers(init.headers).get("content-type")).toBe("application/json");
     expect(JSON.parse(String(init.body))).toEqual({ admin_key: "secret" });
+  });
+
+  it("routes /api/admin/* through the active peer proxy, persists in localStorage, and keeps local-only endpoints unproxied", async () => {
+    const fetchMock = vi.fn(async (path: string, _init?: RequestInit) =>
+      reply(
+        200,
+        path === "/api/admin/peers"
+          ? [
+              {
+                id: "peer/bb",
+                name: "bbserver",
+                url: "http://127.0.0.1:20196",
+                admin_key_hint: "1234",
+                cf_client_id_set: false,
+                status: "healthy",
+              },
+            ]
+          : {},
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(getActivePeer()).toBeNull();
+    setActivePeer("peer/bb");
+    expect(getActivePeer()).toBe("peer/bb");
+    expect(localStorage.getItem("ob.host.peer")).toBe("peer/bb");
+    expect(adminPath("/api/admin/overview")).toBe("/api/admin/peers/peer%2Fbb/overview");
+
+    await api.overview();
+    await api.accounts.list({ provider: "gemini" });
+    await api.capabilities();
+    await api.localCapabilities();
+    const peers = await api.peers.list();
+    expect(peers[0]?.status).toBe("ok");
+    await api.logout();
+
+    expect(fetchMock.mock.calls.map(([p]) => p)).toEqual([
+      "/api/admin/peers/peer%2Fbb/overview",
+      "/api/admin/peers/peer%2Fbb/accounts?provider=gemini",
+      "/api/admin/peers/peer%2Fbb/capabilities",
+      "/api/admin/capabilities",
+      "/api/admin/peers",
+      "/api/admin/session",
+    ]);
+
+    // Existing peer-prefixed calls are never double-prefixed.
+    await api.accounts.create({ provider: "commandcode", name: "cc1", secret: "user_1" }, "peer/bb");
+    expect(fetchMock.mock.calls[6]?.[0]).toBe("/api/admin/peers/peer%2Fbb/accounts");
+
+    setActivePeer(null);
+    expect(localStorage.getItem("ob.host.peer")).toBeNull();
+    await api.overview();
+    expect(fetchMock.mock.calls[7]?.[0]).toBe("/api/admin/overview");
   });
 });

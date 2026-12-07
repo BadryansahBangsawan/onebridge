@@ -1,11 +1,22 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { Capabilities, Peer } from "../../lib/api";
+import { PageHeader } from "../../ui/PageHeader";
 import { CommandPalette } from "./CommandPalette";
+import { PeerDownBanner } from "./PeerDownBanner";
+import { type ActiveHost, ShellContext } from "./ShellContext";
+import { Sidebar } from "./Sidebar";
 
 const navigateMock = vi.fn();
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => navigateMock,
+  Link: ({ children, to, ...rest }: { children: ReactNode; to: string; [k: string]: unknown }) => (
+    <a href={to} {...rest}>
+      {children}
+    </a>
+  ),
 }));
 
 beforeAll(() => {
@@ -63,5 +74,170 @@ describe("CommandPalette", () => {
       </QueryClientProvider>,
     );
     expect((screen.getByPlaceholderText(/Filter pages/i) as HTMLInputElement).value).toBe("");
+  });
+});
+
+const LOCAL_CAPS: Capabilities = {
+  browser_login: true,
+  version: "0.1.4",
+  auth: "loopback",
+  api_base: "http://127.0.0.1:20193/v1",
+  host_name: "mac",
+};
+
+const BB_PEER: Peer = {
+  id: "peer-bb",
+  name: "bbserver",
+  url: "http://127.0.0.1:20196",
+  admin_key_hint: "9999",
+  cf_client_id_set: false,
+  status: "ok",
+  last_seen_ms: Date.now() - 120_000,
+};
+
+function jsonReply(body: unknown) {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+describe("HostSwitch in Sidebar", () => {
+  it("lists This host (<host_name>) and peers as buttons and switches active host on click", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = String(input);
+      if (path === "/api/admin/peers") return jsonReply([BB_PEER]);
+      if (path === "/api/admin/overview") {
+        return jsonReply({
+          today: { requests: 0, tokens: 0, error_rate: 0, ttft_p50_ms: null },
+          per_minute: [],
+          providers: [],
+          attention: [],
+          activity: [],
+        });
+      }
+      if (path === "/api/admin/system") {
+        return jsonReply({ version: "0.1.4", uptime_s: 3600, home: "/tmp", db_size_bytes: 10, doctor: [] });
+      }
+      return jsonReply([]);
+    });
+
+    const selectHost = vi.fn();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const host: ActiveHost = {
+      peerId: null,
+      name: "mac",
+      localName: "mac",
+      isPeer: false,
+      peer: null,
+      down: false,
+      error: null,
+      retrying: false,
+    };
+
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{
+            caps: LOCAL_CAPS,
+            localCaps: LOCAL_CAPS,
+            stream: "live",
+            openDrawer: () => {},
+            openCommand: () => {},
+            host,
+            selectHost,
+          }}
+        >
+          <Sidebar collapsed={false} />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    const localBtn = await screen.findByRole("button", { name: /This host \(mac\)/i });
+    const peerBtn = await screen.findByRole("button", { name: /bbserver/i });
+    expect(localBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(peerBtn.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(peerBtn);
+    expect(selectHost).toHaveBeenCalledWith("peer-bb");
+  });
+});
+
+describe("PeerDownBanner", () => {
+  it("shows last healthy time, Retry, and Switch to local host without breaking local host", () => {
+    const retryHost = vi.fn();
+    const selectHost = vi.fn();
+    const lastHealthy = Date.now() - 180_000;
+    const host: ActiveHost = {
+      peerId: "peer-bb",
+      name: "bbserver",
+      localName: "mac",
+      isPeer: true,
+      peer: { ...BB_PEER, status: "down", last_seen_ms: lastHealthy },
+      down: true,
+      error: new Error("the peer did not answer"),
+      retrying: false,
+    };
+
+    render(
+      <ShellContext.Provider
+        value={{
+          caps: LOCAL_CAPS,
+          localCaps: LOCAL_CAPS,
+          stream: "down",
+          openDrawer: () => {},
+          openCommand: () => {},
+          host,
+          selectHost,
+          retryHost,
+        }}
+      >
+        <PeerDownBanner />
+      </ShellContext.Provider>,
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toMatch(/bbserver is unreachable/i);
+    expect(alert.textContent).toMatch(/Last healthy/i);
+    expect(alert.querySelector("time")?.getAttribute("dateTime")).toBe(new Date(lastHealthy).toISOString());
+
+    fireEvent.click(screen.getByRole("button", { name: /Retry/i }));
+    expect(retryHost).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /Switch to mac/i }));
+    expect(selectHost).toHaveBeenCalledWith(null);
+  });
+});
+
+describe("PageHeader host indicator", () => {
+  it("shows the active host in document.title and renders a host pill when viewing a peer", async () => {
+    const host: ActiveHost = {
+      peerId: "peer-bb",
+      name: "bbserver",
+      localName: "mac",
+      isPeer: true,
+      peer: BB_PEER,
+      down: false,
+      error: null,
+      retrying: false,
+    };
+
+    render(
+      <ShellContext.Provider
+        value={{
+          caps: { ...LOCAL_CAPS, host_name: "bbserver", browser_login: false },
+          localCaps: LOCAL_CAPS,
+          stream: "live",
+          openDrawer: () => {},
+          openCommand: () => {},
+          host,
+        }}
+      >
+        <PageHeader title="Accounts" />
+      </ShellContext.Provider>,
+    );
+
+    await waitFor(() => expect(document.title).toBe("Accounts · bbserver · OneBridge"));
+    expect(screen.getByText("bbserver")).toBeTruthy();
   });
 });

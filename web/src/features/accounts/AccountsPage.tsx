@@ -12,7 +12,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { type Account, api } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
 import { accountsQuery } from "../../lib/queries";
@@ -24,6 +24,7 @@ import { PageHeader } from "../../ui/PageHeader";
 import { Pager } from "../../ui/Pager";
 import { Segmented } from "../../ui/Segmented";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
+import { useShell } from "../shell/ShellContext";
 import { AccountActionsDialog } from "./AccountActionsDialog";
 import { AccountCard } from "./AccountCard";
 import { AddAccountDialog, type AddedAccountInfo } from "./AddAccountDialog";
@@ -46,6 +47,8 @@ const SORTS: { value: SortKey; label: string }[] = [
 const ACCOUNTS_PAGE_SIZE = 12;
 
 export function AccountsPage() {
+  const { host } = useShell();
+  const hostKey = host?.peerId ?? "";
   const accounts = useQuery(accountsQuery);
   const qc = useQueryClient();
   const [view, setView] = useState<AccountView>(EMPTY_VIEW);
@@ -62,6 +65,18 @@ export function AccountsPage() {
   const [addedNotice, setAddedNotice] = useState<AddedAccountInfo | null>(null);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const now = useNow(1000);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset selection and modals when switching hosts
+  useEffect(() => {
+    setSelected(new Set());
+    setManaging(null);
+    setDeleting(null);
+    setBulkDelete(false);
+    setBulkMessage(null);
+    setRefreshError(null);
+    setAddedNotice(null);
+    setPage(1);
+  }, [hostKey]);
 
   const all = accounts.data ?? [];
   const filtered = filterAccounts(all, view);

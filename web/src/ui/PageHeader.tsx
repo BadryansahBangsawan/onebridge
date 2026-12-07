@@ -14,10 +14,11 @@ export function PageHeader({
   badge?: ReactNode;
   actions?: ReactNode;
 }) {
-  const { openDrawer } = useShell();
+  const { openDrawer, host } = useShell();
+  const hostName = host?.name?.trim();
   useEffect(() => {
-    document.title = `${title} · OneBridge`;
-  }, [title]);
+    document.title = hostName ? `${title} · ${hostName} · OneBridge` : `${title} · OneBridge`;
+  }, [title, hostName]);
   return (
     <header className="mb-5 flex min-h-[38px] items-center justify-between gap-3">
       <div className="flex min-w-0 items-center gap-3">
@@ -35,6 +36,20 @@ export function PageHeader({
             <span className="hidden text-[15px] font-normal text-fg-3 num sm:inline">{count}</span>
           )}
         </div>
+        {host?.isPeer && (
+          <span
+            title={`Viewing peer ${host.name}`}
+            className={`inline-flex h-6 max-w-[140px] shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-semibold whitespace-nowrap ${
+              host.down ? "border-bad/30 bg-bad/10 text-bad" : "border-lime/30 bg-lime/10 text-lime"
+            }`}
+          >
+            <span
+              aria-hidden
+              className={`size-1.5 shrink-0 rounded-full ${host.down ? "bg-bad" : "bg-lime"}`}
+            />
+            <span className="truncate">{host.name}</span>
+          </span>
+        )}
         {badge && <div className="hidden sm:block">{badge}</div>}
       </div>
       {actions && <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">{actions}</div>}
