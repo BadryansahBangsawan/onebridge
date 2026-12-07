@@ -331,6 +331,15 @@ impl Provider for FreelaneProvider {
         "free"
     }
 
+    fn apply_settings(&self, settings: &serde_json::Value) {
+        if let Some(enabled) = settings
+            .get("probe_enabled")
+            .and_then(serde_json::Value::as_bool)
+        {
+            self.set_probe_enabled(enabled);
+        }
+    }
+
     async fn models(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
         let models = self.inner.catalog_models(acc).await?;
         Ok(self.inner.visible_models(models))

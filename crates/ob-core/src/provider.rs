@@ -31,6 +31,10 @@ pub trait Provider: Send + Sync {
     async fn catalog(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
         self.models(acc).await
     }
+    /// Applies dashboard provider settings that do not rebuild the router (for example
+    /// FreePi `auto_ad` or the free-lane probe toggle), so they take effect without a restart.
+    fn apply_settings(&self, _settings: &serde_json::Value) {}
+
     /// Proves a pasted credential is accepted upstream without spending a completion.
     /// The default treats `catalog` as proof; a provider whose catalog needs no key
     /// (Command Code) overrides it.

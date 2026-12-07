@@ -1200,6 +1200,14 @@ impl Surface {
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.settings"), settings)?;
+            if let Some(builtin) = self
+                .inner
+                .builtin
+                .iter()
+                .find(|builtin| builtin.provider.id() == id)
+            {
+                builtin.provider.apply_settings(settings);
+            }
         }
         if let Some(display) = &body.display {
             self.inner

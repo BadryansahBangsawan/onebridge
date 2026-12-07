@@ -376,3 +376,28 @@ async fn two_parallel_errors_report_one_ad() {
         1
     );
 }
+
+#[tokio::test]
+async fn auto_ad_can_be_turned_off_without_a_restart() {
+    let upstream = FakeUpstream::start(vec![ads_needed("live-off-model")])
+        .await
+        .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_config| {});
+    let acc = account("acc-live", "t", json!({"session_id": "s"}));
+    freepi.apply_settings(&json!({"auto_ad": false}));
+
+    let error = match freepi
+        .chat(&acc, request("live-off-model", true, false))
+        .await
+    {
+        Ok(_) => panic!("auto_ad off must surface ads_required"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert!(
+        !upstream
+            .requests()
+            .iter()
+            .any(|request| request.path.starts_with("/ads"))
+    );
+}

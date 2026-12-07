@@ -37,6 +37,13 @@ impl Job for BackupJob {
             .map_err(|e| local_error("backup task", e))?
             .map_err(|e| local_error("backup", e))?;
         tracing::info!(path = %path.display(), "backup written");
+        // Off-site copy when the dashboard configured R2; a failure fails the job so the
+        // scheduler's `job.failed` reaches Telegram as `backup:failed`.
+        if let Some(settings) = crate::r2::R2Settings::from_store(&self.store) {
+            crate::r2::upload(&settings, &path)
+                .await
+                .map_err(|error| local_error("r2 upload", error))?;
+        }
         Ok(())
     }
 }
@@ -187,7 +194,7 @@ mod tests {
     async fn rollup_job_runs_on_an_empty_database() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_store(dir.path());
-        RollupJob::new(store.clone()).run().await.unwrap();
+        RollupJob::new(store.clone(), 0).run().await.unwrap();
         store.close().unwrap();
     }
 }
