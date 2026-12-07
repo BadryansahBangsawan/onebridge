@@ -160,6 +160,10 @@ export interface AccountPatch {
   plan?: string;
   proxy_url?: string;
   status?: "paused" | "active";
+  /** Command Code only: selected upstream model ids for this account. */
+  models?: string[];
+  /** FreePi only: per-account ad reporting toggle (provider setting stays the default). */
+  auto_ad?: boolean;
 }
 
 /** A capability as the provider reported it; `unknown` is never treated as support. */
@@ -774,6 +778,7 @@ export const api = {
       request<Account>("PATCH", `/api/admin/accounts/${enc(id)}`, patch),
     remove: (id: string) => request<void>("DELETE", `/api/admin/accounts/${enc(id)}`),
     probe: (id: string) => request<Account>("POST", `/api/admin/accounts/${enc(id)}/probe`),
+    rotate: (id: string) => request<Account>("POST", `/api/admin/accounts/${enc(id)}/rotate`),
     resetSession: (id: string) => request<void>("POST", `/api/admin/accounts/${enc(id)}/reset-session`),
   },
   loginFlows: {

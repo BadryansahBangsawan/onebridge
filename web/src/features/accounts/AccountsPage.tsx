@@ -56,8 +56,10 @@ export function AccountsPage() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [addingProvider, setAddingProvider] = useState<string | null>(null);
   const [addingOpen, setAddingOpen] = useState(false);
-  const [managing, setManaging] = useState<Account | null>(null);
+  const [managingId, setManagingId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<Account | null>(null);
+  const [togglingAutoAdId, setTogglingAutoAdId] = useState<string | null>(null);
+  const [autoAdErrors, setAutoAdErrors] = useState<Record<string, string>>({});
   const [bulkDelete, setBulkDelete] = useState(false);
   const [bulkMessage, setBulkMessage] = useState<string | null>(null);
   const [refreshingQuota, setRefreshingQuota] = useState(false);
@@ -69,16 +71,18 @@ export function AccountsPage() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset selection and modals when switching hosts
   useEffect(() => {
     setSelected(new Set());
-    setManaging(null);
+    setManagingId(null);
     setDeleting(null);
     setBulkDelete(false);
     setBulkMessage(null);
     setRefreshError(null);
     setAddedNotice(null);
+    setAutoAdErrors({});
     setPage(1);
   }, [hostKey]);
 
   const all = accounts.data ?? [];
+  const managing = managingId ? (all.find((a) => a.id === managingId) ?? null) : null;
   const filtered = filterAccounts(all, view);
   const current = paginate(filtered, page, ACCOUNTS_PAGE_SIZE);
   const tabs = providerCounts(all);
@@ -106,6 +110,25 @@ export function AccountsPage() {
       setRefreshingQuota(false);
     }
   }
+
+  const toggleAutoAd = useMutation({
+    mutationFn: ({ id, next }: { id: string; next: boolean }) => api.accounts.update(id, { auto_ad: next }),
+    onMutate: ({ id }) => {
+      setTogglingAutoAdId(id);
+      setAutoAdErrors((prev) => {
+        if (!(id in prev)) return prev;
+        const { [id]: _ignored, ...rest } = prev;
+        return rest;
+      });
+    },
+    onSuccess: () => refresh(),
+    onError: (err, { id }) => {
+      setAutoAdErrors((prev) => ({ ...prev, [id]: errorText(err) }));
+    },
+    onSettled: (_data, _err, { id }) => {
+      setTogglingAutoAdId((cur) => (cur === id ? null : cur));
+    },
+  });
 
   const remove = useMutation({
     mutationFn: (id: string) => api.accounts.remove(id),
@@ -399,8 +422,13 @@ export function AccountsPage() {
                     now={now}
                     selected={selected.has(a.id)}
                     onSelect={(next) => toggle(a.id, next)}
-                    onManage={() => setManaging(a)}
+                    onManage={() => setManagingId(a.id)}
                     onRelogin={() => openAdd(a.provider)}
+                    onToggleAutoAd={
+                      a.provider === "freepi" ? (next) => toggleAutoAd.mutate({ id: a.id, next }) : undefined
+                    }
+                    togglingAutoAd={togglingAutoAdId === a.id}
+                    autoAdError={autoAdErrors[a.id] ?? null}
                   />
                 ))}
               </div>
@@ -497,7 +525,7 @@ export function AccountsPage() {
       />
       <AccountActionsDialog
         account={managing}
-        onClose={() => setManaging(null)}
+        onClose={() => setManagingId(null)}
         onDelete={(a) => setDeleting(a)}
       />
       <ConfirmDialog

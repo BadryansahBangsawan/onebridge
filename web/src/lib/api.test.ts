@@ -297,4 +297,33 @@ describe("api", () => {
     await api.overview();
     expect(fetchMock.mock.calls[7]?.[0]).toBe("/api/admin/overview");
   });
+
+  it("supports account rotate, commandcode models patch, and freepi auto_ad patch", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => reply(200, { id: "a1" }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.accounts.rotate("a/1");
+    expect(fetchMock.mock.calls[0]).toEqual([
+      "/api/admin/accounts/a%2F1/rotate",
+      expect.objectContaining({ method: "POST" }),
+    ]);
+
+    await api.accounts.update("a1", { models: ["deepseek/deepseek-v4-pro"] });
+    expect(fetchMock.mock.calls[1]).toEqual([
+      "/api/admin/accounts/a1",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ models: ["deepseek/deepseek-v4-pro"] }),
+      }),
+    ]);
+
+    await api.accounts.update("a2", { auto_ad: true });
+    expect(fetchMock.mock.calls[2]).toEqual([
+      "/api/admin/accounts/a2",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ auto_ad: true }),
+      }),
+    ]);
+  });
 });
