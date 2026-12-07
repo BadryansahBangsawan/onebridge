@@ -10,6 +10,7 @@ mod import;
 mod jobs;
 mod mcp_hooks;
 mod notify;
+mod r2;
 mod schedule;
 mod serve;
 

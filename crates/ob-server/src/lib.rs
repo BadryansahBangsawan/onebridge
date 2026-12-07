@@ -290,6 +290,7 @@ fn build(ctx: Ctx) -> Router {
             axum::routing::patch(admin::patch_provider).delete(admin::delete_provider),
         )
         .route("/api/admin/providers/{id}/test", post(admin::test_provider))
+        .route("/api/admin/test-all", post(admin::test_all))
         .route(
             "/api/admin/accounts",
             get(admin::list_accounts).post(admin::add_account),
@@ -312,6 +313,7 @@ fn build(ctx: Ctx) -> Router {
         .route("/api/admin/models/sync", post(admin::sync_models))
         .route("/api/admin/models/test", post(admin::test_model))
         .route("/api/admin/requests", get(admin::list_requests))
+        .route("/api/admin/requests/facets", get(admin::request_facets))
         .route("/api/admin/requests/{id}", get(admin::request_detail))
         .route("/api/admin/usage", get(admin::usage))
         .route("/api/admin/overview", get(admin::overview))

@@ -36,12 +36,32 @@ use crate::{
     stream::{self, Routed},
 };
 
+/// Applies the owner's system prompt for the model an attempt is about to use (PRD §5.16).
+///
+/// Called inside the router, after the attempt's provider and model are known and before the
+/// provider call, so a combo or a failover step gets its own model's prompt. `requested` is
+/// the target the client asked for (`combo:*`, `auto/*`, or the plain model target).
+pub trait PromptHook: Send + Sync {
+    /// Mutates the request and returns `(prompt_id, version)` when a prompt was applied.
+    fn prepare(
+        &self,
+        request: &mut ChatRequest,
+        requested: &Target,
+        target: &Target,
+    ) -> Option<(String, i64)>;
+}
+
 /// Which accounts a request may use. `ob-server` maps API key scopes to this (PRD §5.8 step 2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountFilter {
     Any,
     Group(String),
     Account(AccountId),
+    /// Every account in any of these groups, plus these accounts (multi-scope API keys).
+    Scopes {
+        groups: Vec<String>,
+        accounts: Vec<AccountId>,
+    },
 }
 
 #[derive(Default)]
@@ -91,6 +111,8 @@ pub struct Router {
     model_stats: ArcSwap<HashMap<(String, String), ModelStats>>,
     /// `auto/<name>` chains, rebuilt from the snapshots at most once a minute (PRD §5.16).
     auto_chains: ArcSwap<AutoChains>,
+    /// System-prompt resolver installed by `ob-server` (PRD §5.16).
+    prompt_hook: ArcSwap<Option<Arc<dyn PromptHook>>>,
 }
 
 /// `auto/*` candidate chains plus when they were computed. `computed_at` is `None` until the
@@ -139,6 +161,7 @@ impl Router {
             auto_profiles: ArcSwap::from_pointee(Vec::new()),
             model_stats: ArcSwap::from_pointee(HashMap::new()),
             auto_chains: ArcSwap::from_pointee(AutoChains::default()),
+            prompt_hook: ArcSwap::from_pointee(None),
         }
     }
 
@@ -278,6 +301,30 @@ impl Router {
     }
 
     /// Push the latest quota snapshot of one account.
+    /// Installs the system-prompt resolver (PRD §5.16). `onebridge` sets it once per router.
+    pub fn set_prompt_hook(&self, hook: Arc<dyn PromptHook>) {
+        self.prompt_hook.store(Arc::new(Some(hook)));
+    }
+
+    /// Whether the router served a request for this account inside the window.
+    pub fn used_within(&self, account: &AccountId, window: Duration) -> bool {
+        let snapshot = self.accounts.load();
+        snapshot
+            .by_id
+            .get(account)
+            .is_some_and(|runtime| runtime.used_within(window))
+    }
+
+    /// In-memory cooldown for one account: the latest `(epoch_ms, upstream code)` across
+    /// its model cooldowns, or `None` when it is not cooling. Dashboard account JSON only.
+    pub fn cooldown(&self, account: &AccountId) -> Option<(i64, Option<String>)> {
+        let snapshot = self.accounts.load();
+        snapshot
+            .by_id
+            .get(account)
+            .and_then(|runtime| runtime.cooldown_snapshot(Instant::now()))
+    }
+
     pub fn set_quota(&self, account: &AccountId, quota: Quota) {
         if let Some(runtime) = self.accounts.load().by_id.get(account) {
             runtime.set_quota(quota);
@@ -374,17 +421,19 @@ impl Router {
         request: ChatRequest,
     ) -> Result<Routed, ChatError> {
         let mut budget = self.config.max_attempts.max(1);
+        let requested = target.clone();
         if target.provider == COMBO_PROVIDER {
             return self
-                .chat_combo(&target.model, filter, request, &mut budget)
+                .chat_combo(&target.model, filter, request, &mut budget, &requested)
                 .await;
         }
         if target.provider == AUTO_PROVIDER {
             return self
-                .chat_auto(&target.model, filter, request, &mut budget)
+                .chat_auto(&target.model, filter, request, &mut budget, &requested)
                 .await;
         }
-        self.chat_target(target, filter, request, &mut budget).await
+        self.chat_target(target, filter, request, &mut budget, &requested)
+            .await
     }
 
     /// Walk one combo chain (PRD §5.9 combo row). Nested combos are flattened; a step whose
@@ -396,6 +445,7 @@ impl Router {
         filter: &AccountFilter,
         request: ChatRequest,
         budget: &mut usize,
+        requested: &Target,
     ) -> Result<Routed, ChatError> {
         let combos = self.combos.load_full();
         let Some(combo) = combos.iter().find(|combo| combo.name == name) else {
@@ -420,6 +470,7 @@ impl Router {
             filter,
             request,
             budget,
+            requested,
         )
         .await
     }
@@ -433,6 +484,7 @@ impl Router {
         filter: &AccountFilter,
         request: ChatRequest,
         budget: &mut usize,
+        requested: &Target,
     ) -> Result<Routed, ChatError> {
         if !self
             .auto_profiles
@@ -460,6 +512,7 @@ impl Router {
             filter,
             request,
             budget,
+            requested,
         )
         .await
     }
@@ -567,6 +620,10 @@ impl Router {
 
     /// Walk ordered model ids until one commits. Combo and auto chains share this: the same
     /// attempt budget, the same pre-commit failover rule and the same skip events.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one walker shared by combo and auto chains"
+    )]
     async fn chat_chain(
         &self,
         label: &str,
@@ -575,6 +632,7 @@ impl Router {
         filter: &AccountFilter,
         mut request: ChatRequest,
         budget: &mut usize,
+        requested: &Target,
     ) -> Result<Routed, ChatError> {
         let combos = self.combos.load_full();
         let gone = self.gone.load();
@@ -607,7 +665,7 @@ impl Router {
             request.allow_model_fallback = index + 1 == total;
             let budget_before = *budget;
             let result = self
-                .chat_target(&step_target, filter, request.clone(), budget)
+                .chat_target(&step_target, filter, request.clone(), budget, requested)
                 .await;
             attempts += budget_before - *budget;
             match result {
@@ -656,6 +714,7 @@ impl Router {
         filter: &AccountFilter,
         mut request: ChatRequest,
         budget: &mut usize,
+        requested: &Target,
     ) -> Result<Routed, ChatError> {
         let Some(provider) = self.provider(&target.provider) else {
             return Err(ChatError::new(
@@ -673,6 +732,13 @@ impl Router {
             .with_code("model_not_found"));
         }
         request.model = target.model.clone();
+        // The prompt is chosen for this attempt's model, after model resolution (PRD §5.16).
+        let prompt = self
+            .prompt_hook
+            .load()
+            .as_ref()
+            .as_ref()
+            .and_then(|hook| hook.prepare(&mut request, requested, target));
         let deadline = Instant::now() + policy.queue_wait;
         let mut tried: Vec<AccountId> = Vec::new();
         let mut last_error: Option<ChatError> = None;
@@ -744,6 +810,7 @@ impl Router {
                         account: account_id,
                         model: target.model.clone(),
                         attempts,
+                        prompt: prompt.clone(),
                         stream: stream::committed(prefix, rest, admission.into_permit()),
                     });
                 }
@@ -1384,6 +1451,13 @@ fn matches_filter(filter: &AccountFilter, account: &Account) -> bool {
         AccountFilter::Any => true,
         AccountFilter::Group(group) => account.group.as_deref() == Some(group.as_str()),
         AccountFilter::Account(id) => &account.id == id,
+        AccountFilter::Scopes { groups, accounts } => {
+            accounts.contains(&account.id)
+                || account
+                    .group
+                    .as_deref()
+                    .is_some_and(|group| groups.iter().any(|allowed| allowed == group))
+        }
     }
 }
 
@@ -1429,6 +1503,11 @@ fn scope_error(filter: &AccountFilter) -> ChatError {
         AccountFilter::Group(group) => ChatError::new(
             Kind::BadRequest,
             format!("this api key cannot use group `{group}`"),
+        )
+        .with_code("scope_denied"),
+        AccountFilter::Scopes { .. } => ChatError::new(
+            Kind::BadRequest,
+            "this api key cannot use any account in its scopes",
         )
         .with_code("scope_denied"),
         AccountFilter::Any => {

@@ -15,6 +15,8 @@ pub struct Routed {
     pub model: String,
     /// Accounts tried for this request, the successful one included.
     pub attempts: usize,
+    /// System prompt applied to the serving attempt, `(prompt_id, version)` (PRD §5.16).
+    pub prompt: Option<(String, i64)>,
     pub stream: EventStream,
 }
 
@@ -25,6 +27,7 @@ impl std::fmt::Debug for Routed {
             .field("account", &self.account)
             .field("model", &self.model)
             .field("attempts", &self.attempts)
+            .field("prompt", &self.prompt)
             .field("stream", &"<event stream>")
             .finish()
     }

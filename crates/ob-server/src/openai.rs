@@ -492,26 +492,6 @@ pub(crate) async fn responses(
             return chat_error_response(&error);
         }
     };
-    let prompt_meta = match ctx
-        .surface
-        .apply_prompt(&mut request, &client_model, &target)
-    {
-        Ok(applied) => applied,
-        Err(error) => {
-            log_failed(
-                &ctx,
-                &request_id,
-                &principal,
-                Some(&target.provider),
-                None,
-                &client_model,
-                error.status,
-                &error.code,
-                started.elapsed(),
-            );
-            return api_error_response(error);
-        }
-    };
     request.extra.insert(
         crate::surface::REQUEST_ID_EXTRA.to_string(),
         json!(request_id.clone()),
@@ -563,8 +543,8 @@ pub(crate) async fn responses(
         attempts,
         started,
         logged: false,
-        prompt_id: prompt_meta.as_ref().map(|(id, _)| id.clone()),
-        prompt_version: prompt_meta.as_ref().map(|(_, version)| *version),
+        prompt_id: routed.prompt.as_ref().map(|(id, _)| id.clone()),
+        prompt_version: routed.prompt.as_ref().map(|(_, version)| *version),
         served_model: None,
         routed_model: Some(routed.model.clone()),
     };
@@ -1337,28 +1317,6 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
         }
     };
 
-    // System prompts are applied after model resolution and before the provider (PRD §5.16).
-    let prompt_meta = match ctx
-        .surface
-        .apply_prompt(&mut request, &client_model, &target)
-    {
-        Ok(applied) => applied,
-        Err(error) => {
-            log_failed(
-                ctx,
-                &request_id,
-                &principal,
-                Some(&target.provider),
-                None,
-                &client_model,
-                error.status,
-                &error.code,
-                started.elapsed(),
-            );
-            return api_error_response(error);
-        }
-    };
-
     let router = ctx.surface.router();
     request.extra.insert(
         crate::surface::REQUEST_ID_EXTRA.to_string(),
@@ -1409,8 +1367,8 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
         attempts,
         started,
         logged: false,
-        prompt_id: prompt_meta.as_ref().map(|(id, _)| id.clone()),
-        prompt_version: prompt_meta.as_ref().map(|(_, version)| *version),
+        prompt_id: routed.prompt.as_ref().map(|(id, _)| id.clone()),
+        prompt_version: routed.prompt.as_ref().map(|(_, version)| *version),
         served_model: None,
         routed_model: Some(routed.model.clone()),
     };

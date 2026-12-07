@@ -9,10 +9,12 @@
 //! Telegram and an in-memory dedupe; the binary installs the real HTTP client and the
 //! setting-backed store. A failed send is logged once and never retried in a tight loop.
 
-use std::{fmt, sync::Arc, time::Duration};
-
-#[cfg(test)]
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use ob_core::{Event, Level};
@@ -228,6 +230,8 @@ pub struct Notifier {
     events: EventBus,
     api: Arc<dyn TelegramApi>,
     state: Arc<dyn NotificationState>,
+    /// Last provider health seen, so `provider:down` alerts only on the transition.
+    health: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl Notifier {
@@ -242,6 +246,7 @@ impl Notifier {
             events,
             api,
             state,
+            health: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -277,6 +282,9 @@ impl Notifier {
         match event.kind.as_str() {
             "account.status" => self.account_message(event),
             "catalog.changed" => self.catalog_message(event),
+            "provider.health" => self.provider_health_message(event),
+            "provider.pool_eta" => self.pool_eta_message(event),
+            "job.failed" => self.job_failed_message(event),
             _ => None,
         }
     }
@@ -345,6 +353,69 @@ impl Notifier {
                     escape(&provider)
                 ),
                 None,
+            ),
+        ))
+    }
+
+    /// A provider that just turned down. A repeated `down` event stays quiet; recovery
+    /// clears the remembered state so the next failure alerts again.
+    fn provider_health_message(&self, event: &Event) -> Option<(String, String)> {
+        let provider = event
+            .data
+            .get("id")
+            .and_then(Value::as_str)
+            .or(event.provider.as_deref())?
+            .to_string();
+        let health = event.data.get("health").and_then(Value::as_str)?;
+        let previous = self
+            .health
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(provider.clone(), health.to_string());
+        if health != "down" || previous.as_deref() == Some("down") {
+            return None;
+        }
+        Some((
+            format!("provider:down:{provider}"),
+            message(
+                &format!("provider <b>{}</b> is down", escape(&provider)),
+                event.data.get("reason").and_then(Value::as_str),
+            ),
+        ))
+    }
+
+    /// The whole pool of one provider is forecast to run dry within the hour (PRD §5.16).
+    fn pool_eta_message(&self, event: &Event) -> Option<(String, String)> {
+        let provider = event
+            .data
+            .get("provider")
+            .and_then(Value::as_str)
+            .or(event.provider.as_deref())?
+            .to_string();
+        let eta_ms = event.data.get("eta_ms").and_then(Value::as_i64)?;
+        Some((
+            format!("pool:eta:{provider}"),
+            message(
+                &format!(
+                    "pool <b>{}</b> is forecast to run dry in <b>{}</b>",
+                    escape(&provider),
+                    until(eta_ms)
+                ),
+                None,
+            ),
+        ))
+    }
+
+    /// The nightly backup failed; its `VACUUM INTO`, integrity check or upload did not finish.
+    fn job_failed_message(&self, event: &Event) -> Option<(String, String)> {
+        if event.data.get("job").and_then(Value::as_str) != Some("backup") {
+            return None;
+        }
+        Some((
+            "backup:failed".to_string(),
+            message(
+                "the database backup failed",
+                Some(&escape(event.message.as_str())),
             ),
         ))
     }

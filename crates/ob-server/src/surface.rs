@@ -44,6 +44,11 @@ const BUILTIN_PROVIDER_IDS: [&str; 6] = [
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const CATALOG_SYNC_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const QUOTA_SYNC_EVERY: Duration = Duration::from_secs(60);
+/// How often the pool exhaustion forecast is checked (PRD §5.16, one-hour horizon).
+const POOL_ETA_EVERY: Duration = Duration::from_secs(60);
+const POOL_ETA_HORIZON_MS: i64 = 3_600_000;
+/// FreePi ad impression for an account used in the last half hour (PRD §5.10).
+const FREEPI_AD_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// One provider the binary built from config. `kind` is the crate family (`freecode`,
 /// `freepi`, `commandcode`, …); the id may differ for openai-compat instances, but built-ins
@@ -75,6 +80,8 @@ pub struct Assembly {
     /// Accounts the `agy` CLI owns. The provider already skips them; the dashboard must see
     /// why (`linked_to_agy`) and media must not pick one either.
     pub lease: Option<Arc<dyn AccountLease>>,
+    /// `ONEBRIDGE_TZ`'s current offset from UTC, in minutes. Usage days follow this zone.
+    pub utc_offset_minutes: i32,
 }
 
 /// The fields of one `provider_instances` row that the provider factory needs.
@@ -220,6 +227,8 @@ struct Inner {
     lease: Option<Arc<dyn AccountLease>>,
     /// Quota burn readings per account and bucket, in memory only (PRD §5.16).
     forecast: Mutex<HashMap<AccountId, HashMap<String, Vec<Sample>>>>,
+    /// `ONEBRIDGE_TZ` offset, used to bucket usage days (PRD §5.10).
+    utc_offset_minutes: i32,
     events: Arc<EventBus>,
     base_config: RouterConfig,
     builtin: Vec<BuiltinProvider>,
@@ -263,6 +272,7 @@ impl Surface {
                 media: assembly.media,
                 lease: assembly.lease,
                 forecast: Mutex::new(HashMap::new()),
+                utc_offset_minutes: assembly.utc_offset_minutes,
                 events: assembly.events,
                 base_config: assembly.router_config,
                 builtin: assembly.providers,
@@ -300,6 +310,7 @@ impl Surface {
                 media: None,
                 lease: None,
                 forecast: Mutex::new(HashMap::new()),
+                utc_offset_minutes: 0,
                 events,
                 base_config: config,
                 builtin: Vec::new(),
@@ -321,6 +332,11 @@ impl Surface {
 
     pub fn store(&self) -> &Store {
         &self.inner.store
+    }
+
+    /// The configured zone's current offset, for wall-clock jobs and usage days.
+    pub fn utc_offset_minutes(&self) -> i32 {
+        self.inner.utc_offset_minutes
     }
 
     pub fn media(&self) -> Option<Arc<MediaStore>> {
@@ -383,6 +399,7 @@ impl Surface {
             quota,
             &self.forecasts(&row.id),
             self.linked_to_agy(row),
+            self.router().cooldown(&row.id),
         )
     }
 
@@ -532,6 +549,9 @@ impl Surface {
             self.inner.events.clone() as Arc<dyn EventSink>,
             None,
         );
+        router.set_prompt_hook(Arc::new(StorePromptHook {
+            store: self.inner.store.clone(),
+        }));
         let accounts = self.inner.store.load_accounts()?;
         router.set_accounts(accounts);
         for id in &live {
@@ -701,11 +721,13 @@ impl Surface {
             AccountFilter::Group(groups.remove(0))
         } else if accounts.len() == 1 && groups.is_empty() {
             AccountFilter::Account(accounts.remove(0))
+        } else if !groups.is_empty() || !accounts.is_empty() {
+            AccountFilter::Scopes { groups, accounts }
         } else {
             return Err(ApiError::new(
                 400,
                 "scope_denied",
-                "this API key has no single routable scope",
+                "this API key has no routable scope",
             ));
         };
         Ok(Principal {
@@ -721,14 +743,147 @@ impl Surface {
     pub fn providers_json(&self) -> Result<Value, ApiError> {
         let accounts = self.inner.store.list_accounts()?;
         let models = self.inner.store.list_models(None)?;
+        let stats = self.provider_stats_24h()?;
         let mut out = Vec::new();
         for builtin in &self.inner.builtin {
-            out.push(self.builtin_provider_json(builtin, &accounts, &models)?);
+            out.push(self.builtin_provider_json(builtin, &accounts, &models, &stats)?);
         }
         for row in self.inner.store.provider_instances()? {
-            out.push(self.instance_provider_json(&row, &accounts, &models));
+            out.push(self.instance_provider_json(&row, &accounts, &models, &stats));
         }
         Ok(Value::Array(out))
+    }
+
+    /// Runs the provider check for every enabled provider with an active account, at most
+    /// four at a time with a 30 s cap each (dashboard contract). Providers that cannot be
+    /// checked are still listed, with the reason in `error`.
+    pub async fn test_all(&self, only: Vec<String>) -> Result<Value, ApiError> {
+        struct Candidate {
+            id: String,
+            status: Option<&'static str>,
+        }
+        let accounts = self.inner.store.list_accounts()?;
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for builtin in &self.inner.builtin {
+            let id = builtin.provider.id().to_string();
+            let enabled = match self
+                .inner
+                .store
+                .setting(&format!("provider.{id}.enabled"))?
+            {
+                Some(Value::Bool(value)) => value,
+                _ => lock(&self.inner.enabled).contains(&id),
+            };
+            let shared_active = builtin
+                .provider
+                .shared_account()
+                .is_some_and(|account| account.status == AccountStatus::Active);
+            let active = shared_active
+                || accounts.iter().any(|row| {
+                    row.provider == id && !row.disabled && row.status == AccountStatus::Active
+                });
+            let status = (!enabled)
+                .then_some("disabled")
+                .or((!active).then_some("no_active_account"));
+            candidates.push(Candidate { id, status });
+        }
+        for row in self.inner.store.provider_instances()? {
+            let active = accounts.iter().any(|account| {
+                account.provider == row.id
+                    && !account.disabled
+                    && account.status == AccountStatus::Active
+            });
+            let status = row
+                .disabled
+                .then_some("disabled")
+                .or((!active).then_some("no_active_account"));
+            candidates.push(Candidate { id: row.id, status });
+        }
+        if !only.is_empty() {
+            let mut selected = Vec::new();
+            for id in &only {
+                match candidates.iter().find(|candidate| &candidate.id == id) {
+                    Some(candidate) => selected.push(Candidate {
+                        id: candidate.id.clone(),
+                        status: candidate.status,
+                    }),
+                    None => selected.push(Candidate {
+                        id: id.clone(),
+                        status: Some("not_found"),
+                    }),
+                }
+            }
+            candidates = selected;
+        }
+        let results = futures::stream::iter(candidates.into_iter().map(|candidate| async move {
+            let Some(reason) = candidate.status else {
+                let checked = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    self.test_provider(&candidate.id, None),
+                )
+                .await;
+                let value = match checked {
+                    Ok(value) => value,
+                    Err(_) => json!({
+                        "ok": false,
+                        "model": Value::Null,
+                        "latency_ms": 30_000,
+                        "error": {"code": "timeout", "message": "the provider did not answer in 30 s"},
+                    }),
+                };
+                return json!({
+                    "provider": candidate.id,
+                    "ok": value["ok"].as_bool().unwrap_or(false),
+                    "model": value["model"].clone(),
+                    "latency_ms": value["latency_ms"].clone(),
+                    "error": value["error"]["code"].as_str(),
+                });
+            };
+            json!({
+                "provider": candidate.id,
+                "ok": false,
+                "model": Value::Null,
+                "latency_ms": Value::Null,
+                "error": reason,
+            })
+        }))
+        .buffer_unordered(4)
+        .collect::<Vec<Value>>()
+        .await;
+        Ok(json!({ "results": results }))
+    }
+
+    /// Per-provider request counts, error counts and TTFT p50 over the last 24 hours.
+    /// Bench traffic writes no `requests` rows, so it is not counted (PRD §5.16, §7).
+    fn provider_stats_24h(&self) -> Result<HashMap<String, Value>, ApiError> {
+        let since = now_ms() - 86_400_000;
+        let mut acc: HashMap<String, (i64, i64, Vec<u32>)> = HashMap::new();
+        for row in self.inner.store.request_stats_since(since)? {
+            let entry = acc.entry(row.provider).or_default();
+            entry.0 += 1;
+            if !row.ok {
+                entry.1 += 1;
+            }
+            if let Some(ttft) = row.ttft_ms {
+                entry.2.push(ttft);
+            }
+        }
+        Ok(acc
+            .into_iter()
+            .map(|(provider, (requests, errors, mut ttft))| {
+                let success_rate =
+                    (requests > 0).then(|| (requests - errors) as f64 / requests as f64);
+                (
+                    provider,
+                    json!({
+                        "requests": requests,
+                        "errors": errors,
+                        "success_rate": success_rate,
+                        "ttft_p50_ms": percentile_50(&mut ttft),
+                    }),
+                )
+            })
+            .collect())
     }
 
     fn builtin_provider_json(
@@ -736,6 +891,7 @@ impl Surface {
         builtin: &BuiltinProvider,
         accounts: &[AccountRow],
         models: &[ob_store::ModelRow],
+        stats: &HashMap<String, Value>,
     ) -> Result<Value, ApiError> {
         let id = builtin.provider.id().to_string();
         let enabled = match self
@@ -763,6 +919,7 @@ impl Surface {
             accounts,
             models,
             builtin.provider.shared_account().as_ref(),
+            stats.get(&id),
         ))
     }
 
@@ -771,6 +928,7 @@ impl Surface {
         row: &ProviderInstanceRow,
         accounts: &[AccountRow],
         models: &[ob_store::ModelRow],
+        stats: &HashMap<String, Value>,
     ) -> Value {
         self.provider_json(
             &row.id,
@@ -781,6 +939,7 @@ impl Surface {
             accounts,
             models,
             None,
+            stats.get(&row.id),
         )
     }
 
@@ -798,6 +957,7 @@ impl Surface {
         accounts: &[AccountRow],
         models: &[ob_store::ModelRow],
         shared: Option<&Account>,
+        stats: Option<&Value>,
     ) -> Value {
         let mine: Vec<&AccountRow> = accounts.iter().filter(|row| row.provider == id).collect();
         // The free lane serves without an account row; its shared account still counts.
@@ -845,6 +1005,12 @@ impl Surface {
             },
             "settings": settings,
             "removable": removable,
+            "stats_24h": stats.cloned().unwrap_or_else(|| json!({
+                "requests": 0,
+                "errors": 0,
+                "success_rate": null,
+                "ttft_p50_ms": null,
+            })),
         })
     }
 
@@ -1001,7 +1167,8 @@ impl Surface {
         let _ = self.sync_catalog(Some(&id)).await;
         let accounts = self.inner.store.list_accounts()?;
         let models = self.inner.store.list_models(Some(&id))?;
-        Ok(self.instance_provider_json(&stored, &accounts, &models))
+        let stats = self.provider_stats_24h()?;
+        Ok(self.instance_provider_json(&stored, &accounts, &models, &stats))
     }
 
     pub async fn patch_provider(&self, id: &str, body: Value) -> Result<Value, ApiError> {
@@ -1037,6 +1204,14 @@ impl Surface {
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.settings"), settings)?;
+            if let Some(builtin) = self
+                .inner
+                .builtin
+                .iter()
+                .find(|builtin| builtin.provider.id() == id)
+            {
+                builtin.provider.apply_settings(settings);
+            }
         }
         if let Some(display) = &body.display {
             self.inner
@@ -1912,6 +2087,7 @@ impl Surface {
             model: query.model.clone(),
             account_id: query.account_id.clone(),
             status_text: query.status.clone(),
+            error_code: query.error_code.clone(),
             q: query.q.clone(),
             key_id: query.key_id.clone(),
             limit,
@@ -1936,6 +2112,44 @@ impl Surface {
             None
         };
         Ok(json!({"items": items, "next_cursor": next_cursor}))
+    }
+
+    /// Filter dropdown values from the last 30 days of requests (dashboard contract).
+    pub fn request_facets(&self) -> Result<Value, ApiError> {
+        let facets = self
+            .inner
+            .store
+            .request_facets(now_ms() - 30 * 86_400_000)?;
+        let accounts = self.inner.store.list_accounts()?;
+        let names: HashMap<String, (String, String)> = accounts
+            .into_iter()
+            .map(|row| (row.id.0, (row.name, row.provider)))
+            .collect();
+        let account_items: Vec<Value> = facets
+            .accounts
+            .iter()
+            .map(|(id, provider)| {
+                let name = names
+                    .get(id)
+                    .map(|(name, _)| name.clone())
+                    .unwrap_or_else(|| id.clone());
+                json!({"id": id, "name": name, "provider": provider})
+            })
+            .collect();
+        let keys = self.key_names();
+        let key_items: Vec<Value> = facets
+            .keys
+            .iter()
+            .map(|id| {
+                let name = keys.get(id).cloned().unwrap_or_else(|| id.clone());
+                json!({"id": id, "name": name})
+            })
+            .collect();
+        Ok(json!({
+            "accounts": account_items,
+            "keys": key_items,
+            "error_codes": facets.error_codes,
+        }))
     }
 
     pub fn admin_request(&self, id: &str) -> Result<Value, ApiError> {
@@ -2036,7 +2250,7 @@ impl Surface {
         let daily: Vec<Value> = self
             .inner
             .store
-            .usage_days(days, provider)?
+            .usage_days_at(days, provider, self.inner.utc_offset_minutes)?
             .into_iter()
             .map(|day| {
                 json!({
@@ -2515,13 +2729,17 @@ impl Surface {
                     .unwrap_or_else(|| json!({}));
                 let mut out = serde_json::Map::new();
                 if let Value::Object(map) = stored {
-                    for (provider, value) in map {
-                        let url = value.get("proxy_url").and_then(Value::as_str).unwrap_or("");
+                    for provider in map.keys() {
+                        // The URL itself lives in the sealed settings row, never in `egress`.
+                        let secret = self
+                            .inner
+                            .store
+                            .secret_setting(&format!("egress.{provider}"))?;
                         out.insert(
-                            provider,
+                            provider.clone(),
                             json!({
-                                "proxy_url_set": !url.is_empty(),
-                                "proxy_url_hint": (!url.is_empty()).then(|| last4(url)),
+                                "proxy_url_set": secret.is_some(),
+                                "proxy_url_hint": secret.as_ref().and_then(secret_hint),
                             }),
                         );
                     }
@@ -2680,7 +2898,12 @@ impl Surface {
                 for (provider, value) in input {
                     match value.get("proxy_url") {
                         Some(Value::Null) => {
-                            stored[&provider] = Value::Null;
+                            self.inner
+                                .store
+                                .delete_secret_setting(&format!("egress.{provider}"))?;
+                            if let Some(map) = stored.as_object_mut() {
+                                map.remove(&provider);
+                            }
                         }
                         Some(Value::String(url)) => {
                             let url = url.trim();
@@ -2693,7 +2916,11 @@ impl Surface {
                                     "proxy_url for `{provider}` must be an http(s) or socks5 URL"
                                 )));
                             }
-                            stored[&provider] = json!({"proxy_url": url});
+                            self.inner.store.set_secret_setting(
+                                &format!("egress.{provider}"),
+                                &Secret::new(url.as_bytes().to_vec()),
+                            )?;
+                            stored[&provider] = json!({});
                         }
                         _ => {
                             return Err(ApiError::invalid(format!(
@@ -2975,52 +3202,15 @@ impl Surface {
     // System prompts (PRD §5.16)
     // -------------------------------------------------------------------------------------
 
-    /// Picks the prompt for this request: model, then combo/auto, then provider (PRD §5.16).
-    /// Returns the row and the rendered text.
+    /// Picks the prompt for this request: the attempt's model, then the combo/auto the
+    /// client asked for, then the attempt's provider (PRD §5.16). Returns the row and the
+    /// rendered text. The router calls the same rule per attempt through [`StorePromptHook`].
     pub fn resolve_prompt(
         &self,
-        requested: &str,
+        requested: &Target,
         target: &Target,
     ) -> Result<Option<(SystemPromptRow, String)>, ApiError> {
-        let prompts = self.inner.store.list_system_prompts(None, None)?;
-        let enabled = |row: &&SystemPromptRow| row.enabled;
-        let pick = |kind: &str, name: &str| {
-            prompts
-                .iter()
-                .find(|row| row.target_kind == kind && row.target == name)
-                .filter(enabled)
-        };
-        let found = if target.provider == "combo" {
-            pick("combo", &target.model)
-        } else if requested.starts_with("auto/") || target.provider == "auto" {
-            pick("auto", requested)
-                .or_else(|| pick("auto", &target.model))
-                .or_else(|| pick("provider", &target.provider))
-        } else {
-            let canonical = format!("{}/{}", target.provider, target.model);
-            pick("model", &canonical)
-                .or_else(|| pick("model", &target.model))
-                .or_else(|| pick("provider", &target.provider))
-        };
-        let Some(row) = found else {
-            return Ok(None);
-        };
-        let text = render_prompt(&row.text, &target.model, &target.provider);
-        Ok(Some((row.clone(), text)))
-    }
-
-    /// Applies [`resolve_prompt`] to the request messages and returns `(prompt_id, version)`.
-    pub fn apply_prompt(
-        &self,
-        request: &mut ChatRequest,
-        requested: &str,
-        target: &Target,
-    ) -> Result<Option<(String, i64)>, ApiError> {
-        let Some((row, text)) = self.resolve_prompt(requested, target)? else {
-            return Ok(None);
-        };
-        apply_prompt_text(&mut request.messages, &row.mode, &text);
-        Ok(Some((row.id, row.version)))
+        resolve_prompt_from(&self.inner.store, requested, target)
     }
 
     pub async fn test_model(&self, model: &str) -> Value {
@@ -3157,6 +3347,23 @@ impl Surface {
                     surface: self.clone(),
                 }),
             },
+            JobSpec {
+                name: "freepi_ads",
+                every: FREEPI_AD_EVERY,
+                timeout: Duration::from_secs(10 * 60),
+                job: Arc::new(FreepiAdJob {
+                    surface: self.clone(),
+                }),
+            },
+            JobSpec {
+                name: "pool_eta",
+                every: POOL_ETA_EVERY,
+                timeout: Duration::from_secs(30),
+                job: Arc::new(PoolEtaJob {
+                    surface: self.clone(),
+                    alerted: Mutex::new(HashSet::new()),
+                }),
+            },
         ]
     }
 
@@ -3204,6 +3411,160 @@ impl Job for CatalogSyncJob {
 
 struct QuotaSyncJob {
     surface: Surface,
+}
+
+/// Reports one FreePi ad for each account used in the last 30 minutes with auto-ad on
+/// (PRD §5.10). The provider owns the 10 s throttle and the auto-ad switches.
+struct FreepiAdJob {
+    surface: Surface,
+}
+
+#[async_trait]
+impl Job for FreepiAdJob {
+    async fn run(&self) -> Result<(), ChatError> {
+        let accounts = self
+            .surface
+            .inner
+            .store
+            .list_accounts()
+            .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?;
+        for row in accounts.iter().filter(|row| {
+            row.provider == "freepi"
+                && !row.disabled
+                && row.status == AccountStatus::Active
+                && self
+                    .surface
+                    .router()
+                    .used_within(&row.id, Duration::from_secs(30 * 60))
+        }) {
+            let account = self
+                .surface
+                .inner
+                .store
+                .load_account(&row.id)
+                .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?;
+            let Some(provider) = self.surface.provider("freepi") else {
+                return Ok(());
+            };
+            // A little jitter keeps several accounts from asking for ads in the same instant.
+            let jitter = (now_ms() as u64) % 30_000;
+            tokio::time::sleep(Duration::from_millis(jitter)).await;
+            if provider.scheduled_account_task(&account).await {
+                self.surface.emit(
+                    Level::Info,
+                    "freepi.ad_reported",
+                    Some("freepi"),
+                    Some(row.id.clone()),
+                    format!("ad impression reported for {}", row.name),
+                    json!({"account_id": row.id.0, "account": row.name}),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Emits `provider.pool_eta` once when every account of a provider is forecast to run dry
+/// inside the hour (PRD §5.16). Recovery clears the marker so a later dip alerts again.
+struct PoolEtaJob {
+    surface: Surface,
+    alerted: Mutex<HashSet<String>>,
+}
+
+#[async_trait]
+impl Job for PoolEtaJob {
+    async fn run(&self) -> Result<(), ChatError> {
+        let accounts: Vec<(AccountId, String)> = self
+            .surface
+            .inner
+            .store
+            .list_accounts()
+            .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?
+            .into_iter()
+            .filter(|row| !row.disabled && row.status == AccountStatus::Active)
+            .map(|row| (row.id, row.provider))
+            .collect();
+        let quotas: HashMap<AccountId, Quota> = self
+            .surface
+            .inner
+            .store
+            .quotas()
+            .map_err(|error| ChatError::new(Kind::Upstream, error.to_string()))?
+            .into_iter()
+            .collect();
+        let now = tokio::time::Instant::now();
+        let at_ms = now_ms();
+        let forecast = lock(&self.surface.inner.forecast);
+        let etas = pool_etas(&accounts, &quotas, &forecast, now, at_ms);
+        drop(forecast);
+        let mut alerted = lock(&self.alerted);
+        for (provider, eta_ms) in etas {
+            if eta_ms <= at_ms + POOL_ETA_HORIZON_MS {
+                if alerted.insert(provider.clone()) {
+                    self.surface.emit(
+                        Level::Warn,
+                        "provider.pool_eta",
+                        Some(&provider),
+                        None,
+                        format!(
+                            "pool {provider} is forecast to run dry in {}",
+                            (eta_ms - at_ms) / 60_000
+                        ),
+                        json!({"provider": provider, "eta_ms": eta_ms}),
+                    );
+                }
+            } else {
+                alerted.remove(&provider);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Earliest time each account's usable quota empties, then the latest across the provider:
+/// the pool is dry only once every account is dry. A provider with an account that has no
+/// forecast is left out, because the pool is not known to run dry.
+fn pool_etas(
+    accounts: &[(AccountId, String)],
+    quotas: &HashMap<AccountId, Quota>,
+    forecast: &HashMap<AccountId, HashMap<String, Vec<Sample>>>,
+    now: tokio::time::Instant,
+    at_ms: i64,
+) -> Vec<(String, i64)> {
+    let mut pools: HashMap<String, Option<i64>> = HashMap::new();
+    for (id, provider) in accounts {
+        let eta = quotas.get(id).and_then(|quota| {
+            let buckets = forecast.get(id)?;
+            let mut earliest: Option<i64> = None;
+            let mut measured = false;
+            for bucket in quota.buckets.iter().filter(|bucket| !bucket.synthetic) {
+                let Some(samples) = buckets.get(&bucket.bucket) else {
+                    continue;
+                };
+                measured = true;
+                let Some(eta) = eta_exhausted(samples, now) else {
+                    continue;
+                };
+                let eta_ms = at_ms + eta.saturating_duration_since(now).as_millis() as i64;
+                if bucket.reset_at_ms.is_some_and(|reset| reset <= eta_ms) {
+                    continue;
+                }
+                earliest = Some(earliest.map_or(eta_ms, |value| value.min(eta_ms)));
+            }
+            measured.then_some(earliest).flatten()
+        });
+        let slot = pools.entry(provider.clone()).or_insert(Some(0));
+        *slot = match (*slot, eta) {
+            (Some(left), Some(right)) => Some(left.max(right)),
+            _ => None,
+        };
+    }
+    let mut out: Vec<(String, i64)> = pools
+        .into_iter()
+        .filter_map(|(provider, eta)| eta.map(|eta| (provider, eta)))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 #[async_trait]
@@ -3357,11 +3718,13 @@ pub struct AccountQuery {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
     pub q: Option<String>,
 }
 
 pub fn account_json(row: &AccountRow, quota: Option<&Quota>) -> Value {
-    account_json_full(row, quota, &HashMap::new(), false)
+    account_json_full(row, quota, &HashMap::new(), false, None)
 }
 
 fn account_json_full(
@@ -3369,6 +3732,7 @@ fn account_json_full(
     quota: Option<&Quota>,
     forecasts: &HashMap<String, i64>,
     linked_to_agy: bool,
+    cooldown: Option<(i64, Option<String>)>,
 ) -> Value {
     let details = public_details(&row.meta);
     let buckets: Vec<Value> = quota
@@ -3412,6 +3776,12 @@ fn account_json_full(
     });
     if linked_to_agy {
         value["linked_to_agy"] = json!(true);
+    }
+    if let Some((until_ms, reason)) = cooldown {
+        value["cooldown_until_ms"] = json!(until_ms);
+        if let Some(reason) = reason {
+            value["cooldown_reason"] = json!(reason);
+        }
     }
     value
 }
@@ -3663,6 +4033,8 @@ pub struct RequestQuery {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
     pub q: Option<String>,
     #[serde(default)]
     pub cursor: Option<String>,
@@ -3748,6 +4120,55 @@ fn parse_cursor(cursor: &str) -> Option<(i64, String)> {
 }
 
 /// Lower median of the samples; `None` when nothing was measured.
+/// Applies the owner's system prompt to each router attempt (PRD §5.16).
+struct StorePromptHook {
+    store: ob_store::Store,
+}
+
+impl ob_router::PromptHook for StorePromptHook {
+    fn prepare(
+        &self,
+        request: &mut ChatRequest,
+        requested: &Target,
+        target: &Target,
+    ) -> Option<(String, i64)> {
+        let (row, text) = resolve_prompt_from(&self.store, requested, target)
+            .ok()
+            .flatten()?;
+        apply_prompt_text(&mut request.messages, &row.mode, &text);
+        Some((row.id, row.version))
+    }
+}
+
+/// Precedence: the attempt's model, then the requested combo/auto, then the attempt's
+/// provider (PRD §5.16).
+fn resolve_prompt_from(
+    store: &ob_store::Store,
+    requested: &Target,
+    target: &Target,
+) -> Result<Option<(SystemPromptRow, String)>, ApiError> {
+    let prompts = store.list_system_prompts(None, None)?;
+    let pick = |kind: &str, name: &str| {
+        prompts
+            .iter()
+            .find(|row| row.target_kind == kind && row.target == name && row.enabled)
+    };
+    let found = pick("model", &format!("{}/{}", target.provider, target.model))
+        .or_else(|| pick("model", &target.model))
+        .or_else(|| match requested.provider.as_str() {
+            "combo" => pick("combo", &requested.model),
+            "auto" => pick("auto", &format!("auto/{}", requested.model))
+                .or_else(|| pick("auto", &requested.model)),
+            _ => None,
+        })
+        .or_else(|| pick("provider", &target.provider));
+    let Some(row) = found else {
+        return Ok(None);
+    };
+    let text = render_prompt(&row.text, &target.model, &target.provider);
+    Ok(Some((row.clone(), text)))
+}
+
 fn percentile_50(samples: &mut [u32]) -> Option<u32> {
     if samples.is_empty() {
         return None;
@@ -4109,5 +4530,90 @@ mod peer_url_tests {
         assert!(!peer_url_allowed("http://169.254.169.254"));
         assert!(!peer_url_allowed("https://[fe80::1]"));
         assert!(!peer_url_allowed("ftp://127.0.0.1"));
+    }
+}
+
+#[cfg(test)]
+mod pool_eta_tests {
+    use super::*;
+    use ob_core::{AccountId, Quota, QuotaBucket};
+
+    fn quota(bucket: &str, remaining: f64, reset_at_ms: Option<i64>) -> Quota {
+        Quota {
+            buckets: vec![QuotaBucket {
+                bucket: bucket.to_string(),
+                group: None,
+                remaining,
+                total: Some(1.0),
+                reset_at_ms,
+                synthetic: false,
+            }],
+        }
+    }
+
+    fn samples(now: tokio::time::Instant) -> Vec<Sample> {
+        vec![
+            Sample {
+                at: now - Duration::from_secs(600),
+                remaining: 1.0,
+            },
+            Sample {
+                at: now,
+                remaining: 0.9,
+            },
+        ]
+    }
+
+    #[test]
+    fn the_pool_is_dry_only_when_every_account_is_forecast_to_empty() {
+        let now = tokio::time::Instant::now();
+        let at = now_ms();
+        let a = AccountId("a".to_string());
+        let b = AccountId("b".to_string());
+        let accounts = vec![(a.clone(), "p".to_string()), (b.clone(), "p".to_string())];
+        let quotas = HashMap::from([
+            (a.clone(), quota("day", 0.9, None)),
+            (b.clone(), quota("day", 0.9, None)),
+        ]);
+        let mut forecast = HashMap::from([(
+            a.clone(),
+            HashMap::from([("day".to_string(), samples(now))]),
+        )]);
+        // `a` empties in 5400 s; `b` empties in 1800 s, so the pool lasts 5400 s.
+        forecast.insert(
+            b.clone(),
+            HashMap::from([(
+                "day".to_string(),
+                vec![
+                    Sample {
+                        at: now - Duration::from_secs(600),
+                        remaining: 0.8,
+                    },
+                    Sample {
+                        at: now,
+                        remaining: 0.6,
+                    },
+                ],
+            )]),
+        );
+        let etas = pool_etas(&accounts, &quotas, &forecast, now, at);
+        assert_eq!(etas.len(), 1, "{etas:?}");
+        assert_eq!(etas[0].0, "p");
+        assert_eq!(etas[0].1, at + 5_400_000);
+
+        // One account without a forecast makes the pool ETA unknown.
+        forecast.remove(&b);
+        assert!(pool_etas(&accounts, &quotas, &forecast, now, at).is_empty());
+
+        // A bucket that resets before it empties never exhausts.
+        forecast.insert(
+            b.clone(),
+            HashMap::from([("day".to_string(), samples(now))]),
+        );
+        let reset_quotas = HashMap::from([
+            (a, quota("day", 0.9, None)),
+            (b, quota("day", 0.9, Some(at + 60_000))),
+        ]);
+        assert!(pool_etas(&accounts, &reset_quotas, &forecast, now, at).is_empty());
     }
 }

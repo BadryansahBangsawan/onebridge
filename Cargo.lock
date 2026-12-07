@@ -2296,6 +2296,7 @@ dependencies = [
  "clap",
  "fd-lock",
  "futures",
+ "hmac",
  "jiff",
  "ob-agy",
  "ob-antigravity",

@@ -37,17 +37,28 @@ impl Job for BackupJob {
             .map_err(|e| local_error("backup task", e))?
             .map_err(|e| local_error("backup", e))?;
         tracing::info!(path = %path.display(), "backup written");
+        // Off-site copy when the dashboard configured R2; a failure fails the job so the
+        // scheduler's `job.failed` reaches Telegram as `backup:failed`.
+        if let Some(settings) = crate::r2::R2Settings::from_store(&self.store) {
+            crate::r2::upload(&settings, &path)
+                .await
+                .map_err(|error| local_error("r2 upload", error))?;
+        }
         Ok(())
     }
 }
 
 pub struct RollupJob {
     store: Store,
+    utc_offset_minutes: i32,
 }
 
 impl RollupJob {
-    pub fn new(store: Store) -> Self {
-        Self { store }
+    pub fn new(store: Store, utc_offset_minutes: i32) -> Self {
+        Self {
+            store,
+            utc_offset_minutes,
+        }
     }
 }
 
@@ -55,13 +66,39 @@ impl RollupJob {
 impl Job for RollupJob {
     async fn run(&self) -> Result<(), ChatError> {
         let store = self.store.clone();
+        let utc_offset_minutes = self.utc_offset_minutes;
         tokio::task::spawn_blocking(move || {
-            let days = store
-                .setting("retention_days")
-                .map_err(|e| e.to_string())?
+            // The dashboard stores both windows under `retention`; older builds only had
+            // `retention_days` for requests. Events have their own window (PRD §5.10).
+            let retention = store.setting("retention").map_err(|e| e.to_string())?;
+            let days = retention
+                .as_ref()
+                .and_then(|value| value.get("days"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    store
+                        .setting("retention_days")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.as_u64())
+                })
+                .unwrap_or(14) as u32;
+            let events_days = retention
+                .as_ref()
+                .and_then(|value| value.get("events_days"))
                 .and_then(|v| v.as_u64())
                 .unwrap_or(14) as u32;
-            store.rollup_and_prune(days).map_err(|e| e.to_string())
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis() as i64)
+                .unwrap_or(0);
+            store
+                .rollup_and_prune_in(days, now, utc_offset_minutes)
+                .map_err(|e| e.to_string())?;
+            store
+                .prune_events(now - i64::from(events_days) * 86_400_000)
+                .map_err(|e| e.to_string())?;
+            Ok::<(), String>(())
         })
         .await
         .map_err(|e| local_error("rollup task", e))?
@@ -157,7 +194,7 @@ mod tests {
     async fn rollup_job_runs_on_an_empty_database() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_store(dir.path());
-        RollupJob::new(store.clone()).run().await.unwrap();
+        RollupJob::new(store.clone(), 0).run().await.unwrap();
         store.close().unwrap();
     }
 }
