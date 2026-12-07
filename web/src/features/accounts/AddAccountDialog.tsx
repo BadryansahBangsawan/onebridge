@@ -12,9 +12,10 @@ import {
   FileCode2,
   KeyRound,
   Loader2,
+  RefreshCw,
 } from "lucide-react";
-import { type FormEvent, useEffect, useState } from "react";
-import { api, type LoginStart, type NewAccount } from "../../lib/api";
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ApiError, api, type LoginStart, type NewAccount } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
 import { loginPollQuery, providersQuery } from "../../lib/queries";
 import { formatCountdown } from "../../lib/useNow";
@@ -26,9 +27,15 @@ import { ProviderLogo } from "../../ui/ProviderLogo";
 import { errorText } from "../../ui/States";
 import { useCopy } from "../shell/clipboard";
 import { useShell } from "../shell/ShellContext";
-import { antigravityPasteError, geminiPasteError } from "./paste";
+import { antigravityPasteError, commandcodeKeyError, geminiPasteError, normalizeGeminiPaste } from "./paste";
 
 type Method = "browser" | "paste" | "login" | "apikey";
+
+interface LoginNotice {
+  state: "failed" | "expired" | "cancelled";
+  title: string;
+  detail: string;
+}
 
 interface ProviderChoice {
   id: string;
@@ -90,6 +97,19 @@ const BUILTIN_CHOICES: ProviderChoice[] = [
   },
 ];
 
+// Built-in providers enabled by default on the server (used only while /api/admin/providers loads).
+const DEFAULT_ENABLED_BUILTINS = new Set(["gemini", "freepi", "freecode", "commandcode"]);
+
+function defaultMethodFor(providerId: string, browserLogin: boolean): Method {
+  if (providerId === "gemini" || providerId === "antigravity") {
+    return browserLogin ? "browser" : "paste";
+  }
+  if (providerId === "freepi" || providerId === "freecode") {
+    return "login";
+  }
+  return "apikey";
+}
+
 export function AddAccountDialog({
   open,
   initialProvider,
@@ -102,23 +122,35 @@ export function AddAccountDialog({
   const qc = useQueryClient();
   const { caps } = useShell();
   const providers = useQuery({ ...providersQuery, enabled: open });
-  const compat = (providers.data ?? []).filter((p) => p.kind === "openai-compat");
 
-  const choices: ProviderChoice[] = [
-    ...BUILTIN_CHOICES,
-    ...compat.map((p) => ({
-      id: p.id,
-      kind: p.kind,
-      label: p.display || p.id,
-      accentBorder: "border-[1.5px] border-lime",
-      accentBg: "bg-olive-tint",
-      accentIcon: "bg-lime/12 text-lime",
-      accentRadio: "border-[6px] border-lime",
-    })),
-  ];
+  const { builtinChoices, compatChoices } = useMemo(() => {
+    const registered = providers.data ? new Set(providers.data.map((p) => p.id)) : null;
+    const builtins = BUILTIN_CHOICES.filter((c) =>
+      registered ? registered.has(c.id) : DEFAULT_ENABLED_BUILTINS.has(c.id),
+    );
+    const compat: ProviderChoice[] = (providers.data ?? [])
+      .filter((p) => p.kind === "openai-compat")
+      .map((p) => ({
+        id: p.id,
+        kind: p.kind,
+        label: p.display || p.id,
+        accentBorder: "border-[1.5px] border-lime",
+        accentBg: "bg-olive-tint",
+        accentIcon: "bg-lime/12 text-lime",
+        accentRadio: "border-[6px] border-lime",
+      }));
+    return {
+      builtinChoices: builtins.length > 0 ? builtins : [DEFAULT_CHOICE],
+      compatChoices: compat,
+    };
+  }, [providers.data]);
+
+  const allChoices = useMemo(() => [...builtinChoices, ...compatChoices], [builtinChoices, compatChoices]);
 
   const [provider, setProvider] = useState(initialProvider || "gemini");
-  const [method, setMethod] = useState<Method>("browser");
+  const [method, setMethod] = useState<Method>(() =>
+    defaultMethodFor(initialProvider || "gemini", caps.browser_login),
+  );
   const [name, setName] = useState("");
   const [group, setGroup] = useState("");
   const [label, setLabel] = useState("");
@@ -130,62 +162,32 @@ export function AddAccountDialog({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [touched, setTouched] = useState(false);
   const [session, setSession] = useState<LoginStart | null>(null);
+  const [loginNotice, setLoginNotice] = useState<LoginNotice | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    const target = initialProvider || "gemini";
-    setProvider(target);
-    if (target === "gemini" || target === "antigravity") {
-      setMethod(caps.browser_login ? "browser" : "paste");
-    } else if (target === "freepi" || target === "freecode") {
-      setMethod("login");
-    } else {
-      setMethod("apikey");
-    }
-    setSession(null);
-    setTouched(false);
-  }, [caps.browser_login, initialProvider, open]);
-
-  function selectProvider(next: string) {
-    setProvider(next);
-    setTouched(false);
-    if (next === "gemini" || next === "antigravity") {
-      setMethod(caps.browser_login ? "browser" : "paste");
-    } else if (next === "freepi" || next === "freecode") {
-      setMethod("login");
-    } else {
-      setMethod("apikey");
-    }
-  }
-
-  function close() {
-    onClose();
-    setTimeout(() => {
-      setSession(null);
-      setName("");
-      setGroup("");
-      setLabel("");
-      setSecret("");
-      setPaste("");
-      setProxy("");
-      setTouched(false);
-    }, 200);
-  }
+  const prevOpen = useRef(false);
+  const keyInputRef = useRef<HTMLInputElement>(null);
+  const pasteInputRef = useRef<HTMLTextAreaElement>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
 
   const invalidate = () => {
     void qc.invalidateQueries({ queryKey: ["accounts"] });
     void qc.invalidateQueries({ queryKey: ["providers"] });
+    void qc.invalidateQueries({ queryKey: ["models"] });
+    void qc.invalidateQueries({ queryKey: ["overview"] });
   };
 
   const startLogin = useMutation({
     mutationFn: () =>
       api.loginFlows.start({
         provider,
-        label: label.trim() || name.trim() || undefined,
+        label: name.trim() || label.trim() || undefined,
         group: group.trim() || undefined,
         proxy_url: proxy.trim() || undefined,
       }),
-    onSuccess: (s) => setSession(s),
+    onSuccess: (s) => {
+      setLoginNotice(null);
+      setSession(s);
+    },
   });
   const launchFlow = useOnce(() => startLogin.mutateAsync());
 
@@ -193,12 +195,81 @@ export function AddAccountDialog({
     mutationFn: (body: NewAccount) => api.accounts.create(body),
     onSuccess: () => {
       invalidate();
-      close();
+      finishAndClose();
     },
   });
   const saveAccount = useOnce((body: NewAccount) => createAccount.mutateAsync(body));
 
-  const choice = choices.find((c) => c.id === provider) ?? DEFAULT_CHOICE;
+  // Reset form cleanly only on the closed -> open transition (never mid-session when capabilities refetch).
+  useEffect(() => {
+    const justOpened = open && !prevOpen.current;
+    prevOpen.current = open;
+    if (!justOpened) return;
+    const target = initialProvider || builtinChoices[0]?.id || "gemini";
+    setProvider(target);
+    setMethod(defaultMethodFor(target, caps.browser_login));
+    setName("");
+    setGroup("");
+    setLabel("");
+    setSecret("");
+    setPaste("");
+    setProxy("");
+    setPriority(0);
+    setShowKey(false);
+    setShowAdvanced(false);
+    setTouched(false);
+    setSession(null);
+    setLoginNotice(null);
+    startLogin.reset();
+    createAccount.reset();
+  }, [open, initialProvider, builtinChoices, caps.browser_login, startLogin, createAccount]);
+
+  // If browser_login flips to false while the form is on the browser method, switch to paste without wiping state.
+  useEffect(() => {
+    if (!open || session) return;
+    if (
+      (provider === "gemini" || provider === "antigravity") &&
+      method === "browser" &&
+      !caps.browser_login
+    ) {
+      setMethod("paste");
+    }
+  }, [caps.browser_login, method, open, provider, session]);
+
+  function selectProvider(next: string) {
+    setProvider(next);
+    setMethod(defaultMethodFor(next, caps.browser_login));
+    setTouched(false);
+    setLoginNotice(null);
+    startLogin.reset();
+    createAccount.reset();
+  }
+
+  function selectMethod(next: Method) {
+    if (next === "browser" && !caps.browser_login) return;
+    setMethod(next);
+    setTouched(false);
+    setLoginNotice(null);
+    startLogin.reset();
+    createAccount.reset();
+  }
+
+  function finishAndClose() {
+    setSession(null);
+    setLoginNotice(null);
+    startLogin.reset();
+    createAccount.reset();
+    onClose();
+  }
+
+  function close() {
+    if (session) {
+      void api.loginFlows.cancel(session.id).catch(() => {});
+    }
+    finishAndClose();
+  }
+
+  const choice = allChoices.find((c) => c.id === provider) ?? DEFAULT_CHOICE;
   const isGoogle = provider === "gemini" || provider === "antigravity";
   const isFlow = provider === "freepi" || provider === "freecode";
   const isKey = !isGoogle && !isFlow;
@@ -213,19 +284,40 @@ export function AddAccountDialog({
     touched && (method === "paste" || method === "apikey") && !name.trim()
       ? "Name the account so you can tell it apart later."
       : null;
-  const keyError = touched && method === "apikey" && !secret.trim() ? "Paste the API key." : null;
+  const keyError =
+    touched && method === "apikey"
+      ? provider === "commandcode"
+        ? commandcodeKeyError(secret)
+        : !secret.trim()
+          ? "Paste the API key."
+          : null
+      : null;
 
   function submit(e: FormEvent) {
     e.preventDefault();
+    setLoginNotice(null);
     if (method === "browser" || method === "login") {
+      if (method === "browser" && !caps.browser_login) return;
       void launchFlow();
       return;
     }
     setTouched(true);
-    const trimmedName = name.trim();
-    if (!trimmedName) return;
     if (method === "apikey") {
-      if (!secret.trim()) return;
+      const kErr =
+        provider === "commandcode"
+          ? commandcodeKeyError(secret)
+          : !secret.trim()
+            ? "Paste the API key."
+            : null;
+      if (kErr) {
+        keyInputRef.current?.focus();
+        return;
+      }
+      const trimmedName = name.trim();
+      if (!trimmedName) {
+        nameInputRef.current?.focus();
+        return;
+      }
       void saveAccount({
         provider,
         name: trimmedName,
@@ -239,13 +331,21 @@ export function AddAccountDialog({
     }
     if (method === "paste") {
       const err = provider === "gemini" ? geminiPasteError(paste) : antigravityPasteError(paste);
-      if (err) return;
+      if (err) {
+        pasteInputRef.current?.focus();
+        return;
+      }
+      const trimmedName = name.trim();
+      if (!trimmedName) {
+        nameInputRef.current?.focus();
+        return;
+      }
       void saveAccount({
         provider,
         name: trimmedName,
         label: label.trim() || undefined,
         group: group.trim() || undefined,
-        secret: paste.trim(),
+        secret: provider === "gemini" ? normalizeGeminiPaste(paste) : paste.trim(),
         priority,
         proxy_url: proxy.trim() || undefined,
       });
@@ -253,6 +353,7 @@ export function AddAccountDialog({
   }
 
   const busy = startLogin.isPending || createAccount.isPending;
+  const gridCols = builtinChoices.length >= 5 ? "grid-cols-3 sm:grid-cols-5" : "grid-cols-2 sm:grid-cols-4";
 
   const formFooter = session ? undefined : (
     <>
@@ -291,21 +392,26 @@ export function AddAccountDialog({
       {session ? (
         <SessionStep
           start={session}
-          onRestart={() => setSession(null)}
+          onEnd={(notice) => {
+            setSession(null);
+            setLoginNotice(notice);
+            startLogin.reset();
+          }}
           onDone={() => {
             invalidate();
-            close();
+            finishAndClose();
           }}
         />
       ) : (
         <form id="add-account-form" onSubmit={submit} noValidate className="flex flex-col gap-5">
-          <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
-            {choices.slice(0, 5).map((item) => {
+          <fieldset className={`m-0 grid border-0 p-0 gap-2 ${gridCols}`} aria-label="Provider">
+            {builtinChoices.map((item) => {
               const active = item.id === provider;
               return (
                 <button
                   key={item.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => selectProvider(item.id)}
                   className={`flex h-[74px] flex-col items-center justify-center gap-1.5 rounded-[16px] border px-1.5 text-center transition-colors ${
                     active
@@ -314,23 +420,31 @@ export function AddAccountDialog({
                   }`}
                 >
                   <ProviderLogo kind={item.kind} name={item.label} size={30} />
-                  <span className="max-w-full truncate text-[11.5px] font-semibold tracking-[-0.01em] text-fg">
+                  <span
+                    className={`max-w-full truncate text-[11.5px] tracking-[-0.01em] ${
+                      active ? "font-semibold text-fg" : "font-medium text-fg-2"
+                    }`}
+                  >
                     {item.label}
                   </span>
                 </button>
               );
             })}
-          </div>
+          </fieldset>
 
-          {choices.length > 5 && (
-            <div className="flex flex-wrap items-center gap-2">
+          {compatChoices.length > 0 && (
+            <fieldset
+              className="m-0 flex flex-wrap items-center gap-2 border-0 p-0"
+              aria-label="Custom providers"
+            >
               <span className="text-xs font-medium text-fg-3">Custom:</span>
-              {choices.slice(5).map((item) => {
+              {compatChoices.map((item) => {
                 const active = item.id === provider;
                 return (
                   <button
                     key={item.id}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => selectProvider(item.id)}
                     className={`inline-flex items-center gap-1.5 rounded-[10px] border px-2.5 py-1 text-xs font-medium transition-colors ${
                       active
@@ -343,50 +457,53 @@ export function AddAccountDialog({
                   </button>
                 );
               })}
-            </div>
+            </fieldset>
           )}
 
           {isGoogle && (
-            <div className="flex flex-col gap-2">
+            <fieldset className="m-0 flex flex-col gap-2 border-0 p-0" aria-label="Sign-in method">
               <MethodCard
                 selected={method === "browser"}
-                onSelect={() => setMethod("browser")}
+                disabled={!caps.browser_login}
+                onSelect={() => selectMethod("browser")}
                 accentBorder={choice.accentBorder}
                 accentBg={choice.accentBg}
                 accentIcon={choice.accentIcon}
                 accentRadio={choice.accentRadio}
                 icon={<AppWindow size={18} />}
                 title="Isolated browser"
-                badge="Recommended"
+                badge={caps.browser_login ? "Recommended" : "Host only"}
+                badgeTone={caps.browser_login ? "ok" : "muted"}
                 description={
                   caps.browser_login
                     ? "Opens a clean browser window and saves the session once you sign in."
-                    : "Requires running the dashboard on the Mac host to open Chrome."
+                    : "Available only when opening OneBridge locally on the host with browser login enabled."
                 }
               />
               <MethodCard
                 selected={method === "paste"}
-                onSelect={() => setMethod("paste")}
+                onSelect={() => selectMethod("paste")}
                 accentBorder={choice.accentBorder}
                 accentBg={choice.accentBg}
                 accentIcon={choice.accentIcon}
                 accentRadio={choice.accentRadio}
                 icon={<Cookie size={18} />}
                 title={provider === "gemini" ? "Paste cookies" : "Paste refresh-token JSON"}
+                badge={!caps.browser_login ? "Recommended" : undefined}
                 description={
                   provider === "gemini"
-                    ? "From an Incognito window. Close it without signing out."
+                    ? "Copy the Cookie header from gemini.google.com/app in an Incognito window, then close it without signing out."
                     : "JSON containing refresh_token from Antigravity login."
                 }
               />
-            </div>
+            </fieldset>
           )}
 
           {isFlow && (
-            <div className="flex flex-col gap-2">
+            <fieldset className="m-0 flex flex-col gap-2 border-0 p-0" aria-label="Sign-in method">
               <MethodCard
                 selected
-                onSelect={() => setMethod("login")}
+                onSelect={() => selectMethod("login")}
                 accentBorder={choice.accentBorder}
                 accentBg={choice.accentBg}
                 accentIcon={choice.accentIcon}
@@ -396,18 +513,18 @@ export function AddAccountDialog({
                 badge="Recommended"
                 description={
                   provider === "freepi"
-                    ? "OneBridge provides a verification link and waits for completion."
-                    : "Approve a short verification code in your browser."
+                    ? "OneBridge gives you a sign-in link and confirmation code, then waits for completion."
+                    : "Open the verification link and approve the short code in your browser."
                 }
               />
-            </div>
+            </fieldset>
           )}
 
           {isKey && (
-            <div className="flex flex-col gap-2">
+            <fieldset className="m-0 flex flex-col gap-2 border-0 p-0" aria-label="Sign-in method">
               <MethodCard
                 selected
-                onSelect={() => setMethod("apikey")}
+                onSelect={() => selectMethod("apikey")}
                 accentBorder={choice.accentBorder}
                 accentBg={choice.accentBg}
                 accentIcon={choice.accentIcon}
@@ -421,7 +538,7 @@ export function AddAccountDialog({
                     : `Paste an API key for ${choice.label}. Checked once before saving.`
                 }
               />
-            </div>
+            </fieldset>
           )}
 
           {method === "apikey" && (
@@ -429,6 +546,7 @@ export function AddAccountDialog({
               {(ids) => (
                 <div className="relative">
                   <TextInput
+                    ref={keyInputRef}
                     {...ids}
                     type={showKey ? "text" : "password"}
                     value={secret}
@@ -459,13 +577,14 @@ export function AddAccountDialog({
             >
               {(ids) => (
                 <TextArea
+                  ref={pasteInputRef}
                   {...ids}
                   value={paste}
                   onChange={(e) => setPaste(e.target.value)}
                   rows={4}
                   placeholder={
                     provider === "gemini"
-                      ? "SAPISID=…; __Secure-1PSID=…; HSID=…"
+                      ? "SID=…; SAPISID=…; __Secure-1PSID=…; OSID=…"
                       : '{"refresh_token":"1//…","email":"…"}'
                   }
                   className="text-xs num"
@@ -477,9 +596,13 @@ export function AddAccountDialog({
           )}
 
           <div className="grid gap-3 sm:grid-cols-2">
-            <Field label="Name" error={nameError ?? undefined}>
+            <Field
+              label={method === "browser" || method === "login" ? "Name (optional)" : "Name"}
+              error={nameError ?? undefined}
+            >
               {(ids) => (
                 <TextInput
+                  ref={nameInputRef}
                   {...ids}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
@@ -488,7 +611,7 @@ export function AddAccountDialog({
                 />
               )}
             </Field>
-            <Field label="Group">
+            <Field label="Group (optional)">
               {(ids) => (
                 <TextInput
                   {...ids}
@@ -504,6 +627,7 @@ export function AddAccountDialog({
           <div className="flex flex-col gap-3">
             <button
               type="button"
+              aria-expanded={showAdvanced}
               onClick={() => setShowAdvanced((v) => !v)}
               className="inline-flex w-fit items-center gap-1.5 text-[13px] font-medium text-fg-2 transition-colors hover:text-fg"
             >
@@ -515,23 +639,33 @@ export function AddAccountDialog({
               Proxy and egress
             </button>
             {showAdvanced && (
-              <div className="grid gap-3 rounded-[14px] border border-line-2 bg-panel-2/60 p-3.5 sm:grid-cols-3">
-                <Field label="Label">
-                  {(ids) => <TextInput {...ids} value={label} onChange={(e) => setLabel(e.target.value)} />}
-                </Field>
-                <Field label="Priority">
-                  {(ids) => (
-                    <TextInput
-                      {...ids}
-                      type="number"
-                      min={0}
-                      max={10}
-                      value={priority}
-                      onChange={(e) => setPriority(Math.max(0, Math.min(10, Number(e.target.value))))}
-                      className="num"
-                    />
-                  )}
-                </Field>
+              <div
+                className={`grid gap-3 rounded-[14px] border border-line-2 bg-panel-2/60 p-3.5 ${
+                  method === "paste" || method === "apikey" ? "sm:grid-cols-3" : ""
+                }`}
+              >
+                {(method === "paste" || method === "apikey") && (
+                  <>
+                    <Field label="Label">
+                      {(ids) => (
+                        <TextInput {...ids} value={label} onChange={(e) => setLabel(e.target.value)} />
+                      )}
+                    </Field>
+                    <Field label="Priority">
+                      {(ids) => (
+                        <TextInput
+                          {...ids}
+                          type="number"
+                          min={0}
+                          max={10}
+                          value={priority}
+                          onChange={(e) => setPriority(Math.max(0, Math.min(10, Number(e.target.value))))}
+                          className="num"
+                        />
+                      )}
+                    </Field>
+                  </>
+                )}
                 <Field label="Proxy URL">
                   {(ids) => (
                     <TextInput
@@ -547,6 +681,20 @@ export function AddAccountDialog({
             )}
           </div>
 
+          {loginNotice && (
+            <div
+              role={loginNotice.state === "cancelled" ? "status" : "alert"}
+              className={`rounded-xl px-3.5 py-2.5 text-[13px] ${
+                loginNotice.state === "cancelled"
+                  ? "border border-line-2 bg-panel-2 text-fg-2"
+                  : "bg-bad/10 text-bad"
+              }`}
+            >
+              <p className="font-semibold">{loginNotice.title}</p>
+              <p className="mt-0.5 text-xs opacity-90">{loginNotice.detail}</p>
+            </div>
+          )}
+
           {(startLogin.isError || createAccount.isError) && (
             <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
               {errorText(startLogin.error ?? createAccount.error)}
@@ -558,8 +706,19 @@ export function AddAccountDialog({
   );
 }
 
+function CopyButton({ text, label }: { text: string; label: string }) {
+  const { state, copy } = useCopy();
+  return (
+    <Button size="sm" onClick={() => void copy(text)} aria-label={label}>
+      {state === "copied" ? <Check size={14} /> : <Copy size={14} />}
+      <span aria-live="polite">{state === "copied" ? "Copied" : state === "failed" ? "Failed" : "Copy"}</span>
+    </Button>
+  );
+}
+
 function MethodCard({
   selected,
+  disabled = false,
   onSelect,
   accentBorder,
   accentBg,
@@ -568,9 +727,11 @@ function MethodCard({
   icon,
   title,
   badge,
+  badgeTone = "ok",
   description,
 }: {
   selected: boolean;
+  disabled?: boolean;
   onSelect: () => void;
   accentBorder: string;
   accentBg: string;
@@ -579,19 +740,26 @@ function MethodCard({
   icon: React.ReactNode;
   title: string;
   badge?: string;
+  badgeTone?: "ok" | "muted";
   description: string;
 }) {
   return (
     <button
       type="button"
+      aria-pressed={selected}
+      disabled={disabled}
       onClick={onSelect}
       className={`flex w-full items-center gap-3.5 rounded-[16px] border p-3.5 text-left transition-colors ${
-        selected ? `${accentBorder} ${accentBg}` : "border-line-2 bg-panel-2 hover:border-line-3"
+        disabled
+          ? "cursor-not-allowed border-line bg-panel-2/50 opacity-55"
+          : selected
+            ? `${accentBorder} ${accentBg}`
+            : "border-line-2 bg-panel-2 hover:border-line-3"
       }`}
     >
       <span
         className={`grid size-[38px] shrink-0 place-items-center rounded-[11px] ${
-          selected ? accentIcon : "bg-line-2 text-fg-2"
+          selected && !disabled ? accentIcon : "bg-line-2 text-fg-2"
         }`}
       >
         {icon}
@@ -600,7 +768,11 @@ function MethodCard({
         <span className="flex flex-wrap items-center gap-2">
           <span className="text-[14px] font-semibold text-fg">{title}</span>
           {badge && (
-            <span className="rounded-full bg-ok/12 px-2 py-0.5 text-[11px] font-semibold text-ok">
+            <span
+              className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                badgeTone === "ok" ? "bg-ok/12 text-ok" : "bg-raise text-fg-3"
+              }`}
+            >
               {badge}
             </span>
           )}
@@ -610,7 +782,7 @@ function MethodCard({
       <span
         aria-hidden
         className={`size-5 shrink-0 rounded-full ${
-          selected ? `${accentRadio} bg-panel` : "border-[1.5px] border-ring-off"
+          selected && !disabled ? `${accentRadio} bg-panel` : "border-[1.5px] border-ring-off"
         }`}
       />
     </button>
@@ -619,19 +791,19 @@ function MethodCard({
 
 function SessionStep({
   start,
-  onRestart,
+  onEnd,
   onDone,
 }: {
   start: LoginStart;
-  onRestart: () => void;
+  onEnd: (notice: LoginNotice) => void;
   onDone: () => void;
 }) {
-  const qc = useQueryClient();
-  const { state: copyState, copy } = useCopy();
   const [now, setNow] = useState(() => Date.now());
+  const [cancelling, setCancelling] = useState(false);
+  const finished = useRef(false);
   const poll = useQuery({
     ...loginPollQuery(start.id, start.interval_ms),
-    enabled: true,
+    enabled: !cancelling,
   });
   const state = poll.data?.state ?? "pending";
 
@@ -642,63 +814,50 @@ function SessionStep({
   }, [state]);
 
   useEffect(() => {
+    if (finished.current) return;
     if (state === "done") {
-      void qc.invalidateQueries({ queryKey: ["accounts"] });
-      void qc.invalidateQueries({ queryKey: ["providers"] });
+      finished.current = true;
+      onDone();
+      return;
     }
-  }, [state, qc]);
+    if (state === "failed" || state === "expired" || state === "cancelled") {
+      finished.current = true;
+      const title =
+        state === "expired"
+          ? "This attempt expired"
+          : state === "cancelled"
+            ? "Sign-in was cancelled"
+            : "Sign-in failed";
+      const detail =
+        poll.data?.error?.message ??
+        (state === "expired"
+          ? "The code or link timed out. Your details were kept — start again to get a fresh one."
+          : state === "cancelled"
+            ? "Your details were kept. Start again whenever you're ready."
+            : "Start again to get a new code or link.");
+      onEnd({ state, title, detail });
+    }
+  }, [state, poll.data?.error?.message, onDone, onEnd]);
 
-  const copyButton = (text: string, label: string) => (
-    <Button size="sm" onClick={() => copy(text)} aria-label={label}>
-      {copyState === "copied" ? <Check size={14} /> : <Copy size={14} />}
-      <span aria-live="polite">{copyState === "copied" ? "Copied" : "Copy"}</span>
-    </Button>
-  );
+  const cancelAttempt = useOnce(async () => {
+    if (finished.current) return;
+    setCancelling(true);
+    try {
+      await api.loginFlows.cancel(start.id);
+    } catch {
+      // Session may already be expired or gone on the server; still return cleanly.
+    }
+    if (!finished.current) {
+      finished.current = true;
+      onEnd({
+        state: "cancelled",
+        title: "Sign-in was cancelled",
+        detail: "Your details were kept so you can edit them or try again.",
+      });
+    }
+  });
 
-  if (state === "done") {
-    return (
-      <div className="flex flex-col items-start gap-3">
-        <p className="flex items-center gap-2 text-[15px] font-semibold text-ok">
-          <Check size={17} /> Account added
-        </p>
-        <p className="text-[13px] text-fg-2">The account appears on the Accounts page with its quota.</p>
-        <Button variant="primary" onClick={onDone}>
-          Done
-        </Button>
-      </div>
-    );
-  }
-
-  if (state === "failed" || state === "expired" || state === "cancelled") {
-    return (
-      <div className="flex flex-col items-start gap-3">
-        <p className="text-[15px] font-semibold text-bad">
-          {state === "expired"
-            ? "This attempt expired"
-            : state === "cancelled"
-              ? "Sign-in was cancelled"
-              : "Sign-in failed"}
-        </p>
-        <p className="text-[13px] text-fg-2">
-          {poll.data?.error?.message ?? "Start again to get a new code or link."}
-        </p>
-        <div className="flex gap-2">
-          <Button variant="primary" onClick={onRestart}>
-            Try again
-          </Button>
-          <Button
-            variant="ghost"
-            onClick={() => {
-              void api.loginFlows.cancel(start.id).catch(() => {});
-              onDone();
-            }}
-          >
-            Close
-          </Button>
-        </div>
-      </div>
-    );
-  }
+  const pollGone = poll.error instanceof ApiError && poll.error.status === 404;
 
   return (
     <div className="flex flex-col gap-4">
@@ -707,49 +866,72 @@ function SessionStep({
           <p className="text-[13px] text-fg-2">
             Open the verification page in your browser, then enter this code:
           </p>
-          <div className="flex items-center gap-2 rounded-xl border border-line-2 bg-panel-2 p-2 pl-4">
-            <code className="flex-1 text-lg font-semibold tracking-[0.15em] num">{start.user_code}</code>
-            {copyButton(start.user_code ?? "", "Copy code")}
-          </div>
+          {start.user_code && (
+            <div className="flex items-center gap-2 rounded-xl border border-line-2 bg-panel-2 p-2 pl-4">
+              <code className="flex-1 text-lg font-semibold tracking-[0.15em] num">{start.user_code}</code>
+              <CopyButton text={start.user_code} label="Copy code" />
+            </div>
+          )}
           {start.verification_url && (
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-col gap-2">
               <a
                 href={start.verification_url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex h-8 items-center gap-1.5 rounded-[10px] bg-lime px-3 text-xs font-semibold text-ink hover:bg-lime-hover"
+                className="inline-flex h-9 w-fit items-center gap-1.5 rounded-xl bg-lime px-3.5 text-[13px] font-semibold text-ink hover:bg-lime-hover"
               >
-                <ExternalLink size={14} />
+                <ExternalLink size={15} />
                 Open verification page
               </a>
-              {copyButton(start.verification_url, "Copy verification link")}
+              <div className="flex items-center gap-2 rounded-xl border border-line-2 bg-panel-2 p-1.5 pl-3">
+                <code
+                  className="min-w-0 flex-1 truncate text-xs text-fg-2 num"
+                  title={start.verification_url}
+                >
+                  {start.verification_url}
+                </code>
+                <CopyButton text={start.verification_url} label="Copy verification link" />
+              </div>
             </div>
           )}
           {start.confirm_code && (
-            <p className="text-xs text-fg-3">
-              Confirm code <span className="font-medium text-fg-2 num">{start.confirm_code}</span> on the
-              page.
-            </p>
+            <div className="flex items-center gap-2 rounded-xl border border-line-2 bg-panel-2 p-2 pl-4">
+              <span className="text-xs text-fg-3">Confirm code</span>
+              <code className="flex-1 text-base font-semibold tracking-[0.14em] num">
+                {start.confirm_code}
+              </code>
+              <CopyButton text={start.confirm_code} label="Copy confirmation code" />
+            </div>
           )}
         </>
       ) : start.flow === "popup" ? (
-        <>
-          <p className="text-[13px] text-fg-2">
-            A Chrome window opened on the machine running OneBridge. Sign in with Google there; the window
-            closes by itself once the login is captured.
+        <div className="flex flex-col gap-2">
+          <p className="text-[13px] leading-relaxed text-fg-2">
+            {start.message ??
+              "A Chrome window opened on the machine running OneBridge; finish signing in there."}
           </p>
-          {start.message && (
-            <p className="rounded-xl border border-line bg-panel-2 px-3 py-2 text-xs leading-relaxed text-fg-2">
-              {start.message}
-            </p>
-          )}
-        </>
+          <p className="text-xs text-fg-3">
+            The window closes by itself once OneBridge captures the session.
+          </p>
+        </div>
       ) : (
         <>
           <p className="text-[13px] text-fg-2">
-            Open the sign-in page in your browser and finish signing in with GitHub. This dialog updates by
-            itself.
+            {start.confirm_code
+              ? "Open the sign-in page in your browser, check that the confirmation code matches, and finish signing in. This dialog updates by itself."
+              : "Open the sign-in page in your browser and finish signing in. This dialog updates by itself."}
           </p>
+          {start.confirm_code && (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-fg-3">Confirmation code</span>
+              <div className="flex items-center gap-2 rounded-xl border border-line-2 bg-panel-2 p-2 pl-4">
+                <code className="flex-1 text-lg font-semibold tracking-[0.15em] num">
+                  {start.confirm_code}
+                </code>
+                <CopyButton text={start.confirm_code} label="Copy confirmation code" />
+              </div>
+            </div>
+          )}
           {start.connect_url && (
             <div className="flex flex-col gap-2">
               <a
@@ -765,7 +947,7 @@ function SessionStep({
                 <code className="min-w-0 flex-1 truncate text-xs text-fg-2 num" title={start.connect_url}>
                   {start.connect_url}
                 </code>
-                {copyButton(start.connect_url, "Copy sign-in link")}
+                <CopyButton text={start.connect_url} label="Copy sign-in link" />
               </div>
             </div>
           )}
@@ -774,27 +956,48 @@ function SessionStep({
 
       <div className="flex items-center gap-2 text-[13px] text-fg-2" role="status">
         <Loader2 size={15} className="animate-spin text-lime" />
-        {start.flow === "popup" ? "Waiting for the Chrome window…" : "Waiting for the provider…"}
+        <span>
+          {cancelling
+            ? "Cancelling…"
+            : start.flow === "popup"
+              ? "Waiting for the Chrome window…"
+              : "Waiting for the provider…"}
+        </span>
         <span className="ml-auto text-xs text-fg-3 num">
-          expires in {formatCountdown(start.expires_at_ms, now)}
+          {start.expires_at_ms > now
+            ? `expires in ${formatCountdown(start.expires_at_ms, now)}`
+            : "expiring…"}
         </span>
       </div>
 
       {poll.isError && (
-        <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-          {errorText(poll.error)}
-        </p>
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad"
+        >
+          <span>
+            {pollGone
+              ? "This sign-in session is no longer active on OneBridge. Cancel and start a new one."
+              : errorText(poll.error)}
+          </span>
+          {!pollGone && (
+            <Button size="sm" variant="ghost" onClick={() => void poll.refetch()} disabled={poll.isFetching}>
+              <RefreshCw size={13} className={poll.isFetching ? "animate-spin" : ""} />
+              Retry
+            </Button>
+          )}
+        </div>
       )}
 
       <div className="flex justify-end gap-2">
         <Button
-          variant="ghost"
-          onClick={() => {
-            void api.loginFlows.cancel(start.id).catch(() => {});
-            onRestart();
-          }}
+          variant="secondary"
+          disabled={cancelling}
+          busy={cancelling}
+          onClick={() => void cancelAttempt()}
+          className="h-10 rounded-[12px] bg-panel-2 px-4 text-sm"
         >
-          Cancel
+          {cancelling ? "Cancelling…" : "Cancel"}
         </Button>
       </div>
     </div>
