@@ -25,6 +25,12 @@ pub trait Provider: Send + Sync {
     /// must cancel the upstream request.
     async fn chat(&self, acc: &Account, req: ChatRequest) -> Result<EventStream, ChatError>;
     async fn quota(&self, acc: &Account) -> Result<Quota, ChatError>;
+    /// Every model this credential can reach, including models the account has not selected.
+    /// `add_account` validates a pasted key with it and `probe_account` tests the credential;
+    /// the default is the selected-model view.
+    async fn catalog(&self, acc: &Account) -> Result<Vec<Model>, ChatError> {
+        self.models(acc).await
+    }
 
     fn responder(&self) -> Option<&dyn Responder> {
         None

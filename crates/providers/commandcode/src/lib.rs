@@ -136,6 +136,15 @@ impl Provider for CommandcodeProvider {
         "commandcode"
     }
 
+    /// The full upstream catalog, regardless of the models selected on the account. A plain
+    /// key pasted from the dashboard has no selection yet, so this is also how the key is
+    /// checked and how that selection starts (PRD §5.6.2).
+    async fn catalog(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
+        let credential = Credential::from_account(account)?;
+        self.fetch_catalog(credential.api_key(), account.proxy_url.as_deref())
+            .await
+    }
+
     async fn models(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
         let credential = Credential::from_account(account)?;
         if credential.models.is_empty() {

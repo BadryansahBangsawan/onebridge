@@ -73,6 +73,8 @@ struct TestProvider {
     last_media: Mutex<Option<(MediaKind, String, Value)>>,
     login_flow: Mutex<LoginFlow>,
     browser_login: AtomicBool,
+    fail_poll_after_cancel: AtomicBool,
+    catalog_result: Mutex<Option<Result<Vec<Model>, ChatError>>>,
     quota: Mutex<Quota>,
 }
 
@@ -94,6 +96,8 @@ impl TestProvider {
                 user_code: "ABCD-EFGH".to_string(),
             }),
             browser_login: AtomicBool::new(false),
+            fail_poll_after_cancel: AtomicBool::new(false),
+            catalog_result: Mutex::new(None),
             quota: Mutex::new(Quota::default()),
         }
     }
@@ -108,6 +112,14 @@ impl TestProvider {
 
     fn set_opens_browser(&self, yes: bool) {
         self.browser_login.store(yes, Ordering::SeqCst);
+    }
+
+    fn set_catalog(&self, result: Result<Vec<Model>, ChatError>) {
+        *self.catalog_result.lock().unwrap() = Some(result);
+    }
+
+    fn fail_poll_after_cancel(&self) {
+        self.fail_poll_after_cancel.store(true, Ordering::SeqCst);
     }
 
     fn with_shared_account(mut self) -> Self {
@@ -172,6 +184,14 @@ impl Provider for TestProvider {
 
     async fn models(&self, _account: &Account) -> Result<Vec<Model>, ChatError> {
         Ok(self.models.clone())
+    }
+
+    async fn catalog(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
+        let result = self.catalog_result.lock().unwrap().clone();
+        match result {
+            Some(result) => result,
+            None => self.models(account).await,
+        }
     }
 
     async fn chat(
@@ -269,6 +289,14 @@ impl Loginer for TestProvider {
 
     async fn poll(&self, _attempt_id: &str) -> LoginState {
         if self.cancelled.load(Ordering::SeqCst) {
+            if self.fail_poll_after_cancel.load(Ordering::SeqCst) {
+                // Gemini/Antigravity answer a cancelled attempt with a failure; the
+                // dashboard must still read "cancelled".
+                return LoginState::Failed(
+                    ChatError::new(Kind::Auth, "the login was cancelled")
+                        .with_code("login_cancelled"),
+                );
+            }
             return LoginState::Pending;
         }
         match self.login_steps.lock().unwrap().pop_front() {

@@ -1218,7 +1218,7 @@ impl Surface {
         if secret.expose().is_empty() {
             return Err(ApiError::invalid("secret is required"));
         }
-        let imported = match &importer {
+        let mut imported = match &importer {
             Some(importer) => importer.inspect(&provider_id, &secret).map_err(|error| {
                 ApiError::new(
                     400,
@@ -1260,17 +1260,27 @@ impl Surface {
         } else {
             PROBE_TIMEOUT
         };
-        let verified = tokio::time::timeout(verify_timeout, provider.models(&account))
-            .await
-            .map_err(|_| {
-                ApiError::new(
-                    400,
-                    "credential_rejected",
-                    "the upstream did not answer in time",
-                )
-            })?;
-        if let Err(error) = verified {
-            return Err(ApiError::new(
+        // Command Code's `models()` is the selected set, which is empty for a fresh key, so
+        // it proves nothing; its `catalog()` hits the upstream and proves the key. Seeding
+        // that catalog as the initial selection makes a dashboard-added key usable at once.
+        let checked = tokio::time::timeout(
+            verify_timeout,
+            if is_commandcode {
+                provider.catalog(&account)
+            } else {
+                provider.models(&account)
+            },
+        )
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                400,
+                "credential_rejected",
+                "the upstream did not answer in time",
+            )
+        })?;
+        let models = checked.map_err(|error| {
+            ApiError::new(
                 400,
                 "credential_rejected",
                 format!("the credential was rejected: {error}"),
@@ -1369,7 +1379,11 @@ impl Surface {
         self.inner.store.save_quota(&account_id, &quota)?;
         self.record_quota(&account_id, &quota);
         self.router().set_quota(&account_id, quota);
-        if let Ok(Ok(models)) = tokio::time::timeout(PROBE_TIMEOUT, provider.models(&account)).await
+        // `catalog` is the same upstream check a fresh key gets: for Command Code `models`
+        // would answer from the saved selection without touching the network.
+        let models = tokio::time::timeout(PROBE_TIMEOUT, provider.catalog(&account))
+            .await
+            .map_err(|_| ApiError::new(504, "upstream_timeout", "the upstream did not answer"))??;
         {
             let outcome = self.inner.store.sync_models(&account.provider, &models)?;
             let catalog = self.inner.store.router_models(&account.provider)?;
@@ -1639,6 +1653,11 @@ impl Surface {
             let Some(entry) = logins.get_mut(id) else {
                 return;
             };
+            // A finished attempt is final. Without this, the poll loop waking after a
+            // DELETE rewrites "cancelled" to "failed: cancelled" (or "done" to "failed").
+            if entry.state != "pending" {
+                return;
+            }
             entry.state = state.to_string();
             entry.account_id.clone_from(&account_id);
             entry.error = error.clone();
@@ -1705,13 +1724,15 @@ impl Surface {
     }
 
     pub async fn cancel_login(&self, id: &str) -> Result<(), ApiError> {
-        let provider_id = {
+        let (provider_id, state) = {
             let logins = lock(&self.inner.logins);
-            logins
-                .get(id)
-                .map(|entry| entry.provider.clone())
-                .ok_or_else(|| ApiError::not_found(id))?
+            let entry = logins.get(id).ok_or_else(|| ApiError::not_found(id))?;
+            (entry.provider.clone(), entry.state.clone())
         };
+        // Cancelling a login that already finished must not rewrite its result.
+        if state != "pending" {
+            return Ok(());
+        }
         if let Some(provider) = self.provider(&provider_id)
             && let Some(loginer) = provider.login()
         {

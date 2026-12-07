@@ -419,6 +419,30 @@ async fn catalog_enriches_selected_models_and_keeps_them_on_failure() {
 }
 
 #[tokio::test]
+async fn catalog_returns_every_model_and_rejects_a_bad_key() {
+    let catalog = json!({"object": "list", "data": [
+        {"id": "b-model", "name": "B", "context_length": 20},
+        {"id": "a-model", "name": "A"}
+    ]});
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", CATALOG_PATH, 200).chunk(catalog.to_string(), 0),
+        Fixture::new("GET", CATALOG_PATH, 401).chunk("{\"error\":\"bad key\"}", 0),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(&upstream);
+    let account = account(&[]);
+
+    let models = provider.catalog(&account).await.expect("catalog");
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, ["a-model", "b-model"]);
+
+    let error = provider.catalog(&account).await.expect_err("bad key");
+    assert_eq!(error.kind, Kind::Auth);
+    assert_eq!(error.code.as_deref(), Some("invalid_credentials"));
+}
+
+#[tokio::test]
 async fn account_without_models_exposes_none_and_calls_nothing() {
     let upstream = FakeUpstream::start(vec![]).await.unwrap();
     let provider = provider(&upstream);
