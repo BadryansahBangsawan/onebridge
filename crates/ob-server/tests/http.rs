@@ -1668,7 +1668,7 @@ async fn cancelling_a_pending_login_keeps_the_cancelled_state() {
 #[tokio::test]
 async fn a_command_code_key_is_checked_and_gets_an_initial_model_set() {
     let provider = Arc::new(TestProvider::new("commandcode", Vec::new()));
-    provider.set_catalog(Err(ChatError::new(
+    provider.set_check(Err(ChatError::new(
         Kind::Auth,
         "CommandCode key was rejected",
     )
@@ -1726,7 +1726,7 @@ async fn a_command_code_key_is_checked_and_gets_an_initial_model_set() {
 #[tokio::test]
 async fn probing_an_account_fails_when_its_credential_is_rejected() {
     let provider = Arc::new(TestProvider::new("commandcode", Vec::new()));
-    provider.set_catalog(Err(ChatError::new(
+    provider.set_check(Err(ChatError::new(
         Kind::Auth,
         "CommandCode key was rejected",
     )
