@@ -116,6 +116,7 @@ export interface Account {
   status: AccountStatus;
   status_reason: string;
   cooldown_until_ms?: number;
+  cooldown_reason?: string;
   quota: QuotaBucket[];
   details: Record<string, unknown>;
   proxy_url_set: boolean;
