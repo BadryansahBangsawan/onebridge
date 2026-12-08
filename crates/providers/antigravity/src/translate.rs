@@ -283,23 +283,6 @@ pub fn numeric_session_id(session: &str) -> String {
     format!("-{number}")
 }
 
-/// Retry shape for a bare `429 RESOURCE_EXHAUSTED`: fold `systemInstruction` into `contents[0]`.
-pub fn fold_system_instruction(body: &Value) -> Option<Value> {
-    let mut body = body.clone();
-    let inner = body.get_mut("request")?.as_object_mut()?;
-    let instruction = inner.remove("systemInstruction")?;
-    let parts = instruction.get("parts")?.as_array()?.clone();
-    let contents = inner.get_mut("contents")?.as_array_mut()?;
-    if let Some(first) = contents.first_mut()
-        && let Some(first_parts) = first.get_mut("parts").and_then(Value::as_array_mut)
-    {
-        first_parts.splice(0..0, parts);
-        return Some(body);
-    }
-    contents.insert(0, json!({"role": "user", "parts": parts}));
-    Some(body)
-}
-
 /// Replaces every thought signature with the known-valid default.
 pub fn replace_thought_signatures(body: &Value) -> Value {
     fn walk(value: &mut Value, replacement: &str) {

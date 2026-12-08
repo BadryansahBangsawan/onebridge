@@ -27,7 +27,7 @@ pub use oauth::{claims_email, exchange_code};
 pub use provider::AntigravityProvider;
 pub use signature::DEFAULT as DEFAULT_THINKING_SIGNATURE;
 pub use translate::{
-    DEFAULT_SYSTEM, NATIVE_TOOL_NAMES, fold_system_instruction, numeric_session_id,
+    DEFAULT_SYSTEM, NATIVE_TOOL_NAMES, numeric_session_id,
     replace_thought_signatures, strip_thought_signatures, upstream_model, uuid_from_seed,
 };
 

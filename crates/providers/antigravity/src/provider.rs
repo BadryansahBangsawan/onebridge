@@ -637,9 +637,9 @@ impl AntigravityProvider {
             )
     }
 
-    /// Sends one chat body and returns the 200 response, applying the three upstream retries:
-    /// bare 429 (fold the system instruction), thought signature (replace then strip), and a
-    /// reactive token refresh on 401.
+    /// Sends one chat body and returns the 200 response, applying the two upstream retries:
+    /// thought signature (replace then strip) and a reactive token refresh on 401. A 429 of
+    /// any shape is never resent: the router honours its reset (round 6 ban-risk pass).
     async fn send_chat(
         &self,
         account: &Account,
@@ -651,7 +651,6 @@ impl AntigravityProvider {
         let mut token = self.access_token(account, credential, client, None).await?;
         let mut current = body.clone();
         let mut refreshed = false;
-        let mut folded = false;
         let mut signature_retried = false;
         loop {
             if self.is_leased(account) {
@@ -690,14 +689,6 @@ impl AntigravityProvider {
                 token = self
                     .access_token(account, credential, client, Some(&rejected))
                     .await?;
-                continue;
-            }
-            if error::is_bare_resource_exhausted(status, &bytes)
-                && !folded
-                && let Some(folded_body) = translate::fold_system_instruction(&current)
-            {
-                folded = true;
-                current = folded_body;
                 continue;
             }
             if error::is_thought_signature_error(status, &bytes) && !signature_retried {

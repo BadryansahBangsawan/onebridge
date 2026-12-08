@@ -309,10 +309,14 @@ async fn quota_error_carries_reset_and_validation_requires_login() {
     assert_eq!(error.code.as_deref(), Some("VALIDATION_REQUIRED"));
 }
 
+/// A bare `429 RESOURCE_EXHAUSTED` is a rate-limit answer from Google. Resending the same
+/// prompt at once in another shape is a retry after a 429, so it is answered to the router
+/// (which cools the account for `Retry-After`) and never resent.
 #[tokio::test]
-async fn bare_429_retries_with_system_instruction_folded() {
+async fn bare_429_is_not_resent() {
     let upstream = ob_core::testkit::FakeUpstream::start(vec![
         Fixture::new("POST", STREAM, 429)
+            .header("retry-after", "7")
             .chunk("{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource exhausted\"}}", 0),
         Fixture::new("POST", STREAM, 200).chunk(
             sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n"),
@@ -322,34 +326,17 @@ async fn bare_429_retries_with_system_instruction_folded() {
     .await
     .unwrap();
     let provider = make_provider(&upstream).await;
-    let events = collect(
-        provider
-            .chat(
-                &make_account(&credential("tok", 3_600_000)),
-                chat_request("m"),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, ChatEvent::Delta(text) if text == "ok"))
-    );
-    let requests = upstream.requests();
-    assert_eq!(requests.len(), 2);
-    let retry: Value = serde_json::from_slice(&requests[1].body).unwrap();
-    assert!(retry["request"].get("systemInstruction").is_none());
-    assert_eq!(
-        retry["request"]["contents"][0]["parts"][0]["text"]
-            .as_str()
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-        "You are Antigravity Agent, a powerful agentic AI coding assistant designed by the Google engineering team."
-    );
+    let error = provider
+        .chat(
+            &make_account(&credential("tok", 3_600_000)),
+            chat_request("m"),
+        )
+        .await
+        .err()
+        .expect("a bare 429 must fail the attempt");
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert_eq!(error.retry_after, Some(std::time::Duration::from_secs(7)));
+    assert_eq!(upstream.requests().len(), 1, "a 429 must never be resent");
 }
 
 #[tokio::test]
@@ -1942,7 +1929,7 @@ async fn quota_429_with_reset_metadata_skips_fold_retry_and_maps_to_quota() {
     assert_eq!(
         upstream.requests().len(),
         1,
-        "quota 429 with reset metadata must not trigger a bare-429 fold retry"
+        "a quota 429 must never be resent"
     );
     assert_eq!(err.kind, Kind::Quota);
     assert_eq!(err.code.as_deref(), Some("QUOTA_EXHAUSTED"));
