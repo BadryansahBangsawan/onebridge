@@ -30,7 +30,7 @@ const TEXT: &str =
     include_str!("../../providers/commandcode/tests/fixtures/commandcode-text.ndjson");
 const CATALOG: &str = r#"{"object":"list","data":[
     {"id":"deepseek/deepseek-v4-flash","name":"DeepSeek V4 Flash","context_length":1000000},
-    {"id":"claude-sonnet-5","name":"Claude Sonnet 5","context_length":1000000}
+    {"id":"commandcode/live-only-model","name":"Live Only Model","context_length":256000}
 ]}"#;
 
 struct Harness {
@@ -182,7 +182,8 @@ async fn a_pasted_key_is_verified_seeds_models_and_serves_chat_with_the_old_brid
     .await;
     assert_eq!(status, StatusCode::CREATED, "{account}");
 
-    // Seeded from the catalog, so the key is usable without a second dashboard step.
+    // Seeded from the live account catalog, replacing the startup static snapshot on the same
+    // sync so snapshot-only ids stop being published immediately.
     let (status, models) = send(
         &harness.router,
         authorized(
@@ -192,16 +193,22 @@ async fn a_pasted_key_is_verified_seeds_models_and_serves_chat_with_the_old_brid
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{models}");
-    let ids: Vec<&str> = models
+    let mut ids: Vec<&str> = models
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|row| row["upstream_id"].as_str())
         .collect();
-    assert!(ids.contains(&"deepseek/deepseek-v4-flash"), "{models}");
-    assert!(ids.contains(&"claude-sonnet-5"), "{models}");
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["commandcode/live-only-model", "deepseek/deepseek-v4-flash"],
+        "admin models must equal the account catalog exactly (no snapshot-only ids): {models}"
+    );
+    assert!(!ids.contains(&"claude-opus-5"), "{models}");
+    assert!(!ids.contains(&"claude-sonnet-5"), "{models}");
 
-    // The provider endpoint the clients use lists the same models.
+    // The provider endpoint the clients use lists the exact same account catalog.
     let (status, listed) = send(
         &harness.router,
         authorized(
@@ -211,13 +218,20 @@ async fn a_pasted_key_is_verified_seeds_models_and_serves_chat_with_the_old_brid
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{listed}");
-    let ids: Vec<&str> = listed["data"]
+    let mut ids: Vec<&str> = listed["data"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|row| row["id"].as_str())
         .collect();
-    assert!(ids.contains(&"deepseek/deepseek-v4-flash"), "{listed}");
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["commandcode/live-only-model", "deepseek/deepseek-v4-flash"],
+        "client models must equal the account catalog exactly (no snapshot-only ids): {listed}"
+    );
+    assert!(!ids.contains(&"claude-opus-5"), "{listed}");
+    assert!(!ids.contains(&"claude-sonnet-5"), "{listed}");
 
     // A chat routes with the key exactly as `CommandCode-Bridge` sends it.
     let (status, body) = send(

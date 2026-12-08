@@ -934,3 +934,85 @@ fn a_plain_egress_proxy_is_sealed_when_the_store_opens() {
         Some("http://user:pass@proxy.example:8080")
     );
 }
+
+#[test]
+fn account_sync_replaces_static_snapshot_immediately_while_account_syncs_keep_grace() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let model = |id: &str| ob_core::Model {
+        id: id.to_string(),
+        display: Some(id.to_string()),
+        context: Some(128_000),
+        caps: ob_core::Caps::default(),
+    };
+
+    // Startup with no accounts writes the bundled static snapshot.
+    store
+        .sync_models_from_source(
+            "commandcode",
+            &[model("snap-only-a"), model("snap-only-b"), model("shared")],
+            ob_store::CatalogSource::Static,
+        )
+        .expect("static sync");
+    store.close().expect("close");
+
+    // Reopen to prove the static marker survives a restart (e.g. `onebridge import` offline).
+    let (store, _) = open_store(dir.path());
+    let outcome = store
+        .sync_models_from_source(
+            "commandcode",
+            &[model("shared"), model("live-only")],
+            ob_store::CatalogSource::Account,
+        )
+        .expect("account sync replaces static");
+    assert_eq!(outcome.added, 1);
+    assert_eq!(outcome.removed, 2);
+
+    let listed: Vec<String> = store
+        .list_models(Some("commandcode"))
+        .expect("list")
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(listed, vec!["live-only", "shared"]);
+    let routed: Vec<String> = store
+        .router_models("commandcode")
+        .expect("router")
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(routed, vec!["live-only", "shared"]);
+
+    // Subsequent account-to-account syncs keep the 2-missed-syncs grace window.
+    let miss_one = store
+        .sync_models_from_source(
+            "commandcode",
+            &[model("shared")],
+            ob_store::CatalogSource::Account,
+        )
+        .expect("first miss");
+    assert_eq!(miss_one.removed, 0);
+    let routed_after_one: Vec<String> = store
+        .router_models("commandcode")
+        .expect("router after 1 miss")
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(routed_after_one, vec!["live-only", "shared"]);
+
+    let miss_two = store
+        .sync_models_from_source(
+            "commandcode",
+            &[model("shared")],
+            ob_store::CatalogSource::Account,
+        )
+        .expect("second miss");
+    assert_eq!(miss_two.removed, 1);
+    let routed_after_two: Vec<String> = store
+        .router_models("commandcode")
+        .expect("router after 2 misses")
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(routed_after_two, vec!["shared"]);
+}
