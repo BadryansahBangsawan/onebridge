@@ -348,7 +348,7 @@ impl Router {
             return false;
         };
         let value = runtime.account();
-        if value.status != AccountStatus::Active {
+        if runtime.status() != AccountStatus::Active {
             return true;
         }
         if self

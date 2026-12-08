@@ -1717,6 +1717,27 @@ async fn a_paid_only_daily_cap_leaves_the_account_ready() {
 }
 
 #[tokio::test]
+async fn a_shared_account_blocked_by_the_router_makes_the_provider_unready() {
+    let provider = Arc::new(TestProvider::with_model("free", "model").with_shared_account());
+    provider.behave(
+        "shared",
+        Behaviour::Error(ChatError::new(Kind::Auth, "rejected").with_code("credential_rejected")),
+    );
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    let (status, body) = chat(&harness, chat_body("free/model", false, false)).await;
+    assert!(!status.is_success(), "{body}");
+
+    let (status, value) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let free = provider_row(&value, "free");
+    assert_eq!(free["accounts_total"], 1, "{free}");
+    assert_eq!(free["accounts_ready"], 0, "{free}");
+    assert_eq!(free["accounts_blocked"], 1, "{free}");
+    assert_eq!(free["health"], "down", "{free}");
+}
+
+#[tokio::test]
 async fn a_model_cooldown_does_not_reduce_provider_readiness() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     provider.behave(
