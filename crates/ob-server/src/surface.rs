@@ -1014,14 +1014,24 @@ impl Surface {
     ) -> Value {
         let mine: Vec<&AccountRow> = accounts.iter().filter(|row| row.provider == id).collect();
         // The free lane serves without an account row; its shared account still counts.
-        let shared_ready = shared.is_some_and(|account| account.status == AccountStatus::Active);
+        // A provider refreshes a passed access-token expiry on use (freecode and antigravity
+        // both refresh before the token lapses), so expiry alone is not a reason to drop it.
+        // Per-model cooldowns do not count either: one cooling model leaves the account usable.
+        let blocked = |account: &AccountId| self.router().account_blocked(account);
+        let shared_ready = shared.is_some_and(|account| {
+            account.status == AccountStatus::Active && !blocked(&account.id)
+        });
         let total = mine.len() + usize::from(shared.is_some());
         let ready = mine
             .iter()
-            .filter(|row| !row.disabled && row.status == AccountStatus::Active)
+            .filter(|row| !row.disabled && row.status == AccountStatus::Active && !blocked(&row.id))
             .count()
             + usize::from(shared_ready);
-        let health = provider_health(enabled, ready, &mine, shared.is_some());
+        // A disabled account is deliberately off, so it neither serves nor makes the
+        // provider look limited; every other unready account does.
+        let disabled = mine.iter().filter(|row| row.disabled).count();
+        let managed = mine.len() - disabled + usize::from(shared.is_some());
+        let health = provider_health(enabled, ready, total, ready < managed);
         let policy = self.policy_for(id);
         let mut settings = self
             .inner
@@ -1046,6 +1056,8 @@ impl Surface {
             "enabled": enabled,
             "health": health,
             "accounts_ready": ready,
+            "accounts_blocked": managed - ready,
+            "accounts_disabled": disabled,
             "accounts_total": total,
             "models": model_count,
             "endpoint": format!("/p/{id}/v1"),
@@ -4598,27 +4610,16 @@ fn model_status(row: &ob_store::ModelRow) -> &'static str {
     if row.state == "gone" { "down" } else { "ok" }
 }
 
-fn provider_health(
-    enabled: bool,
-    ready: usize,
-    accounts: &[&AccountRow],
-    has_shared: bool,
-) -> &'static str {
+fn provider_health(enabled: bool, ready: usize, total: usize, limited: bool) -> &'static str {
     if !enabled {
         return "down";
     }
-    if accounts.is_empty() && !has_shared {
+    if total == 0 {
         return "idle";
     }
     if ready == 0 {
         return "down";
     }
-    let limited = accounts.iter().any(|row| {
-        matches!(
-            row.status,
-            AccountStatus::Cooling | AccountStatus::Exhausted | AccountStatus::Degraded
-        )
-    });
     if limited { "limited" } else { "healthy" }
 }
 

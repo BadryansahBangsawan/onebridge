@@ -357,6 +357,16 @@ impl Runtime {
         state.last_used.is_some_and(|at| at.elapsed() <= window)
     }
 
+    /// Whether a cooldown that covers every model of this account is active now. Per-model
+    /// cooldowns do not count; one cooling model leaves the account usable.
+    pub(crate) fn account_cooldown_active(&self, now: Instant) -> bool {
+        let state = lock(&self.state);
+        state
+            .account_cooldown
+            .as_ref()
+            .is_some_and(|cooldown| cooldown.until > now)
+    }
+
     /// The active cooldown that clears last, as `(epoch_ms, upstream code)`, so account JSON
     /// can show when the account is fully out of cooldown. `None` when nothing is cooling.
     pub(crate) fn cooldown_snapshot(&self, now: Instant) -> Option<(i64, Option<String>)> {

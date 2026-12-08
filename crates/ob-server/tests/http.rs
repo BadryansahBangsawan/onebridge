@@ -38,7 +38,7 @@ use ob_server::{
         InstanceSpec, Notifier, SessionReset, Surface,
     },
 };
-use ob_store::{MasterKey, MasterKeySource, NewAccount, Scope, Store};
+use ob_store::{AccountPatch, MasterKey, MasterKeySource, NewAccount, Scope, Store};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -1573,6 +1573,150 @@ async fn a_shared_account_counts_for_health_and_readiness() {
     assert_eq!(free["accounts_total"], 1, "{free}");
     assert_eq!(free["accounts_ready"], 1, "{free}");
     assert_eq!(free["health"], "healthy", "{free}");
+}
+
+fn provider_row<'a>(value: &'a Value, id: &str) -> &'a Value {
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["id"] == id)
+        .unwrap_or_else(|| panic!("{id} is missing from {value}"))
+}
+
+#[tokio::test]
+async fn a_model_cooldown_does_not_make_an_account_unready() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Error(ChatError::new(Kind::RateLimit, "slow down").with_code("rate_limited")),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+
+    let (status, value) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let fake = provider_row(&value, "fake");
+    assert_eq!(fake["accounts_total"], 1, "{fake}");
+    assert_eq!(fake["accounts_ready"], 1, "{fake}");
+    assert_eq!(fake["accounts_blocked"], 0, "{fake}");
+    assert_eq!(fake["health"], "healthy", "{fake}");
+}
+
+#[tokio::test]
+async fn account_wide_scopes_make_the_account_unready() {
+    for code in ["ip_blocked", "global_cap", "hourly_ceiling"] {
+        let provider = Arc::new(TestProvider::with_model("freepi", "model"));
+        provider.behave(
+            "a",
+            Behaviour::Error(
+                ChatError::new(Kind::RateLimit, "blocked")
+                    .with_code(code)
+                    .with_retry_after(Duration::from_secs(60)),
+            ),
+        );
+        let harness = build_harness(
+            provider,
+            HarnessOptions {
+                accounts: vec![account("freepi", "a", 0, None)],
+                ..HarnessOptions::default()
+            },
+        )
+        .await;
+
+        let (status, body) = chat(&harness, chat_body("freepi/model", false, false)).await;
+        assert!(!status.is_success(), "{code}: {body}");
+
+        let (status, value) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let row = provider_row(&value, "freepi");
+        assert_eq!(row["accounts_ready"], 0, "{code}: {row}");
+        assert_eq!(row["accounts_blocked"], 1, "{code}: {row}");
+        assert_eq!(row["health"], "down", "{code}: {row}");
+    }
+}
+
+#[tokio::test]
+async fn provider_health_is_limited_when_some_accounts_cannot_serve() {
+    for account_status in [
+        AccountStatus::Expired,
+        AccountStatus::Paused,
+        AccountStatus::Quarantined,
+    ] {
+        let provider = Arc::new(TestProvider::with_model("fake", "model"));
+        let harness = build_harness(
+            provider,
+            HarnessOptions {
+                accounts: vec![account("fake", "a", 0, None), account("fake", "b", 0, None)],
+                ..HarnessOptions::default()
+            },
+        )
+        .await;
+        let rows = harness.store.list_accounts().unwrap();
+        let b = rows.iter().find(|row| row.name == "b").unwrap();
+        harness
+            .store
+            .update_account(
+                &b.id,
+                AccountPatch {
+                    status: Some((account_status, None)),
+                    ..AccountPatch::default()
+                },
+            )
+            .unwrap();
+
+        let (status, value) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let fake = provider_row(&value, "fake");
+        assert_eq!(fake["accounts_ready"], 1, "{account_status:?}: {fake}");
+        assert_eq!(fake["health"], "limited", "{account_status:?}: {fake}");
+    }
+}
+
+#[tokio::test]
+async fn a_model_cooldown_does_not_reduce_provider_readiness() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Error(ChatError::new(Kind::RateLimit, "slow down").with_code("rate_limited")),
+    );
+    provider.behave(
+        "b",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "model".to_string(),
+            },
+            ChatEvent::Delta("hi".to_string()),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None), account("fake", "b", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, value) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let fake = provider_row(&value, "fake");
+    assert_eq!(fake["accounts_ready"], 2, "{fake}");
+    assert_eq!(fake["accounts_blocked"], 0, "{fake}");
+    assert_eq!(fake["health"], "healthy", "{fake}");
 }
 
 #[tokio::test]
