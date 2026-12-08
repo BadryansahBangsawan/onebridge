@@ -961,6 +961,58 @@ async fn a_catalog_miss_on_every_account_is_a_404_model_not_found() {
     }
 }
 
+/// Live Gemini (round 6): `b` has the model but is cooling, `a` lacks it. The client must get
+/// the cooling answer (429 + Retry-After), never 404 "model does not exist".
+#[tokio::test]
+async fn a_catalog_miss_while_the_other_account_cools_is_a_429_with_retry_after() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Error(
+            ChatError::new(
+                Kind::Conversation,
+                "gemini model model is not in the live registry; sync the catalog first",
+            )
+            .with_code("model_not_found")
+            .with_status(404),
+        ),
+    );
+    provider.behave(
+        "b",
+        Behaviour::Error(
+            ChatError::new(Kind::RateLimit, "slow down").with_retry_after(Duration::from_secs(60)),
+        ),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None), account("fake", "b", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    // The first request cools `b`; every later one finds only `a`, which lacks the model.
+    for (turn, stream) in [false, false, true].into_iter().enumerate() {
+        let req = authorized(
+            json_request(
+                Method::POST,
+                "/v1/chat/completions",
+                &chat_body("fake/model", stream, false),
+            ),
+            &harness.token,
+        );
+        let (status, headers, bytes) = call(&harness.router, req).await;
+        let body = String::from_utf8_lossy(&bytes);
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "turn {turn}: {body}");
+        assert!(
+            headers.get("retry-after").is_some(),
+            "turn {turn}: no Retry-After"
+        );
+        assert!(!body.contains("model_not_found"), "turn {turn}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn request_detail_has_a_per_attempt_path_and_offsets() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));

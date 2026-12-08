@@ -932,8 +932,21 @@ impl Router {
             {
                 Ok(admission) => admission,
                 // Local gate rejections and exhausted candidates never hide the last real
-                // upstream failure.
-                Err(error) => return Err(last_error.unwrap_or(error)),
+                // upstream failure. A per-account refusal is not one: when accounts that may
+                // serve were skipped for cooldown, quota or limits, their answer (429 with
+                // Retry-After) wins over this account's refusal (404 `model_not_found`).
+                Err(error) => {
+                    return Err(match last_error {
+                        Some(last)
+                            if last.kind == Kind::Conversation
+                                && matches!(error.kind, Kind::RateLimit | Kind::Quota) =>
+                        {
+                            error
+                        }
+                        Some(last) => last,
+                        None => error,
+                    });
+                }
             };
             let account = admission.runtime.account();
             let account_id = account.id.clone();
