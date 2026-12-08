@@ -1561,9 +1561,11 @@ impl Job for WarmJob {
                     fetched.elapsed() >= inner.config.catalog_ttl || models.is_empty()
                 });
             if stale {
+                // `reuse`: a chat that held `catalog_lock` while this job reached the gate has
+                // already filled the cache, so the job must not send a second `otAQ7b`.
                 let _ = self
                     .provider
-                    .fetch_catalog(&client, &account, &state, &tokens, false)
+                    .fetch_catalog(&client, &account, &state, &tokens, true)
                     .await;
             }
         }

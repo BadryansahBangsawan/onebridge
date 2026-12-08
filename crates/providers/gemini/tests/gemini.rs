@@ -26,10 +26,14 @@ fn cookie() -> String {
 }
 
 fn account(secret: String) -> Account {
+    account_with("acct-1", secret)
+}
+
+fn account_with(id: &str, secret: String) -> Account {
     Account {
-        id: AccountId("acct-1".to_string()),
+        id: AccountId(id.to_string()),
         provider: "gemini".to_string(),
-        name: "main".to_string(),
+        name: id.to_string(),
         label: None,
         group: None,
         plan: None,
@@ -409,6 +413,62 @@ async fn the_warm_job_touches_no_jar_before_the_live_set_is_known() {
     provider.retain_accounts(std::slice::from_ref(&account));
     warm().run().await.unwrap();
     assert_eq!(count_requests(&upstream, "rpcids=otAQ7b"), 2);
+}
+
+/// The catalog gate is single-flight both ways: when a chat holds `catalog_lock` and fills the
+/// catalog while the warm job waits at the gate, the job must reuse that result instead of
+/// sending a second `otAQ7b` (review finding 9).
+#[tokio::test]
+async fn the_warm_job_reuses_a_catalog_refreshed_while_it_waited_for_the_lock() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture_at(200_000),
+        models_fixture_at(300_000).header_delay(300),
+    ])
+    .await
+    .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        catalog_ttl: Duration::from_millis(50),
+        initial_req_id: Some(100_000),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    provider.retain_accounts(std::slice::from_ref(&account));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // A forced sync (`models()`) takes the catalog gate and keeps it across a 300 ms fetch.
+    let force = provider.clone();
+    let forced_account = account.clone();
+    let refresh = tokio::spawn(async move { force.models(&forced_account).await });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while count_requests(&upstream, "rpcids=otAQ7b") < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the forced catalog sync never reached the upstream"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Starts while the forced fetch is still open, so the job waits at the gate.
+    provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_warm")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
+    refresh.await.unwrap().unwrap();
+    assert_eq!(
+        count_requests(&upstream, "rpcids=otAQ7b"),
+        2,
+        "the warm job sent a second catalog RPC after the catalog it waited on became fresh"
+    );
 }
 
 #[tokio::test]
