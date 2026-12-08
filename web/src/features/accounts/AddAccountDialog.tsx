@@ -17,6 +17,7 @@ import {
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { type Account, ApiError, api, type LoginStart, type NewAccount } from "../../lib/api";
 import { accountSecondary, accountTitle, kindLabel } from "../../lib/entities";
+import { isLoginFlowProvider } from "../../lib/providerHealth";
 import { loginPollQuery, peersQuery, providersQuery } from "../../lib/queries";
 import { formatCountdown } from "../../lib/useNow";
 import { useOnce } from "../../lib/useOnce";
@@ -178,6 +179,7 @@ export function AddAccountDialog({
   const [showKey, setShowKey] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [touched, setTouched] = useState(false);
+  const [keyBlurred, setKeyBlurred] = useState(false);
   const [session, setSession] = useState<LoginStart | null>(null);
   const [loginNotice, setLoginNotice] = useState<LoginNotice | null>(null);
 
@@ -229,6 +231,7 @@ export function AddAccountDialog({
         provider: vars.body.provider,
         hostName: hostNameFor(vars.peerId),
         targetPeer: vars.peerId ?? null,
+        reloginName: reloginAccount ? accountTitle(reloginAccount) : undefined,
       });
       finishAndClose();
     },
@@ -251,6 +254,7 @@ export function AddAccountDialog({
     setShowKey(false);
     setShowAdvanced(false);
     setTouched(false);
+    setKeyBlurred(false);
     setSession(null);
     setLoginNotice(null);
     startLogin.reset();
@@ -285,6 +289,7 @@ export function AddAccountDialog({
     setProvider(next);
     setMethod(defaultMethodFor(next, caps.browser_login));
     setTouched(false);
+    setKeyBlurred(false);
     setLoginNotice(null);
     startLogin.reset();
     createAccount.reset();
@@ -294,6 +299,7 @@ export function AddAccountDialog({
     if (next === "browser" && !caps.browser_login) return;
     setMethod(next);
     setTouched(false);
+    setKeyBlurred(false);
     setLoginNotice(null);
     startLogin.reset();
     createAccount.reset();
@@ -327,7 +333,7 @@ export function AddAccountDialog({
       ? "Name the account so you can tell it apart later."
       : null;
   const keyError =
-    touched && method === "apikey"
+    (touched || keyBlurred) && method === "apikey"
       ? provider === "commandcode"
         ? commandcodeKeyError(secret)
         : !secret.trim()
@@ -422,6 +428,8 @@ export function AddAccountDialog({
           </>
         ) : createAccount.isPending ? (
           "Checking…"
+        ) : isRelogin && method === "apikey" ? (
+          "Update key"
         ) : (
           "Add account"
         )}
@@ -433,10 +441,18 @@ export function AddAccountDialog({
     <Dialog
       open={open}
       onClose={close}
-      title={isRelogin ? "Log in again" : "Add account"}
+      title={
+        reloginAccount
+          ? isLoginFlowProvider(reloginAccount.provider)
+            ? "Log in again"
+            : "Update API key"
+          : "Add account"
+      }
       subtitle={
         reloginAccount
-          ? `Replace the credentials for ${accountTitle(reloginAccount)} (${accountSecondary(reloginAccount)}).`
+          ? isLoginFlowProvider(reloginAccount.provider)
+            ? `Replace the credentials for ${accountTitle(reloginAccount)} (${accountSecondary(reloginAccount)}).`
+            : `Replace the API key for ${accountTitle(reloginAccount)}.`
           : undefined
       }
       width={600}
@@ -657,6 +673,9 @@ export function AddAccountDialog({
                     type={showKey ? "text" : "password"}
                     value={secret}
                     onChange={(e) => setSecret(e.target.value)}
+                    onBlur={() => {
+                      if (secret.trim()) setKeyBlurred(true);
+                    }}
                     className="pr-11 num"
                     autoComplete="off"
                     spellCheck={false}

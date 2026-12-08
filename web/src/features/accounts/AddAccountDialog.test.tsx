@@ -659,4 +659,104 @@ describe("AddAccountDialog", () => {
     expect(startBody).toMatchObject({ provider: "freepi", account_id: "acc-fp-42" });
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it("offers API key only for Command Code (no login buttons), shows bad-key errors on blur and submit, and submits valid user_ keys", async () => {
+    let submittedBody: Record<string, unknown> | null = null;
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+      if (path === "/api/admin/peers") return jsonReply(200, []);
+      if (path === "/api/admin/accounts" && init?.method === "POST") {
+        submittedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return jsonReply(201, { id: "acc-cc-1", provider: "commandcode", name: "cc-main" });
+      }
+      return jsonReply(404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const onClose = vi.fn();
+    renderDialog({ browserLogin: true, initialProvider: "commandcode", onClose });
+    await waitFor(() => expect(screen.getByLabelText("API key")).toBeTruthy());
+
+    // API key only: no browser launch, OAuth sign-in, or cookie paste controls.
+    expect(screen.queryByRole("button", { name: /Launch browser/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Sign in/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Isolated browser/i })).toBeNull();
+    expect(screen.queryByLabelText("Cookies")).toBeNull();
+
+    const keyInput = screen.getByLabelText("API key") as HTMLInputElement;
+    // Inline bad-key error appears on blur before submit, keeps input, and clears when fixed.
+    fireEvent.change(keyInput, { target: { value: "sk-not-commandcode" } });
+    fireEvent.blur(keyInput);
+    expect(screen.getByText(/Command Code API keys start with user_/i)).toBeTruthy();
+    expect(keyInput.getAttribute("aria-invalid")).toBe("true");
+    expect(keyInput.value).toBe("sk-not-commandcode");
+
+    // Bare "user_" prefix is also rejected on submit and never calls login or accounts endpoints.
+    fireEvent.change(keyInput, { target: { value: "user_" } });
+    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "cc-main" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add account" }));
+    expect(screen.getByText(/Command Code API keys start with user_/i)).toBeTruthy();
+    expect(fetchMock.mock.calls.some(([p]) => p === "/api/admin/login/start")).toBe(false);
+    expect(fetchMock.mock.calls.some(([p]) => p === "/api/admin/accounts")).toBe(false);
+
+    // Valid user_ key clears error and submits to POST /api/admin/accounts.
+    fireEvent.change(keyInput, { target: { value: "user_valid_abc123" } });
+    expect(screen.queryByText(/Command Code API keys start with user_/i)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Add account" }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(submittedBody).toMatchObject({
+      provider: "commandcode",
+      name: "cc-main",
+      secret: "user_valid_abc123",
+    });
+  });
+
+  it("shows Update API key (never Log in again) when replacing an expired Command Code key", async () => {
+    const expiredCc: Account = {
+      id: "acc-cc-exp",
+      provider: "commandcode",
+      name: "cc-main",
+      label: "Main CC",
+      group: "go",
+      plan: "",
+      priority: 1,
+      status: "expired",
+      status_reason: "auth_failed",
+      quota: [],
+      details: {},
+      proxy_url_set: false,
+      secret_hint: "1234",
+      created_at_ms: 1700000000000,
+    };
+    let submittedBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/accounts" && init?.method === "POST") {
+          submittedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(200, { ...expiredCc, status: "active" });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const onClose = vi.fn();
+    renderDialog({ browserLogin: true, reloginAccount: expiredCc, onClose });
+
+    expect(screen.getByRole("heading", { name: "Update API key" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Sign in/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Launch browser/i })).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("API key"), { target: { value: "user_fresh_key" } });
+    fireEvent.click(screen.getByRole("button", { name: "Update key" }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(submittedBody).toMatchObject({
+      provider: "commandcode",
+      name: "cc-main",
+      secret: "user_fresh_key",
+    });
+  });
 });
