@@ -211,11 +211,11 @@ export function UsagePage() {
             <Skeleton key={k} className="h-[112px]" />
           ))}
         </div>
-        <div className="mt-4 grid gap-4 xl:grid-cols-[minmax(0,1fr)_372px]">
+        <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_372px]">
           <Skeleton className="h-[240px]" />
           <Skeleton className="h-[240px]" />
         </div>
-        <div className="mt-4 grid gap-4 xl:grid-cols-[minmax(0,1fr)_440px]">
+        <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_440px]">
           <Skeleton className="h-[260px]" />
           <Skeleton className="h-[260px]" />
         </div>
@@ -413,7 +413,10 @@ export function UsagePage() {
         </StaggerItem>
       </Stagger>
 
-      <Reveal delay={0.05} className="mt-4 grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_372px]">
+      <Reveal
+        delay={0.05}
+        className="mt-4 grid grid-cols-1 items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_372px]"
+      >
         <section className="panel flex h-full flex-col p-4 sm:p-[22px]" aria-labelledby="heatmap-title">
           <div className="mb-3 flex items-center justify-between gap-3 sm:mb-4 sm:items-end">
             <div>
@@ -489,7 +492,10 @@ export function UsagePage() {
         </section>
       </Reveal>
 
-      <Reveal delay={0.1} className="mt-4 grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_440px]">
+      <Reveal
+        delay={0.1}
+        className="mt-4 grid grid-cols-1 items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_440px]"
+      >
         <section className="panel hidden h-full flex-col p-[22px] md:flex" aria-labelledby="trend-title">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>

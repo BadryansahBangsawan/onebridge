@@ -60,7 +60,11 @@ export function AutoPanel({
       )}
 
       {profiles.isPending && (
-        <div className="grid gap-3 sm:grid-cols-2" role="status" aria-label="Loading auto profiles">
+        <div
+          className="grid grid-cols-1 gap-3 sm:grid-cols-2"
+          role="status"
+          aria-label="Loading auto profiles"
+        >
           {[0, 1, 2, 3].map((i) => (
             <Skeleton key={i} className="h-[116px]" />
           ))}
@@ -91,7 +95,7 @@ export function AutoPanel({
       )}
 
       {all.length > 0 && (
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {all.map((p) => {
             const top = p.candidates[0];
             const topProv = top?.model.split("/")[0] ?? "gemini";

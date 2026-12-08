@@ -201,7 +201,7 @@ function ProfileForm({
 
   return (
     <form id="auto-profile-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
-      <div className="grid gap-3.5 sm:grid-cols-[1.75fr_1fr]">
+      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-[1.75fr_1fr]">
         <Field label={profile ? "Profile name (immutable)" : "Profile name"} error={errors.name}>
           {(ids) => (
             <div className="relative">
@@ -350,7 +350,7 @@ function ProfileForm({
           Provider allow / deny filters
         </button>
         {showProviders && (
-          <div className="grid gap-3 rounded-[14px] border border-line-2 bg-panel-2/60 p-3.5 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 rounded-[14px] border border-line-2 bg-panel-2/60 p-3.5 sm:grid-cols-2">
             <Field label="Allow providers">
               {(ids) => (
                 <TextInput

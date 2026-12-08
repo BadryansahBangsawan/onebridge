@@ -316,7 +316,7 @@ function BudgetForm({
       {providers.length === 0 && Object.keys(form.budgets).length === 0 ? (
         <p className="text-[13px] text-fg-2">Add a provider first; its budget appears here.</p>
       ) : (
-        <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 lg:grid-cols-4">
           {Object.keys(form.budgets).map((id) => (
             <Field key={id} label={labelFor(id)}>
               {(ids) => (

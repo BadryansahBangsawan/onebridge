@@ -776,7 +776,7 @@ export function AddAccountDialog({
             </Field>
           )}
 
-          <div className="grid gap-3.5 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
             <Field
               label={method === "browser" || method === "login" ? "Account name (optional)" : "Account name"}
               error={nameError ?? undefined}
@@ -1162,7 +1162,7 @@ function SessionStep({
             )}
 
             {primaryUrl && (
-              <div className="grid gap-2.5 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <a
                   href={primaryUrl}
                   target="_blank"

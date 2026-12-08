@@ -131,7 +131,7 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
       }
     >
       <form id="add-provider" onSubmit={submit} noValidate className="flex flex-col gap-4">
-        <div className="grid gap-3.5 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           <Field label="Display name">
             {(ids) => (
               <TextInput
@@ -242,7 +242,7 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
           </Field>
         )}
 
-        <div className="grid gap-3.5 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           <div className="flex flex-col gap-[7px]">
             <span className="text-[13px] font-medium text-fg-2">Model catalog source</span>
             <Segmented
@@ -358,7 +358,7 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
                   />
                 )}
               </Field>
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <Field label="RPM limit" error={errors.rpm}>
                   {(ids) => (
                     <TextInput

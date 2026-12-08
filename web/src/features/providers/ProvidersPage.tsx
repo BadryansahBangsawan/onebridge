@@ -180,7 +180,7 @@ export function ProvidersPage() {
 
       {providers.isPending && (
         <div
-          className="grid gap-4 md:grid-cols-2 xl:grid-cols-3"
+          className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
           role="status"
           aria-label="Loading providers"
         >
@@ -280,7 +280,7 @@ export function ProvidersPage() {
       )}
 
       {builtinProviders.length > 0 && (
-        <Stagger className="grid min-w-0 gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <Stagger className="grid grid-cols-1 min-w-0 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {builtinProviders.map((p) => {
             const ext = testResults[p.id];
             return (

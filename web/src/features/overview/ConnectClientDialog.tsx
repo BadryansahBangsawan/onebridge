@@ -71,7 +71,7 @@ export function ConnectClientDialog({ open, onClose }: { open: boolean; onClose:
       }
     >
       <div className="flex flex-col gap-4">
-        <div className="grid gap-3.5 sm:grid-cols-[1.55fr_1fr]">
+        <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-[1.55fr_1fr]">
           <div className="flex flex-col gap-1.5">
             <span className="text-xs font-medium text-fg-2">Unified Base URL</span>
             <div className="flex h-11 items-center justify-between gap-2 rounded-xl border border-line-2 bg-well pr-1.5 pl-3.5">

@@ -319,7 +319,11 @@ export function AccountsPage() {
       />
 
       {accounts.isPending && (
-        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" role="status" aria-label="Loading accounts">
+        <div
+          className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4"
+          role="status"
+          aria-label="Loading accounts"
+        >
           {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
             <Skeleton key={i} className="h-[220px]" />
           ))}
@@ -498,7 +502,7 @@ export function AccountsPage() {
             </section>
           ) : (
             <>
-              <Stagger className="grid min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+              <Stagger className="grid grid-cols-1 min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-4">
                 {current.items.map((a) => (
                   <StaggerItem key={a.id}>
                     <AccountCard

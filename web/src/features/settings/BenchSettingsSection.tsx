@@ -107,7 +107,7 @@ function BenchBudgetEditor({
       {providers.length === 0 && Object.keys(form.budgets).length === 0 ? (
         <p className="text-[13px] text-fg-3">Add a provider first; its nightly budget appears here.</p>
       ) : (
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {Object.keys(form.budgets).map((id) => (
             <Field key={id} label={labelFor(id)}>
               {(ids) => (

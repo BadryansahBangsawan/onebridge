@@ -167,7 +167,7 @@ export function PromptForm({
         </div>
       ) : (
         <>
-          <div className="grid gap-4 sm:grid-cols-[150px_1fr]">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-[150px_1fr]">
             <Field label="Applies to">
               {({ id }) => (
                 <Select
