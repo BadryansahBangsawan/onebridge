@@ -1844,3 +1844,80 @@ async fn dynamic_lease_acquired_while_waiting_for_refresh_lock_blocks_refresh() 
         "must not issue a second /token POST after lease became active"
     );
 }
+
+#[tokio::test]
+async fn models_skips_weekly_quota_rpc_and_warms_quota_cache() {
+    // 1. models() with no quotaInfo must NOT fire retrieveUserQuotaSummary.
+    let up1 = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            r#"{"models":{"gemini-4-neon":{"displayName":"Neon","maxInputTokens":128000}}}"#,
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:retrieveUserQuotaSummary", 200)
+            .chunk(r#"{"groups":[]}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let p1 = make_provider(&up1).await;
+    let account = make_account(&credential("tok", 3_600_000));
+    let models = p1.models(&account).await.unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(
+        up1.requests().len(),
+        1,
+        "models() must not call retrieveUserQuotaSummary when quotaInfo is absent"
+    );
+
+    // 2. models() with quotaInfo warms quota_cache so an immediate quota() costs 0 round trips.
+    let up2 = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            std::fs::read_to_string("tests/fixtures/available-models.json").unwrap(),
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            std::fs::read_to_string("tests/fixtures/available-models.json").unwrap(),
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let p2 = make_provider(&up2).await;
+    let _ = p2.models(&account).await.unwrap();
+    let quota = p2.quota(&account).await.unwrap();
+    assert_eq!(quota.buckets.len(), 2);
+    assert_eq!(
+        up2.requests().len(),
+        1,
+        "quota() right after models() must reuse the warmed quota_cache"
+    );
+}
+
+#[tokio::test]
+async fn quota_cache_expires_immediately_when_zero_bucket_reset_passes() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            r#"{"models":{"gemini-4-neon":{"displayName":"Neon","quotaInfo":{"remaining_fraction":0.0,"reset_time":"2020-01-01T00:00:00Z"}}}}"#,
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            r#"{"models":{"gemini-4-neon":{"displayName":"Neon","quotaInfo":{"remainingFraction":1.0,"resetTime":"2099-01-01T00:00:00Z"}}}}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("tok", 3_600_000));
+
+    let first = provider.quota(&account).await.unwrap();
+    assert_eq!(first.buckets.len(), 1);
+    assert_eq!(first.buckets[0].remaining, 0.0);
+
+    // Even inside the 30 s cache TTL, a 0% bucket whose resetTime already passed must re-fetch.
+    let second = provider.quota(&account).await.unwrap();
+    assert_eq!(
+        second.buckets[0].remaining, 1.0,
+        "cached 0% bucket with passed reset_at_ms must expire immediately"
+    );
+    assert_eq!(upstream.requests().len(), 2);
+}

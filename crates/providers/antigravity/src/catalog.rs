@@ -18,6 +18,7 @@ pub async fn fetch_available(
     config: &AntigravityConfig,
     token: &str,
     project: &str,
+    include_weekly_fallback: bool,
 ) -> Result<Available, ChatError> {
     let url = format!("{}/v1internal:fetchAvailableModels", config.prod_base);
     let mut body = serde_json::Map::new();
@@ -78,7 +79,7 @@ pub async fn fetch_available(
         .models
         .sort_by(|left, right| left.id.cmp(&right.id));
 
-    if quota_seen == 0 {
+    if include_weekly_fallback && quota_seen == 0 {
         match weekly_quota(client, config, token, project).await {
             Ok(weekly) => available.quota.extend(weekly),
             Err(error)
@@ -221,9 +222,13 @@ pub fn quota_from(available: Available) -> Quota {
 fn quota_bucket(id: &str, quota: &Value, now_ms: i64) -> Option<QuotaBucket> {
     let reset_at_ms = quota
         .get("resetTime")
+        .or_else(|| quota.get("reset_time"))
         .and_then(Value::as_str)
         .and_then(crate::time::rfc3339_ms);
-    let fraction = quota.get("remainingFraction").and_then(Value::as_f64);
+    let fraction = quota
+        .get("remainingFraction")
+        .or_else(|| quota.get("remaining_fraction"))
+        .and_then(Value::as_f64);
     // A missing fraction with a reset still in the future means zero: this is how the backend
     // reports an exhausted model (9router `RefreshAntigravityQuota`).
     let remaining = match fraction {

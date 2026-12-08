@@ -470,12 +470,14 @@ impl AntigravityProvider {
         credential: &mut Credential,
         client: &reqwest::Client,
         project: &str,
+        include_weekly_fallback: bool,
     ) -> Result<crate::catalog::Available, ChatError> {
         match crate::catalog::fetch_available(
             client,
             &self.config,
             &credential.access_token,
             project,
+            include_weekly_fallback,
         )
         .await
         {
@@ -490,6 +492,7 @@ impl AntigravityProvider {
                     &self.config,
                     &credential.access_token,
                     project,
+                    include_weekly_fallback,
                 )
                 .await
             }
@@ -766,8 +769,25 @@ impl Provider for AntigravityProvider {
             .project_with_refresh(account, &mut credential, &client)
             .await?;
         let available = self
-            .fetch_available_with_refresh(account, &mut credential, &client, &project)
+            .fetch_available_with_refresh(account, &mut credential, &client, &project, false)
             .await?;
+        if account.id.0 != "pending"
+            && !self.config.quota_cache_ttl.is_zero()
+            && !available.quota.is_empty()
+        {
+            self.quota_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(
+                    account.id.clone(),
+                    (
+                        Quota {
+                            buckets: available.quota,
+                        },
+                        Instant::now(),
+                    ),
+                );
+        }
         Ok(available
             .models
             .into_iter()
@@ -874,6 +894,7 @@ impl Provider for AntigravityProvider {
                 .cloned();
             if let Some((quota, fetched_at)) = cached
                 && fetched_at.elapsed() < self.config.quota_cache_ttl
+                && !quota_reset_passed(&quota, credential::now_ms())
             {
                 return Ok(quota);
             }
@@ -884,7 +905,7 @@ impl Provider for AntigravityProvider {
             .project_with_refresh(account, &mut credential, &client)
             .await?;
         let available = self
-            .fetch_available_with_refresh(account, &mut credential, &client, &project)
+            .fetch_available_with_refresh(account, &mut credential, &client, &project, true)
             .await?;
         let quota = crate::catalog::quota_from(available);
         if !is_pending && !self.config.quota_cache_ttl.is_zero() {
@@ -939,6 +960,12 @@ impl Provider for AntigravityProvider {
     fn login(&self) -> Option<&dyn ob_core::provider::Loginer> {
         Some(self)
     }
+}
+
+fn quota_reset_passed(quota: &Quota, now_ms: i64) -> bool {
+    quota.buckets.iter().any(|bucket| {
+        bucket.remaining <= 0.0 && bucket.reset_at_ms.is_some_and(|reset| reset <= now_ms)
+    })
 }
 
 fn leased_error() -> ChatError {
