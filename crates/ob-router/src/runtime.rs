@@ -351,12 +351,15 @@ impl Runtime {
                 }
             }
             // Even a failure that does not cool keeps its `last_fail`, and the snapshot lets
-            // the stall tracker undo that when the whole conversation is at fault.
+            // the stall tracker undo that when the whole conversation is at fault. It also
+            // remembers whether a cooldown was installed, so the rollback never removes or
+            // overwrites a cooldown another request installed afterwards.
             Some(FailureSnapshot {
                 runtime: Arc::clone(self),
                 model: model.to_string(),
                 previous,
                 previous_fail,
+                cooled: cool,
             })
         } else {
             None
@@ -417,6 +420,8 @@ pub(crate) struct FailureSnapshot {
     model: String,
     previous: Option<Cooldown>,
     previous_fail: Option<Instant>,
+    /// Whether the failed attempt installed a cooldown of its own.
+    cooled: bool,
 }
 
 impl FailureSnapshot {
@@ -424,6 +429,11 @@ impl FailureSnapshot {
     pub(crate) fn rollback(&self) {
         let mut state = lock(&self.runtime.state);
         state.last_fail = self.previous_fail;
+        if !self.cooled {
+            // An empty stream does not cool, and the account may have been cooled by another
+            // request since: leave that cooldown alone.
+            return;
+        }
         match &self.previous {
             Some(cooldown) => {
                 state.cooldowns.insert(self.model.clone(), cooldown.clone());
