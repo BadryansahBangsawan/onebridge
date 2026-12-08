@@ -746,13 +746,47 @@ fn persisted_lane_trip(store: &Store) -> Option<ob_antigravity::LaneTrip> {
 
 /// Accounts the `agy` CLI owns: flagged `linked_to_agy`, or (on the Mac) carrying the refresh
 /// token of a saved agy profile. Leased accounts are never used or refreshed (PRD §5.7).
+///
+/// The set follows agy at run time (round 6): it is rebuilt as soon as agyp rewrites its
+/// profile index, and at least every [`LEASE_RESCAN`] for accounts added to the store.
 struct AgyLease {
+    store: Store,
+    vault_dir: Option<PathBuf>,
+    state: std::sync::Mutex<LeaseState>,
+}
+
+struct LeaseState {
     leased: HashSet<AccountId>,
+    index_mtime: Option<std::time::SystemTime>,
+    scanned_at: std::time::Instant,
+}
+
+/// Longest a store-side change (a new account carrying an agy profile's token) waits before
+/// the lease sees it; a change to agy's profile index is seen on the next check.
+const LEASE_RESCAN: Duration = Duration::from_secs(5);
+
+impl AgyLease {
+    fn index_mtime(&self) -> Option<std::time::SystemTime> {
+        let dir = self.vault_dir.as_ref()?;
+        std::fs::metadata(dir.join("profiles.json"))
+            .and_then(|meta| meta.modified())
+            .ok()
+    }
 }
 
 impl AccountLease for AgyLease {
     fn is_leased(&self, account: &AccountId) -> bool {
-        self.leased.contains(account)
+        let mtime = self.index_mtime();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if mtime != state.index_mtime || state.scanned_at.elapsed() >= LEASE_RESCAN {
+            state.leased = scan_agy_lease(&self.store, self.vault_dir.as_deref());
+            state.index_mtime = mtime;
+            state.scanned_at = std::time::Instant::now();
+        }
+        state.leased.contains(account)
     }
 }
 
@@ -773,9 +807,30 @@ fn build_agy_lease(store: &Store) -> AgyLease {
 }
 
 fn build_agy_lease_with(store: &Store, vault_dir: Option<PathBuf>) -> AgyLease {
+    let lease = AgyLease {
+        store: store.clone(),
+        vault_dir,
+        state: std::sync::Mutex::new(LeaseState {
+            leased: HashSet::new(),
+            index_mtime: None,
+            scanned_at: std::time::Instant::now(),
+        }),
+    };
+    {
+        let mut state = lease
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.index_mtime = lease.index_mtime();
+        state.leased = scan_agy_lease(store, lease.vault_dir.as_deref());
+    }
+    lease
+}
+
+fn scan_agy_lease(store: &Store, vault_dir: Option<&Path>) -> HashSet<AccountId> {
     let mut fingerprints = HashSet::new();
     if let Some(dir) = vault_dir {
-        let vault = ob_agy::Vault::new(dir, &ob_agy::keyring::SystemKeyring);
+        let vault = ob_agy::Vault::new(dir.to_path_buf(), &ob_agy::keyring::SystemKeyring);
         if let Ok(index) = vault.load_index() {
             for profile in index.profiles {
                 if !profile.fingerprint.trim().is_empty() {
@@ -815,7 +870,7 @@ fn build_agy_lease_with(store: &Store, vault_dir: Option<PathBuf>) -> AgyLease {
             leased.insert(row.id.clone());
         }
     }
-    AgyLease { leased }
+    leased
 }
 
 /// Persists every credential a provider rotates (PRD §5.5, §8).
@@ -1146,6 +1201,51 @@ mod tests {
         let key =
             MasterKey::load_or_create(MasterKeySource::File(&dir.join("master.key"))).unwrap();
         Store::open(&dir.join("onebridge.db"), key).unwrap()
+    }
+
+    /// Round 6: the lease follows agy at run time. A profile agyp saves after OneBridge
+    /// started leases the matching account at once, without a restart.
+    #[test]
+    fn a_profile_saved_after_start_leases_its_account_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let id = store
+            .upsert_account(ob_store::NewAccount {
+                provider: "antigravity".to_string(),
+                name: "pooled".to_string(),
+                identity: None,
+                label: None,
+                group: None,
+                plan: None,
+                proxy_url: None,
+                secret: Secret::new(br#"{"refresh_token":"refresh-late"}"#.to_vec()),
+                meta: serde_json::json!({}),
+            })
+            .unwrap();
+        let vault_dir = dir.path().join("agy-profiler");
+        let lease = build_agy_lease_with(&store, Some(vault_dir.clone()));
+        assert!(!lease.is_leased(&id));
+
+        let keyring = ob_agy::keyring::MemoryKeyring::default();
+        ob_agy::Vault::new(vault_dir, &keyring)
+            .save_index(&ob_agy::VaultIndex {
+                version: 1,
+                active: None,
+                profiles: vec![ob_agy::ProfileMeta {
+                    email: "late@example.com".to_string(),
+                    label: None,
+                    disabled: None,
+                    fingerprint: ob_agy::fingerprint("refresh-late"),
+                    added_at: "2026-12-08T00:00:00Z".to_string(),
+                    last_used: None,
+                }],
+            })
+            .unwrap();
+        assert!(
+            lease.is_leased(&id),
+            "an account agy now holds must be leased without a restart"
+        );
+        store.close().unwrap();
     }
 
     #[test]
