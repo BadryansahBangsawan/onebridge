@@ -82,6 +82,13 @@ pub(crate) async fn delete_provider(State(ctx): State<Ctx>, Path(id): Path<Strin
     empty(ctx.surface.delete_provider(&id))
 }
 
+pub(crate) async fn test_connection(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    result(ctx.surface.test_connection(body).await, false)
+}
+
 #[derive(Default, serde::Deserialize)]
 pub(crate) struct ProviderTestBody {
     #[serde(default)]
@@ -302,21 +309,29 @@ pub(crate) struct UsageQuery {
     days: Option<u32>,
     #[serde(default)]
     provider: Option<String>,
+    /// Filters every aggregate to one API key.
+    #[serde(default)]
+    key: Option<String>,
 }
 
 pub(crate) async fn usage(State(ctx): State<Ctx>, Query(query): Query<UsageQuery>) -> Response {
     let days = query.days.unwrap_or(7);
-    if !matches!(days, 7 | 30 | 112) {
-        return failure(ApiError::invalid("days must be 7, 30 or 112"));
+    if !matches!(days, 7 | 30 | 90 | 112) {
+        return failure(ApiError::invalid("days must be 7, 30, 90 or 112"));
     }
     result(
-        ctx.surface.usage_json(days, query.provider.as_deref()),
+        ctx.surface
+            .usage_json(days, query.provider.as_deref(), query.key.as_deref()),
         false,
     )
 }
 
 pub(crate) async fn overview(State(ctx): State<Ctx>) -> Response {
     result(ctx.surface.overview_json(), false)
+}
+
+pub(crate) async fn doctor(State(ctx): State<Ctx>) -> Response {
+    ok(ctx.surface.doctor_json())
 }
 
 // --- manage (.briefs/m3-manage-contract.md) ------------------------------------------------
