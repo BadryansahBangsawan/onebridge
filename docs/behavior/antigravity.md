@@ -52,3 +52,9 @@ Open: the raw appeal link has no owner-only channel yet (`ChatError` has no fiel
 - ToS bans and validation errors are classified on every RPC (catalog, weekly quota, onboarding); appeal URLs stay allow-listed and redacted.
 - A reactive 401 refresh is single-flight per account; the onboarded project is persisted through `CredentialSink`; a weekly bucket without `remainingFraction` but with a future reset is 0% (proto3 drops zeros); quota refresh is throttled; internal models are filtered from the catalog.
 - Login checks the OAuth client secret before it opens a listener or a browser, and a finished attempt no longer blocks the next one with 409. Still no live login in tests.
+
+## Linux host (checked 2026-12-08)
+
+- The provider itself reads no Keychain, agy profile or local file; the agy vault lease is macOS-only (`serve.rs` passes no vault off the Mac) and browser login is refused on a Linux host without `browser_login` (paste is the path). The default identity is `linux`/`amd64` (platform 3).
+- To run it on bbserver it needs, in the same restart: `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`, a residential `ONEBRIDGE_EGRESS_ANTIGRAVITY` (without egress the daemon refuses to start, `egress_required`), and `antigravity` in `ONEBRIDGE_PROVIDERS`; accounts come by paste or peer, never `onebridge import --from agy` (that reads the Mac's profiles).
+- Owner decision 2026-12-08: Antigravity runs on the Mac (home egress, local agy profiles); the Mac LaunchAgent carries `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`.

@@ -193,6 +193,17 @@ pub struct SyncOutcome {
     pub removed: usize,
 }
 
+/// Where a catalog sync's model list came from. A bundled static snapshot populates a provider
+/// before any account exists, and the first real-account sync replaces its stale rows right away
+/// instead of holding them through the 2-missed-syncs grace window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogSource {
+    /// Bundled fallback catalog used when a provider has no accounts yet.
+    Static,
+    /// Authoritative catalog fetched from at least one configured account.
+    Account,
+}
+
 /// One alias row (PRD §6.1): a model alias or an old client prefix.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AliasRow {
@@ -1083,10 +1094,35 @@ impl Store {
     /// the first time is `new`, one present on a later sync becomes `active`, and a model
     /// missing from two syncs in a row becomes `gone` without being deleted.
     pub fn sync_models(&self, provider: &str, models: &[Model]) -> Result<SyncOutcome> {
+        self.sync_models_from_source(provider, models, CatalogSource::Account)
+    }
+
+    /// Like [`sync_models`](Self::sync_models), recording whether the snapshot came from a
+    /// provider's static fallback or a real account. When an authoritative account sync follows a
+    /// static snapshot, rows absent from the account catalog are removed immediately instead of
+    /// waiting out the 2-missed-syncs grace window; normal account-to-account syncs keep the
+    /// grace window unchanged.
+    pub fn sync_models_from_source(
+        &self,
+        provider: &str,
+        models: &[Model],
+        source: CatalogSource,
+    ) -> Result<SyncOutcome> {
         let provider = provider.to_string();
         let models = models.to_vec();
         let now = db::now_ms();
         self.write(move |conn| {
+            let source_key = format!("catalog.{provider}.source");
+            let prev_was_static = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    [&source_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .is_some_and(|value| value == "\"static\"");
+            let replacing_static = prev_was_static && source == CatalogSource::Account;
+
             let mut existing: std::collections::HashMap<String, (String, u32)> =
                 std::collections::HashMap::new();
             {
@@ -1147,6 +1183,16 @@ impl Store {
                 if models.iter().any(|model| model.id == id) {
                     continue;
                 }
+                if replacing_static {
+                    conn.execute(
+                        "DELETE FROM models WHERE provider = ?1 AND id = ?2",
+                        params![provider, id],
+                    )?;
+                    if state != "gone" {
+                        outcome.removed += 1;
+                    }
+                    continue;
+                }
                 let missed = missed.saturating_add(1);
                 let mut next = state.as_str();
                 if missed >= 2 && state != "gone" {
@@ -1158,6 +1204,22 @@ impl Store {
                      WHERE provider = ?1 AND id = ?2",
                     params![provider, id, missed as i64, next],
                 )?;
+            }
+
+            match source {
+                CatalogSource::Static => {
+                    conn.execute(
+                        "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(key) DO UPDATE
+                         SET value = excluded.value, updated_at = excluded.updated_at",
+                        params![source_key, "\"static\"", now],
+                    )?;
+                }
+                CatalogSource::Account => {
+                    if prev_was_static {
+                        conn.execute("DELETE FROM settings WHERE key = ?1", [&source_key])?;
+                    }
+                }
             }
 
             Ok(outcome)

@@ -90,19 +90,51 @@ impl Catalog {
     }
 }
 
+/// The catalogue the old bridge advertises before (or without) an upstream
+/// fetch: the readable id clients imported, mapped onto the real `free` model.
+/// The upstream list cannot add `free` a second time under its raw id.
 fn builtin() -> Vec<Model> {
+    let mut caps = ob_core::Caps::default();
+    caps.flags.insert(
+        "upstream".to_string(),
+        Value::String(LEGACY_MODEL_UPSTREAM.to_string()),
+    );
     vec![Model {
-        id: LEGACY_MODEL_UPSTREAM.to_string(),
-        display: Some("Free".to_string()),
+        id: LEGACY_MODEL_ID.to_string(),
+        display: Some("DeepSeek 4.1 Flash 10-17".to_string()),
         context: None,
-        caps: Default::default(),
+        caps,
     }]
 }
 
+/// Upstream ids a declared model already advertises under a readable id. The
+/// old bridge's merge drops these so `free` does not show up beside the alias
+/// that reaches it.
+fn claimed_upstream(declared: &[Model]) -> Vec<String> {
+    declared
+        .iter()
+        .filter_map(|model| {
+            if model.id == LEGACY_MODEL_ID {
+                return Some(LEGACY_MODEL_UPSTREAM.to_string());
+            }
+            model
+                .caps
+                .flags
+                .get("upstream")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect()
+}
+
 fn merge(declared: Vec<Model>, upstream: Vec<Model>) -> Vec<Model> {
+    let claimed = claimed_upstream(&declared);
     let mut out = declared;
     for model in upstream {
-        if model.id.is_empty() || out.iter().any(|existing| existing.id == model.id) {
+        if model.id.is_empty()
+            || claimed.contains(&model.id)
+            || out.iter().any(|existing| existing.id == model.id)
+        {
             continue;
         }
         out.push(model);
@@ -200,7 +232,7 @@ mod tests {
     #[test]
     fn failed_refresh_keeps_the_last_good_list() {
         let catalog = Catalog::new();
-        assert_eq!(catalog.snapshot()[0].id, "free");
+        assert_eq!(catalog.snapshot()[0].id, LEGACY_MODEL_ID);
         catalog.store(vec![Model {
             id: "extra".into(),
             display: None,
@@ -210,9 +242,52 @@ mod tests {
         let snapshot = catalog.snapshot();
         assert_eq!(
             snapshot.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            vec!["extra", "free"]
+            vec![LEGACY_MODEL_ID, "extra"]
         );
         assert_eq!(catalog.fresh().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_builtin_advertises_the_old_bridge_model() {
+        let catalog = Catalog::new();
+        let builtin = catalog.snapshot();
+        assert_eq!(builtin.len(), 1);
+        assert_eq!(builtin[0].id, LEGACY_MODEL_ID);
+        assert_eq!(
+            builtin[0].display.as_deref(),
+            Some("DeepSeek 4.1 Flash 10-17")
+        );
+        assert_eq!(
+            catalog.upstream_model(LEGACY_MODEL_ID),
+            LEGACY_MODEL_UPSTREAM
+        );
+    }
+
+    #[test]
+    fn the_upstream_id_of_the_alias_is_not_advertised_twice() {
+        let catalog = Catalog::new();
+        catalog.store(vec![
+            Model {
+                id: LEGACY_MODEL_UPSTREAM.into(),
+                display: Some("Free".into()),
+                context: None,
+                caps: Default::default(),
+            },
+            Model {
+                id: "other-model".into(),
+                display: None,
+                context: None,
+                caps: Default::default(),
+            },
+        ]);
+        assert_eq!(
+            catalog
+                .snapshot()
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![LEGACY_MODEL_ID, "other-model"]
+        );
     }
 
     #[test]

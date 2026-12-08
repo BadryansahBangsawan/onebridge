@@ -4,7 +4,7 @@
 //! gateway — never a login. The cooldown ladder belongs to the router; this module only
 //! supplies the time upstream named, clamped to 30 minutes.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ob_core::{ChatError, Kind};
 use reqwest::header::HeaderMap;
@@ -25,8 +25,10 @@ pub(crate) fn map_upstream(status: u16, headers: &HeaderMap, body: &[u8]) -> Cha
     let region = is_region_refusal(status, &lower, code.as_deref());
     let kind = if region {
         Kind::RateLimit
-    } else if lower.contains("freeusagelimiterror") || status == 429 {
+    } else if lower.contains("freeusagelimiterror") {
         Kind::Quota
+    } else if status == 429 {
+        Kind::RateLimit
     } else if lower.contains("freetiererror") {
         Kind::Upstream
     } else if status == 402 {
@@ -41,11 +43,16 @@ pub(crate) fn map_upstream(status: u16, headers: &HeaderMap, body: &[u8]) -> Cha
 
     let code = if region {
         Some("region_unavailable".to_string())
+    } else if lower.contains("freeusagelimiterror") {
+        code.or_else(|| Some("free_usage_limit".to_string()))
+    } else if status == 429 {
+        match code.as_deref() {
+            Some(c) if !c.eq_ignore_ascii_case("error") => code,
+            _ => Some("rate_limited".to_string()),
+        }
     } else {
         code.or_else(|| {
-            if lower.contains("freeusagelimiterror") {
-                Some("free_usage_limit".to_string())
-            } else if lower.contains("freetiererror") {
+            if lower.contains("freetiererror") {
                 Some("free_tier".to_string())
             } else {
                 None
@@ -161,8 +168,8 @@ fn is_region_refusal(status: u16, lower_body: &str, code: Option<&str>) -> bool 
     named_code || lower_body.contains("region") || lower_body.contains("country")
 }
 
-/// `Retry-After` seconds, clamped to 30 minutes. No header means the router's own ladder
-/// (there is no fixed 6 h window).
+/// `Retry-After` seconds or HTTP-date (RFC 7231 IMF-fixdate), clamped to 30 minutes.
+/// `0` is a valid immediate-lift signal (`Some(Duration::ZERO)`), distinct from absent (`None`).
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     if let Some(ms) = headers
         .get("retry-after-ms")
@@ -171,11 +178,82 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     {
         return Some(Duration::from_millis(ms).min(MAX_RETRY_AFTER));
     }
-    headers
+    let raw = headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .map(|seconds| Duration::from_secs(seconds).min(MAX_RETRY_AFTER))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER));
+    }
+    parse_http_date_delay(raw).map(|delay| delay.min(MAX_RETRY_AFTER))
+}
+
+/// Parses RFC 7231 IMF-fixdate (`Wed, 21 Oct 2026 07:28:00 GMT`) into a delay from now.
+fn parse_http_date_delay(raw: &str) -> Option<Duration> {
+    let rest = match raw.split_once(',') {
+        Some((_, after)) => after.trim(),
+        None => raw,
+    };
+    let mut parts = rest.split_ascii_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    let mut time_parts = hms.split(':');
+    let hour: u64 = time_parts.next()?.parse().ok()?;
+    let minute: u64 = time_parts.next()?.parse().ok()?;
+    let second: u64 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some()
+        || !(1..=31).contains(&day)
+        || year < 1970
+        || hour >= 24
+        || minute >= 60
+        || second > 60
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return Some(Duration::ZERO);
+    }
+    let target_secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    Some(Duration::from_secs(target_secs.saturating_sub(now_secs)))
+}
+
+/// Howard Hinnant's Gregorian civil date to Unix day count (`1970-01-01 == 0`).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
 }
 
 #[cfg(test)]
@@ -224,5 +302,56 @@ mod tests {
         );
         assert_eq!(error.kind, Kind::BadRequest);
         assert_eq!(error.code.as_deref(), Some("paid_model_auth_required"));
+    }
+
+    #[test]
+    fn generic_429_is_rate_limit_not_quota_or_auth() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "5".parse().unwrap());
+        let error = map_upstream(
+            429,
+            &headers,
+            br#"{"error":{"type":"error","message":"Too many requests"}}"#,
+        );
+        assert_eq!(error.kind, Kind::RateLimit);
+        assert_eq!(error.code.as_deref(), Some("rate_limited"));
+        assert_eq!(error.retry_after, Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn retry_after_parses_zero_and_http_date() {
+        let mut zero = HeaderMap::new();
+        zero.insert("retry-after", "0".parse().unwrap());
+        let error = map_upstream(
+            429,
+            &zero,
+            br#"{"error":{"type":"error","message":"try again"}}"#,
+        );
+        assert_eq!(error.retry_after, Some(Duration::ZERO));
+
+        let mut past = HeaderMap::new();
+        past.insert(
+            "retry-after",
+            "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap(),
+        );
+        let error = map_upstream(
+            429,
+            &past,
+            br#"{"error":{"type":"error","message":"try again"}}"#,
+        );
+        assert_eq!(error.retry_after, Some(Duration::ZERO));
+
+        // Far-future HTTP-date is parsed and clamped to MAX_RETRY_AFTER.
+        let mut future = HeaderMap::new();
+        future.insert(
+            "retry-after",
+            "Wed, 21 Oct 2099 07:28:00 GMT".parse().unwrap(),
+        );
+        let error = map_upstream(
+            429,
+            &future,
+            br#"{"error":{"type":"error","message":"slow down"}}"#,
+        );
+        assert_eq!(error.retry_after, Some(MAX_RETRY_AFTER));
     }
 }

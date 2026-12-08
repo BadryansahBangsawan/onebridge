@@ -103,8 +103,12 @@ The router has no model `state`, so the server pushes only active models (or `ne
 - `Provider::account_priority(account)` replaces the row priority under `Strategy::Priority` (default: the row's `priority`). Command Code derives it from the plan when the row has none, and defaults to `Strategy::Priority`.
 - FreePi account-limit codes have their own scope (PRD §5.6.1) on top of the per-account+model cooldown ladder:
   - `hourly_ceiling` / `rolling_cap`: the whole account cools, so another model does not touch it.
-  - `daily_cap` and the proxy daily codes: the account cools for paid models only; `free_unlimited` models keep running.
+  - `daily_cap` and the proxy daily codes: the account cools for paid models only; `free_unlimited` models keep running, so the account still counts as ready (`ob-server/tests/http.rs::a_paid_only_daily_cap_leaves_the_account_ready`).
   - `global_cap`: the provider pauses until the reset (`retry_after`, else 60 s); siblings are not tried.
   - `ip_blocked` / `region_unavailable`: every FreePi account on the same egress (its `proxy_url`, or the one shared direct egress) pauses; accounts on another proxy keep serving.
   - These scopes apply to FreePi only, the account-wide hourly and daily cooldowns included: the same codes from another provider cool only that account+model. The free lane also reports `region_unavailable`, but there it refuses one model, so it stays a normal per-account+model cooldown.
 - Tests `credits.rs::freepi_*`, `region_and_global_codes_from_other_providers_do_not_pause_siblings` and `account_limit_codes_from_other_providers_cool_only_the_model`.
+
+## Account-wide readiness query (2026-12-08, v0.1.9)
+
+`Router::account_blocked(id)` answers whether the router would skip an account for every model: live runtime status not Active, an account-wide FreePi cooldown that is not the paid-only daily cap, a provider pause, an egress pause, or an agy lease. Per-model cooldowns (`cooldown_snapshot()` is their maximum) are not consulted. The server uses it for `accounts_ready` and provider health. Test `selection.rs::a_failure_that_transitions_an_account_blocks_it`.

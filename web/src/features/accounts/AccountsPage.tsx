@@ -15,7 +15,8 @@ import {
 import { useEffect, useState } from "react";
 import { type Account, api } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
-import { accountsQuery } from "../../lib/queries";
+import { providerKindFor } from "../../lib/providerHealth";
+import { accountsQuery, providersQuery } from "../../lib/queries";
 import { useNow } from "../../lib/useNow";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
@@ -50,6 +51,7 @@ export function AccountsPage() {
   const { host } = useShell();
   const hostKey = host?.peerId ?? "";
   const accounts = useQuery(accountsQuery);
+  const providers = useQuery(providersQuery);
   const qc = useQueryClient();
   const [view, setView] = useState<AccountView>(EMPTY_VIEW);
   const [page, setPage] = useState(1);
@@ -60,6 +62,7 @@ export function AccountsPage() {
   const [managingId, setManagingId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<Account | null>(null);
   const [togglingAutoAdId, setTogglingAutoAdId] = useState<string | null>(null);
+  const [resumingId, setResumingId] = useState<string | null>(null);
   const [autoAdErrors, setAutoAdErrors] = useState<Record<string, string>>({});
   const [bulkDelete, setBulkDelete] = useState(false);
   const [bulkMessage, setBulkMessage] = useState<string | null>(null);
@@ -80,12 +83,16 @@ export function AccountsPage() {
     setBulkMessage(null);
     setRefreshError(null);
     setAddedNotice(null);
+    setTogglingAutoAdId(null);
+    setResumingId(null);
     setAutoAdErrors({});
     setPage(1);
   }, [hostKey]);
 
   const all = accounts.data ?? [];
   const managing = managingId ? (all.find((a) => a.id === managingId) ?? null) : null;
+  const kindFor = (providerId: string): string | undefined =>
+    providers.data ? (providerKindFor(providerId, providers.data) ?? "") : undefined;
   const filtered = filterAccounts(all, view);
   const current = paginate(filtered, page, ACCOUNTS_PAGE_SIZE);
   const tabs = providerCounts(all);
@@ -130,6 +137,19 @@ export function AccountsPage() {
     },
     onSettled: (_data, _err, { id }) => {
       setTogglingAutoAdId((cur) => (cur === id ? null : cur));
+    },
+  });
+
+  const resumeAccount = useMutation({
+    mutationFn: (id: string) => api.accounts.update(id, { status: "active" }),
+    onMutate: (id) => {
+      setResumingId(id);
+      setRefreshError(null);
+    },
+    onSuccess: () => refresh(),
+    onError: (err) => setRefreshError(errorText(err)),
+    onSettled: (_data, _err, id) => {
+      setResumingId((cur) => (cur === id ? null : cur));
     },
   });
 
@@ -438,11 +458,14 @@ export function AccountsPage() {
                   <AccountCard
                     key={a.id}
                     account={a}
+                    providerKind={kindFor(a.provider)}
                     now={now}
                     selected={selected.has(a.id)}
                     onSelect={(next) => toggle(a.id, next)}
                     onManage={() => setManagingId(a.id)}
                     onRelogin={() => openRelogin(a)}
+                    onResume={() => resumeAccount.mutate(a.id)}
+                    resuming={resumingId === a.id}
                     onToggleAutoAd={
                       a.provider === "freepi" ? (next) => toggleAutoAd.mutate({ id: a.id, next }) : undefined
                     }
@@ -536,6 +559,7 @@ export function AccountsPage() {
       <AddAccountDialog
         open={addingOpen}
         initialProvider={addingProvider ?? undefined}
+        providerKind={reloginAccount ? kindFor(reloginAccount.provider) : undefined}
         reloginAccount={reloginAccount}
         onAdded={(info) => setAddedNotice(info)}
         onClose={() => {
@@ -546,6 +570,7 @@ export function AccountsPage() {
       />
       <AccountActionsDialog
         account={managing}
+        providerKind={managing ? kindFor(managing.provider) : undefined}
         onClose={() => setManagingId(null)}
         onDelete={(a) => setDeleting(a)}
         onRelogin={(a) => openRelogin(a)}

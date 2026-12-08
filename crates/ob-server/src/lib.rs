@@ -101,6 +101,13 @@ fn short_host(raw: &str) -> String {
     }
 }
 
+/// Resolves a provider's health for `provider.health` events. The surface installs one so the
+/// events use the same rule as `GET /api/admin/providers`; a bare bus has none and falls back
+/// to the stored accounts.
+pub trait HealthSource: Send + Sync {
+    fn health(&self, provider: &str) -> Option<&'static str>;
+}
+
 /// In-process event bus: every event goes to SSE subscribers and to the store.
 /// `emit` never blocks; slow SSE subscribers lose old events, not the server.
 #[derive(Clone)]
@@ -110,6 +117,8 @@ pub struct EventBus {
     /// Providers that serve without an account row (the free lane), so `provider.health`
     /// counts their shared account instead of calling them idle.
     shared: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
+    /// The surface's readiness rule, installed once it exists.
+    health: Arc<std::sync::RwLock<Option<Arc<dyn HealthSource>>>>,
 }
 
 impl EventBus {
@@ -119,6 +128,7 @@ impl EventBus {
             store,
             tx,
             shared: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
+            health: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -127,6 +137,13 @@ impl EventBus {
             .write()
             .unwrap_or_else(|error| error.into_inner())
             .insert(provider.to_string());
+    }
+
+    pub fn set_health_source(&self, source: Arc<dyn HealthSource>) {
+        *self
+            .health
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(source);
     }
 
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
@@ -160,7 +177,15 @@ impl EventSink for EventBus {
                     .shared
                     .read()
                     .unwrap_or_else(|error| error.into_inner());
-                let health = provider_health(&self.store, &shared, provider);
+                let health = self
+                    .health
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .and_then(|source| source.health(provider))
+                    .unwrap_or_else(|| {
+                        surface::stored_provider_health(&self.store, &shared, provider)
+                    });
                 let health_event = Event {
                     ts_ms: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -184,49 +209,6 @@ impl EventSink for EventBus {
         // `Err` means nobody is subscribed right now, which is normal.
         let _ = self.tx.send(event);
     }
-}
-
-fn provider_health(
-    store: &Store,
-    shared: &std::collections::HashSet<String>,
-    provider: &str,
-) -> &'static str {
-    let enabled = match store.setting(&format!("provider.{provider}.enabled")) {
-        Ok(Some(serde_json::Value::Bool(value))) => value,
-        _ => true,
-    };
-    if !enabled {
-        return "down";
-    }
-    let rows: Vec<ob_store::AccountRow> = store
-        .list_accounts()
-        .map(|rows| {
-            rows.into_iter()
-                .filter(|row| row.provider == provider)
-                .collect()
-        })
-        .unwrap_or_default();
-    let has_shared = shared.contains(provider);
-    if rows.is_empty() && !has_shared {
-        return "idle";
-    }
-    let ready = rows
-        .iter()
-        .filter(|row| !row.disabled && row.status == ob_core::AccountStatus::Active)
-        .count()
-        + usize::from(has_shared);
-    if ready == 0 {
-        return "down";
-    }
-    let limited = rows.iter().any(|row| {
-        matches!(
-            row.status,
-            ob_core::AccountStatus::Cooling
-                | ob_core::AccountStatus::Exhausted
-                | ob_core::AccountStatus::Degraded
-        )
-    });
-    if limited { "limited" } else { "healthy" }
 }
 
 fn tracing_level(health: &str) -> ob_core::Level {

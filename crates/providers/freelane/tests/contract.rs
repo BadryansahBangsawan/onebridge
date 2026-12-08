@@ -17,7 +17,7 @@ async fn freelane_passes_the_provider_contract_for_both_pools() {
     let opencode_sse = common::sse_fixture("POST", "/oc/chat/completions", "big-pickle");
     let drop_fixture =
         common::json_fixture("POST", "/chat/completions", 200, serde_json::json!({}))
-            .request_body(serde_json::json!({ "model": "drop-model" }))
+            .request_body(serde_json::json!({ "model": "kilo-auto/drop:free" }))
             .stall();
     let upstream = FakeUpstream::start(vec![sse, opencode_sse, drop_fixture])
         .await
@@ -39,7 +39,7 @@ async fn freelane_passes_the_provider_contract_for_both_pools() {
         ))
         .with_case(ContractCase::drop_closes_upstream(
             "drop cancels",
-            common::request("drop-model"),
+            common::request("kilo-auto/drop:free"),
         ))
         .with_cancel_probe(probe);
 

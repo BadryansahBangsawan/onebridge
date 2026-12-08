@@ -10,7 +10,7 @@ use ob_core::{
 use serde_json::Value;
 
 use crate::{
-    catalog::{is_opencode_free_id, split_effort_suffix},
+    catalog::{is_kilo_free_id, is_opencode_free_id, split_effort_suffix},
     error,
     opencode::{ANONYMOUS_KEY, ensure_required_tools, sanitized_user_agent},
     stream,
@@ -29,32 +29,135 @@ pub(crate) enum Target {
 }
 
 impl Target {
-    pub(crate) fn for_model(model: &str) -> (Self, &str) {
+    pub(crate) fn for_model(model: &str) -> Option<(Self, &str)> {
         let (base, _) = split_effort_suffix(model);
+        let base = base
+            .strip_prefix("free/")
+            .or_else(|| base.strip_prefix("ofm/"))
+            .unwrap_or(base);
         if let Some(upstream) = base.strip_prefix("opencode/") {
-            return (Target::OpenCode, upstream);
+            return is_opencode_free_id(upstream).then_some((Target::OpenCode, upstream));
         }
-        if is_opencode_free_id(base) {
-            return (Target::OpenCode, base);
+        if is_kilo_free_id(base) {
+            return Some((Target::Kilo, base));
         }
-        (Target::Kilo, base)
+        is_opencode_free_id(base).then_some((Target::OpenCode, base))
     }
 }
 
+fn paid_model_error(model: &str) -> ChatError {
+    ChatError::new(
+        Kind::BadRequest,
+        format!("model `{model}` is not on the free lane (paid/EAC models are not served keyless)"),
+    )
+    .with_code("paid_model_auth_required")
+    .with_status(400)
+}
+
+fn model_not_found_error(model: &str) -> ChatError {
+    ChatError::new(
+        Kind::BadRequest,
+        format!("model `{model}` is not in the free lane catalog"),
+    )
+    .with_code("model_not_found")
+    .with_status(404)
+}
+
 impl super::provider::Inner {
-    fn resolve_target<'a>(&self, model: &'a str) -> (Target, &'a str, Option<&'a str>) {
-        let (base, effort) = split_effort_suffix(model);
-        if let Some(upstream) = base.strip_prefix("opencode/") {
-            return (Target::OpenCode, upstream, effort);
+    fn resolve_target<'a>(
+        &self,
+        model: &'a str,
+    ) -> Result<(Target, &'a str, Option<&'a str>), ChatError> {
+        let (trimmed, effort) = split_effort_suffix(model);
+        if trimmed.is_empty() {
+            return Err(ChatError::new(Kind::BadRequest, "model id is required")
+                .with_code("model_required")
+                .with_status(400));
+        }
+        if self.is_cached_kilo(trimmed) {
+            return Ok((Target::Kilo, trimmed, effort));
+        }
+        let base = trimmed
+            .strip_prefix("free/")
+            .or_else(|| trimmed.strip_prefix("ofm/"))
+            .unwrap_or(trimmed);
+        if base.is_empty() {
+            return Err(ChatError::new(Kind::BadRequest, "model id is required")
+                .with_code("model_required")
+                .with_status(400));
         }
         if self.is_cached_kilo(base) {
-            return (Target::Kilo, base, effort);
+            return Ok((Target::Kilo, base, effort));
         }
-        if !base.contains('/') && (self.is_cached_opencode(base) || is_opencode_free_id(base)) {
-            return (Target::OpenCode, base, effort);
+        // The OpenCode cache/prefix decides before Kilo's `:free` suffix heuristic: a listed
+        // `opencode/foo:free` is an OpenCode model even though it ends in `:free`.
+        if let Some(upstream) = base.strip_prefix("opencode/") {
+            return self.resolve_opencode(base, upstream, effort);
         }
-        let (target, upstream) = Target::for_model(base);
-        (target, upstream, effort)
+        if !base.contains('/') {
+            return self.resolve_bare(base, effort);
+        }
+        self.resolve_kilo(base, effort)
+    }
+
+    fn resolve_opencode<'a>(
+        &self,
+        full: &'a str,
+        upstream: &'a str,
+        effort: Option<&'a str>,
+    ) -> Result<(Target, &'a str, Option<&'a str>), ChatError> {
+        if self.is_cached_opencode(upstream) {
+            return Ok((Target::OpenCode, upstream, effort));
+        }
+        if self.has_opencode_catalog() {
+            return if self.is_known_paid_opencode(upstream) {
+                Err(paid_model_error(full))
+            } else {
+                Err(model_not_found_error(full))
+            };
+        }
+        if is_opencode_free_id(upstream) {
+            return Ok((Target::OpenCode, upstream, effort));
+        }
+        Err(paid_model_error(full))
+    }
+
+    fn resolve_bare<'a>(
+        &self,
+        base: &'a str,
+        effort: Option<&'a str>,
+    ) -> Result<(Target, &'a str, Option<&'a str>), ChatError> {
+        if self.is_cached_opencode(base) {
+            return Ok((Target::OpenCode, base, effort));
+        }
+        if self.has_opencode_catalog() {
+            return if self.is_known_paid_opencode(base) {
+                Err(paid_model_error(base))
+            } else {
+                Err(model_not_found_error(base))
+            };
+        }
+        Target::for_model(base)
+            .map(|(target, id)| (target, id, effort))
+            .ok_or_else(|| paid_model_error(base))
+    }
+
+    /// Namespaced ids without `:free` stay Kilo's (the stealth/contributor free rows look
+    /// like `org/model`). Without a loaded catalog the id is let through to the upstream, so
+    /// a persisted catalog's rows keep working after a restart where the fetch failed.
+    fn resolve_kilo<'a>(
+        &self,
+        id: &'a str,
+        effort: Option<&'a str>,
+    ) -> Result<(Target, &'a str, Option<&'a str>), ChatError> {
+        if !self.has_kilo_catalog() {
+            return Ok((Target::Kilo, id, effort));
+        }
+        if self.is_known_paid_kilo(id) {
+            Err(paid_model_error(id))
+        } else {
+            Err(model_not_found_error(id))
+        }
     }
 
     pub(crate) async fn start_chat(
@@ -63,7 +166,7 @@ impl super::provider::Inner {
         mut request: ChatRequest,
     ) -> Result<EventStream, ChatError> {
         let client = self.client_for(acc)?;
-        let (target, upstream_model, suffix_effort) = self.resolve_target(&request.model);
+        let (target, upstream_model, suffix_effort) = self.resolve_target(&request.model)?;
         let upstream_model = upstream_model.to_string();
         if request.reasoning_effort.is_none()
             && let Some(effort) = suffix_effort
@@ -93,8 +196,14 @@ impl super::provider::Inner {
             )
         })?;
 
+        let pace_permit = if target == Target::OpenCode {
+            Some(self.opencode_pacer.acquire().await)
+        } else {
+            None
+        };
         let response =
             send_with_header_timeout(&client, upstream, self.cfg.http.header_timeout).await?;
+        drop(pace_permit);
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             let headers = response.headers().clone();
@@ -219,19 +328,26 @@ mod tests {
     fn model_ids_pick_the_right_pool() {
         assert_eq!(
             Target::for_model("opencode/big-pickle"),
-            (Target::OpenCode, "big-pickle")
+            Some((Target::OpenCode, "big-pickle"))
         );
         assert_eq!(
             Target::for_model("iceman-free"),
-            (Target::OpenCode, "iceman-free")
+            Some((Target::OpenCode, "iceman-free"))
         );
         assert_eq!(
             Target::for_model("big-pickle(high)"),
-            (Target::OpenCode, "big-pickle")
+            Some((Target::OpenCode, "big-pickle"))
         );
         assert_eq!(
             Target::for_model("kilo-auto/free"),
-            (Target::Kilo, "kilo-auto/free")
+            Some((Target::Kilo, "kilo-auto/free"))
         );
+        assert_eq!(
+            Target::for_model("nvidia/nemotron-3-ultra-550b-a55b:free"),
+            Some((Target::Kilo, "nvidia/nemotron-3-ultra-550b-a55b:free"))
+        );
+        assert_eq!(Target::for_model("nvidia/nemotron-3-ultra-550b-a55b"), None);
+        assert_eq!(Target::for_model("moonshotai/kimi-k3.1-pro"), None);
+        assert_eq!(Target::for_model("opencode/claude-opus-4-6"), None);
     }
 }

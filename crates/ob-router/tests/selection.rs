@@ -277,6 +277,34 @@ impl AccountLease for OnlyLeased {
 }
 
 #[tokio::test]
+async fn a_failure_that_transitions_an_account_blocks_it() {
+    for (kind, expected) in [
+        (Kind::Auth, AccountStatus::Expired),
+        (Kind::Banned, AccountStatus::Quarantined),
+    ] {
+        let provider = Arc::new(Scripted::new("fake"));
+        provider.script(
+            "a",
+            vec![Err(
+                ob_core::ChatError::new(kind, "rejected").with_code("credential_rejected")
+            )],
+        );
+        let (router, _) = support::router(vec![provider], vec![support::account("a", "fake")]);
+        let a = AccountId("a".to_string());
+        if let Ok(routed) = router
+            .chat(&target("m"), &AccountFilter::Any, request("m"))
+            .await
+        {
+            support::collect(routed.stream).await;
+        }
+        assert!(
+            router.account_blocked(&a),
+            "a {expected:?} account must count as blocked"
+        );
+    }
+}
+
+#[tokio::test]
 async fn leased_and_unhealthy_accounts_are_skipped() {
     let provider = Arc::new(Counting::new("fake"));
     script_ok(provider.fake());

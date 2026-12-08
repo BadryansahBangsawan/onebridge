@@ -338,6 +338,34 @@ impl Router {
             .and_then(|runtime| runtime.cooldown_snapshot(Instant::now()))
     }
 
+    /// Whether a gate the router honors for every model blocks this account now: its status,
+    /// a FreePi account-wide hourly/daily cooldown, a provider/egress pause, or an agy lease.
+    /// Per-model cooldowns are deliberately absent; [`Router::cooldown`] is their summary.
+    /// Dashboard provider readiness only.
+    pub fn account_blocked(&self, account: &AccountId) -> bool {
+        let snapshot = self.accounts.load();
+        let Some(runtime) = snapshot.by_id.get(account) else {
+            return false;
+        };
+        let value = runtime.account();
+        if runtime.status() != AccountStatus::Active {
+            return true;
+        }
+        if self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.is_leased(&value.id))
+        {
+            return true;
+        }
+        let now = Instant::now();
+        if runtime.account_cooldown_active(now) {
+            return true;
+        }
+        self.provider_pause(&value.provider, now).is_some()
+            || self.egress_pause(&value.provider, &value, now).is_some()
+    }
+
     pub fn set_quota(&self, account: &AccountId, quota: Quota) {
         if let Some(runtime) = self.accounts.load().by_id.get(account) {
             runtime.set_quota(quota);
@@ -1422,6 +1450,17 @@ impl Router {
 
     fn emit_status(&self, runtime: &Runtime, change: StatusChange, error: &ChatError) {
         let account = runtime.account();
+        let message = ob_core::error::redact_message(&error.message, 300);
+        tracing::warn!(
+            provider = %runtime.provider,
+            account = %account.name,
+            from = ?change.from,
+            to = ?change.to,
+            upstream_status = error.upstream_status,
+            code = %error.envelope_code(),
+            error = %message,
+            "account status changed after an upstream failure"
+        );
         self.events.emit(Event {
             ts_ms: now_ms(),
             level: Level::Warn,
@@ -1439,6 +1478,8 @@ impl Router {
                 "from": change.from,
                 "to": change.to,
                 "reason": error.envelope_code(),
+                "status": error.upstream_status,
+                "message": message,
             }),
         });
     }

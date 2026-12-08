@@ -161,6 +161,141 @@ describe("HostSwitch in Sidebar", () => {
     fireEvent.click(peerBtn);
     expect(selectHost).toHaveBeenCalledWith("peer-bb");
   });
+
+  it("uses server provider health counts directly in Sidebar without downgrading per-model cooldowns", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = String(input);
+      if (path === "/api/admin/providers") {
+        return jsonReply([
+          {
+            id: "freecode",
+            kind: "freecode",
+            display: "FreeCode",
+            enabled: true,
+            health: "down",
+            accounts_ready: 0,
+            accounts_blocked: 1,
+            accounts_disabled: 0,
+            accounts_total: 1,
+            models: 12,
+            endpoint: "/p/freecode/v1",
+            strategy: "rotate",
+            gates: { rpm: 0, concurrency: 2, queue_wait_ms: 30000, min_interval_ms: 0 },
+            settings: {},
+            removable: false,
+          },
+          {
+            id: "freepi",
+            kind: "freepi",
+            display: "FreePi",
+            enabled: true,
+            health: "healthy",
+            accounts_ready: 1,
+            accounts_blocked: 0,
+            accounts_disabled: 0,
+            accounts_total: 1,
+            models: 10,
+            endpoint: "/p/freepi/v1",
+            strategy: "fill-first",
+            gates: { rpm: 0, concurrency: 1, queue_wait_ms: 30000, min_interval_ms: 0 },
+            settings: { auto_ad: true },
+            removable: false,
+          },
+          {
+            id: "free",
+            kind: "free",
+            display: "Free lane",
+            enabled: true,
+            health: "healthy",
+            accounts_ready: 1,
+            accounts_blocked: 0,
+            accounts_disabled: 0,
+            accounts_total: 1,
+            models: 10,
+            endpoint: "/p/free/v1",
+            strategy: "rotate",
+            gates: { rpm: 0, concurrency: 4, queue_wait_ms: 30000, min_interval_ms: 0 },
+            settings: {},
+            removable: false,
+          },
+        ]);
+      }
+      if (path === "/api/admin/accounts") {
+        return jsonReply([
+          {
+            id: "acc-fc-1",
+            provider: "freecode",
+            name: "fc-main",
+            label: "",
+            group: "",
+            plan: "",
+            priority: 0,
+            status: "expired",
+            status_reason: "",
+            quota: [],
+            details: {},
+            proxy_url_set: false,
+            secret_hint: "9f2a",
+            created_at_ms: 1700000000000,
+          },
+          {
+            id: "acc-fp-1",
+            provider: "freepi",
+            name: "fp-main",
+            label: "",
+            group: "",
+            plan: "",
+            priority: 0,
+            status: "active",
+            status_reason: "",
+            cooldown_until_ms: Date.now() + 120_000,
+            cooldown_reason: "rate_limited",
+            quota: [],
+            details: {},
+            proxy_url_set: false,
+            secret_hint: "3344",
+            created_at_ms: 1700000000000,
+          },
+        ]);
+      }
+      if (path === "/api/admin/overview") {
+        return jsonReply({
+          today: { requests: 0, tokens: 0, error_rate: 0, ttft_p50_ms: null },
+          per_minute: [],
+          providers: [],
+          attention: [],
+          activity: [],
+        });
+      }
+      if (path === "/api/admin/system") {
+        return jsonReply({ version: "0.1.8", uptime_s: 10, home: "/tmp", db_size_bytes: 0, doctor: [] });
+      }
+      return jsonReply([]);
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{
+            caps: LOCAL_CAPS,
+            localCaps: LOCAL_CAPS,
+            stream: "live",
+            openDrawer: () => {},
+            openCommand: () => {},
+          }}
+        >
+          <Sidebar collapsed={false} />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("2 of 3 healthy")).toBeTruthy());
+    expect(screen.getByText("2/3")).toBeTruthy();
+    expect(screen.getByTitle("FreeCode · Down")).toBeTruthy();
+    expect(screen.getByTitle("FreePi · Healthy")).toBeTruthy();
+    expect(screen.getByTitle("Free lane · Healthy")).toBeTruthy();
+  });
 });
 
 describe("PeerDownBanner", () => {

@@ -40,6 +40,8 @@ rust-embed = { workspace = true, optional = true }
 [dev-dependencies]
 # The upstream benchmark drives the real client + SSE parser against the fake upstream.
 ob-core = { workspace = true, features = ["testkit"] }
+# The M1 end-to-end test drives the real Command Code provider against a fake upstream.
+ob-commandcode.workspace = true
 tempfile.workspace = true
 tower = { workspace = true, features = ["util"] }
 

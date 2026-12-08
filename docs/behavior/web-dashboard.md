@@ -82,3 +82,9 @@ Browser pass: FreePi start → waiting → cancel against the live FreePi API, f
 - **Settings**: read-only Server card (bind, port, admin key set and its origin, master key source and file), API key Rotate (new token shown once), Import from old bridges (sources found on this host with account counts, Import, results), Telegram quota-low threshold (1–50), R2 form on the full default shape (`normalizeR2`).
 - Browser pass 2026-12-07 on a live build: every page at 1440×900 and 390×844 without horizontal overflow or console errors; host switch between two instances; key rotation; a model override that survives a catalog sync.
 
+## Provider readiness from the server (2026-12-08, v0.1.9)
+
+- Provider cards, Overview and the sidebar show the server's `health`, `accounts_ready`, `accounts_total`, `accounts_blocked` and `accounts_disabled` as they are; the browser does not re-derive readiness (owner report: FreeCode showed Healthy while its only account was expired).
+- Cards add per-account callouts with actions: expired → Re-login (login providers) or Update key (API-key providers); paused → Resume; quarantined → Unlock. Expired and paused on one card show both actions. A per-model cooldown is an informational "cooling (model)" note that never lowers readiness; the account pill stays Active.
+- Login versus API-key UI is chosen by provider kind (mapped from the providers list), so a custom openai-compat instance never gets a login button. Command Code is API key only (`user_…`), with the error shown on blur and the input kept.
+- Tests `lib/providerHealth.test.ts`, `features/providers/ProvidersPage.test.tsx`, `features/accounts/AccountManagement.test.tsx`, `features/accounts/AddAccountDialog.test.tsx`, `features/shell/Shell.test.tsx`; browser pass at 1440 and 390 px on a throwaway instance.

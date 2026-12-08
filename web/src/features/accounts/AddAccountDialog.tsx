@@ -17,6 +17,7 @@ import {
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { type Account, ApiError, api, type LoginStart, type NewAccount } from "../../lib/api";
 import { accountSecondary, accountTitle, kindLabel } from "../../lib/entities";
+import { isLoginFlowKind, providerKindFor } from "../../lib/providerHealth";
 import { loginPollQuery, peersQuery, providersQuery } from "../../lib/queries";
 import { formatCountdown } from "../../lib/useNow";
 import { useOnce } from "../../lib/useOnce";
@@ -121,12 +122,14 @@ function defaultMethodFor(providerId: string, browserLogin: boolean): Method {
 export function AddAccountDialog({
   open,
   initialProvider,
+  providerKind,
   reloginAccount = null,
   onClose,
   onAdded,
 }: {
   open: boolean;
   initialProvider?: string;
+  providerKind?: string;
   reloginAccount?: Account | null;
   onClose: () => void;
   onAdded?: (info: AddedAccountInfo) => void;
@@ -135,14 +138,16 @@ export function AddAccountDialog({
   const { caps, host } = useShell();
   const isRelogin = reloginAccount !== null;
   const viewingPeer = Boolean(host?.isPeer);
-  const providers = useQuery({ ...providersQuery, enabled: open && !isRelogin });
+  const providers = useQuery({ ...providersQuery, enabled: open });
   const peers = useQuery({ ...peersQuery, enabled: open && !viewingPeer && !isRelogin });
   const peerList = viewingPeer || isRelogin ? [] : (peers.data ?? []);
 
   const { builtinChoices, compatChoices } = useMemo(() => {
-    const registered = providers.data ? new Set(providers.data.map((p) => p.id)) : null;
+    const builtinIds = new Set(
+      (providers.data ?? []).filter((p) => p.kind !== "openai-compat").map((p) => p.id),
+    );
     const builtins = BUILTIN_CHOICES.filter((c) =>
-      registered ? registered.has(c.id) : DEFAULT_ENABLED_BUILTINS.has(c.id),
+      providers.data ? builtinIds.has(c.id) : DEFAULT_ENABLED_BUILTINS.has(c.id),
     );
     const compat: ProviderChoice[] = (providers.data ?? [])
       .filter((p) => p.kind === "openai-compat")
@@ -163,9 +168,19 @@ export function AddAccountDialog({
 
   const allChoices = useMemo(() => [...builtinChoices, ...compatChoices], [builtinChoices, compatChoices]);
 
-  const [provider, setProvider] = useState(reloginAccount?.provider || initialProvider || "gemini");
+  const resolveKind = (providerId: string): string => {
+    if (reloginAccount && providerId === reloginAccount.provider && providerKind !== undefined) {
+      return providerKind;
+    }
+    const fromServer = providerKindFor(providerId, providers.data);
+    if (fromServer !== undefined) return fromServer;
+    return providerKind ?? providerId;
+  };
+
+  const initialId = reloginAccount?.provider || initialProvider || "gemini";
+  const [provider, setProvider] = useState(initialId);
   const [method, setMethod] = useState<Method>(() =>
-    defaultMethodFor(reloginAccount?.provider || initialProvider || "gemini", caps.browser_login),
+    defaultMethodFor(resolveKind(initialId), caps.browser_login),
   );
   const [name, setName] = useState(reloginAccount?.name ?? "");
   const [group, setGroup] = useState(reloginAccount?.group ?? "");
@@ -178,6 +193,7 @@ export function AddAccountDialog({
   const [showKey, setShowKey] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [touched, setTouched] = useState(false);
+  const [keyBlurred, setKeyBlurred] = useState(false);
   const [session, setSession] = useState<LoginStart | null>(null);
   const [loginNotice, setLoginNotice] = useState<LoginNotice | null>(null);
 
@@ -229,6 +245,7 @@ export function AddAccountDialog({
         provider: vars.body.provider,
         hostName: hostNameFor(vars.peerId),
         targetPeer: vars.peerId ?? null,
+        reloginName: reloginAccount ? accountTitle(reloginAccount) : undefined,
       });
       finishAndClose();
     },
@@ -238,8 +255,9 @@ export function AddAccountDialog({
   );
 
   function resetForm(target: string, relogin: Account | null = null) {
-    setProvider(relogin?.provider || target);
-    setMethod(defaultMethodFor(relogin?.provider || target, caps.browser_login));
+    const nextId = relogin?.provider || target;
+    setProvider(nextId);
+    setMethod(defaultMethodFor(resolveKind(nextId), caps.browser_login));
     setName(relogin?.name ?? "");
     setGroup(relogin?.group ?? "");
     setLabel(relogin?.label ?? "");
@@ -251,6 +269,7 @@ export function AddAccountDialog({
     setShowKey(false);
     setShowAdvanced(false);
     setTouched(false);
+    setKeyBlurred(false);
     setSession(null);
     setLoginNotice(null);
     startLogin.reset();
@@ -269,22 +288,24 @@ export function AddAccountDialog({
     );
   }, [open, initialProvider, reloginAccount, builtinChoices, caps.browser_login]);
 
-  // If browser_login flips to false while the form is on the browser method, switch to paste without wiping state.
+  // If browser_login flips or providers load and resolve an openai-compat kind, keep method valid without wiping input.
+  const selectedKind = resolveKind(provider);
   useEffect(() => {
     if (!open || session) return;
-    if (
-      (provider === "gemini" || provider === "antigravity") &&
-      method === "browser" &&
-      !caps.browser_login
-    ) {
+    const isGoogleKind = selectedKind === "gemini" || selectedKind === "antigravity";
+    const isFlowKind = selectedKind === "freepi" || selectedKind === "freecode";
+    if (isGoogleKind && method === "browser" && !caps.browser_login) {
       setMethod("paste");
+    } else if (!isGoogleKind && !isFlowKind && method !== "apikey") {
+      setMethod("apikey");
     }
-  }, [caps.browser_login, method, open, provider, session]);
+  }, [caps.browser_login, method, open, selectedKind, session]);
 
   function selectProvider(next: string) {
     setProvider(next);
-    setMethod(defaultMethodFor(next, caps.browser_login));
+    setMethod(defaultMethodFor(resolveKind(next), caps.browser_login));
     setTouched(false);
+    setKeyBlurred(false);
     setLoginNotice(null);
     startLogin.reset();
     createAccount.reset();
@@ -294,6 +315,7 @@ export function AddAccountDialog({
     if (next === "browser" && !caps.browser_login) return;
     setMethod(next);
     setTouched(false);
+    setKeyBlurred(false);
     setLoginNotice(null);
     startLogin.reset();
     createAccount.reset();
@@ -312,13 +334,14 @@ export function AddAccountDialog({
   }
 
   const choice = allChoices.find((c) => c.id === provider) ?? DEFAULT_CHOICE;
-  const isGoogle = provider === "gemini" || provider === "antigravity";
-  const isFlow = provider === "freepi" || provider === "freecode";
+  const isGoogle = selectedKind === "gemini" || selectedKind === "antigravity";
+  const isFlow = selectedKind === "freepi" || selectedKind === "freecode";
   const isKey = !isGoogle && !isFlow;
+  const reloginIsLoginFlow = reloginAccount ? isLoginFlowKind(resolveKind(reloginAccount.provider)) : false;
 
   const pasteError =
     touched && method === "paste"
-      ? provider === "gemini"
+      ? selectedKind === "gemini"
         ? geminiPasteError(paste)
         : antigravityPasteError(paste)
       : null;
@@ -327,8 +350,8 @@ export function AddAccountDialog({
       ? "Name the account so you can tell it apart later."
       : null;
   const keyError =
-    touched && method === "apikey"
-      ? provider === "commandcode"
+    (touched || keyBlurred) && method === "apikey"
+      ? selectedKind === "commandcode"
         ? commandcodeKeyError(secret)
         : !secret.trim()
           ? "Paste the API key."
@@ -346,7 +369,7 @@ export function AddAccountDialog({
     setTouched(true);
     if (method === "apikey") {
       const kErr =
-        provider === "commandcode"
+        selectedKind === "commandcode"
           ? commandcodeKeyError(secret)
           : !secret.trim()
             ? "Paste the API key."
@@ -372,7 +395,7 @@ export function AddAccountDialog({
       return;
     }
     if (method === "paste") {
-      const err = provider === "gemini" ? geminiPasteError(paste) : antigravityPasteError(paste);
+      const err = selectedKind === "gemini" ? geminiPasteError(paste) : antigravityPasteError(paste);
       if (err) {
         pasteInputRef.current?.focus();
         return;
@@ -387,7 +410,7 @@ export function AddAccountDialog({
         name: trimmedName,
         label: label.trim() || undefined,
         group: group.trim() || undefined,
-        secret: provider === "gemini" ? normalizeGeminiPaste(paste) : paste.trim(),
+        secret: selectedKind === "gemini" ? normalizeGeminiPaste(paste) : paste.trim(),
         priority,
         proxy_url: proxy.trim() || undefined,
       });
@@ -422,6 +445,8 @@ export function AddAccountDialog({
           </>
         ) : createAccount.isPending ? (
           "Checking…"
+        ) : isRelogin && method === "apikey" ? (
+          "Update key"
         ) : (
           "Add account"
         )}
@@ -433,10 +458,12 @@ export function AddAccountDialog({
     <Dialog
       open={open}
       onClose={close}
-      title={isRelogin ? "Log in again" : "Add account"}
+      title={reloginAccount ? (reloginIsLoginFlow ? "Log in again" : "Update API key") : "Add account"}
       subtitle={
         reloginAccount
-          ? `Replace the credentials for ${accountTitle(reloginAccount)} (${accountSecondary(reloginAccount)}).`
+          ? reloginIsLoginFlow
+            ? `Replace the credentials for ${accountTitle(reloginAccount)} (${accountSecondary(reloginAccount)}).`
+            : `Replace the API key for ${accountTitle(reloginAccount)}.`
           : undefined
       }
       width={600}
@@ -639,7 +666,7 @@ export function AddAccountDialog({
                 title="API key"
                 badge="Recommended"
                 description={
-                  provider === "commandcode"
+                  selectedKind === "commandcode"
                     ? "Keys start with user_. Paste one from commandcode.ai."
                     : `Paste an API key for ${choice.label}. Checked once before saving.`
                 }
@@ -657,10 +684,13 @@ export function AddAccountDialog({
                     type={showKey ? "text" : "password"}
                     value={secret}
                     onChange={(e) => setSecret(e.target.value)}
+                    onBlur={() => {
+                      if (secret.trim()) setKeyBlurred(true);
+                    }}
                     className="pr-11 num"
                     autoComplete="off"
                     spellCheck={false}
-                    placeholder={provider === "commandcode" ? "user_…" : "sk-…"}
+                    placeholder={selectedKind === "commandcode" ? "user_…" : "sk-…"}
                   />
                   <button
                     type="button"
