@@ -5965,6 +5965,11 @@ async fn an_account_change_records_the_provider_health_it_brings() {
         data: json!({"id": "fake", "health": "down"}),
     });
     flush();
+    // The seed sits a millisecond ahead so it follows the health recorded at start; a change
+    // inside that millisecond would be recorded before it, so wait for the clock to pass it.
+    while now_ms() <= seeded {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     let id = harness.store.list_accounts().unwrap()[0].id.0.clone();
     let rename = |label: &'static str| {
         let harness = &harness;
