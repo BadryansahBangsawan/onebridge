@@ -184,7 +184,31 @@ pub struct ModelRow {
     pub missed_syncs: u32,
     /// A manual override row exists and wins over the synced columns.
     pub overridden: bool,
+    /// `unknown`, `healthy` or `unhealthy`, from the health sweep (migration 0009).
+    pub health: String,
+    /// Why the last check failed (`gone`, `model_not_found`, an upstream code), if it did.
+    pub health_reason: Option<String>,
+    pub health_checked_at_ms: Option<i64>,
+    /// Failed sweeps in a row.
+    pub health_fails: u32,
+    /// Shown in the public model lists. The dashboard lists every row either way.
+    pub listed: bool,
 }
+
+/// One health-sweep verdict for a model (PRD §5.6.2). A model that was not checked (rate
+/// limit, quota, no usable account) gets no verdict at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelHealth {
+    /// A usable account served it: listed again at once.
+    Pass,
+    /// A failure that may pass later: hidden after two failed sweeps in a row.
+    Fail(String),
+    /// The upstream says the model does not exist: hidden at once.
+    Hard(String),
+}
+
+/// Consecutive failed sweeps that hide a listed model.
+pub const HIDE_AFTER_FAILS: u32 = 2;
 
 /// One manual model override (PRD §5.6.2). The presence of the row is what `overridden`
 /// reports; a NULL display/context or a null cap value clears that field.
@@ -1244,6 +1268,14 @@ impl Store {
                 if missed >= 2 && state != "gone" {
                     next = "gone";
                     outcome.removed += 1;
+                    // The catalog dropped it: a hard answer, hidden at once; it needs a
+                    // passing check to be listed again if it ever comes back.
+                    conn.execute(
+                        "UPDATE models SET health = 'unhealthy', health_reason = 'gone',
+                             health_checked_at = ?3, listed = 0
+                         WHERE provider = ?1 AND id = ?2",
+                        params![provider, id, now],
+                    )?;
                 }
                 conn.execute(
                     "UPDATE models SET missed_syncs = ?3, state = ?4
@@ -1282,11 +1314,13 @@ impl Store {
         let mut out = self.inner.readers.with(|conn| {
             let sql = if provider.is_some() {
                 "SELECT provider, id, display, context, caps, state, first_seen_at, last_seen_at,
-                        missed_syncs
+                        missed_syncs, health, health_reason, health_checked_at, health_fails,
+                        listed
                  FROM models WHERE provider = ?1 ORDER BY provider, id"
             } else {
                 "SELECT provider, id, display, context, caps, state, first_seen_at, last_seen_at,
-                        missed_syncs
+                        missed_syncs, health, health_reason, health_checked_at, health_fails,
+                        listed
                  FROM models ORDER BY provider, id"
             };
             let mut stmt = conn.prepare(sql)?;
@@ -1303,6 +1337,11 @@ impl Store {
                     last_seen_at_ms: row.get(7)?,
                     missed_syncs: row.get::<_, i64>(8)? as u32,
                     overridden: false,
+                    health: row.get(9)?,
+                    health_reason: row.get(10)?,
+                    health_checked_at_ms: row.get(11)?,
+                    health_fails: row.get::<_, i64>(12)? as u32,
+                    listed: row.get::<_, i64>(13)? != 0,
                 })
             };
             let mut out: Vec<ModelRow> = Vec::new();
@@ -1337,6 +1376,72 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Applies one health-sweep verdict (PRD §5.6.2): a pass lists the model, a hard answer
+    /// hides it at once, and [`HIDE_AFTER_FAILS`] failed sweeps in a row hide it.
+    pub fn record_model_health(
+        &self,
+        provider: &str,
+        model: &str,
+        verdict: ModelHealth,
+        now_ms: i64,
+    ) -> Result<()> {
+        let provider = provider.to_string();
+        let model = model.to_string();
+        self.write(move |conn| {
+            match verdict {
+                ModelHealth::Pass => conn.execute(
+                    "UPDATE models SET health = 'healthy', health_reason = NULL,
+                         health_checked_at = ?3, health_fails = 0, listed = 1
+                     WHERE provider = ?1 AND id = ?2",
+                    params![provider, model, now_ms],
+                )?,
+                ModelHealth::Fail(reason) => conn.execute(
+                    "UPDATE models SET health = 'unhealthy', health_reason = ?3,
+                         health_checked_at = ?4, health_fails = health_fails + 1,
+                         listed = CASE WHEN health_fails + 1 >= ?5 THEN 0 ELSE listed END
+                     WHERE provider = ?1 AND id = ?2",
+                    params![provider, model, reason, now_ms, HIDE_AFTER_FAILS],
+                )?,
+                ModelHealth::Hard(reason) => conn.execute(
+                    "UPDATE models SET health = 'unhealthy', health_reason = ?3,
+                         health_checked_at = ?4, health_fails = health_fails + 1, listed = 0
+                     WHERE provider = ?1 AND id = ?2",
+                    params![provider, model, reason, now_ms],
+                )?,
+            };
+            Ok(())
+        })
+    }
+
+    /// `(provider, routed catalog id, account id)` of every successful request since
+    /// `since_ms`: real traffic is proof of health, so those models need no probe.
+    pub fn model_successes_since(
+        &self,
+        since_ms: i64,
+    ) -> Result<Vec<(String, String, Option<String>)>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT provider, COALESCE(routed_model, model), account_id
+                 FROM requests
+                 WHERE ts >= ?1 AND status = 200 AND provider IS NOT NULL AND provider <> ''",
+            )?;
+            let rows = stmt.query_map([since_ms], |row| {
+                let provider: String = row.get(0)?;
+                let model: String = row.get(1)?;
+                let model = model
+                    .strip_prefix(&format!("{provider}/"))
+                    .map(str::to_string)
+                    .unwrap_or(model);
+                Ok((provider, model, row.get::<_, Option<String>>(2)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     /// Every manual model override.
