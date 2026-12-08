@@ -3042,15 +3042,44 @@ impl Surface {
 
     pub fn combos_json(&self) -> Result<Value, ApiError> {
         let gone: HashSet<(String, String)> = self.gone_models()?.into_iter().collect();
-        let out: Vec<Value> = self
-            .inner
-            .store
-            .combos()?
+        let rows = self.inner.store.combos()?;
+        let stats = self.combo_stats(rows.iter().map(|row| row.name.as_str()))?;
+        let out: Vec<Value> = rows
             .into_iter()
-            .map(|row| combo_json(&row, &gone, self.router().as_ref()))
+            .map(|row| {
+                let (stats, used_by) = stats
+                    .get(&row.name)
+                    .cloned()
+                    .unwrap_or_else(|| (Value::Null, json!([])));
+                combo_json(&row, &gone, self.router().as_ref(), stats, used_by)
+            })
             .collect();
         Ok(Value::Array(out))
     }
+
+    /// 24h stats for the given combos (dashboard v3 A2), from the request log and the
+    /// `combo.step_over` events. One pass of each query for the whole list.
+    fn combo_stats<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Result<HashMap<String, (Value, Value)>, ApiError> {
+        let since = now_ms() - 86_400_000;
+        let usage = self.inner.store.combo_usage(since)?;
+        let keys = self.key_names();
+        let step_overs = self
+            .inner
+            .store
+            .events_of_kind_since("combo.step_over", since, 200)?;
+        Ok(names
+            .map(|name| {
+                (
+                    name.to_string(),
+                    combo_stats_json(name, &usage, &keys, &step_overs),
+                )
+            })
+            .collect())
+    }
+
     pub fn put_combo(&self, name: &str, body: Value) -> Result<Value, ApiError> {
         let name = name.trim();
         if !valid_combo_name(name) {
@@ -3150,7 +3179,17 @@ impl Surface {
             .find(|row| row.name == name)
             .ok_or_else(|| ApiError::internal("combo vanished after save"))?;
         let gone: HashSet<(String, String)> = self.gone_models()?.into_iter().collect();
-        Ok(combo_json(&row, &gone, self.router().as_ref()))
+        let (stats, used_by) = self
+            .combo_stats(std::iter::once(name))?
+            .remove(name)
+            .unwrap_or_else(|| (Value::Null, json!([])));
+        Ok(combo_json(
+            &row,
+            &gone,
+            self.router().as_ref(),
+            stats,
+            used_by,
+        ))
     }
 
     pub fn delete_combo(&self, name: &str) -> Result<(), ApiError> {
@@ -5179,10 +5218,14 @@ fn valid_combo_name(name: &str) -> bool {
             .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
+/// Where the dashboard's failover policy is persisted (contract A3).
+const FAILOVER_POLICY_KEY: &str = "routing.failover_policy";
 fn combo_json(
     row: &ob_store::ComboRow,
     gone_models: &HashSet<(String, String)>,
     router: &Router,
+    stats: Value,
+    used_by: Value,
 ) -> Value {
     let steps: Vec<Value> = row
         .steps
@@ -5201,9 +5244,56 @@ fn combo_json(
         "stickiness": row.stickiness,
         "steps": steps,
         "step_over": row.step_over,
+        "stats": stats,
+        "used_by": used_by,
         "updated_at_ms": row.updated_at_ms,
     })
 }
+
+/// The v3 combo card's numbers (contract A2). `success_rate` is null until a request lands,
+/// and `last_step_over` is the newest `combo.step_over` event for this combo in the window.
+fn combo_stats_json(
+    name: &str,
+    usage: &[ob_store::ComboUsageRow],
+    keys: &HashMap<String, String>,
+    step_overs: &[Event],
+) -> (Value, Value) {
+    let mut requests = 0_i64;
+    let mut failures = 0_i64;
+    let mut used_by: Vec<&str> = Vec::new();
+    for row in usage.iter().filter(|row| row.model == name) {
+        requests += row.requests;
+        failures += row.failures;
+        if let Some(key) = row.key_id.as_deref() {
+            used_by.push(keys.get(key).map_or(key, String::as_str));
+        }
+    }
+    used_by.sort_unstable();
+    used_by.dedup();
+    let chain = format!("combo:{name}");
+    let last_step_over = step_overs
+        .iter()
+        .find(|event| event.data.get("chain").and_then(Value::as_str) == Some(chain.as_str()))
+        .map(|event| {
+            json!({
+                "ts_ms": event.ts_ms,
+                "from": event.data.get("from"),
+                "to": event.data.get("to"),
+                "code": event.data.get("code"),
+            })
+        });
+    (
+        json!({
+            "requests_24h": requests,
+            "success_rate": (requests > 0)
+                .then(|| (requests - failures) as f64 / requests as f64),
+            "clients": used_by.len(),
+            "last_step_over": last_step_over,
+        }),
+        json!(used_by),
+    )
+}
+
 fn alias_json(row: ob_store::AliasRow) -> Value {
     json!({
         "id": row.id.to_string(),

@@ -24,8 +24,9 @@ use axum::{
 };
 use futures::future::BoxFuture;
 use ob_core::{
-    Account, AccountId, AccountLease, AccountStatus, ChatError, ChatEvent, ChatRequest, EventSink,
-    EventStream, FinishReason, Kind, Model, Provider, Quota, QuotaBucket, Secret, Usage,
+    Account, AccountId, AccountLease, AccountStatus, ChatError, ChatEvent, ChatRequest, Event,
+    EventSink, EventStream, FinishReason, Kind, Level, Model, Provider, Quota, QuotaBucket, Secret,
+    Usage,
     login::{LoginAttempt, LoginFlow, LoginStart, LoginState, NewCredential},
     provider::{Loginer, MediaKind, MediaMaker, MediaOutput},
 };
@@ -38,7 +39,7 @@ use ob_server::{
         InstanceSpec, Notifier, SessionReset, Surface,
     },
 };
-use ob_store::{AccountPatch, MasterKey, MasterKeySource, NewAccount, Scope, Store};
+use ob_store::{AccountPatch, MasterKey, MasterKeySource, NewAccount, RequestLog, Scope, Store};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
@@ -855,7 +856,6 @@ async fn failover_before_commit_then_post_commit_error() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
     assert!(body.contains("\"code\":\"upstream_error\""), "{body}");
 }
-
 #[tokio::test]
 async fn strict_unknown_model_is_404_and_scope_denial_is_400() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
@@ -2986,7 +2986,95 @@ async fn a_system_prompt_is_applied_and_recorded() {
     panic!("prompt id never reached the request row");
 }
 
+#[tokio::test]
+async fn combo_stats_and_used_by_come_from_the_request_log() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/combos/fast",
+        Some(&json!({"mode": "fallback", "steps": ["fake/model"], "force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    for (id, status, ts) in [
+        ("r1", 200, now),
+        ("r2", 200, now),
+        ("r3", 502, now),
+        ("old", 200, now - 90_000_000),
+    ] {
+        harness.store.log_request(RequestLog {
+            id: id.to_string(),
+            ts_ms: ts,
+            key_id: Some("key-1".to_string()),
+            model: "fast".to_string(),
+            served_model: None,
+            routed_model: None,
+            provider: Some("fake".to_string()),
+            account_id: None,
+            prompt_id: None,
+            prompt_version: None,
+            status,
+            error_code: (status >= 400).then(|| "upstream_error".to_string()),
+            ttft_ms: Some(50),
+            duration_ms: 200,
+            tokens_in: 5,
+            tokens_out: 4,
+            tokens_cached: 0,
+            tokens_reasoning: 0,
+            failovers: 0,
+        });
+    }
+    harness.store.append_event(Event {
+        ts_ms: now,
+        level: Level::Warn,
+        kind: "combo.step_over".to_string(),
+        provider: None,
+        account_id: None,
+        request_id: Some("r3".to_string()),
+        message: "stepped over".to_string(),
+        data: json!({
+            "chain": "combo:fast",
+            "from": "fake/model",
+            "to": "fake/backup",
+            "code": "rate_limit",
+        }),
+    });
+    // Both writes are queued behind the (single) writer; this one flushes them.
+    harness
+        .store
+        .set_setting("test.flush", &json!(true))
+        .unwrap();
+
+    let (status, combos) = admin_call(&harness, Method::GET, "/api/admin/combos", None).await;
+    assert_eq!(status, StatusCode::OK, "{combos}");
+    let combo = &combos.as_array().unwrap()[0];
+    assert_eq!(combo["stats"]["requests_24h"], 3);
+    let success = combo["stats"]["success_rate"].as_f64().unwrap();
+    assert!((success - 2.0 / 3.0).abs() < 1e-9, "{success}");
+    assert_eq!(combo["stats"]["clients"], 1);
+    assert_eq!(combo["used_by"], json!(["key-1"]));
+    assert_eq!(combo["stats"]["last_step_over"]["from"], "fake/model");
+    assert_eq!(combo["stats"]["last_step_over"]["to"], "fake/backup");
+    assert_eq!(combo["stats"]["last_step_over"]["code"], "rate_limit");
+
+    // The editor's own save reply carries the same numbers.
+    let (status, combo) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/combos/fast",
+        Some(&json!({"mode": "fallback", "steps": ["fake/model"], "force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(combo["stats"]["requests_24h"], 3);
+}
 #[tokio::test]
 async fn combo_step_over_is_stored_validated_and_returned() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));

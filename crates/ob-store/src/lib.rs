@@ -134,6 +134,17 @@ pub struct RequestLog {
     pub tokens_reasoning: u64,
     pub failovers: u8,
 }
+
+/// One `(model, key)` pair's use over a window (dashboard v3 A2). A combo "uses" a request
+/// when `requests.model` equals the combo name.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ComboUsageRow {
+    pub model: String,
+    pub key_id: Option<String>,
+    pub requests: i64,
+    pub failures: i64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RequestFilter {
     pub since_ms: Option<i64>,
@@ -2025,6 +2036,68 @@ impl Store {
                 .optional()?)
         })
     }
+
+    /// Request-log use per `(model, key)` since a time, for combo stats (dashboard v3 A2).
+    pub fn combo_usage(&self, since_ms: i64) -> Result<Vec<ComboUsageRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT model, key_id, COUNT(*),
+                        COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), 0)
+                 FROM requests WHERE ts >= ?1 GROUP BY model, key_id",
+            )?;
+            let rows = stmt.query_map([since_ms], |row| {
+                Ok(ComboUsageRow {
+                    model: row.get(0)?,
+                    key_id: row.get(1)?,
+                    requests: row.get(2)?,
+                    failures: row.get(3)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Events of one kind since a time, newest first (dashboard v3 A2: the combo's last
+    /// step-over) and the request timeline (A4).
+    pub fn events_of_kind_since(
+        &self,
+        kind: &str,
+        since_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<Event>> {
+        let kind = kind.to_string();
+        let limit = i64::from(limit.min(1000));
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT ts, level, kind, provider, account_id, request_id, message, data
+                 FROM events WHERE kind = ?1 AND ts >= ?2 ORDER BY ts DESC, id DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![kind, since_ms, limit], |row| {
+                let level: String = row.get(1)?;
+                let data: String = row.get(7)?;
+                Ok(Event {
+                    ts_ms: row.get(0)?,
+                    level: writer::level_from_str(&level),
+                    kind: row.get(2)?,
+                    provider: row.get(3)?,
+                    account_id: row.get::<_, Option<String>>(4)?.map(AccountId),
+                    request_id: row.get(5)?,
+                    message: row.get(6)?,
+                    data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn events_for_request(&self, request_id: &str) -> Result<Vec<Event>> {
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
