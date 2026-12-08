@@ -8,6 +8,7 @@ import {
   missingFromCatalog,
   moveStep,
   removeStep,
+  reorderSteps,
   stepState,
 } from "./combo";
 
@@ -38,6 +39,13 @@ describe("steps", () => {
     expect(moveStep(["a", "b", "c"], 2, -1)).toEqual(["a", "c", "b"]);
     expect(moveStep(["a", "b", "c"], 0, -1)).toEqual(["a", "b", "c"]);
     expect(moveStep(["a", "b", "c"], 2, 1)).toEqual(["a", "b", "c"]);
+  });
+
+  it("reorders steps for drag-and-drop and ignores invalid indices", () => {
+    expect(reorderSteps(["a", "b", "c"], 0, 2)).toEqual(["b", "c", "a"]);
+    expect(reorderSteps(["a", "b", "c"], 2, 0)).toEqual(["c", "a", "b"]);
+    expect(reorderSteps(["a", "b", "c"], 1, 1)).toEqual(["a", "b", "c"]);
+    expect(reorderSteps(["a", "b", "c"], -1, 2)).toEqual(["a", "b", "c"]);
   });
 
   it("removes by position", () => {
