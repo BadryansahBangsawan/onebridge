@@ -802,3 +802,85 @@ async fn quota_syncs_credit_metadata_when_changed_and_parses_string_numbers() {
     let _ = freepi.quota(&updated).await.unwrap();
     assert_eq!(sink.patches().len(), 1);
 }
+
+const FOREIGN_REFUSAL: &str = "This conversation belongs to another Freepi account. Sharing or rotating accounts isn't allowed; use one account per person.";
+
+/// FreePi answers a conversation created on another account with HTTP 200 and the refusal as
+/// assistant text. The provider must turn that into a `conversation_foreign` error before the
+/// commit point, never forward it as the model's answer.
+#[tokio::test]
+async fn a_cross_account_refusal_in_a_stream_is_a_conversation_error() {
+    let chunk = |value: serde_json::Value| format!("data: {value}\n\n");
+    let body = format!(
+        "{}{}{}data: [DONE]\n\n",
+        chunk(
+            json!({"id":"c3","model":"model-a","choices":[{"index":0,"delta":{"content":"This conversation belongs to another"},"finish_reason":null}]})
+        ),
+        chunk(
+            json!({"id":"c3","model":"model-a","choices":[{"index":0,"delta":{"content":" Freepi account. Sharing or rotating accounts isn't allowed; use one account per person."},"finish_reason":null}]})
+        ),
+        chunk(json!({"id":"c3","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":0}})),
+    );
+    let upstream = FakeUpstream::start(vec![sse_fixture("POST", "/v1/chat/completions", &body)])
+        .await
+        .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let acc = account(
+        "acc-foreign",
+        "t",
+        json!({"session_id": "s", "auto_ad": false}),
+    );
+
+    let events = collect(
+        freepi
+            .chat(&acc, request("model-a", true, false))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let errors: Vec<_> = events
+        .iter()
+        .filter_map(|event| event.as_ref().err())
+        .collect();
+    assert_eq!(errors.len(), 1, "the stream must end on the refusal error");
+    assert_eq!(errors[0].kind, Kind::Conversation);
+    assert_eq!(errors[0].code.as_deref(), Some("conversation_foreign"));
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            Ok(ChatEvent::Delta(text)) if text.contains("another Freepi account")
+        )),
+        "the refusal text reached the client as an answer"
+    );
+}
+
+#[tokio::test]
+async fn a_cross_account_refusal_in_a_json_body_is_a_conversation_error() {
+    let body = json!({
+        "id": "c4",
+        "model": "model-a",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": FOREIGN_REFUSAL },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 5, "completion_tokens": 0 }
+    });
+    let upstream = FakeUpstream::start(vec![json_fixture(
+        "POST",
+        "/v1/chat/completions",
+        200,
+        &body.to_string(),
+    )])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let acc = account("acc-foreign-json", "t", json!({"session_id": "s"}));
+
+    let error = match freepi.chat(&acc, request("model-a", false, false)).await {
+        Ok(_) => panic!("the refusal must not become an answer"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, Kind::Conversation);
+    assert_eq!(error.code.as_deref(), Some("conversation_foreign"));
+}
