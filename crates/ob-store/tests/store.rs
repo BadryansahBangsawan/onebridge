@@ -1017,7 +1017,7 @@ fn account_sync_replaces_static_snapshot_immediately_while_account_syncs_keep_gr
     assert_eq!(routed_after_two, vec!["shared"]);
 }
 
-/// Live bbserver 2026-12-09: 0009 kept every existing row listed, so a provider with no
+/// Live bbserver 2026-12-08: 0009 kept every existing row listed, so a provider with no
 /// account (Command Code) still published 55 models that answer 502. 0010 hides every model
 /// that never passed; one pass lists it again.
 #[test]
