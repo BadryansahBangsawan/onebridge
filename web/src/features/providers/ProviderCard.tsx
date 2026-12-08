@@ -250,7 +250,8 @@ export function ProviderCard({
                 {accountsDisabled > 0 ? ` · ${accountsDisabled} disabled` : ""}
               </>
             ) : (
-              `${p.models} ${p.models === 1 ? "model" : "models"} answering`
+              // A built-in without an account answers nothing, however many models it lists.
+              `No accounts yet · ${p.models} ${p.models === 1 ? "model" : "models"}`
             )}
           </p>
         </div>

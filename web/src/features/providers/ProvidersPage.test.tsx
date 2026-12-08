@@ -127,6 +127,31 @@ describe("ProvidersPage", () => {
     expect(fetchMock.mock.calls.some(([p]) => String(p).startsWith("/api/admin/usage"))).toBe(false);
   });
 
+  it("does not call a provider without accounts answering", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/providers") {
+          return jsonReply(200, [
+            makeProvider({
+              id: "commandcode",
+              kind: "commandcode",
+              display: "Command Code",
+              accounts_ready: 0,
+              accounts_total: 0,
+              models: 55,
+            }),
+          ]);
+        }
+        return jsonReply(200, []);
+      }),
+    );
+
+    renderProviders();
+    expect(await screen.findByText("No accounts yet · 55 models")).toBeTruthy();
+    expect(screen.queryByText(/answering/)).toBeNull();
+  });
+
   it("runs POST /api/admin/test-all and displays per-provider results including disabled and no_active_account", async () => {
     const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
       if (path === "/api/admin/providers") {
