@@ -7,20 +7,20 @@ Direct Cloud Code path copied from 9router-go into `crates/providers/antigravity
 | Envelope `{project,model,userAgent:"antigravity",requestId,request}`, `requestType` omitted; chat on `daily-cloudcode-pa/v1internal:streamGenerateContent?alt=sse` and `:generateContent` for non-stream | `internal/translator/antigravity.go:94-107`, `internal/proxy/gemini.go:96-127` | `identity_headers_and_envelope`, `non_stream_generate_content` |
 | `requestId` = `agent/<conversation uuid>/<ms>/<trajectory uuid>/<step>`; step = `max(contents*2-1,1)`; UUIDs sha256-seeded | `antigravity_request.go:72-80,18-28` | `identity_headers_and_envelope` |
 | Deterministic numeric `sessionId`: integral id unchanged, else `-<sha256[0..8]&0x7fff…>`, blank omitted | `antigravity_request.go:50-70` | `identity_headers_and_envelope` |
-| Antigravity identity prepended to `systemInstruction` unless already present | `antigravity_request.go:…ensureAntigravityIdentity` | `identity_headers_and_envelope`, `bare_429_retries_with_system_instruction_folded` |
+| Antigravity identity prepended to `systemInstruction` unless already present | `antigravity_request.go:…ensureAntigravityIdentity` | `identity_headers_and_envelope` |
 | `maxOutputTokens` capped 65 536 (Hydrogen 256 000); thinking budget gets +8 192 headroom; blacklisted root thinking fields removed | `antigravity.go:10-18,145-200` | `identity_headers_and_envelope` |
 | Client tool names suffixed `_ide` (21 native names untouched) and restored in the answer; `tool_choice` none/required/auto → NONE/ANY/VALIDATED; schema drops `$schema`/`additionalProperties`/`strict`/`nullable` | `antigravity.go:120-190`, `gemini_request.go` tools block | `tool_names_are_cloaked_and_restored` |
 | Thought parts → `Reasoning`, text → `Delta`, `functionCall` → `ToolCall`, `usageMetadata` once, `finishReason` mapping | `translator/gemini_response.go:143-260` | `reasoning_usage_and_finish_reason` |
-| Bare `429 RESOURCE_EXHAUSTED` (no quota marker) retried once with `systemInstruction` folded into `contents[0]` | `proxy/gemini.go:178-205` | `bare_429_retries_with_system_instruction_folded` |
+| Any `429` (bare or with a quota marker) fails the attempt with its reset and is never resent; the router cools the account. 9router's fold-and-resend of a bare `429` was removed in round 6 (ban-risk pass) | `proxy/gemini.go:178-205` (not ported) | `bare_429_is_not_resent` |
 | `400` thought-signature error retried once with the known-valid default signature, then stripped | `proxy/gemini.go:214-300` | `thought_signature_retry_replaces_then_succeeds` |
 | Reactive `401` refresh once (single-flight per account), proactive 10 min before expiry; rotated pair saved via `CredentialSink`; `invalid_grant`/`refresh_token_reused` → `Kind::Auth` | PRD §5.10, §5.7 | `expired_token_refreshes_and_is_saved` |
 | Onboarding `loadCodeAssist` → `onboardUser` (max 2), prod host, `lcaMetadata {ideType:9, platform, pluginType:2}`; empty answer cached 10 min | `handlers/chat/antigravity_project.go:180-330` | `onboarding_provisions_project_and_caches_an_empty_answer` |
 | Catalog from `fetchAvailableModels`, blocklist of non-chat/retired ids, 404 blocks that model on that account for 6 h; quota from `remainingFraction`/`resetTime` (missing fraction + future reset = 0), weekly `retrieveUserQuotaSummary` fallback | `providers/antigravity_models.go`, `antigravity_quota_refresh.go:60-130`, `antigravity_quota_weekly.go:144-345` | `catalog_filters_non_chat_models`, `quota_uses_model_fractions_then_weekly_fallback` |
 | Headers: `Authorization: Bearer`, CLI UA `antigravity/cli/<v> (aidev_client; os_type=X; arch=Y; cl=…; auth_method=consumer)`, `X-Client-Name: antigravity`, `X-Client-Version`; UA OS and `lcaMetadata.platform` derive from one pair | `providers/client_identity.go:40-50`, `proxy/gemini.go:135-150` | `identity_headers_and_envelope` |
-| Errors: `TOS_VIOLATION` (or ban sentence, or `cloudcode-pa` + `PERMISSION_DENIED`) → `Kind::Banned` permanent; appeal URL allowlisted (`forms.gle`, `accounts.google.com`, `docs.google.com/forms`) and never put in the error/log; `VALIDATION_REQUIRED` → `Kind::Auth`; quota 429 with `Retry-After`/`retryDelay` reset; bare 429 → `RateLimit`; transport → `Kind::Upstream` 502, no fallback to direct | `providers/antigravity_ban.go`, `antigravity_quota.go` | `quota_error_carries_reset_and_validation_requires_login`, `contract_stream_error_and_cancel`, `error::tests` |
+| Errors: `TOS_VIOLATION` (or ban sentence, or `cloudcode-pa` + `PERMISSION_DENIED`) → `Kind::Banned` permanent; appeal URL allowlisted (`forms.gle`, `accounts.google.com`, `docs.google.com/forms`) and never put in the error/log; `VALIDATION_REQUIRED` → `Kind::Auth`; both trip the lane breaker (see Round 6); quota 429 with `Retry-After`/`retryDelay` reset; bare 429 → `RateLimit`; transport → `Kind::Upstream` 502, no fallback to direct | `providers/antigravity_ban.go`, `antigravity_quota.go` | `quota_error_carries_reset_and_validation_requires_login`, `contract_stream_error_and_cancel`, `error::tests` |
 | Egress mandatory: provider egress or account `proxy_url`; `direct` only with `allow_direct`; an invalid proxy fails the request, never falls back | PRD §5.6.1 safeguard 5 | `egress_is_mandatory` |
 | Login with Google: consent URL (`access_type=offline`, `prompt=consent`, CLI scopes), Chrome `--guest`, loopback `/callback`, state check, code exchange, email from `id_token`; `verify` runs onboarding + catalog from the target egress | `handlers/oauth/antigravity.go:31-46,80-120`, PRD §5.6.3 | `login_exchanges_code_and_reads_email` |
-| Leased account (`linked_to_agy`) is never used or refreshed | PRD §5.7 | `leased_account_is_not_used` |
+| Leased account (`linked_to_agy` or a saved agyp profile) is never used, refreshed or polled; the lease is checked right before every RPC and follows agyp's profile index at run time | PRD §5.7 | `leased_account_is_not_used`, `a_lease_taken_mid_poll_stops_before_the_next_rpc`, `serve::tests::a_profile_saved_after_start_leases_its_account_at_once` |
 | Stream drop cancels the upstream request | PRD §5.5 | `contract_stream_error_and_cancel` |
 
 ## Configuration
@@ -32,7 +32,7 @@ Direct Cloud Code path copied from 9router-go into `crates/providers/antigravity
 
 ## Not in this crate
 
-- Gates (1 parallel, queue 4, 60 s wait, 1.5 s min interval, 20 RPM) and the quota refresh cadence are the router's.
+- Gates (1 parallel, queue 4, 60 s wait, 1.5 s min interval, 20 RPM) and the quota refresh cadence are the router's. Since round 6 the server polls quota only for an Antigravity account the router used in the last 30 min, and the catalog sync asks one account, not each (`ob-server` `surface.rs`, test `http::antigravity_polls_only_recently_used_accounts_and_one_catalog_account`).
 - Competitive-prompt rewriting, decoy tools, image models and media lanes from 9router-go were not ported.
 - The login loopback listener and browser launch are not integration-tested; no live Antigravity call was made (needs a spare account over residential egress, M4 live check).
 
@@ -67,3 +67,45 @@ Open: the raw appeal link has no owner-only channel yet (`ChatError` has no fiel
 - `models()` and login verify skip the weekly `retrieveUserQuotaSummary` call; only `quota()` uses it, and `models()` warms the quota cache when the catalog carries quota info. A cached 0 % bucket expires at its reset time. Quota buckets accept `remaining_fraction`/`reset_time` as well as the camelCase names; RFC 3339 times are validated, with fractional milliseconds. Tests `models_skips_weekly_quota_rpc_and_warms_quota_cache`, `quota_cache_expires_immediately_when_zero_bucket_reset_passes`, `time::tests::rfc3339_ms_validates_ranges_and_parses_milliseconds`.
 - Errors: a 429 carrying `quotaResetDelay`, `quotaResetTimeStamp` or "quota will reset after" is `Kind::Quota` and skips the bare-429 instruction-fold retry; durations accept days; a message containing `validation_required` is `Auth` even with a `cloudcode-pa` domain; a wrapped non-stream error is classified from the inner error. Duplicate clean tool-call ids get a suffix, and non-object tool arguments are sent as `{}`. Tests `quota_429_with_reset_metadata_skips_fold_retry_and_maps_to_quota`, `wrapped_non_stream_error_preserves_structured_classification`, `duplicate_clean_tool_call_ids_and_non_object_args_translate_correctly`, `error::tests::validation_required_in_message_with_cloudcode_domain_is_auth_not_banned`, `error::tests::retry_delay_parses_days_unit`.
 - Not checked live (the Mac had no Antigravity account): real Google 429 bodies for the new markers, and that Gemini accepts `{}` for non-object tool arguments.
+
+## Round 6: ban-risk pass (2026-12-08, v0.1.14)
+
+- **Bare 429 is never resent.** Any 429 fails the attempt and carries its `Retry-After`/`retryDelay`/reset; the router cools the account. Nothing showed that a bare `RESOURCE_EXHAUSTED` is about request shape rather than rate, and resending the same prompt in a new shape right after a 429 is the quota-evasion pattern. Test `bare_429_is_not_resent` (replaces `bare_429_retries_with_system_instruction_folded`).
+- **Lane breaker.** The first `Kind::Banned` (`TOS_VIOLATION`) or `VALIDATION_REQUIRED` on any RPC of any account (chat, an in-stream error frame, models, quota, onboarding, rotate, login verify) pauses the whole lane. Every later call on every account is refused locally with `Kind::Capacity`/`lane_paused` before any network I/O; that also stops health-sweep traffic and quota polls. The router ends the request at the ban signal and tries no sibling (`ob-router` `stops_lane`). The binary's `StoreLaneSwitch` writes `provider.antigravity.enabled = false` and the record `antigravity.lane_pause` (`{account_id, code, at_ms}`), and emits `provider.lane_paused` (Telegram, once per hour, key `lane:paused:antigravity`). A restart keeps the lane paused. Only the owner turning the lane back on (dashboard provider toggle) resumes it; the next call clears the record. The banned account stays quarantined. Tests `a_ban_signal_pauses_the_whole_lane_until_the_owner_resumes`, `an_in_stream_ban_frame_pauses_the_lane`, `a_persisted_pause_survives_a_restart`, `sticky::an_antigravity_ban_signal_never_moves_to_a_sibling`, `notify::tests::an_antigravity_lane_pause_alerts_once`, `serve::tests::an_antigravity_lane_pause_is_persisted_announced_and_resumed_only_by_the_owner`.
+- **Lease.** A gate (breaker, then lease) runs right before every upstream RPC, including `fetchAvailableModels`, the thought-signature resend and each `onboardUser` step. The agy lease is rebuilt when agyp's `profiles.json` changes and at least every 5 s, so a profile saved after start is leased without a restart. Tests `a_lease_taken_mid_poll_stops_before_the_next_rpc`, `serve::tests::a_profile_saved_after_start_leases_its_account_at_once`.
+- **Fewer calls.** The quota cache lasts 5 min, not 30 s (`config::tests::quota_is_fetched_at_most_every_five_minutes`); idle accounts are not polled and the catalog comes from one account (see "Not in this crate"); the model health sweep sends no prompts on this lane (`docs/behavior/server.md`, "Model health sweep").
+- **Fill-first** already held (sticky, one active account per group, at most 2 automatic switches an hour) and was not changed.
+- Not verified live: real Google bodies for an in-stream `TOS_VIOLATION` frame or a `VALIDATION_REQUIRED` during refresh; a ban worded differently from the `error.rs` rules is not caught. Open gaps: an agy sign-in made without agyp (live keyring slot only) is not leased; an API key scoped to one account or group can use a second account in parallel with the default group's active one (owner configuration); the dashboard shows the lane off but not why.
+
+## Ban-risk assessment (round 6, 2026-12-08)
+
+**What Google can see.** Every call carries an account's own OAuth token, and the CLI user agent, client headers and `lcaMetadata` say it comes from the official CLI. Calls come from the owner's home IP (Mac, `direct` egress) or the configured proxy. Google can therefore see:
+- which Google accounts call Cloud Code from the same IP with the same client fingerprint;
+- how often and when each account calls (chat, `fetchAvailableModels`, `retrieveUserQuotaSummary`, `loadCodeAssist`/`onboardUser`, token refresh);
+- that the requests are not shaped like the real IDE or CLI: prompt shape, tool names, session ids and timing differ from a person at a terminal;
+- that one account stops when its quota runs out and another on the same IP starts at once.
+
+In short, Google can link the pooled accounts to one person and one tool. OneBridge does not try to hide that: no IP rotation, no fingerprint randomisation, no fake human timing.
+
+**What the code lowers.**
+- Fill-first: one account at a time, concurrency 1, 20 RPM, 1.5 s minimum gap, at most two automatic switches an hour; no parallel use of several accounts.
+- Quota is respected: an account stops at its 5% reserve, and every 429 is honoured with its reset and never resent.
+- The lane breaker stops every account at the first `TOS_VIOLATION` or `VALIDATION_REQUIRED`, survives a restart, alerts on Telegram, and resumes only on the owner's toggle. No other account is tried after a ban signal.
+- Fewer calls: refresh only on use (10 min before expiry, single-flight); quota polled only for an account used in the last 30 min, at most every 5 min; the catalog from one account every 2 h; onboarding once per account, persisted; no health-sweep prompts.
+- The agy lease: an account agy holds is never used, refreshed or polled, re-checked right before every RPC.
+
+**What the code cannot remove.**
+- Pooling several Google accounts for free Antigravity quota may itself break Google's terms. No code makes that ban-proof. A ban can come for the pooling alone, for all linked accounts at once, and possibly for the owner's main Google account if it is in the pool or linked to it.
+- Google can change its detection, error codes or terms at any time. The breaker reacts only to signals Google sends; a silent ban or a shadow limit is not caught.
+- The first ban signal still costs that account; the breaker protects the others.
+- Linkage through IP, device, payment or recovery details is outside OneBridge's reach.
+
+**Existing identity code (listed, not extended).** The CLI user agent (`config.rs`), `lcaMetadata` ideType 9/pluginType 2 (`config.rs`), `X-Client-Name`/`X-Client-Version` (`provider.rs`), the Antigravity identity in `systemInstruction` (`translate.rs`), `_ide` tool-name suffixes (`translate.rs`), the synthetic `agent/<uuid>/…` requestId and sessionId (`translate.rs`), the envelope `userAgent: "antigravity"`, and per-account `proxy_url` egress (`provider.rs`, the owner's own setting). Round 6 added none and changed none.
+
+**Recommended limits for the owner.**
+1. Never put the main or a work Google account in the pool; use only accounts whose loss is acceptable.
+2. At most 2–3 pooled accounts, one active at a time (the default). Do not raise concurrency, RPM or the switch budget for this lane.
+3. Interactive work only: no unattended batch jobs or benchmarks on this lane; keep the nightly bench off for Antigravity.
+4. Do not run the agy CLI and OneBridge on the same account; do not clear `linked_to_agy` by hand.
+5. After a lane pause, check the account in the browser (appeal or verification) before turning the lane back on. After a `TOS_VIOLATION`, assume the pool is under review: wait days, not minutes, and consider retiring the lane.
+6. Stay well under the free quota (the reserve) and do not use the lane to work around a limit Google set.

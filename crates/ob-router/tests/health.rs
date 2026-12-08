@@ -162,3 +162,36 @@ async fn the_router_emits_an_event_when_the_account_starts_and_stops_failing() {
     attempt(&router).await;
     assert_eq!(failing_events(&sink), vec![true, false]);
 }
+
+/// One probe-tagged request (health sweep), then let any cooldown it opened run out.
+async fn probe(router: &Router) {
+    let mut request = contract_request("m");
+    request
+        .extra
+        .insert(ob_router::PROBE_EXTRA.to_string(), serde_json::json!(true));
+    if let Ok(routed) = router.chat(&target(), &AccountFilter::Any, request).await {
+        support::collect(routed.stream).await;
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_attempts_never_make_the_account_failing_or_count_as_use() {
+    let (provider, router, sink) = single();
+    provider.error("a", upstream());
+    for _ in 0..4 {
+        probe(&router).await;
+    }
+    assert_eq!(
+        provider.called_accounts().len(),
+        4,
+        "probes reach the upstream"
+    );
+    assert!(!router.account_failing(&id("a")));
+    assert!(failing_events(&sink).is_empty());
+
+    // A probe success is not a use either: the FreePi ad job keys on `used_within`.
+    provider.ok("a");
+    probe(&router).await;
+    assert!(!router.used_within(&id("a"), Duration::from_secs(3600)));
+}

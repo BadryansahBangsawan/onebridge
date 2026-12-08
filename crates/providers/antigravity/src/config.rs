@@ -49,7 +49,8 @@ pub struct AntigravityConfig {
     pub allow_direct: bool,
     /// Delay between the two `onboardUser` attempts (12 s in 9router-go); tests use 0.
     pub onboard_delay_ms: u64,
-    /// Minimum interval between quota refreshes for the same account (PRD §5.6.1: 30 s).
+    /// Minimum interval between quota refreshes for the same account. Five minutes since the
+    /// round 6 ban-risk pass (was 30 s, PRD §5.6.1); a 0 % bucket still expires at its reset.
     pub quota_cache_ttl: std::time::Duration,
     /// Browser command to open the consent page. `None` discovers Chrome and launches it
     /// `--guest`; tests set one that does nothing.
@@ -73,7 +74,7 @@ impl Default for AntigravityConfig {
             egress: None,
             allow_direct: false,
             onboard_delay_ms: 12_000,
-            quota_cache_ttl: std::time::Duration::from_secs(30),
+            quota_cache_ttl: std::time::Duration::from_secs(5 * 60),
             browser_command: None,
             http: HttpOpts::default(),
         }
@@ -188,6 +189,16 @@ fn platform_enum(os: &str, arch: &str) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 6 ban-risk pass: an account in use is asked for its quota at most every five
+    /// minutes, however often the scheduler asks.
+    #[test]
+    fn quota_is_fetched_at_most_every_five_minutes() {
+        assert_eq!(
+            AntigravityConfig::default().quota_cache_ttl,
+            std::time::Duration::from_secs(5 * 60)
+        );
+    }
 
     #[test]
     fn from_lookup_reads_cl_and_platform_and_keeps_ua_and_metadata_consistent() {

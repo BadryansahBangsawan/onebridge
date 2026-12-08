@@ -68,16 +68,16 @@ fn stream_fixture() -> Fixture {
 async fn contract_stream_error_and_cancel() {
     let upstream = std::sync::Arc::new(ob_core::testkit::FakeUpstream::start(vec![
         stream_fixture(),
-        Fixture::new("POST", STREAM, 403).chunk(
-            sse("{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"details\":[{\"reason\":\"TOS_VIOLATION\"}]}}"),
-            0,
-        ),
         Fixture::new("POST", STREAM, 200)
             .chunk(
                 sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"stay\"}]}}]}\n\n"),
                 0,
             )
             .stall(),
+        Fixture::new("POST", STREAM, 403).chunk(
+            sse("{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"details\":[{\"reason\":\"TOS_VIOLATION\"}]}}"),
+            0,
+        ),
     ])
     .await
     .unwrap());
@@ -88,14 +88,15 @@ async fn contract_stream_error_and_cancel() {
             "normal",
             chat_request("gemini-4-hydrogen"),
         ))
+        .with_case(ContractCase::drop_closes_upstream(
+            "cancel",
+            chat_request("gemini-4-hydrogen"),
+        ))
+        // Last: a ToS flag pauses the whole lane, so nothing runs after it.
         .with_case(ContractCase::error(
             "tos ban",
             chat_request("gemini-4-hydrogen"),
             Kind::Banned,
-        ))
-        .with_case(ContractCase::drop_closes_upstream(
-            "cancel",
-            chat_request("gemini-4-hydrogen"),
         ))
         .with_cancel_probe(upstream.clone())
         .with_cancel_timeout(std::time::Duration::from_millis(500));
@@ -309,10 +310,14 @@ async fn quota_error_carries_reset_and_validation_requires_login() {
     assert_eq!(error.code.as_deref(), Some("VALIDATION_REQUIRED"));
 }
 
+/// A bare `429 RESOURCE_EXHAUSTED` is a rate-limit answer from Google. Resending the same
+/// prompt at once in another shape is a retry after a 429, so it is answered to the router
+/// (which cools the account for `Retry-After`) and never resent.
 #[tokio::test]
-async fn bare_429_retries_with_system_instruction_folded() {
+async fn bare_429_is_not_resent() {
     let upstream = ob_core::testkit::FakeUpstream::start(vec![
         Fixture::new("POST", STREAM, 429)
+            .header("retry-after", "7")
             .chunk("{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource exhausted\"}}", 0),
         Fixture::new("POST", STREAM, 200).chunk(
             sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n"),
@@ -322,34 +327,17 @@ async fn bare_429_retries_with_system_instruction_folded() {
     .await
     .unwrap();
     let provider = make_provider(&upstream).await;
-    let events = collect(
-        provider
-            .chat(
-                &make_account(&credential("tok", 3_600_000)),
-                chat_request("m"),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, ChatEvent::Delta(text) if text == "ok"))
-    );
-    let requests = upstream.requests();
-    assert_eq!(requests.len(), 2);
-    let retry: Value = serde_json::from_slice(&requests[1].body).unwrap();
-    assert!(retry["request"].get("systemInstruction").is_none());
-    assert_eq!(
-        retry["request"]["contents"][0]["parts"][0]["text"]
-            .as_str()
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap(),
-        "You are Antigravity Agent, a powerful agentic AI coding assistant designed by the Google engineering team."
-    );
+    let error = provider
+        .chat(
+            &make_account(&credential("tok", 3_600_000)),
+            chat_request("m"),
+        )
+        .await
+        .err()
+        .expect("a bare 429 must fail the attempt");
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert_eq!(error.retry_after, Some(std::time::Duration::from_secs(7)));
+    assert_eq!(upstream.requests().len(), 1, "a 429 must never be resent");
 }
 
 #[tokio::test]
@@ -1942,7 +1930,7 @@ async fn quota_429_with_reset_metadata_skips_fold_retry_and_maps_to_quota() {
     assert_eq!(
         upstream.requests().len(),
         1,
-        "quota 429 with reset metadata must not trigger a bare-429 fold retry"
+        "a quota 429 must never be resent"
     );
     assert_eq!(err.kind, Kind::Quota);
     assert_eq!(err.code.as_deref(), Some("QUOTA_EXHAUSTED"));
@@ -2039,4 +2027,226 @@ async fn duplicate_clean_tool_call_ids_and_non_object_args_translate_correctly()
         tool_parts[1]["functionResponse"]["id"], "call_1-2",
         "second duplicate clean tool_call_id must map to call_1-2, not call_1"
     );
+}
+
+#[derive(Default)]
+struct FakeSwitch {
+    paused: std::sync::Mutex<Vec<ob_antigravity::LaneTrip>>,
+    resumed: std::sync::atomic::AtomicBool,
+}
+impl ob_antigravity::LaneSwitch for FakeSwitch {
+    fn paused(&self, trip: &ob_antigravity::LaneTrip) {
+        self.paused.lock().unwrap().push(trip.clone());
+    }
+    fn resumed(&self) -> bool {
+        self.resumed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn second_account() -> ob_core::Account {
+    let mut account = make_account(&credential("tok-b", 3_600_000));
+    account.id = AccountId("acc-2".to_string());
+    account
+}
+
+/// Round 6: the first ban signal on any account pauses every account of the lane, for chat,
+/// catalog, quota and rotation, until the owner resumes it. Nothing reaches Google meanwhile.
+#[tokio::test]
+async fn a_ban_signal_pauses_the_whole_lane_until_the_owner_resumes() {
+    for body in [
+        r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com"}]}}"#,
+        r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED"}]}}"#,
+    ] {
+        let upstream = ob_core::testkit::FakeUpstream::start(vec![
+            Fixture::new("POST", STREAM, 403).chunk(body, 0),
+            stream_fixture(),
+        ])
+        .await
+        .unwrap();
+        let switch = Arc::new(FakeSwitch::default());
+        let breaker = Arc::new(ob_antigravity::LaneBreaker::new(
+            Some(switch.clone() as Arc<dyn ob_antigravity::LaneSwitch>),
+            None,
+        ));
+        let provider = make_provider(&upstream).await.with_breaker(breaker);
+        let first = make_account(&credential("tok", 3_600_000));
+        let error = provider
+            .chat(&first, chat_request("m"))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error.kind, Kind::Banned | Kind::Auth));
+        {
+            let paused = switch.paused.lock().unwrap();
+            assert_eq!(paused.len(), 1, "one alert per pause");
+            assert_eq!(paused[0].account, first.id);
+        }
+
+        let other = second_account();
+        let refusals = [
+            provider.chat(&other, chat_request("m")).await.err(),
+            provider.models(&other).await.err(),
+            provider.quota(&other).await.err(),
+            provider.rotate_credential(&other).await.err(),
+            provider.chat(&first, chat_request("m")).await.err(),
+        ];
+        for refusal in refusals {
+            assert_eq!(refusal.unwrap().code.as_deref(), Some("lane_paused"));
+        }
+        assert_eq!(
+            upstream.requests().len(),
+            1,
+            "nothing may reach Google while paused"
+        );
+        assert_eq!(switch.paused.lock().unwrap().len(), 1);
+
+        switch
+            .resumed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        collect(provider.chat(&other, chat_request("m")).await.unwrap()).await;
+        assert_eq!(upstream.requests().len(), 2);
+    }
+}
+
+/// A ToS flag that arrives as an in-stream error frame trips the breaker as well.
+#[tokio::test]
+async fn an_in_stream_ban_frame_pauses_the_lane() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 200)
+            .header("content-type", "text/event-stream")
+            .chunk(
+                "data: {\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"details\":[{\"reason\":\"TOS_VIOLATION\",\"domain\":\"cloudcode-pa.googleapis.com\"}]}}\n\n",
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let switch = Arc::new(FakeSwitch::default());
+    let breaker = Arc::new(ob_antigravity::LaneBreaker::new(
+        Some(switch.clone() as Arc<dyn ob_antigravity::LaneSwitch>),
+        None,
+    ));
+    let provider = make_provider(&upstream).await.with_breaker(breaker);
+    let mut stream = provider
+        .chat(
+            &make_account(&credential("tok", 3_600_000)),
+            chat_request("m"),
+        )
+        .await
+        .unwrap();
+    while let Some(item) = stream.next().await {
+        if item.is_err() {
+            break;
+        }
+    }
+    assert_eq!(switch.paused.lock().unwrap().len(), 1);
+    let refusal = provider
+        .chat(&second_account(), chat_request("m"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal.code.as_deref(), Some("lane_paused"));
+    assert_eq!(upstream.requests().len(), 1);
+}
+
+/// A pause persisted before a restart keeps the lane closed after it.
+#[tokio::test]
+async fn a_persisted_pause_survives_a_restart() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![stream_fixture()])
+        .await
+        .unwrap();
+    let switch = Arc::new(FakeSwitch::default());
+    let breaker = Arc::new(ob_antigravity::LaneBreaker::new(
+        Some(switch.clone() as Arc<dyn ob_antigravity::LaneSwitch>),
+        Some(ob_antigravity::LaneTrip {
+            account: AccountId("acc-1".to_string()),
+            code: "TOS_VIOLATION".to_string(),
+            at_ms: 0,
+        }),
+    ));
+    let provider = make_provider(&upstream).await.with_breaker(breaker);
+    let refusal = provider
+        .chat(&second_account(), chat_request("m"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal.code.as_deref(), Some("lane_paused"));
+    assert!(upstream.requests().is_empty());
+}
+
+fn account_without_project() -> ob_core::Account {
+    let mut secret: Value = serde_json::from_str(&credential("tok", 3_600_000)).unwrap();
+    secret.as_object_mut().unwrap().remove("project_id");
+    let mut account = make_account(&secret.to_string());
+    account.meta = json!({"email": "owner@example.com"});
+    account
+}
+
+/// Round 6: a lease taken while a quota poll or a catalog call is waiting on onboarding stops
+/// it before the next RPC; the account is never polled once agy owns it.
+#[tokio::test]
+async fn a_lease_taken_mid_poll_stops_before_the_next_rpc() {
+    // Phase 1: loadCodeAssist answers a project after the lease is taken.
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .header_delay(80)
+            .chunk(r#"{"cloudaicompanionProject":"proj-x"}"#, 0),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(r#"{"models":{}}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let leased = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = make_provider(&upstream)
+        .await
+        .with_lease(Arc::new(DynamicLease(Arc::clone(&leased))));
+    let flip = {
+        let leased = Arc::clone(&leased);
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            leased.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    let account = account_without_project();
+    let (polled, _) = tokio::join!(provider.quota(&account), flip);
+    assert_eq!(
+        polled.err().unwrap().code.as_deref(),
+        Some("account_leased")
+    );
+    let paths: Vec<String> = upstream.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, vec!["/v1internal:loadCodeAssist".to_string()]);
+
+    // Phase 2: loadCodeAssist has no project yet; onboardUser must not follow a new lease.
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .header_delay(80)
+            .chunk(
+                r#"{"allowedTiers":[{"id":"free-tier","isDefault":true}]}"#,
+                0,
+            ),
+        Fixture::new("POST", "/v1internal:onboardUser", 200).chunk(
+            r#"{"done":true,"response":{"cloudaicompanionProject":{"id":"proj-y"}}}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let leased = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = make_provider(&upstream)
+        .await
+        .with_lease(Arc::new(DynamicLease(Arc::clone(&leased))));
+    let flip = {
+        let leased = Arc::clone(&leased);
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            leased.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    let account = account_without_project();
+    let (listed, _) = tokio::join!(provider.models(&account), flip);
+    assert_eq!(
+        listed.err().unwrap().code.as_deref(),
+        Some("account_leased")
+    );
+    let paths: Vec<String> = upstream.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, vec!["/v1internal:loadCodeAssist".to_string()]);
 }

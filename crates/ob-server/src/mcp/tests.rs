@@ -371,6 +371,16 @@ async fn models_search_with_ttft_and_success_rate() {
             }],
         )
         .expect("catalog");
+    // The tool lists only models that passed the health sweep.
+    harness
+        .store
+        .record_model_health(
+            "freepi",
+            "glm-4.6",
+            ob_store::ModelHealth::Pass,
+            crate::surface::now_ms(),
+        )
+        .expect("health");
     assert!(
         harness
             .store

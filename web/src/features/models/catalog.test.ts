@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Model } from "../../lib/api";
 import { capLabels } from "../../lib/entities";
-import { EMPTY_MODEL_VIEW, filterModels, providerTabs, syncSummary } from "./catalog";
+import { EMPTY_MODEL_VIEW, filterModels, healthText, providerTabs, syncSummary } from "./catalog";
 
 function model(partial: Partial<Model> & Pick<Model, "id">): Model {
   return {
@@ -66,5 +66,30 @@ describe("capLabels", () => {
 describe("syncSummary", () => {
   it("names every count", () => {
     expect(syncSummary({ added: 12, removed: 2, total: 76 })).toBe("12 added · 2 removed · 76 total");
+  });
+});
+
+describe("healthText", () => {
+  const now = 1_700_000_600_000;
+
+  it("names the state, the reason and when it was checked", () => {
+    const m = model({
+      id: "fake/model",
+      health: "unhealthy",
+      health_reason: "model_not_found",
+      health_checked_ms: now - 5 * 60_000,
+      listed: false,
+    });
+    expect(healthText(m, now)).toMatch(/^Hidden · Unhealthy \(model_not_found\) · checked 5 minutes ago$/);
+  });
+
+  it("says a listed healthy model is listed", () => {
+    const m = model({ id: "fake/model", health: "healthy", health_checked_ms: now - 30_000, listed: true });
+    expect(healthText(m, now)).toMatch(/^Listed · Healthy · checked 30 seconds ago$/);
+  });
+
+  it("says an unchecked model is not checked yet", () => {
+    const m = model({ id: "fake/model", health: "unknown", health_checked_ms: null, listed: false });
+    expect(healthText(m, now)).toBe("Hidden · Not checked yet");
   });
 });

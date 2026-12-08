@@ -43,8 +43,12 @@ const BUILTIN_PROVIDER_IDS: [&str; 6] = [
     "antigravity",
 ];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-const CATALOG_SYNC_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// The catalog sync and the model health sweep that follows it (PRD §5.6.2).
+const CATALOG_SYNC_EVERY: Duration = crate::health::HEALTH_WINDOW;
 const QUOTA_SYNC_EVERY: Duration = Duration::from_secs(60);
+const ANTIGRAVITY: &str = "antigravity";
+/// An Antigravity account's quota is polled only if the router used it this recently.
+const ANTIGRAVITY_QUOTA_WINDOW: Duration = Duration::from_secs(30 * 60);
 /// How often the pool exhaustion forecast is checked (PRD §5.16, one-hour horizon).
 const POOL_ETA_EVERY: Duration = Duration::from_secs(60);
 const POOL_ETA_HORIZON_MS: i64 = 3_600_000;
@@ -430,6 +434,11 @@ impl Surface {
             .unwrap_or_default()
     }
 
+    /// Owned by the `agy` CLI (PRD §5.7): never used by OneBridge, so never probed either.
+    pub(crate) fn account_leased(&self, row: &AccountRow) -> bool {
+        self.linked_to_agy(row)
+    }
+
     fn linked_to_agy(&self, row: &AccountRow) -> bool {
         row.meta
             .get("linked_to_agy")
@@ -686,6 +695,7 @@ impl Surface {
             .collect();
         router.set_combos(combos);
         router.set_gone_models(self.gone_models()?);
+        router.set_hidden_models(self.hidden_models()?);
         crate::auto::push_into_router(&self.inner.store, router)?;
         Ok(())
     }
@@ -707,9 +717,40 @@ impl Surface {
             .collect())
     }
 
+    /// Catalog models the health sweep has not passed (`listed` unset), still in the catalog.
+    fn hidden_models(&self) -> Result<Vec<(String, String)>, ApiError> {
+        Ok(self
+            .inner
+            .store
+            .list_models(None)?
+            .into_iter()
+            .filter(|row| row.state != "gone" && !row.listed)
+            .map(|row| (row.provider, row.id))
+            .collect())
+    }
+
     fn refresh_gone_models(&self) -> Result<(), ApiError> {
-        self.router().set_gone_models(self.gone_models()?);
+        let router = self.router();
+        router.set_gone_models(self.gone_models()?);
+        router.set_hidden_models(self.hidden_models()?);
         Ok(())
+    }
+
+    /// Pushes the `gone` and hidden sets after a health sweep.
+    pub(crate) fn refresh_model_lists(&self) -> Result<(), ApiError> {
+        self.refresh_gone_models()
+    }
+
+    /// The first health sweep, a short while after start (PRD §5.6.2); the catalog job runs
+    /// the later ones right after each sync.
+    pub fn spawn_startup_health_sweep(&self) {
+        let surface = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(crate::health::STARTUP_DELAY).await;
+            if let Err(error) = crate::health::sweep(&surface, None).await {
+                warn!(error = %error.message, "startup model health sweep failed");
+            }
+        });
     }
 
     fn provider(&self, id: &str) -> Option<Arc<dyn Provider>> {
@@ -2779,6 +2820,11 @@ impl Surface {
                     for model in models {
                         merged.entry(model.id.clone()).or_insert(model);
                     }
+                    // Round 6: one Antigravity account answers for the catalog; asking every
+                    // pooled account only multiplies calls Google can link.
+                    if id == ANTIGRAVITY {
+                        break;
+                    }
                 }
                 Ok(Err(error)) => {
                     warn!(provider = id, error = %error, "catalog sync failed for an account");
@@ -2805,6 +2851,15 @@ impl Surface {
         let live = self.live_providers();
         for account in accounts {
             if !live.contains(&account.provider) {
+                continue;
+            }
+            // Round 6 ban-risk pass: an Antigravity account is polled only while the router
+            // uses it, so an idle account is never refreshed or polled on a timer.
+            if account.provider == ANTIGRAVITY
+                && !self
+                    .router()
+                    .used_within(&account.id, ANTIGRAVITY_QUOTA_WINDOW)
+            {
                 continue;
             }
             let Some(provider) = self.provider(&account.provider) else {
@@ -4548,7 +4603,8 @@ impl Surface {
             JobSpec {
                 name: "catalog_sync",
                 every: CATALOG_SYNC_EVERY,
-                timeout: Duration::from_secs(10 * 60),
+                // The sync (10 min worst case) plus the health sweep after it.
+                timeout: Duration::from_secs(40 * 60),
                 job: Arc::new(CatalogSyncJob {
                     surface: self.clone(),
                 }),
@@ -4615,9 +4671,11 @@ struct CatalogSyncJob {
 #[async_trait]
 impl Job for CatalogSyncJob {
     async fn run(&self) -> Result<(), ChatError> {
-        self.surface
-            .sync_catalog(None)
-            .await
+        // A failed sync still sweeps: health does not depend on a fresh catalog.
+        let synced = self.surface.sync_catalog(None).await;
+        let swept = crate::health::sweep(&self.surface, None).await;
+        synced
+            .and(swept)
             .map(|_| ())
             .map_err(|error| ChatError::new(Kind::Upstream, error.message))
     }
@@ -5220,6 +5278,10 @@ pub fn model_json(row: &ob_store::ModelRow) -> Value {
         "gone": row.state == "gone",
         "overridden": row.overridden,
         "last_seen_ms": row.last_seen_at_ms,
+        "health": row.health,
+        "health_reason": row.health_reason,
+        "health_checked_ms": row.health_checked_at_ms,
+        "listed": row.listed && row.state != "gone",
     })
 }
 

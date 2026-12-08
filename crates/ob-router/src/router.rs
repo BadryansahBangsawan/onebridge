@@ -16,13 +16,13 @@ use arc_swap::ArcSwap;
 use futures::StreamExt;
 use ob_core::{
     Account, AccountId, AccountLease, AccountStatus, ChatError, ChatEvent, ChatRequest, Event,
-    EventSink, EventStream, Kind, Level, Model, Provider, Quota,
+    EventSink, EventStream, Kind, Level, Model, Provider, Quota, stages::Stages,
 };
 use serde_json::json;
 use tokio::time::Instant;
 
 use crate::{
-    REQUEST_ID_EXTRA,
+    PROBE_EXTRA, REQUEST_ID_EXTRA,
     admission::{self, Admission, AdmitError},
     alias::{Alias, AliasKind, Aliases},
     auto::{
@@ -109,6 +109,8 @@ pub struct Router {
     failover: ArcSwap<FailoverPolicy>,
     /// `(provider, model)` pairs the catalog marks `gone`; combo steps naming them are skipped.
     gone: ArcSwap<HashSet<(String, String)>>,
+    /// `(provider, model)` pairs the health sweep hides from the published lists and `auto/*`.
+    hidden: ArcSwap<HashSet<(String, String)>>,
     rotations: Rotations,
     /// `provider + group_name` → active account.
     sticky: Mutex<HashMap<String, StickyState>>,
@@ -176,6 +178,7 @@ impl Router {
                 ErrorClass::ALL.to_vec(),
             )),
             gone: ArcSwap::from_pointee(HashSet::new()),
+            hidden: ArcSwap::from_pointee(HashSet::new()),
             rotations: Rotations::default(),
             sticky: Mutex::new(HashMap::new()),
             provider_pauses: Mutex::new(HashMap::new()),
@@ -299,6 +302,23 @@ impl Router {
             }
         }
         self.combos.store(Arc::new(next));
+    }
+
+    /// Catalog models that failed the health sweep or have not passed it yet (PRD §5.6.2).
+    /// They stay routable; only the published lists and `auto/*` candidates leave them out.
+    pub fn set_hidden_models(&self, models: Vec<(String, String)>) {
+        self.hidden.store(Arc::new(models.into_iter().collect()));
+        // A hidden model must leave the `auto/*` chains now, not at the next minute tick.
+        self.refresh_auto_candidates();
+    }
+
+    /// [`Router::catalog`] without the hidden models: what `/v1/models` publishes.
+    pub fn listed_catalog(&self) -> Vec<CatalogEntry> {
+        let hidden = self.hidden.load();
+        self.catalog()
+            .into_iter()
+            .filter(|entry| !hidden.contains(&(entry.provider.clone(), entry.model.id.clone())))
+            .collect()
     }
 
     /// Models the catalog marks `gone` (PRD §5.6.2): combo steps naming them are skipped and
@@ -629,12 +649,14 @@ impl Router {
         let snapshot = self.accounts.load_full();
         let catalog = self.catalog.load();
         let gone = self.gone.load();
+        let hidden = self.hidden.load();
         let stats = self.model_stats.load();
         let mut chains = HashMap::with_capacity(profiles.len());
         for profile in profiles {
             let mut candidates: Vec<(String, f64, Option<f64>)> = Vec::new();
             for entry in catalog.entries() {
-                if gone.contains(&(entry.provider.clone(), entry.model.id.clone())) {
+                let key = (entry.provider.clone(), entry.model.id.clone());
+                if gone.contains(&key) || hidden.contains(&key) {
                     continue;
                 }
                 if !provider_allowed(&profile.providers, &entry.provider)
@@ -845,6 +867,44 @@ impl Router {
         });
     }
 
+    /// An attempt whose stream failed before the commit point (first-byte timeout, an error
+    /// event, an empty stream). The server's provider wrapper reports failures of the provider
+    /// call itself; this one is the router's, so the request timeline names every failed
+    /// attempt. It carries the attempt's stage marks like `request.commit` does.
+    fn emit_stream_failover(
+        &self,
+        request: &ChatRequest,
+        account: &Account,
+        error: &ChatError,
+        stages: &Stages,
+    ) {
+        let Some(request_id) = request
+            .extra
+            .get(REQUEST_ID_EXTRA)
+            .and_then(serde_json::Value::as_str)
+        else {
+            return;
+        };
+        let mut data = json!({
+            "code": error.envelope_code(),
+            "class": class_of(error).map(|class| class.as_str()),
+            "model": request.model,
+        });
+        for (stage, ms) in stages.marks() {
+            data[stage] = json!(ms);
+        }
+        self.events.emit(Event {
+            ts_ms: now_ms(),
+            level: Level::Warn,
+            kind: "request.failover".to_string(),
+            provider: Some(account.provider.clone()),
+            account_id: Some(account.id.clone()),
+            request_id: Some(request_id.to_string()),
+            message: format!("attempt on {} failed: {}", account.name, error.message),
+            data,
+        });
+    }
+
     /// One combo step failed before the commit point and the walk continues (dashboard v3 A1,
     /// A2, A4): the Logs path and the combo's `last_step_over` read this row.
     fn emit_step_over(
@@ -900,6 +960,7 @@ impl Router {
             .with_code("model_not_found"));
         }
         request.model = target.model.clone();
+        let probe = request.extra.remove(PROBE_EXTRA).is_some();
         // The prompt is chosen for this attempt's model, after model resolution (PRD §5.16).
         let prompt = self
             .prompt_hook
@@ -932,8 +993,21 @@ impl Router {
             {
                 Ok(admission) => admission,
                 // Local gate rejections and exhausted candidates never hide the last real
-                // upstream failure.
-                Err(error) => return Err(last_error.unwrap_or(error)),
+                // upstream failure. A per-account refusal is not one: when accounts that may
+                // serve were skipped for cooldown, quota or limits, their answer (429 with
+                // Retry-After) wins over this account's refusal (404 `model_not_found`).
+                Err(error) => {
+                    return Err(match last_error {
+                        Some(last)
+                            if last.kind == Kind::Conversation
+                                && matches!(error.kind, Kind::RateLimit | Kind::Quota) =>
+                        {
+                            error
+                        }
+                        Some(last) => last,
+                        None => error,
+                    });
+                }
             };
             let account = admission.runtime.account();
             let account_id = account.id.clone();
@@ -942,7 +1016,10 @@ impl Router {
             self.advance_cursor(&target.provider, admission.runtime.order());
 
             let started = Instant::now();
-            let stream = match provider.chat(&account, request.clone()).await {
+            let stages = Stages::new(started);
+            let called = stages.scope(provider.chat(&account, request.clone())).await;
+            stages.record("call_ms");
+            let stream = match called {
                 Ok(stream) => stream,
                 Err(error) => {
                     // A refusal on this account says nothing about the next one and is not a
@@ -950,9 +1027,10 @@ impl Router {
                     if error.kind != Kind::Conversation {
                         *budget = budget.saturating_sub(1);
                     }
-                    self.record_failure(&admission, &target.model, &error, &mut recorded);
+                    self.record_failure(&admission, &target.model, &error, probe, &mut recorded);
                     let provider_paused =
-                        self.record_scope_pause(&target.provider, &account, &error);
+                        self.record_scope_pause(&target.provider, &account, &error)
+                            || stops_lane(&target.provider, &error);
                     if provider_paused || !failover.allows(&error) {
                         return Err(error);
                     }
@@ -966,23 +1044,19 @@ impl Router {
             };
 
             let first_byte = self.first_byte_timeout(&target.provider, &target.model);
-            let commit = match tokio::time::timeout(first_byte, first_commit(stream)).await {
-                Ok(result) => result,
-                // The upstream stalled after its headers: cancel it and fail over (PRD §5.9).
-                Err(_) => Err(ChatError::new(
-                    Kind::Upstream,
-                    "upstream produced no answer within the first-byte budget",
-                )
-                .with_code("upstream_first_byte_timeout")),
-            };
+            let commit = first_commit_within(&stages, first_byte, stream).await;
             match commit {
                 Ok((prefix, rest)) => {
                     *budget = budget.saturating_sub(1);
                     let now = Instant::now();
                     let upstream = now.duration_since(started);
-                    admission.runtime.record_ttft(upstream, now);
-                    if admission.runtime.mark_served(&target.model, now) {
-                        self.emit_failing(&admission.runtime, false, None);
+                    // A probe proves the model, not the account's traffic: no TTFT sample,
+                    // no last-use time, no change to the failing streak.
+                    if !probe {
+                        admission.runtime.record_ttft(upstream, now);
+                        if admission.runtime.mark_served(&target.model, now) {
+                            self.emit_failing(&admission.runtime, false, None);
+                        }
                     }
                     self.remember_affinity(
                         policy.conversation_affinity,
@@ -997,17 +1071,20 @@ impl Router {
                         attempts: *attempts,
                         select_ms: started.duration_since(admit_started).as_millis() as u64,
                         upstream_ms: upstream.as_millis() as u64,
+                        stages: stages.marks(),
                         prompt: prompt.clone(),
                         stream: stream::committed(prefix, rest, admission.into_permit()),
                     });
                 }
                 Err(error) => {
+                    self.emit_stream_failover(&request, &account, &error, &stages);
                     if error.kind != Kind::Conversation {
                         *budget = budget.saturating_sub(1);
                     }
-                    self.record_failure(&admission, &target.model, &error, &mut recorded);
+                    self.record_failure(&admission, &target.model, &error, probe, &mut recorded);
                     let provider_paused =
-                        self.record_scope_pause(&target.provider, &account, &error);
+                        self.record_scope_pause(&target.provider, &account, &error)
+                            || stops_lane(&target.provider, &error);
                     if provider_paused || !failover.allows(&error) {
                         return Err(error);
                     }
@@ -1657,6 +1734,7 @@ impl Router {
         admission: &Admission,
         model: &str,
         error: &ChatError,
+        probe: bool,
         recorded: &mut Vec<RecordedCooldown>,
     ) {
         // An empty stream means the upstream accepted the request and then sent no answer.
@@ -1682,7 +1760,7 @@ impl Router {
         if let Some(change) = change {
             self.emit_status(&admission.runtime, change, error);
         }
-        if admission.runtime.note_failure(error.kind, Instant::now()) {
+        if !probe && admission.runtime.note_failure(error.kind, Instant::now()) {
             self.emit_failing(&admission.runtime, true, Some(error));
         }
     }
@@ -2020,6 +2098,7 @@ fn matches_filter(filter: &AccountFilter, account: &Account) -> bool {
 }
 
 pub(crate) const FREEPI: &str = "freepi";
+const ANTIGRAVITY: &str = "antigravity";
 
 /// FreePi models that can only run on an account holding paid credits (PRD §5.9).
 fn requires_credits(model: Option<&Model>) -> bool {
@@ -2067,6 +2146,18 @@ fn egress_key(account: &Account) -> String {
         .filter(|proxy| !proxy.is_empty())
         .unwrap_or("")
         .to_string()
+}
+
+/// A ToS flag or a verification demand on one Antigravity account is a signal about the
+/// whole lane, not the account: the request ends there and no sibling is tried. The provider's
+/// lane breaker refuses every later call until the owner turns the lane back on.
+fn stops_lane(provider: &str, error: &ChatError) -> bool {
+    provider == ANTIGRAVITY
+        && (error.kind == Kind::Banned
+            || error
+                .code
+                .as_deref()
+                .is_some_and(|code| code.eq_ignore_ascii_case("VALIDATION_REQUIRED")))
 }
 
 fn pause_error(code: &str, until: Instant, now: Instant) -> ChatError {
@@ -2219,6 +2310,36 @@ fn upstream_empty_stream() -> ChatError {
 /// Poll until the first event that actually answers: `Reasoning`, `Delta` or a tool call.
 /// `Start`, `Usage` and `Done` alone are not an answer: an upstream that ends (or reports
 /// usage) without content is an empty stream, and the router must fail over (PRD §5.8).
+/// Wait for the commit event. The first-byte budget (PRD §5.9) runs from the provider call's
+/// return and restarts at every upstream progress the provider reports: a provider that holds
+/// answer text back (Gemini's apology and tool gates) is producing an answer, not stalled.
+/// Only a budget with no commit and no progress cancels the attempt.
+async fn first_commit_within(
+    stages: &Arc<Stages>,
+    budget: Duration,
+    stream: EventStream,
+) -> Result<(Vec<ChatEvent>, EventStream), ChatError> {
+    let commit = stages.scope(first_commit(stream));
+    tokio::pin!(commit);
+    let mut deadline = Instant::now() + budget;
+    loop {
+        match tokio::time::timeout_at(deadline, &mut commit).await {
+            Ok(result) => return result,
+            Err(_) => match stages.last_progress() {
+                Some(at) if at + budget > Instant::now() => deadline = at + budget,
+                // The upstream stalled after its headers: cancel it and fail over.
+                _ => {
+                    return Err(ChatError::new(
+                        Kind::Upstream,
+                        "upstream produced no answer within the first-byte budget",
+                    )
+                    .with_code("upstream_first_byte_timeout"));
+                }
+            },
+        }
+    }
+}
+
 async fn first_commit(mut stream: EventStream) -> Result<(Vec<ChatEvent>, EventStream), ChatError> {
     let mut prefix = Vec::new();
     while let Some(item) = stream.next().await {
