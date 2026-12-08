@@ -1063,3 +1063,41 @@ async fn a_busy_pin_out_of_rpm_falls_back_to_an_idle_sibling() {
     );
     support::collect(second.stream).await;
 }
+/// Finding 3: a conversation refusal says nothing about account health: it must not demote a
+/// healthy primary in fill-first.
+#[tokio::test]
+async fn a_conversation_refusal_does_not_demote_a_healthy_account() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.error("a", ChatError::new(Kind::Conversation, "not this account"));
+    provider.ok("b");
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            strategy: Strategy::FillFirst,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = support::router_with(
+        config,
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![support::account("a", "fake"), support::account("b", "fake")],
+    );
+
+    let routed = router
+        .chat(&target("m"), &AccountFilter::Any, request("m"))
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    support::collect(routed.stream).await;
+
+    // The refusal was a one-off: `a` is healthy again for the next request.
+    provider.ok("a");
+    let routed = router
+        .chat(&target("m"), &AccountFilter::Any, request("m"))
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.account.0, "a",
+        "a conversation refusal demoted the healthy primary"
+    );
+}

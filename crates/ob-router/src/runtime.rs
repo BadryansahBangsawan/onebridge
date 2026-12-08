@@ -288,6 +288,11 @@ impl Runtime {
         now: Instant,
     ) -> (Option<FailureSnapshot>, Option<StatusChange>) {
         let mut state = lock(&self.state);
+        // A conversation refusal says nothing about this account's health: it must not
+        // demote the account in fill-first, touch a cooldown or change its status.
+        if err.kind == Kind::Conversation {
+            return (None, None);
+        }
         let previous_fail = state.last_fail;
         state.last_fail = Some(now);
         let change = match err.kind {
