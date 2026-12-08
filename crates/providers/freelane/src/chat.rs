@@ -10,7 +10,7 @@ use ob_core::{
 use serde_json::Value;
 
 use crate::{
-    catalog::{is_opencode_free_id, split_effort_suffix},
+    catalog::{is_kilo_free_id, is_opencode_free_id, split_effort_suffix},
     error,
     opencode::{ANONYMOUS_KEY, ensure_required_tools, sanitized_user_agent},
     stream,
@@ -29,32 +29,74 @@ pub(crate) enum Target {
 }
 
 impl Target {
-    pub(crate) fn for_model(model: &str) -> (Self, &str) {
+    pub(crate) fn for_model(model: &str) -> Option<(Self, &str)> {
         let (base, _) = split_effort_suffix(model);
         if let Some(upstream) = base.strip_prefix("opencode/") {
-            return (Target::OpenCode, upstream);
+            return is_opencode_free_id(upstream).then_some((Target::OpenCode, upstream));
         }
         if is_opencode_free_id(base) {
-            return (Target::OpenCode, base);
+            return Some((Target::OpenCode, base));
         }
-        (Target::Kilo, base)
+        if is_kilo_free_id(base) {
+            return Some((Target::Kilo, base));
+        }
+        None
     }
 }
 
+fn paid_model_error(model: &str) -> ChatError {
+    ChatError::new(
+        Kind::BadRequest,
+        format!("model `{model}` is not on the free lane (paid/EAC models are not served keyless)"),
+    )
+    .with_code("paid_model_auth_required")
+    .with_status(400)
+}
+
 impl super::provider::Inner {
-    fn resolve_target<'a>(&self, model: &'a str) -> (Target, &'a str, Option<&'a str>) {
+    fn resolve_target<'a>(
+        &self,
+        model: &'a str,
+    ) -> Result<(Target, &'a str, Option<&'a str>), ChatError> {
         let (base, effort) = split_effort_suffix(model);
+        if base.is_empty() {
+            return Err(ChatError::new(Kind::BadRequest, "model id is required")
+                .with_code("model_required")
+                .with_status(400));
+        }
         if let Some(upstream) = base.strip_prefix("opencode/") {
-            return (Target::OpenCode, upstream, effort);
+            if self.has_opencode_catalog() {
+                return if self.is_cached_opencode(upstream) {
+                    Ok((Target::OpenCode, upstream, effort))
+                } else {
+                    Err(paid_model_error(base))
+                };
+            }
+            return Target::for_model(base)
+                .map(|(target, id)| (target, id, effort))
+                .ok_or_else(|| paid_model_error(base));
         }
         if self.is_cached_kilo(base) {
-            return (Target::Kilo, base, effort);
+            return Ok((Target::Kilo, base, effort));
         }
-        if !base.contains('/') && (self.is_cached_opencode(base) || is_opencode_free_id(base)) {
-            return (Target::OpenCode, base, effort);
+        if !base.contains('/') {
+            if self.has_opencode_catalog() {
+                return if self.is_cached_opencode(base) {
+                    Ok((Target::OpenCode, base, effort))
+                } else {
+                    Err(paid_model_error(base))
+                };
+            }
+            return Target::for_model(base)
+                .map(|(target, id)| (target, id, effort))
+                .ok_or_else(|| paid_model_error(base));
         }
-        let (target, upstream) = Target::for_model(base);
-        (target, upstream, effort)
+        if self.has_kilo_catalog() {
+            return Err(paid_model_error(base));
+        }
+        Target::for_model(base)
+            .map(|(target, id)| (target, id, effort))
+            .ok_or_else(|| paid_model_error(base))
     }
 
     pub(crate) async fn start_chat(
@@ -63,7 +105,7 @@ impl super::provider::Inner {
         mut request: ChatRequest,
     ) -> Result<EventStream, ChatError> {
         let client = self.client_for(acc)?;
-        let (target, upstream_model, suffix_effort) = self.resolve_target(&request.model);
+        let (target, upstream_model, suffix_effort) = self.resolve_target(&request.model)?;
         let upstream_model = upstream_model.to_string();
         if request.reasoning_effort.is_none()
             && let Some(effort) = suffix_effort
@@ -219,19 +261,26 @@ mod tests {
     fn model_ids_pick_the_right_pool() {
         assert_eq!(
             Target::for_model("opencode/big-pickle"),
-            (Target::OpenCode, "big-pickle")
+            Some((Target::OpenCode, "big-pickle"))
         );
         assert_eq!(
             Target::for_model("iceman-free"),
-            (Target::OpenCode, "iceman-free")
+            Some((Target::OpenCode, "iceman-free"))
         );
         assert_eq!(
             Target::for_model("big-pickle(high)"),
-            (Target::OpenCode, "big-pickle")
+            Some((Target::OpenCode, "big-pickle"))
         );
         assert_eq!(
             Target::for_model("kilo-auto/free"),
-            (Target::Kilo, "kilo-auto/free")
+            Some((Target::Kilo, "kilo-auto/free"))
         );
+        assert_eq!(
+            Target::for_model("nvidia/nemotron-3-ultra-550b-a55b:free"),
+            Some((Target::Kilo, "nvidia/nemotron-3-ultra-550b-a55b:free"))
+        );
+        assert_eq!(Target::for_model("nvidia/nemotron-3-ultra-550b-a55b"), None);
+        assert_eq!(Target::for_model("moonshotai/kimi-k3.1-pro"), None);
+        assert_eq!(Target::for_model("opencode/claude-opus-4-6"), None);
     }
 }

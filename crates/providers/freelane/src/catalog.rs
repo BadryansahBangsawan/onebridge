@@ -41,6 +41,13 @@ pub(crate) fn is_opencode_free_id(id: &str) -> bool {
     ALWAYS_FREE.contains(&base) || has_free_token(base)
 }
 
+/// Returns true when a namespaced (`org/model`) id carries Kilo's free suffix (`:free` or
+/// `/free`, e.g. `kilo-auto/free`, `openrouter/free`, `nvidia/nemotron-3-ultra-550b-a55b:free`).
+pub(crate) fn is_kilo_free_id(id: &str) -> bool {
+    let (base, _) = split_effort_suffix(id);
+    base.contains('/') && (base.ends_with(":free") || base.ends_with("/free"))
+}
+
 /// Matches OFM's `/(?:^|[-_])free(?:$|[-_.])/` without pulling in a regex engine.
 fn has_free_token(s: &str) -> bool {
     let bytes = s.as_bytes();
@@ -293,11 +300,14 @@ pub(crate) async fn fetch_opencode(
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in entries {
+        if entry.get("isFree").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
         let Some(raw_id) = entry.get("id").and_then(Value::as_str).map(str::trim) else {
             continue;
         };
         let (base, _) = split_effort_suffix(raw_id);
-        if base.is_empty() {
+        if base.is_empty() || base.contains('/') {
             continue;
         }
         let free =

@@ -221,3 +221,49 @@ async fn opencode_catalog_discovers_free_pattern_and_enriches_capabilities() {
     assert_eq!(deepseek.context, Some(200_000));
     assert_eq!(deepseek.caps.vision, ob_core::Cap::Yes);
 }
+
+#[tokio::test]
+async fn paid_opencode_models_are_not_listed_and_fail_fast_without_upstream_call() {
+    let listing = common::json_fixture(
+        "GET",
+        "/oc/models",
+        200,
+        json!({
+            "data": [
+                {"id": "iceman-free"},
+                {"id": "explicit-paid-free", "isFree": false},
+                {"id": "moonshotai/kimi-k3.1-pro", "isFree": true},
+                {"id": "claude-opus-4-6"}
+            ]
+        }),
+    );
+    let upstream = FakeUpstream::start(vec![listing]).await.unwrap();
+    let provider = common::provider(upstream.base_url());
+    let account = common::account(&provider);
+
+    let models = provider.models(&account).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["opencode/iceman-free"]);
+
+    let before_chat = upstream.requests().len();
+    for paid in [
+        "opencode/claude-opus-4-6",
+        "claude-opus-4-6",
+        "opencode/kimi-k3.1-pro",
+        "opencode/explicit-paid-free",
+    ] {
+        let error = common::expect_error(&provider, &account, common::request(paid)).await;
+        assert_eq!(error.kind, Kind::BadRequest, "expected 400 for {paid}");
+        assert_eq!(error.http_status(), 400, "expected HTTP 400 for {paid}");
+        assert_eq!(
+            error.code.as_deref(),
+            Some("paid_model_auth_required"),
+            "expected paid_model_auth_required for {paid}"
+        );
+    }
+    assert_eq!(
+        upstream.requests().len(),
+        before_chat,
+        "paid OpenCode models must not hit upstream"
+    );
+}

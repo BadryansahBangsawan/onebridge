@@ -322,6 +322,22 @@ impl Inner {
         Ok(models)
     }
 
+    pub(crate) fn has_kilo_catalog(&self) -> bool {
+        self.catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .kilo
+            .is_some()
+    }
+
+    pub(crate) fn has_opencode_catalog(&self) -> bool {
+        self.catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .opencode
+            .is_some()
+    }
+
     pub(crate) fn is_cached_kilo(&self, id: &str) -> bool {
         self.catalog
             .lock()

@@ -146,3 +146,73 @@ async fn kilo_listing_supports_etag_304_and_parses_architecture_metadata() {
     let cached = provider.models(&account).await.unwrap();
     assert_eq!(cached, models);
 }
+
+#[tokio::test]
+async fn paid_and_eac_models_fail_fast_without_an_upstream_call() {
+    let listing = common::json_fixture(
+        "GET",
+        "/models",
+        200,
+        json!({
+            "data": [
+                {"id": "kilo-auto/free", "isFree": true, "name": "Kilo Auto Free"},
+                {"id": "nvidia/nemotron-3-ultra-550b-a55b:free", "isFree": true},
+                {"id": "nvidia/nemotron-3-ultra-550b-a55b", "isFree": false},
+                {"id": "moonshotai/kimi-k3.1-pro", "isFree": false},
+                {"id": "vendor/removed-free:free", "isFree": false}
+            ]
+        }),
+    );
+    let upstream = FakeUpstream::start(vec![listing]).await.unwrap();
+    let provider = common::provider(upstream.base_url());
+    let account = common::account(&provider);
+
+    // Paid and EAC models fail fast even before the catalog is synced.
+    for paid in [
+        "nvidia/riva-translate-4b-instruct-v2",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "nvidia/nemotron-3.5-bolt-e4b",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "nvidia/ising-calibration-1.5-31b",
+        "moonshotai/kimi-k3.1-pro",
+    ] {
+        let error = common::expect_error(&provider, &account, common::request(paid)).await;
+        assert_eq!(error.kind, Kind::BadRequest, "expected 400 for {paid}");
+        assert_eq!(error.http_status(), 400, "expected HTTP 400 for {paid}");
+        assert_eq!(
+            error.code.as_deref(),
+            Some("paid_model_auth_required"),
+            "expected paid_model_auth_required for {paid}"
+        );
+    }
+    assert!(
+        upstream.requests().is_empty(),
+        "paid models must not hit upstream: {:?}",
+        upstream.requests()
+    );
+
+    // After catalog sync, paid rows (even with a :free suffix when isFree is false) are not
+    // listed and fail fast locally without calling upstream.
+    let models = provider.models(&account).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["kilo-auto/free", "nvidia/nemotron-3-ultra-550b-a55b:free"]
+    );
+    let before_chat = upstream.requests().len();
+    let error = common::expect_error(
+        &provider,
+        &account,
+        common::request("vendor/removed-free:free"),
+    )
+    .await;
+    assert_eq!(error.kind, Kind::BadRequest);
+    assert_eq!(error.code.as_deref(), Some("paid_model_auth_required"));
+    assert_eq!(
+        upstream.requests().len(),
+        before_chat,
+        "a model marked isFree: false must fail fast without an upstream call"
+    );
+}
