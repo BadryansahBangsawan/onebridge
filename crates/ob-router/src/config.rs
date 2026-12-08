@@ -36,6 +36,9 @@ pub struct ProviderPolicy {
     /// `sticky`: switch away from the active account once its quota falls at or below this
     /// remaining fraction.
     pub reserve: f64,
+    /// Keep one conversation on the account that served it (PRD §5.6.1). Required by FreePi,
+    /// which refuses a conversation on any other account; off for providers without a reason.
+    pub conversation_affinity: bool,
 }
 
 impl Default for ProviderPolicy {
@@ -49,6 +52,7 @@ impl Default for ProviderPolicy {
             min_interval: Duration::ZERO,
             passthrough: true,
             reserve: 0.05,
+            conversation_affinity: false,
         }
     }
 }
@@ -69,6 +73,9 @@ impl ProviderPolicy {
                 policy.strategy = Strategy::FillFirst;
                 policy.concurrency = 1;
                 policy.max_queue = 8;
+                // FreePi pins a conversation to the account that created it and refuses any
+                // other account; rotations must not split one conversation (PRD §5.6.1).
+                policy.conversation_affinity = true;
             }
             "antigravity" => {
                 // Sticky one active account per group, as agyp (PRD §5.9).
@@ -124,7 +131,7 @@ impl Default for RouterConfig {
                 Duration::from_secs(24 * 3600),
             ],
             rate_limit_max: Duration::from_secs(30 * 60),
-            session_affinity: Duration::from_secs(30 * 60),
+            session_affinity: Duration::from_secs(24 * 60 * 60),
             fill_first_fail_demotion: Duration::from_secs(60),
             prefixes: [
                 ("gsb", "gemini"),

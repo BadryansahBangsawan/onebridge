@@ -473,7 +473,7 @@ pub(crate) async fn responses(
     };
     let client_model = incoming.client_model.clone();
     let mut request = incoming.request;
-    request.conversation_key = conversation_key(&request);
+    request.conversation_key = conversation_key(&request, &principal.key_id);
     request.allow_model_fallback = true;
     let target = match resolve_target(&ctx, &Entry::V1, &client_model) {
         Ok(target) => target,
@@ -1296,7 +1296,7 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
     let parsed = started.elapsed();
     let client_model = incoming.client_model.clone();
     let mut request = incoming.request;
-    request.conversation_key = conversation_key(&request);
+    request.conversation_key = conversation_key(&request, &principal.key_id);
     request.allow_model_fallback = true;
 
     // Resolve after the alias pass; the router owns aliases now (PRD §5.6.2).
@@ -1549,21 +1549,35 @@ fn chat_error_status(error: &ChatError) -> u16 {
     }
 }
 
-fn conversation_key(request: &ChatRequest) -> Option<String> {
-    if let Some(user) = request.extra.get("user").and_then(Value::as_str)
-        && !user.trim().is_empty()
-    {
-        return Some(format!("user:{}", user.trim()));
-    }
-    let first = request
+/// Stable identity of one conversation for router affinity: a hash of the API key id, the
+/// system prompt and the first user message. The api key keeps two clients with the same
+/// opening message apart; the system prompt keeps two assistants apart. Only the digest is
+/// kept, never the message text.
+fn conversation_key(request: &ChatRequest, key_id: &str) -> Option<String> {
+    let identity = match request.extra.get("user").and_then(Value::as_str) {
+        Some(user) if !user.trim().is_empty() => normalize_text(user),
+        _ => {
+            let first = request
+                .messages
+                .iter()
+                .find(|message| message.role == Role::User)?;
+            let text = message_text(&first.content)?;
+            let text = normalize_text(&text);
+            if text.is_empty() {
+                return None;
+            }
+            text
+        }
+    };
+    let system = request
         .messages
         .iter()
-        .find(|message| message.role == Role::User)?;
-    let text = message_text(&first.content)?;
-    if text.trim().is_empty() {
-        return None;
-    }
-    let digest = Sha256::digest(text.as_bytes());
+        .find(|message| matches!(message.role, Role::System | Role::Developer))
+        .and_then(|message| message_text(&message.content))
+        .map(|text| normalize_text(&text))
+        .unwrap_or_default();
+    let seed = format!("{key_id}\u{1f}{system}\u{1f}{identity}");
+    let digest = Sha256::digest(seed.as_bytes());
     Some(format!(
         "conv:{}",
         digest[..16]
@@ -1571,6 +1585,12 @@ fn conversation_key(request: &ChatRequest) -> Option<String> {
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
     ))
+}
+
+/// Whitespace-insensitive form of prompt text, so the same conversation rebuilt by a client
+/// with different line wrapping keeps one key.
+fn normalize_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn message_text(content: &Value) -> Option<String> {
@@ -2064,4 +2084,56 @@ fn request_event(
         message,
         data,
     });
+}
+
+#[cfg(test)]
+mod conversation_key_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn chat(system: &str, user: &str) -> ChatRequest {
+        serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": user }
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn two_api_keys_with_the_same_opening_message_get_different_keys() {
+        let request = chat("be helpful", "hello");
+        assert_eq!(
+            conversation_key(&request, "key-1"),
+            conversation_key(&request, "key-1")
+        );
+        assert_ne!(
+            conversation_key(&request, "key-1"),
+            conversation_key(&request, "key-2")
+        );
+    }
+
+    #[test]
+    fn the_system_prompt_is_part_of_the_key() {
+        let first = chat("be helpful", "hello");
+        let second = chat("be terse", "hello");
+        assert_ne!(
+            conversation_key(&first, "key-1"),
+            conversation_key(&second, "key-1")
+        );
+    }
+
+    #[test]
+    fn the_key_holds_no_message_text_and_ignores_line_wrapping() {
+        let key = conversation_key(&chat("be helpful", "hello there"), "key-1").unwrap();
+        assert!(!key.contains("hello"), "{key}");
+        assert!(!key.contains("helpful"), "{key}");
+        assert_eq!(
+            key,
+            conversation_key(&chat("be   helpful", "hello\nthere"), "key-1").unwrap()
+        );
+    }
 }

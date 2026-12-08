@@ -6,8 +6,8 @@ use std::{sync::Arc, time::Duration};
 
 use ob_core::testkit::{FakeProvider, contract_request};
 use ob_core::{
-    AccountId, AccountLease, AccountStatus, Cap, Caps, ChatEvent, ChatRequest, EventSink, Kind,
-    Model, Quota, QuotaBucket,
+    AccountId, AccountLease, AccountStatus, Cap, Caps, ChatError, ChatEvent, ChatRequest,
+    EventSink, Kind, Model, Quota, QuotaBucket,
 };
 use ob_router::{AccountFilter, ProviderPolicy, Router, RouterConfig, Strategy, Target};
 use support::{Counting, RecordingSink, Scripted};
@@ -513,7 +513,15 @@ async fn catalog_publishes_canonical_ids_and_passthrough_routes_unknown_models()
 async fn a_conversation_sticks_to_the_account_that_served_it() {
     let provider = Arc::new(Counting::new("fake"));
     script_ok(provider.fake());
-    let (router, _) = support::router(
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            conversation_affinity: true,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = support::router_with(
+        config,
         vec![provider],
         vec![support::account("a", "fake"), support::account("b", "fake")],
     );
@@ -538,6 +546,191 @@ async fn a_conversation_sticks_to_the_account_that_served_it() {
     assert_eq!(
         routed_account(&router, &AccountFilter::Any, other).await.0,
         "b"
+    );
+}
+
+#[tokio::test]
+async fn a_pinned_conversation_waits_for_its_account_instead_of_borrowing() {
+    let provider = Arc::new(Counting::new("fake"));
+    script_ok(provider.fake());
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            conversation_affinity: true,
+            min_interval: Duration::from_millis(200),
+            queue_wait: Duration::from_secs(2),
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = support::router_with(
+        config,
+        vec![provider],
+        vec![support::account("a", "fake"), support::account("b", "fake")],
+    );
+
+    let mut first = request("m");
+    first.conversation_key = Some("conv-1".to_string());
+    assert_eq!(
+        routed_account(&router, &AccountFilter::Any, first).await.0,
+        "a"
+    );
+
+    // `a` is inside its minimum gap, so it is only briefly unavailable. The conversation
+    // must wait for that permit instead of moving to the idle `b`.
+    let mut second = request("m");
+    second.conversation_key = Some("conv-1".to_string());
+    assert_eq!(
+        routed_account(&router, &AccountFilter::Any, second).await.0,
+        "a"
+    );
+}
+
+#[tokio::test]
+async fn a_conversation_refusal_fails_over_without_cooling_and_repins() {
+    let provider = Arc::new(Scripted::new("fake"));
+    for account in ["a", "b"] {
+        provider.error(
+            account,
+            ChatError::new(Kind::Conversation, "refused on another account")
+                .with_code("conversation_foreign"),
+        );
+    }
+    provider.ok("c");
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            conversation_affinity: true,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = support::router_with(
+        config,
+        vec![provider],
+        vec![
+            support::account("a", "fake"),
+            support::account("b", "fake"),
+            support::account("c", "fake"),
+        ],
+    );
+
+    let mut first = request("m");
+    first.conversation_key = Some("conv-1".to_string());
+    let routed = router
+        .chat(&target("m"), &AccountFilter::Any, first)
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "c", "the owner account must answer");
+    assert_eq!(routed.attempts, 3);
+    support::collect(routed.stream).await;
+
+    // A refusal says nothing about the account's health: it is still usable.
+    for account in ["a", "b"] {
+        assert!(
+            router.cooldown(&AccountId(account.to_string())).is_none(),
+            "a conversation refusal must not cool account {account}"
+        );
+    }
+
+    // The conversation is now pinned to the account that accepted it.
+    let mut second = request("m");
+    second.conversation_key = Some("conv-1".to_string());
+    let routed = router
+        .chat(&target("m"), &AccountFilter::Any, second)
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "c");
+    assert_eq!(routed.attempts, 1);
+    support::collect(routed.stream).await;
+}
+
+#[tokio::test]
+async fn a_conversation_refusal_does_not_spend_the_attempt_budget() {
+    let provider = Arc::new(Scripted::new("fake"));
+    for account in ["a", "b", "c"] {
+        provider.error(
+            account,
+            ChatError::new(Kind::Conversation, "refused on another account")
+                .with_code("conversation_foreign"),
+        );
+    }
+    provider.ok("d");
+    let config = RouterConfig {
+        // Three steps, four accounts: a refusal on another account must not use one up.
+        max_attempts: 3,
+        ..RouterConfig::default()
+    }
+    .with_policy(
+        "fake",
+        ProviderPolicy {
+            conversation_affinity: true,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = support::router_with(
+        config,
+        vec![provider],
+        vec![
+            support::account("a", "fake"),
+            support::account("b", "fake"),
+            support::account("c", "fake"),
+            support::account("d", "fake"),
+        ],
+    );
+
+    let mut first = request("m");
+    first.conversation_key = Some("conv-1".to_string());
+    let routed = router
+        .chat(&target("m"), &AccountFilter::Any, first)
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "d", "the owner is the fourth account");
+    assert_eq!(routed.attempts, 4);
+    support::collect(routed.stream).await;
+
+    let mut second = request("m");
+    second.conversation_key = Some("conv-1".to_string());
+    let routed = router
+        .chat(&target("m"), &AccountFilter::Any, second)
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "d");
+    assert_eq!(routed.attempts, 1);
+    support::collect(routed.stream).await;
+}
+
+#[tokio::test]
+async fn a_non_conversation_failure_still_stops_at_max_attempts() {
+    let provider = Arc::new(Scripted::new("fake"));
+    for account in ["a", "b", "c", "d"] {
+        provider.error(
+            account,
+            ChatError::new(Kind::RateLimit, "rate limited").with_code("rate_limited"),
+        );
+    }
+    let config = RouterConfig {
+        max_attempts: 3,
+        ..RouterConfig::default()
+    };
+    let (router, _) = support::router_with(
+        config,
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![
+            support::account("a", "fake"),
+            support::account("b", "fake"),
+            support::account("c", "fake"),
+            support::account("d", "fake"),
+        ],
+    );
+
+    let error = router
+        .chat(&target("m"), &AccountFilter::Any, request("m"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert_eq!(
+        provider.calls().len(),
+        3,
+        "a real failure still spends the attempt budget"
     );
 }
 

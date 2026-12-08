@@ -320,6 +320,7 @@ fn sse_stream(
         sent_at,
         attempt,
         first_byte_logged: false,
+        guard: Some(String::new()),
         _permit: permit,
     };
 
@@ -387,7 +388,56 @@ struct SseState {
     sent_at: Instant,
     attempt: usize,
     first_byte_logged: bool,
+    /// First assistant content, held back until it can be compared with the cross-account
+    /// refusal. `None` once the text diverged from it and streams through unchanged.
+    guard: Option<String>,
     _permit: Option<OwnedSemaphorePermit>,
+}
+
+/// The verbatim refusal FreePi sends as assistant text (HTTP 200, zero tokens) when the
+/// conversation was created on another account. It is a routing fact, never an answer.
+const FOREIGN_CONVERSATION: &str = "This conversation belongs to another Freepi account. Sharing or rotating accounts isn't allowed; use one account per person.";
+
+fn foreign_error() -> ChatError {
+    ChatError::new(
+        Kind::Conversation,
+        "freepi refused this conversation on this account",
+    )
+    .with_code("conversation_foreign")
+}
+
+/// Whitespace-insensitive form, so the guard survives chunk boundaries and a client that
+/// re-wraps the text.
+fn normalize(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_foreign_refusal(text: &str) -> bool {
+    normalize(text).eq_ignore_ascii_case(&normalize(FOREIGN_CONVERSATION))
+}
+
+/// Hold back the first content until it either matches the refusal in full (an error the
+/// router can fail over from) or diverges from it (a real answer).
+fn push_content(state: &mut SseState, content: String) {
+    let Some(guard) = state.guard.as_mut() else {
+        state.pending.push_back(Ok(ChatEvent::Delta(content)));
+        return;
+    };
+    guard.push_str(&content);
+    let seen = normalize(guard).to_ascii_lowercase();
+    let expected = normalize(FOREIGN_CONVERSATION).to_ascii_lowercase();
+    if seen == expected {
+        state.guard = None;
+        push_error(state, foreign_error());
+        return;
+    }
+    if seen.len() < expected.len() && expected.starts_with(&seen) {
+        return;
+    }
+    let held = state.guard.take().unwrap_or_default();
+    if !held.is_empty() {
+        state.pending.push_back(Ok(ChatEvent::Delta(held)));
+    }
 }
 
 fn ensure_started(state: &mut SseState, chunk_model: Option<&str>) {
@@ -445,7 +495,10 @@ fn process_sse(event: SseEvent, state: &mut SseState) {
                 if let Some(content) = content_text(delta.get("content"))
                     && !content.is_empty()
                 {
-                    state.pending.push_back(Ok(ChatEvent::Delta(content)));
+                    push_content(state, content);
+                    if state.done {
+                        return;
+                    }
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for (index, call) in calls.iter().enumerate() {
@@ -490,6 +543,11 @@ fn finish_stream(state: &mut SseState) {
         return;
     }
     ensure_started(state, None);
+    if let Some(held) = state.guard.take()
+        && !held.is_empty()
+    {
+        state.pending.push_back(Ok(ChatEvent::Delta(held)));
+    }
     if let Some(usage) = state.usage.take() {
         state.pending.push_back(Ok(ChatEvent::Usage(usage)));
     }
@@ -536,6 +594,9 @@ fn json_events(value: &Value, served_model: String) -> Result<Vec<ChatEvent>, Ch
     if let Some(content) = content_text(message.get("content"))
         && !content.is_empty()
     {
+        if is_foreign_refusal(&content) {
+            return Err(foreign_error());
+        }
         events.push(ChatEvent::Delta(content));
     }
     let mut saw_tool_calls = false;
