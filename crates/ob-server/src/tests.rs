@@ -1257,3 +1257,65 @@ fn failing_ready_accounts_lower_provider_health() {
     assert_eq!(tally(1).health(true), "limited");
     assert_eq!(tally(2).health(true), "down");
 }
+
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64
+}
+
+/// Writes one successful gemini request per TTFT and waits for the log writer to store them.
+fn log_ttfts(store: &Store, model: &str, ttfts: &[u32]) {
+    let now = wall_ms();
+    for (index, ttft) in ttfts.iter().enumerate() {
+        assert!(store.log_request(ob_store::RequestLog {
+            id: format!("{model}-{index}"),
+            ts_ms: now - 1_000,
+            model: model.to_string(),
+            routed_model: Some(model.to_string()),
+            provider: Some("gemini".to_string()),
+            status: 200,
+            ttft_ms: Some(*ttft),
+            ..Default::default()
+        }));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while store
+        .request_stats_since(now - 60_000)
+        .expect("stats")
+        .iter()
+        .filter(|row| row.model == model)
+        .count()
+        < ttfts.len()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "request rows were not written"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn p95_of(store: &Store, model: &str) -> Option<f64> {
+    crate::auto::stats_from_store(store, wall_ms())
+        .expect("stats")
+        .into_iter()
+        .find(|stat| stat.provider == "gemini" && stat.model == model)
+        .expect("a stats row")
+        .ttft_p95_ms
+}
+
+/// Live 2026-12-08: two carbon answers (4.4 s, 9.4 s) gave an ~18.7 s first-byte budget, and
+/// the next normal, slower answer timed out on two accounts. A p95 from fewer than 20 samples
+/// is not a measurement: it stays unset so the router keeps its 30 s default.
+#[test]
+fn a_ttft_p95_needs_twenty_samples() {
+    let (_dir, store) = open_store();
+    log_ttfts(&store, "few", &[4_400, 9_400]);
+    assert_eq!(p95_of(&store, "few"), None, "two samples are not a p95");
+
+    let many: Vec<u32> = (1..=20).map(|i| i * 1_000).collect();
+    log_ttfts(&store, "many", &many);
+    assert_eq!(p95_of(&store, "many"), Some(19_000.0));
+}

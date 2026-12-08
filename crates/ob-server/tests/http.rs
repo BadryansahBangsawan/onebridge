@@ -924,6 +924,43 @@ async fn failover_before_commit_then_post_commit_error() {
     assert!(body.contains("\"code\":\"upstream_error\""), "{body}");
 }
 
+/// Gemini answers a model missing from one account's catalog with a per-account refusal.
+/// When every account misses, the client must still get 404 `model_not_found`, not 429/502.
+#[tokio::test]
+async fn a_catalog_miss_on_every_account_is_a_404_model_not_found() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    for name in ["a", "b"] {
+        provider.behave(
+            name,
+            Behaviour::Error(
+                ChatError::new(
+                    Kind::Conversation,
+                    "gemini model model is not in the live registry; sync the catalog first",
+                )
+                .with_code("model_not_found")
+                .with_status(404),
+            ),
+        );
+    }
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None), account("fake", "b", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    for stream in [false, true] {
+        let (status, body) = chat(&harness, chat_body("fake/model", stream, false)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "stream={stream}: {body}");
+        assert!(
+            body.contains("\"code\":\"model_not_found\""),
+            "stream={stream}: {body}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn request_detail_has_a_per_attempt_path_and_offsets() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));

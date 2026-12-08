@@ -726,6 +726,92 @@ async fn a_non_conversation_failure_still_stops_at_max_attempts() {
     );
 }
 
+/// The error Gemini returns when the model is missing from this account's own catalog
+/// (catalogs differ per account, tier-dependent).
+fn catalog_miss() -> ChatError {
+    ChatError::new(
+        Kind::Conversation,
+        "gemini model m is not in the live registry; sync the catalog first",
+    )
+    .with_code("model_not_found")
+    .with_status(404)
+}
+
+#[tokio::test]
+async fn a_per_account_catalog_miss_fails_over_without_cooling_or_spending_an_attempt() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.error("a", catalog_miss());
+    provider.ok("b");
+    let config = RouterConfig {
+        // One attempt: the refusal on `a` must not use it up.
+        max_attempts: 1,
+        ..RouterConfig::default()
+    }
+    .with_policy(
+        "fake",
+        ProviderPolicy {
+            strategy: Strategy::FillFirst,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = support::router_with(
+        config,
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![support::account("a", "fake"), support::account("b", "fake")],
+    );
+
+    let routed = router
+        .chat(&target("m"), &AccountFilter::Any, request("m"))
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.account.0, "b",
+        "the account that has the model answers"
+    );
+    assert_eq!(routed.attempts, 2);
+    support::collect(routed.stream).await;
+    assert!(
+        router.cooldown(&AccountId("a".to_string())).is_none(),
+        "a catalog miss must not cool the healthy account"
+    );
+}
+
+#[tokio::test]
+async fn a_catalog_miss_on_every_account_tries_each_once_and_reports_model_not_found() {
+    let provider = Arc::new(Scripted::new("fake"));
+    for account in ["a", "b", "c", "d"] {
+        provider.error(account, catalog_miss());
+    }
+    // Four accounts, three attempts: the misses must not end the walk early.
+    let (router, _) = support::router_with(
+        RouterConfig {
+            max_attempts: 3,
+            ..RouterConfig::default()
+        },
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![
+            support::account("a", "fake"),
+            support::account("b", "fake"),
+            support::account("c", "fake"),
+            support::account("d", "fake"),
+        ],
+    );
+
+    let error = router
+        .chat(&target("m"), &AccountFilter::Any, request("m"))
+        .await
+        .unwrap_err();
+    assert_eq!(provider.calls().len(), 4, "every account is tried once");
+    assert_eq!(error.code.as_deref(), Some("model_not_found"));
+    assert_eq!(error.upstream_status, Some(404));
+    for account in ["a", "b", "c", "d"] {
+        assert!(
+            router.cooldown(&AccountId(account.to_string())).is_none(),
+            "a catalog miss must not cool account {account}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_provider_without_account_rows_uses_its_shared_account() {
     let provider =

@@ -19,9 +19,10 @@ pub enum Kind {
     /// Upstream flagged the account (`403 TOS_VIOLATION`, FreePi `account_review`).
     /// The account becomes `quarantined` until the owner clears it.
     Banned,
-    /// This upstream refuses the conversation on this account because it was created on a
-    /// different one (FreePi account pinning). Another account may still serve it, and the
-    /// refusing account is healthy: never cool it, expire it or quarantine it.
+    /// This account cannot serve this request, but another account may: the conversation was
+    /// created on a different account (FreePi account pinning), or the model is missing from
+    /// this account's own catalog (Gemini catalogs differ per account). The refusing account
+    /// is healthy: never cool it, expire it or quarantine it, and do not spend an attempt.
     Conversation,
 }
 

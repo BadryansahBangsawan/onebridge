@@ -1076,8 +1076,11 @@ async fn dropping_the_stream_closes_the_upstream_request() {
         .expect("dropping the client stream must cancel the upstream request");
 }
 
+/// Gemini catalogs differ per account (tier-dependent), so a model missing from this account's
+/// catalog says nothing about the next account: the error must be a `Conversation` refusal the
+/// router fails over on without cooling the account, and it still reads as 404 `model_not_found`.
 #[tokio::test]
-async fn unknown_model_is_rejected_without_sending_a_turn() {
+async fn a_model_missing_from_this_accounts_catalog_is_a_per_account_refusal() {
     let upstream = FakeUpstream::start(vec![app_fixture(), models_fixture()])
         .await
         .unwrap();
@@ -1089,8 +1092,9 @@ async fn unknown_model_is_rejected_without_sending_a_turn() {
     else {
         panic!("expected model_not_found");
     };
-    assert_eq!(error.kind, Kind::Unsupported);
+    assert_eq!(error.kind, Kind::Conversation);
     assert_eq!(error.code.as_deref(), Some("model_not_found"));
+    assert_eq!(error.upstream_status, Some(404));
     assert_eq!(
         upstream.requests().len(),
         2,

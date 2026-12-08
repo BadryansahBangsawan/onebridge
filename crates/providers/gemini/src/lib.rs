@@ -786,8 +786,10 @@ impl GeminiProvider {
             .find(|model| model.matches(&clean_model))
             .cloned()
             .ok_or_else(|| {
+                // Catalogs differ per account (tier-dependent): a miss here says nothing
+                // about the next account, so the router fails over without cooling this one.
                 ChatError::new(
-                    Kind::Unsupported,
+                    Kind::Conversation,
                     format!(
                         "gemini model {clean_model} is not in the live registry; sync the catalog first"
                     ),
