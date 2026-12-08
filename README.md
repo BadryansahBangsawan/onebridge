@@ -2,7 +2,7 @@
 
 One Rust binary and one embedded dashboard that replace the separate AI bridges (freecode, FreePi, Gemini web, Command Code, the free lane and `agyp`) behind a single OpenAI-compatible API, plus a direct Antigravity provider and an MCP server.
 
-Status: M1–M6 built, including every PRD §5–§8 item (login on one host with the account saved on a peer, the dashboard host switch, model overrides, key rotation, import from the dashboard, per-attempt system prompts, the remaining Telegram triggers, R2 upload): providers freecode, FreePi, Command Code, Gemini (web), the free lane, Antigravity and OpenAI-compatible instances; the router (failover, cooldowns, sticky, combos, aliases, `auto/*`); `/v1` chat, Responses and media; the MCP server; Telegram alerts; the bench job; peers; the full dashboard; import from the old bridges; release and deploy scripts. Deployed v0.1.9 on bbserver (systemd, loopback `:20140`; the dashboard is public at `https://onebridge.badry.engineer/ui` through the existing tunnel, protected by the admin key only (no Cloudflare Access, owner choice); `/v1`, `/p/*` and `/mcp` answer 404 through the tunnel). The Mac LaunchAgent runs v0.1.9 too; each new release binary there needs one "Always Allow" click on the Keychain prompt. M5 cut-over on bbserver (2026-12-07): 9router's `fpi` node points at `/p/freepi/v1` and `ofm` at `/p/free/v1` with a OneBridge key (`~/apps/onebridge/9router-key`); freepi-bridge, freepi-bridge-2 and ofm are stopped, their folders kept until 2026-12-21. The `gsb` node still points at gemini-stealth-bridge and the Gemini provider is off on bbserver (see `docs/behavior/gemini.md`, "Paused accounts and stock apologies"). The 7-day watch ends 2026-12-14. v0.1.8 (2026-12-08) brought every provider to parity with its old bridge, checked row by row against the old source (see the "Parity pass" section of each `docs/behavior/<provider>.md`); OFM's EAC lane is the one part left out on purpose (`docs/behavior/freelane.md`). v0.1.9 (2026-12-08) fixes what the owner hit on the live dashboard: FreeCode accounts are no longer expired by an ordinary upstream error, Command Code shows its catalog before the first API key, the free lane lists only models it can serve and paces OpenCode, and provider health counts only accounts that can serve. Antigravity runs on the Mac (owner choice), not on bbserver. Per-area behaviour, with the test that pins each rule: [`docs/behavior/`](docs/behavior/).
+Status: M1–M6 built, including every PRD §5–§8 item (login on one host with the account saved on a peer, the dashboard host switch, model overrides, key rotation, import from the dashboard, per-attempt system prompts, the remaining Telegram triggers, R2 upload): providers freecode, FreePi, Command Code, Gemini (web), the free lane, Antigravity and OpenAI-compatible instances; the router (failover, cooldowns, sticky, combos, aliases, `auto/*`); `/v1` chat, Responses and media; the MCP server; Telegram alerts; the bench job; peers; the full dashboard; import from the old bridges; release and deploy scripts. Deployed v0.1.10 on bbserver (systemd, loopback `:20140`; the dashboard is public at `https://onebridge.badry.engineer/ui` through the existing tunnel, protected by the admin key only (no Cloudflare Access, owner choice); `/v1`, `/p/*` and `/mcp` answer 404 through the tunnel). The Mac LaunchAgent runs v0.1.10 too; each new release binary there needs one "Always Allow" click on the Keychain prompt. M5 cut-over on bbserver (2026-12-07): 9router's `fpi` node points at `/p/freepi/v1` and `ofm` at `/p/free/v1` with a OneBridge key (`~/apps/onebridge/9router-key`); freepi-bridge, freepi-bridge-2 and ofm are stopped, their folders kept until 2026-12-21. The `gsb` node still points at gemini-stealth-bridge and the Gemini provider is off on bbserver (see `docs/behavior/gemini.md`, "Paused accounts and stock apologies"). The 7-day watch ends 2026-12-14. v0.1.8 (2026-12-08) brought every provider to parity with its old bridge, checked row by row against the old source (see the "Parity pass" section of each `docs/behavior/<provider>.md`); OFM's EAC lane is the one part left out on purpose (`docs/behavior/freelane.md`). v0.1.9 (2026-12-08) fixes what the owner hit on the live dashboard: FreeCode accounts are no longer expired by an ordinary upstream error, Command Code shows its catalog before the first API key, the free lane lists only models it can serve and paces OpenCode, and provider health counts only accounts that can serve. v0.1.10 (2026-12-08, round 5) keeps each conversation on the FreePi account that started it (FreePi refuses a conversation that moves to another account), lets the other providers prefer the account that served the conversation, fails over on that refusal without counting it against the account, and fixes the router's timing split and several provider stream edge cases; live numbers are in "Live latency (round 5)" below. Antigravity runs on the Mac (owner choice), not on bbserver. Per-area behaviour, with the test that pins each rule: [`docs/behavior/`](docs/behavior/).
 
 - Product requirements: [`docs/specs/onebridge-prd.md`](docs/specs/onebridge-prd.md)
 - Architecture decisions: [`docs/adr/`](docs/adr/)
@@ -86,5 +86,39 @@ Apple M4, load average about 3, 2,000 iterations per case. Target from PRD §10:
 | Upstream path, full 200-event stream | 0.070 ms | 0.076 ms |
 
 The SSE parser reads about 1.8 million events/s (226 MiB/s) on a 1 MiB stream in random chunks.
+
+## Live latency (round 5, 2026-12-08)
+
+Measured on loopback with `scripts/latency.py`, tiny prompts, streaming, the owner's own accounts.
+
+- **a, upstream**: the provider call up to its first committed event, from OneBridge's request timeline (`upstream_ms`). There is no separate direct client; this is the upstream's share of b.
+- **b, OneBridge**: time to first token at the client through `/p/<provider>/v1`.
+- **c, 9router**: the same model through 9router (`127.0.0.1:20130`). Its `fpi` node points at OneBridge, so c is b plus the 9router hop.
+- **Overhead**: b − a per request. Target (PRD §10): at most 5 ms p95.
+
+| Host | Provider, model | Version | n | a p50/p95 ms | b p50/p95 ms | c p50/p95 ms | Overhead p50/p95 ms |
+|---|---|---|---|---|---|---|---|
+| bbserver | FreePi `deepseek-v4.1-flash` | v0.1.9 | 5 (b, c: 10) | 2490/3390 | 2724/3881 | 2880/3615 | 2/4 |
+| bbserver | FreePi `deepseek-v4.1-flash` | v0.1.10 | 20 | 2832/4140 | 2835/4149 | – | 3/5 (max 9.4) |
+| bbserver | FreePi `deepseek-v4.1-flash`, b and c interleaved | v0.1.10 | 10 + 10 | – | 3474/4295 | 3577/4605 | – |
+| bbserver | FreePi `glm-5.3-flash` | v0.1.9 → v0.1.10 | 5 | 3782/4822 → 2974/3365 | 3782/4823 → 2975/3365 | – | 2/3 → 1/3 |
+| bbserver | FreePi `qwen3.7-flash` | v0.1.9 → v0.1.10 | 5 | 4437/4604 → 3254/4044 | 4438/4605 → 3255/4045 | – | 2/3 → 1/3 |
+| bbserver | free lane `kilo-auto/free` | v0.1.9 → v0.1.10 | 5 | 636/863 → 851/1037 | 638/866 → 854/1038 | – | 2/3 → 1/3 |
+| bbserver | free lane `nvidia/nemotron-3.5-lightning:free` | v0.1.9 → v0.1.10 | 5 | 546/858 → 508/1430 | 547/859 → 511/1432 | – | 2/3 → 1/3 |
+| Mac | free lane `kilo-auto/free` | v0.1.9 → v0.1.10 | 5 | 960/1242 → 987/2105 | 962/1244 → 988/2106 | – | 2/14 → 1/3 |
+| Mac | free lane `nvidia/nemotron-3.5-lightning:free` | v0.1.9 → v0.1.10 | 5 | 592/645 → 654/703 | 593/646 → 655/704 | – | 1/3 → 1/2 |
+
+Overhead was already inside the target at v0.1.9 and stays there; time to first token moves with the upstream (column a), not with OneBridge. The 9router hop adds about 100 ms p50 on top of OneBridge. After the deploy, three FreePi conversations of three turns each through 9router's `fpi` node all answered (9 of 9), with no "conversation belongs to another Freepi account" refusal.
+
+Cells that did not answer after the deploy, and why:
+
+| Cell | Result | Cause |
+|---|---|---|
+| free lane `stealth/tinsel-alpha` (bbserver) | 502 `upstream_empty_stream`, 3 of 3 | The upstream sends an empty stream. Since v0.1.10 this fails over without cooling the account. |
+| free lane `opencode/*` (bbserver) | 429 "Free usage limit reached" | OpenCode's free quota for the account. |
+| FreeCode (bbserver) | 502 `api_error`, "couldn't verify this device right now" | Free Code's device check upstream; the account needs a fresh sign-in. |
+| Command Code | 502 `no_active_account` | No API key added yet. |
+| Gemini | Not served | Off on bbserver while gemini-stealth-bridge uses the cookies; no account on the Mac. |
+| Antigravity (Mac) | Not served | No account imported on the Mac. |
 
 Private repository. All rights reserved.
