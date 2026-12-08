@@ -630,6 +630,7 @@ async fn rotation_job_saves_rotated_cookies_through_the_sink() {
     let provider = provider(upstream.base_url(), deps);
     let account = account(cookie());
     provider.models(&account).await.unwrap();
+    provider.retain_accounts(std::slice::from_ref(&account));
     let jobs = provider.jobs();
     assert_eq!(
         jobs.iter()
@@ -690,6 +691,50 @@ async fn the_rotation_job_skips_an_account_the_server_dropped() {
     // Back in the live set, it rotates again.
     provider.retain_accounts(std::slice::from_ref(&account));
     provider.models(&account).await.unwrap();
+    provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_cookie_rotate")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(rotations(&upstream), 1);
+}
+
+/// A loaded account whose live set was never published may be paused and its jar shared with
+/// gemini-stealth-bridge. Until `retain_accounts` runs, the job must not touch a single jar.
+#[tokio::test]
+async fn the_rotation_job_touches_no_jar_before_the_live_set_is_known() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", "/RotateCookies", 200)
+            .header("set-cookie", "__Secure-1PSIDTS=rotated-new"),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_cookie_rotate")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(
+        rotations(&upstream),
+        0,
+        "rotated before the server published the routed account set"
+    );
+
+    // Once the set is known and contains the account, the same run rotates it.
+    provider.retain_accounts(std::slice::from_ref(&account));
     provider
         .jobs()
         .into_iter()

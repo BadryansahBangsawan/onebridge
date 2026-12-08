@@ -1371,6 +1371,12 @@ impl Job for RotateJob {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // Before the server publishes the routed set, an account loaded here may be paused and
+        // its jar shared with gemini-stealth-bridge: rotating it logs the other bridge out
+        // (docs/behavior/gemini.md, "Paused accounts"). Do nothing until the set is known.
+        let Some(live) = live else {
+            return Ok(());
+        };
         let now = Instant::now();
         for state in accounts {
             let id = state
@@ -1379,7 +1385,7 @@ impl Job for RotateJob {
                 .unwrap_or_else(|e| e.into_inner())
                 .id
                 .clone();
-            if live.as_ref().is_some_and(|live| !live.contains(&id)) {
+            if !live.contains(&id) {
                 continue;
             }
             {
