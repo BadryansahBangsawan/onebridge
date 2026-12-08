@@ -356,7 +356,7 @@ export function OverviewPage() {
                         />
                         <p className="text-[11px] text-fg-3 num">
                           {p.accounts_total > 0
-                            ? `${p.accounts_ready} of ${p.accounts_total} accounts ready`
+                            ? `${p.accounts_ready} of ${p.accounts_total} ${p.accounts_total === 1 ? "account" : "accounts"} ready`
                             : `${meta?.models ?? 0} ${meta?.models === 1 ? "model" : "models"}`}
                         </p>
                       </div>

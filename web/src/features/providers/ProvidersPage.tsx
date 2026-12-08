@@ -1,14 +1,18 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Activity, ArrowUpRight, GitBranch, Plug, Plus, X } from "lucide-react";
-import { useEffect, useState } from "react";
-import { api, type Provider, type TestAllItem } from "../../lib/api";
-import { combosQuery, providersQuery } from "../../lib/queries";
+import { useEffect, useMemo, useState } from "react";
+import { type Account, api, type Provider, type TestAllItem } from "../../lib/api";
+import { kindLabel } from "../../lib/entities";
+import { groupAccountsByProvider } from "../../lib/providerHealth";
+import { accountsQuery, combosQuery, providersQuery } from "../../lib/queries";
+import { useNow } from "../../lib/useNow";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
+import { AddAccountDialog, type AddedAccountInfo } from "../accounts/AddAccountDialog";
 import { useShell } from "../shell/ShellContext";
 import { AddProviderDialog } from "./AddProviderDialog";
 import { ProviderCard } from "./ProviderCard";
@@ -18,11 +22,17 @@ export function ProvidersPage() {
   const { host } = useShell();
   const hostKey = host?.peerId ?? "";
   const providers = useQuery(providersQuery);
+  const accounts = useQuery(accountsQuery);
   const combos = useQuery(combosQuery);
   const qc = useQueryClient();
+  const now = useNow(5000);
   const [adding, setAdding] = useState(false);
   const [configuring, setConfiguring] = useState<Provider | null>(null);
   const [deleting, setDeleting] = useState<Provider | null>(null);
+  const [reloginTarget, setReloginTarget] = useState<{ account: Account; kind: string } | null>(null);
+  const [addedNotice, setAddedNotice] = useState<AddedAccountInfo | null>(null);
+  const [resumingProviderId, setResumingProviderId] = useState<string | null>(null);
+  const [resumeErrors, setResumeErrors] = useState<Record<string, string>>({});
   const [testAllRun, setTestAllRun] = useState(0);
   const [testResults, setTestResults] = useState<Record<string, TestAllItem>>({});
   const [testSummary, setTestSummary] = useState<{ passed: number; total: number } | null>(null);
@@ -31,9 +41,47 @@ export function ProvidersPage() {
   useEffect(() => {
     setConfiguring(null);
     setDeleting(null);
+    setReloginTarget(null);
+    setAddedNotice(null);
+    setResumingProviderId(null);
+    setResumeErrors({});
     setTestResults({});
     setTestSummary(null);
   }, [hostKey]);
+
+  const accountsByProvider = useMemo(() => groupAccountsByProvider(accounts.data), [accounts.data]);
+
+  const resumeAccounts = useMutation({
+    mutationFn: async ({ providerId, targets }: { providerId: string; targets: Account[] }) => {
+      const results = await Promise.allSettled(
+        targets.map((acc) => api.accounts.update(acc.id, { status: "active" })),
+      );
+      const failed = results.filter((r) => r.status === "rejected").length;
+      if (failed > 0) {
+        throw new Error(`${failed} of ${targets.length} accounts could not be resumed.`);
+      }
+      return providerId;
+    },
+    onMutate: ({ providerId }) => {
+      setResumingProviderId(providerId);
+      setResumeErrors((prev) => {
+        if (!(providerId in prev)) return prev;
+        const { [providerId]: _ignored, ...rest } = prev;
+        return rest;
+      });
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["accounts"] });
+      void qc.invalidateQueries({ queryKey: ["providers"] });
+      void qc.invalidateQueries({ queryKey: ["overview"] });
+    },
+    onError: (err, { providerId }) => {
+      setResumeErrors((prev) => ({ ...prev, [providerId]: errorText(err) }));
+    },
+    onSettled: (_data, _err, { providerId }) => {
+      setResumingProviderId((cur) => (cur === providerId ? null : cur));
+    },
+  });
 
   const testAll = useMutation({
     mutationFn: () => api.providers.testAll(),
@@ -169,6 +217,32 @@ export function ProvidersPage() {
         </div>
       )}
 
+      {addedNotice && (
+        <div
+          role="status"
+          className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-ok/25 bg-ok/10 px-3.5 py-2.5 text-[13px] text-ok"
+        >
+          <span>
+            <span className="font-semibold">{kindLabel(addedNotice.provider)}</span> session refreshed
+            {addedNotice.reloginName ? (
+              <>
+                {" "}
+                for <span className="font-semibold">{addedNotice.reloginName}</span>
+              </>
+            ) : null}
+            .
+          </span>
+          <button
+            type="button"
+            onClick={() => setAddedNotice(null)}
+            aria-label="Dismiss account notice"
+            className="grid size-6 shrink-0 place-items-center rounded-md text-ok/80 hover:bg-ok/15 hover:text-ok"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {testSummary && (
         <div
           role="status"
@@ -200,9 +274,15 @@ export function ProvidersPage() {
               <ProviderCard
                 key={p.id}
                 provider={p}
+                accounts={accountsByProvider ? (accountsByProvider.get(p.id) ?? []) : undefined}
+                now={now}
                 externalTest={ext ? { run: testAllRun, item: ext } : null}
                 onConfigure={() => setConfiguring(p)}
                 onDelete={() => setDeleting(p)}
+                onReloginAccount={(account) => setReloginTarget({ account, kind: p.kind })}
+                onResumeAccounts={(targets) => resumeAccounts.mutate({ providerId: p.id, targets })}
+                resuming={resumingProviderId === p.id}
+                resumeError={resumeErrors[p.id] ?? null}
               />
             );
           })}
@@ -268,6 +348,16 @@ export function ProvidersPage() {
       )}
 
       <AddProviderDialog open={adding} onClose={() => setAdding(false)} />
+      {reloginTarget && (
+        <AddAccountDialog
+          open
+          initialProvider={reloginTarget.account.provider}
+          providerKind={reloginTarget.kind}
+          reloginAccount={reloginTarget.account}
+          onAdded={(info) => setAddedNotice(info)}
+          onClose={() => setReloginTarget(null)}
+        />
+      )}
       <ProviderSettingsDialog provider={configuring} onClose={() => setConfiguring(null)} />
       <ConfirmDialog
         open={deleting !== null}

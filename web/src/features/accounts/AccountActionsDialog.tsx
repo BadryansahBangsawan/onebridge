@@ -18,6 +18,7 @@ import {
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { type Account, api } from "../../lib/api";
 import { accountTitle, kindLabel } from "../../lib/entities";
+import { isLoginFlowKind } from "../../lib/providerHealth";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
 import { ErrorState, errorText, Skeleton } from "../../ui/States";
@@ -40,21 +41,22 @@ function readAccountModels(account: Account | null): string[] {
   return out;
 }
 
-const RELOGIN_PROVIDERS = new Set(["gemini", "antigravity", "freepi", "freecode"]);
-
 export function AccountActionsDialog({
   account,
+  providerKind,
   onClose,
   onDelete,
   onRelogin,
 }: {
   account: Account | null;
+  providerKind?: string;
   onClose: () => void;
   onDelete: (account: Account) => void;
   onRelogin?: (account: Account) => void;
 }) {
   const qc = useQueryClient();
   const a = account;
+  const kind = a ? (providerKind ?? a.provider) : "";
   const [choosingModels, setChoosingModels] = useState(false);
   const [selectedModels, setSelectedModels] = useState<string[]>([]);
   const [modelSearch, setModelSearch] = useState("");
@@ -425,12 +427,12 @@ export function AccountActionsDialog({
               },
             )}
           {onRelogin &&
-            RELOGIN_PROVIDERS.has(a.provider) &&
+            isLoginFlowKind(kind) &&
             action("Log in again", <LogIn size={15} />, () => {
               onClose();
               onRelogin(a);
             })}
-          {a.provider === "commandcode" &&
+          {kind === "commandcode" &&
             action(
               "Choose models",
               <Boxes size={15} />,
