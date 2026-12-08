@@ -52,6 +52,8 @@ const ADMIN_KEY: &str = "admin-test-key";
 #[derive(Clone)]
 enum Behaviour {
     Events(Vec<ChatEvent>),
+    /// Events separated by a fixed pause, so generation speed is measurable.
+    Paced(Vec<ChatEvent>, Duration),
     Error(ChatError),
     CommitThenError(ChatEvent, ChatError),
 }
@@ -303,6 +305,14 @@ impl Provider for TestProvider {
             });
         match behaviour {
             Behaviour::Events(events) => Ok(stream_of(events.into_iter().map(Ok).collect())),
+            Behaviour::Paced(events, gap) => Ok(Box::pin(futures::stream::unfold(
+                events.into_iter(),
+                move |mut events| async move {
+                    let event = events.next()?;
+                    tokio::time::sleep(gap).await;
+                    Some((Ok(event), events))
+                },
+            ))),
             Behaviour::Error(error) => Err(error),
             Behaviour::CommitThenError(first, error) => Ok(stream_of(vec![
                 Ok(ChatEvent::Start {
@@ -5455,4 +5465,119 @@ async fn patching_account_priority_is_accepted_and_stored() {
         .find(|row| row["id"] == id)
         .unwrap();
     assert_eq!(account["priority"], 7, "{account}");
+}
+
+#[tokio::test]
+async fn model_test_honours_account_and_prompt_and_reports_throughput() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "b",
+        Behaviour::Paced(
+            vec![
+                ChatEvent::Start {
+                    served_model: "model".to_string(),
+                },
+                ChatEvent::Delta("Hello".to_string()),
+                ChatEvent::Usage(Usage {
+                    input: 5,
+                    output: 4,
+                    cached: 0,
+                    reasoning: 0,
+                }),
+                ChatEvent::Delta(" world".to_string()),
+                ChatEvent::Done(FinishReason::Stop),
+            ],
+            Duration::from_millis(150),
+        ),
+    );
+    let harness = build_harness(
+        provider.clone(),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None), account("fake", "b", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let accounts = harness.store.list_accounts().unwrap();
+    let b = accounts
+        .iter()
+        .find(|row| row.name == "b")
+        .unwrap()
+        .id
+        .0
+        .clone();
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/models/test",
+        Some(&json!({"model": "fake/model", "account_id": b, "prompt": "say hi"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["account_id"], b, "{value}");
+    assert_eq!(value["account_name"], "b", "{value}");
+    assert_eq!(value["sample"], "Hello world", "{value}");
+    let throughput = value["tokens_per_s"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("no tokens_per_s: {value}"));
+    assert!(throughput > 5.0 && throughput < 60.0, "{value}");
+    assert_eq!(
+        provider
+            .last_request()
+            .unwrap()
+            .messages
+            .first()
+            .unwrap()
+            .content,
+        json!("say hi")
+    );
+
+    // An account under another provider is refused before the model runs.
+    let other = harness
+        .store
+        .upsert_account(account("other", "x", 0, None))
+        .unwrap();
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/models/test",
+        Some(&json!({"model": "fake/model", "account_id": other.0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "invalid_request", "{value}");
+
+    // Over-long prompts are refused.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/models/test",
+        Some(&json!({"model": "fake/model", "prompt": "x".repeat(2001)})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "invalid_request", "{value}");
+
+    // No account and no prompt keeps the previous behaviour.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/models/test",
+        Some(&json!({"model": "fake/model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(
+        provider
+            .last_request()
+            .unwrap()
+            .messages
+            .first()
+            .unwrap()
+            .content,
+        json!("ping")
+    );
 }

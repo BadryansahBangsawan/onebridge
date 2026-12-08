@@ -251,6 +251,11 @@ pub(crate) async fn sync_models(
 #[derive(serde::Deserialize)]
 pub(crate) struct TestModelBody {
     model: String,
+    #[serde(default)]
+    account_id: Option<String>,
+    /// Custom user message; the default is the short built-in ping.
+    #[serde(default)]
+    prompt: Option<String>,
 }
 
 pub(crate) async fn test_model(
@@ -260,7 +265,16 @@ pub(crate) async fn test_model(
     if body.model.trim().is_empty() {
         return failure(ApiError::new(400, "model_required", "model is required"));
     }
-    ok(ctx.surface.test_model(&body.model).await)
+    result(
+        ctx.surface
+            .test_model(
+                &body.model,
+                body.account_id.as_deref(),
+                body.prompt.as_deref(),
+            )
+            .await,
+        false,
+    )
 }
 
 // --- observe (.briefs/m3-observe-contract.md) ----------------------------------------------

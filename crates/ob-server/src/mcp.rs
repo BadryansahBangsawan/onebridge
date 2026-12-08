@@ -1610,7 +1610,11 @@ impl McpServer {
                 wait.as_secs().max(1)
             ));
         }
-        let value = self.surface.test_model(&model).await;
+        let value = self
+            .surface
+            .test_model(&model, None, None)
+            .await
+            .map_err(|error| error.message)?;
         if value.get("ok").and_then(Value::as_bool) == Some(false) {
             return Err(match value.get("error") {
                 Some(Value::String(message)) => message.clone(),

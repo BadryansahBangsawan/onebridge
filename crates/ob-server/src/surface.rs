@@ -4382,14 +4382,39 @@ impl Surface {
         resolve_prompt_from(&self.inner.store, requested, target)
     }
 
-    pub async fn test_model(&self, model: &str) -> Value {
+    pub async fn test_model(
+        &self,
+        model: &str,
+        account_id: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        let prompt = match prompt.map(str::trim).filter(|prompt| !prompt.is_empty()) {
+            Some(prompt) if prompt.chars().count() > 2000 => {
+                return Err(ApiError::invalid("prompt must be at most 2000 characters"));
+            }
+            Some(prompt) => prompt.to_string(),
+            None => "ping".to_string(),
+        };
         let entry = ob_router::Entry::V1;
         let model = model.trim().to_string();
         let target = match self.router().resolve(entry, &model) {
             Ok(target) => target,
-            Err(error) => return test_error(&model, 0, &error),
+            Err(error) => return Ok(test_error(&model, 0, &error)),
         };
-        self.test_target(&model, target).await
+        let filter = match account_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                let account = self.inner.store.load_account(&AccountId(id.to_string()))?;
+                if account.provider != target.provider {
+                    return Err(ApiError::invalid(format!(
+                        "account `{id}` does not belong to provider `{}`",
+                        target.provider
+                    )));
+                }
+                AccountFilter::Account(AccountId(id.to_string()))
+            }
+            None => AccountFilter::Any,
+        };
+        Ok(self.test_target(&model, target, filter, &prompt).await)
     }
 
     pub async fn test_provider(&self, id: &str, model: Option<&str>) -> Value {
@@ -4422,15 +4447,22 @@ impl Surface {
             provider: id.to_string(),
             model: model.clone(),
         };
-        self.test_target(&model, target).await
+        self.test_target(&model, target, AccountFilter::Any, "ping")
+            .await
     }
 
-    async fn test_target(&self, model: &str, target: Target) -> Value {
+    async fn test_target(
+        &self,
+        model: &str,
+        target: Target,
+        filter: AccountFilter,
+        prompt: &str,
+    ) -> Value {
         let request = ChatRequest {
             model: target.model.clone(),
             messages: vec![ob_core::Message {
                 role: Role::User,
-                content: json!("ping"),
+                content: json!(prompt),
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
@@ -4449,11 +4481,7 @@ impl Surface {
             conversation_key: Some(format!("admin-test:{model}")),
         };
         let started = Instant::now();
-        let routed = match self
-            .router()
-            .chat(&target, &AccountFilter::Any, request)
-            .await
-        {
+        let routed = match self.router().chat(&target, &filter, request).await {
             Ok(routed) => routed,
             Err(error) => return test_error(model, started.elapsed().as_millis() as u64, &error),
         };
@@ -4461,6 +4489,9 @@ impl Surface {
         let account_id = routed.account.0;
         let mut stream = routed.stream;
         let mut sample = String::new();
+        let mut first_token: Option<Instant> = None;
+        let mut last_token: Option<Instant> = None;
+        let mut tokens_out: Option<u64> = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -4469,11 +4500,14 @@ impl Surface {
             }
             match tokio::time::timeout(remaining, stream.next()).await {
                 Ok(Some(Ok(ChatEvent::Delta(text)))) => {
-                    sample.push_str(&text);
-                    if sample.len() >= 200 {
-                        break;
+                    let now = Instant::now();
+                    first_token.get_or_insert(now);
+                    last_token = Some(now);
+                    if sample.len() < 200 {
+                        sample.push_str(&text);
                     }
                 }
+                Ok(Some(Ok(ChatEvent::Usage(usage)))) => tokens_out = Some(usage.output),
                 Ok(Some(Ok(ChatEvent::Done(_)))) | Ok(None) => break,
                 Ok(Some(Ok(_))) => {}
                 Ok(Some(Err(error))) => {
@@ -4483,12 +4517,22 @@ impl Surface {
             }
         }
         sample.truncate(200);
+        let tokens_per_s = match (tokens_out, first_token, last_token) {
+            (Some(out), Some(first), Some(last)) => {
+                let seconds = last.saturating_duration_since(first).as_secs_f64();
+                (out > 0 && seconds > 0.0).then(|| out as f64 / seconds)
+            }
+            _ => None,
+        };
+        let account_name = self.account_names().get(&account_id).cloned();
         json!({
             "ok": true,
             "model": model,
             "account_id": account_id,
+            "account_name": account_name,
             "ttft_ms": ttft_ms,
             "latency_ms": started.elapsed().as_millis() as u64,
+            "tokens_per_s": tokens_per_s,
             "sample": sample,
         })
     }
