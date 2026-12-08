@@ -247,6 +247,101 @@ async fn errors_keep_the_upstream_status_code_and_retry_after() {
     );
 }
 
+/// The live incident: a 403 on the Messages call carried an Anthropic-style body of
+/// type `api_error`. OneBridge turned that into `Kind::Auth` and the router expired the
+/// account for good. Only a rejected refresh grant may do that.
+#[tokio::test]
+async fn a_403_api_error_does_not_expire_the_account() {
+    let body = r#"{"type":"error","error":{"type":"api_error","message":"request refused"}}"#;
+    let upstream = FakeUpstream::start(vec![
+        ob_core::testkit::Fixture::new("POST", "/api/workspace/inference/v1/messages", 403)
+            .header("content-type", "application/json")
+            .chunk(body, 0),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    let error = provider
+        .chat(&acc, contract_request("free"))
+        .await
+        .err()
+        .expect("a refused request is an error");
+    assert_eq!(
+        error.kind,
+        Kind::Upstream,
+        "a bare API error must cool the account down, not expire it"
+    );
+    assert_eq!(error.code.as_deref(), Some("api_error"));
+    assert_eq!(error.upstream_status, Some(403));
+    assert_eq!(upstream.requests().len(), 1, "a 403 is not a token refresh");
+}
+
+/// A 401 refreshes once; when the retry is still 401 with a generic `api_error` body,
+/// the refresh has nothing left to cure and the account must only cool down.
+#[tokio::test]
+async fn a_401_api_error_after_the_refresh_is_not_an_expiry() {
+    let body = r#"{"type":"error","error":{"type":"api_error","message":"request refused"}}"#;
+    let unauthorized = || {
+        ob_core::testkit::Fixture::new("POST", "/api/workspace/inference/v1/messages", 401)
+            .header("content-type", "application/json")
+            .chunk(body, 0)
+    };
+    let upstream = FakeUpstream::start(vec![
+        unauthorized(),
+        fixture("token_refresh.json"),
+        unauthorized(),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    let error = provider
+        .chat(&acc, contract_request("free"))
+        .await
+        .err()
+        .expect("the retried request is still refused");
+    assert_eq!(upstream.requests().len(), 3, "401, refresh, retry");
+    assert_eq!(
+        error.kind,
+        Kind::Upstream,
+        "a 401 the refresh could not cure is still not a dead credential"
+    );
+    assert_eq!(error.code.as_deref(), Some("api_error"));
+    assert_eq!(error.upstream_status, Some(401));
+}
+
+/// The refresh exchange itself can answer 401/403 with a generic body. Without an
+/// explicit `invalid_grant`/`access_denied`/`device_revoked` the token is not proven
+/// dead, so the account cools down instead of expiring.
+#[tokio::test]
+async fn a_refresh_rejected_with_a_generic_api_error_is_not_an_expiry() {
+    let upstream = FakeUpstream::start(vec![
+        ob_core::testkit::Fixture::new("POST", "/api/auth/oauth2/token", 401)
+            .header("content-type", "application/json")
+            .chunk(
+                r#"{"type":"error","error":{"type":"api_error","message":"gateway refused"}}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", EXPIRED);
+
+    let error = provider
+        .chat(&acc, contract_request("free"))
+        .await
+        .err()
+        .expect("the refresh is refused");
+    assert_eq!(error.kind, Kind::Upstream);
+    assert_eq!(error.code.as_deref(), Some("api_error"));
+    assert_eq!(error.upstream_status, Some(401));
+    assert_eq!(upstream.requests().len(), 1);
+}
+
 #[tokio::test]
 async fn the_legacy_id_reaches_the_free_model() {
     let upstream = FakeUpstream::start(vec![fixture("alias_stream.json")])
@@ -281,10 +376,13 @@ async fn models_are_fetched_once_and_keep_their_display_name() {
             .iter()
             .map(|model| model.id.as_str())
             .collect::<Vec<_>>(),
-        vec!["free", "other-model"]
+        vec![ob_freecode::LEGACY_MODEL_ID, "other-model"]
     );
     assert_eq!(second.len(), 2);
-    assert_eq!(first[0].display.as_deref(), Some("Free"));
+    assert_eq!(
+        first[0].display.as_deref(),
+        Some("DeepSeek 4.1 Flash 10-17")
+    );
     assert_eq!(first[1].display.as_deref(), Some("Other"));
     assert_eq!(
         upstream.requests().len(),
@@ -317,7 +415,7 @@ async fn a_failed_catalogue_refresh_keeps_the_builtin_model() {
     let provider = provider(upstream.base_url(), RecordingSink::new());
     let acc = account("a1", "old-token", "refresh-1", FRESH);
     let models = provider.models(&acc).await.unwrap();
-    assert_eq!(models[0].id, "free");
+    assert_eq!(models[0].id, ob_freecode::LEGACY_MODEL_ID);
 }
 
 #[tokio::test]

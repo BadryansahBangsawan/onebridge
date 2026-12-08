@@ -494,6 +494,13 @@ impl FreecodeProvider {
                     error.message
                 );
             }
+            tracing::warn!(
+                provider = "freecode",
+                status,
+                code = error.code.as_deref().unwrap_or_default(),
+                error = %ob_core::error::redact_message(&error.message, 300),
+                "freecode refresh was rejected"
+            );
             return Err(error);
         }
         let payload: TokenResponse = serde_json::from_slice(&body).map_err(|error| {
@@ -739,6 +746,14 @@ impl Provider for FreecodeProvider {
             let retry_after = retry_after(response.headers());
             let body = response.bytes_bounded(MAX_ERROR_BODY_BYTES).await?;
             let error = api_error(status, &body, retry_after);
+            tracing::warn!(
+                provider = "freecode",
+                status,
+                code = error.code.as_deref().unwrap_or_default(),
+                upstream_request_id = upstream_request_id.as_deref().unwrap_or_default(),
+                error = %ob_core::error::redact_message(&error.message, 300),
+                "freecode rejected the messages request"
+            );
             // The provider trait has no header channel; the upstream id rides in
             // the message so a client can still quote it.
             return Err(match upstream_request_id {
@@ -781,6 +796,14 @@ impl Provider for FreecodeProvider {
 
 /// Upstream error body in either the OAuth (`{error,error_description}`) or the
 /// Anthropic (`{type:"error",error:{type,message}}`) shape.
+///
+/// A bare API answer is never `Kind::Auth`: the router turns that kind into a
+/// permanent `expired` account, and only a refresh grant the auth server
+/// rejects (`invalid_grant`/`access_denied`/`device_revoked`, mapped in
+/// [`FreecodeProvider::refresh`]) proves the stored credential is dead. A 401
+/// or 403 here cools the account down instead, matching `freecode-bridge`,
+/// which never discards credentials on an API error. The upstream code and
+/// status are kept for diagnosis.
 fn api_error(status: u16, body: &[u8], retry_after: Option<Duration>) -> ChatError {
     let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let nested = parsed.get("error").and_then(Value::as_object);
@@ -804,7 +827,6 @@ fn api_error(status: u16, body: &[u8], retry_after: Option<Duration>) -> ChatErr
         Some("overloaded_error") => Kind::Capacity,
         Some("rate_limit_error") => Kind::RateLimit,
         Some("insufficient_quota" | "billing_error") => Kind::Quota,
-        Some("authentication_error" | "permission_error") => Kind::Auth,
         Some("invalid_request_error") => Kind::BadRequest,
         _ => status_kind(status),
     };
@@ -819,7 +841,9 @@ fn api_error(status: u16, body: &[u8], retry_after: Option<Duration>) -> ChatErr
 
 fn status_kind(status: u16) -> Kind {
     match status {
-        401 | 403 => Kind::Auth,
+        // Not `Kind::Auth`: a refused request is an upstream failure until the
+        // refresh grant itself says the credential is dead.
+        401 | 403 => Kind::Upstream,
         402 => Kind::Quota,
         429 => Kind::RateLimit,
         500..=599 => Kind::Upstream,

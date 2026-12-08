@@ -309,7 +309,15 @@ impl FreecodeProvider {
         }
         let retry_after = super::retry_after(response.headers());
         let body = response.bytes_bounded(super::MAX_ERROR_BODY_BYTES).await?;
-        Err(super::api_error(status, &body, retry_after))
+        let mut error = super::api_error(status, &body, retry_after);
+        // This is the one place a bare 401/403 is about the credential itself: no
+        // account exists yet, so the kind only decides how the login/probe is
+        // reported. Live traffic never expires an account from here.
+        if matches!(status, 401 | 403) {
+            error.kind = Kind::Auth;
+            error.message = format!("freecode rejected the access token: {}", error.message);
+        }
+        Err(error)
     }
 }
 
