@@ -17,6 +17,11 @@ pub struct FreelaneConfig {
     pub user_agent: String,
     /// Probe schedule is the job runner's; this is the owner's opt-in switch (default off).
     pub probe_enabled: bool,
+    /// Maximum concurrent OpenCode dispatches (OFM ModelGate / runtime.js serialize = 1).
+    /// Kilo is a separate upstream and is not gated by this limit.
+    pub opencode_max_concurrency: usize,
+    /// Minimum interval between consecutive OpenCode request dispatches (OFM ModelGate gap).
+    pub opencode_min_interval: Duration,
     /// Connect/header timeouts plus the body idle timeout used as the stream timeout.
     pub http: HttpOpts,
 }
@@ -28,6 +33,8 @@ impl Default for FreelaneConfig {
             kilo_base: "https://api.kilo.ai/api/gateway".to_string(),
             user_agent: "opencode/latest/2.0.26/cli".to_string(),
             probe_enabled: false,
+            opencode_max_concurrency: 1,
+            opencode_min_interval: Duration::from_millis(500),
             http: HttpOpts {
                 connect_timeout: Duration::from_secs(10),
                 header_timeout: Duration::from_secs(60),
@@ -47,6 +54,8 @@ impl std::fmt::Debug for FreelaneConfig {
             .field("kilo_base", &self.kilo_base)
             .field("user_agent", &self.user_agent)
             .field("probe_enabled", &self.probe_enabled)
+            .field("opencode_max_concurrency", &self.opencode_max_concurrency)
+            .field("opencode_min_interval", &self.opencode_min_interval)
             .field("connect_timeout", &self.http.connect_timeout)
             .field("header_timeout", &self.http.header_timeout)
             .field("idle_timeout", &self.http.idle_timeout)

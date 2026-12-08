@@ -4,12 +4,15 @@
 //! `isFreeLane` rule (`ALWAYS_FREE` + `(?:^|[-_])free(?:$|[-_.])`) plus any entry marked
 //! `isFree`; Kilo's listing carries `isFree` and supports conditional `ETag`/`304` rounds.
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use ob_core::{Cap, ChatError, Kind, Model, http::send_with_header_timeout};
 use serde_json::Value;
 
-use crate::chat::read_limited;
+use crate::{
+    chat::read_limited,
+    opencode::{ANONYMOUS_KEY, sanitized_user_agent},
+};
 
 const MAX_LISTING_BODY: usize = 8 * 1024 * 1024;
 
@@ -39,6 +42,13 @@ pub(crate) fn is_opencode_free_id(id: &str) -> bool {
         return false;
     }
     ALWAYS_FREE.contains(&base) || has_free_token(base)
+}
+
+/// Returns true when a namespaced (`org/model`) id carries Kilo's free suffix (`:free` or
+/// `/free`, e.g. `kilo-auto/free`, `openrouter/free`, `nvidia/nemotron-3-ultra-550b-a55b:free`).
+pub(crate) fn is_kilo_free_id(id: &str) -> bool {
+    let (base, _) = split_effort_suffix(id);
+    base.contains('/') && (base.ends_with(":free") || base.ends_with("/free"))
 }
 
 /// Matches OFM's `/(?:^|[-_])free(?:$|[-_.])/` without pulling in a regex engine.
@@ -276,10 +286,18 @@ fn opencode_display_name(base: &str) -> Option<&'static str> {
     }
 }
 
+/// One OpenCode listing round. `paid` keeps the ids the listing names but this lane cannot
+/// serve keyless, so a request can tell a paid row from a mistyped one without guessing.
+pub(crate) struct OpenCodeFetch {
+    pub models: Vec<Model>,
+    pub paid: HashSet<String>,
+}
+
 pub(crate) enum KiloFetch {
     NotModified,
     Fresh {
         models: Vec<Model>,
+        paid: HashSet<String>,
         etag: Option<String>,
     },
 }
@@ -287,27 +305,43 @@ pub(crate) enum KiloFetch {
 pub(crate) async fn fetch_opencode(
     client: &reqwest::Client,
     url: &str,
+    user_agent: &str,
     header_timeout: Duration,
-) -> Result<Vec<Model>, ChatError> {
-    let entries = fetch_listing(client, url, header_timeout, &[]).await?;
+) -> Result<OpenCodeFetch, ChatError> {
+    let auth = format!("Bearer {ANONYMOUS_KEY}");
+    let ua = sanitized_user_agent(user_agent);
+    let entries = fetch_listing(
+        client,
+        url,
+        header_timeout,
+        &[("authorization", &auth), ("user-agent", &ua)],
+    )
+    .await?;
     let mut models = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut paid = HashSet::new();
+    let mut seen = HashSet::new();
     for entry in entries {
         let Some(raw_id) = entry.get("id").and_then(Value::as_str).map(str::trim) else {
             continue;
         };
         let (base, _) = split_effort_suffix(raw_id);
+        let base = base.strip_prefix("opencode/").unwrap_or(base);
         if base.is_empty() {
             continue;
         }
-        let free =
-            entry.get("isFree").and_then(Value::as_bool) == Some(true) || is_opencode_free_id(base);
-        if !free || !seen.insert(base.to_string()) {
+        let explicit_free = entry.get("isFree").and_then(Value::as_bool);
+        let free = explicit_free != Some(false)
+            && (explicit_free == Some(true) || is_opencode_free_id(base));
+        if !free || base.contains('/') {
+            paid.insert(base.to_string());
+            continue;
+        }
+        if !seen.insert(base.to_string()) {
             continue;
         }
         models.push(opencode_model(base, &entry));
     }
-    Ok(models)
+    Ok(OpenCodeFetch { models, paid })
 }
 
 pub(crate) async fn fetch_kilo(
@@ -350,11 +384,9 @@ pub(crate) async fn fetch_kilo(
     }
     let entries = parse_listing_entries(&raw)?;
     let mut models = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut paid = HashSet::new();
+    let mut seen = HashSet::new();
     for entry in entries {
-        if entry.get("isFree").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
         let Some(id) = entry
             .get("id")
             .and_then(Value::as_str)
@@ -363,6 +395,10 @@ pub(crate) async fn fetch_kilo(
         else {
             continue;
         };
+        if entry.get("isFree").and_then(Value::as_bool) != Some(true) {
+            paid.insert(id.to_string());
+            continue;
+        }
         if !seen.insert(id.to_string()) {
             continue;
         }
@@ -370,6 +406,7 @@ pub(crate) async fn fetch_kilo(
     }
     Ok(KiloFetch::Fresh {
         models,
+        paid,
         etag: next_etag,
     })
 }

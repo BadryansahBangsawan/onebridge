@@ -11,6 +11,7 @@ pub fn config(base: &str) -> FreelaneConfig {
     let mut config = FreelaneConfig {
         opencode_chat_url: format!("{base}/oc/chat/completions"),
         kilo_base: base.to_string(),
+        opencode_min_interval: std::time::Duration::ZERO,
         ..FreelaneConfig::default()
     };
     config.http.header_timeout = std::time::Duration::from_secs(2);

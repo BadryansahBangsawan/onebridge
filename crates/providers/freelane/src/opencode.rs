@@ -1,9 +1,52 @@
 //! OpenCode's anonymous free tier: session fingerprint, tool gate and User-Agent rule
 //! (PRD §5.6.1).
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use serde_json::{Value, json};
+
+/// Per-upstream pacing gate for OpenCode (matches OFM's `ModelGate` / `runtime.js`):
+/// bounds concurrent dispatches and enforces a minimum gap between consecutive starts so
+/// bursts (such as "Test all") do not slam OpenCode into 429s.
+pub(crate) struct OpencodePacer {
+    permits: tokio::sync::Semaphore,
+    min_interval: Duration,
+    next_dispatch: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+impl OpencodePacer {
+    pub(crate) fn new(max_concurrency: usize, min_interval: Duration) -> Self {
+        Self {
+            permits: tokio::sync::Semaphore::new(max_concurrency.max(1)),
+            min_interval,
+            next_dispatch: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub(crate) async fn acquire(&self) -> tokio::sync::SemaphorePermit<'_> {
+        // The provider owns the only handle to this semaphore and never closes it, so the
+        // wait cannot fail.
+        let Ok(permit) = self.permits.acquire().await else {
+            unreachable!("the opencode pacing semaphore is never closed")
+        };
+        if !self.min_interval.is_zero() {
+            let wait_until = {
+                let mut next = self.next_dispatch.lock().await;
+                let now = tokio::time::Instant::now();
+                let dispatch_at = match *next {
+                    Some(earliest) if earliest > now => earliest,
+                    _ => now,
+                };
+                *next = Some(dispatch_at + self.min_interval);
+                dispatch_at
+            };
+            if wait_until > tokio::time::Instant::now() {
+                tokio::time::sleep_until(wait_until).await;
+            }
+        }
+        permit
+    }
+}
 
 /// The literal anonymous credential the official CLI sends when it has no key.
 pub(crate) const ANONYMOUS_KEY: &str = "public";
