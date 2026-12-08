@@ -225,3 +225,27 @@ async fn events_of_request(
     let mut events = provider.chat(&account("nexa"), request).await.unwrap();
     while events.next().await.is_some() {}
 }
+
+#[tokio::test]
+async fn the_last_usage_frame_wins() {
+    // A gateway may stream usage more than once: an early frame with
+    // `completion_tokens: 0` and the totals in the final frame. Keeping the first frame
+    // logged `output: 0` for a real answer.
+    let upstream = start(vec![sse_fixture(concat!(
+        "data: {\"model\":\"nexa-large\",\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":0}}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":340}}\n\n",
+        "data: [DONE]\n\n",
+    ))])
+    .await;
+    let provider = provider(&upstream);
+    let events = events_of(&provider).await;
+    let usage = events
+        .iter()
+        .find_map(|event| match event {
+            Ok(ChatEvent::Usage(usage)) => Some((usage.input, usage.output)),
+            _ => None,
+        })
+        .expect("one usage event");
+    assert_eq!(usage, (120, 340), "{events:?}");
+}

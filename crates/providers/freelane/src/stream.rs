@@ -272,13 +272,13 @@ impl EventBuilder {
         self.out.push_back(Ok(ChatEvent::Start { served_model }));
     }
 
+    /// The last usage frame wins: gateways send an early frame with partial counts and the
+    /// final totals in a later one.
     fn buffer_usage(&mut self, usage: Option<&Value>) {
         let Some(usage) = usage.filter(|usage| usage.is_object()) else {
             return;
         };
-        if self.pending_usage.is_none() {
-            self.pending_usage = Some(parse_usage(usage));
-        }
+        self.pending_usage = Some(parse_usage(usage));
     }
 
     fn push_delta(&mut self, delta: &Value) {
