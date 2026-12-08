@@ -1683,6 +1683,40 @@ async fn provider_health_is_limited_when_some_accounts_cannot_serve() {
 }
 
 #[tokio::test]
+async fn a_paid_only_daily_cap_leaves_the_account_ready() {
+    for code in ["daily_cap", "insufficient_quota"] {
+        let provider = Arc::new(TestProvider::with_model("freepi", "model"));
+        provider.behave(
+            "a",
+            Behaviour::Error(
+                ChatError::new(Kind::RateLimit, "daily cap")
+                    .with_code(code)
+                    .with_retry_after(Duration::from_secs(60)),
+            ),
+        );
+        let harness = build_harness(
+            provider,
+            HarnessOptions {
+                accounts: vec![account("freepi", "a", 0, None)],
+                ..HarnessOptions::default()
+            },
+        )
+        .await;
+
+        let (status, body) = chat(&harness, chat_body("freepi/model", false, false)).await;
+        assert!(!status.is_success(), "{code}: {body}");
+
+        // Free models still run on this account, so it stays ready for the provider.
+        let (status, value) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let row = provider_row(&value, "freepi");
+        assert_eq!(row["accounts_ready"], 1, "{code}: {row}");
+        assert_eq!(row["accounts_blocked"], 0, "{code}: {row}");
+        assert_eq!(row["health"], "healthy", "{code}: {row}");
+    }
+}
+
+#[tokio::test]
 async fn a_model_cooldown_does_not_reduce_provider_readiness() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     provider.behave(

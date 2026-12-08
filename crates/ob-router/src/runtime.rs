@@ -358,13 +358,20 @@ impl Runtime {
     }
 
     /// Whether a cooldown that covers every model of this account is active now. Per-model
-    /// cooldowns do not count; one cooling model leaves the account usable.
+    /// cooldowns do not count; one cooling model leaves the account usable. A paid-only
+    /// daily cap does not count either: `free_unlimited` models keep running on the account.
     pub(crate) fn account_cooldown_active(&self, now: Instant) -> bool {
         let state = lock(&self.state);
         state
             .account_cooldown
             .as_ref()
-            .is_some_and(|cooldown| cooldown.until > now)
+            .is_some_and(|cooldown| !cooldown.bypass_free_unlimited && cooldown.until > now)
+    }
+
+    /// The live status. `apply_failure` transitions `state.status`; the snapshot in
+    /// `account()` still says Active until the account list is reloaded.
+    pub(crate) fn status(&self) -> AccountStatus {
+        lock(&self.state).status
     }
 
     /// The active cooldown that clears last, as `(epoch_ms, upstream code)`, so account JSON
