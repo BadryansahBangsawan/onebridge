@@ -390,6 +390,18 @@ impl Router {
             || self.egress_pause(&value.provider, &value, now).is_some()
     }
 
+    /// Whether this account's recent attempts all failed: its last
+    /// `FAILING_STREAK` counted attempts failed, the newest less than `FAILING_WINDOW` ago,
+    /// and nothing succeeded since. Health only: routing still treats it as ready.
+    /// Dashboard provider health only.
+    pub fn account_failing(&self, account: &AccountId) -> bool {
+        let snapshot = self.accounts.load();
+        snapshot
+            .by_id
+            .get(account)
+            .is_some_and(|runtime| runtime.failing(Instant::now()))
+    }
+
     pub fn set_quota(&self, account: &AccountId, quota: Quota) {
         if let Some(runtime) = self.accounts.load().by_id.get(account) {
             runtime.set_quota(quota);
@@ -969,7 +981,9 @@ impl Router {
                     let now = Instant::now();
                     let upstream = now.duration_since(started);
                     admission.runtime.record_ttft(upstream, now);
-                    admission.runtime.mark_served(&target.model, now);
+                    if admission.runtime.mark_served(&target.model, now) {
+                        self.emit_failing(&admission.runtime, false, None);
+                    }
                     self.remember_affinity(
                         policy.conversation_affinity,
                         &target.provider,
@@ -1668,6 +1682,33 @@ impl Router {
         if let Some(change) = change {
             self.emit_status(&admission.runtime, change, error);
         }
+        if admission.runtime.note_failure(error.kind, Instant::now()) {
+            self.emit_failing(&admission.runtime, true, Some(error));
+        }
+    }
+
+    /// The account started or stopped failing (see [`Router::account_failing`]). The server's
+    /// event bus answers this with a fresh `provider.health`; status and routing are unchanged.
+    fn emit_failing(&self, runtime: &Runtime, failing: bool, error: Option<&ChatError>) {
+        let account = runtime.account();
+        let reason = error.map(ChatError::envelope_code);
+        let message = match &reason {
+            Some(reason) => format!(
+                "account {} is failing: its recent attempts all failed ({reason})",
+                account.name
+            ),
+            None => format!("account {} answered again", account.name),
+        };
+        self.events.emit(Event {
+            ts_ms: now_ms(),
+            level: if failing { Level::Warn } else { Level::Info },
+            kind: "account.failing".to_string(),
+            provider: Some(runtime.provider.clone()),
+            account_id: Some(account.id.clone()),
+            request_id: None,
+            message,
+            data: json!({"failing": failing, "reason": reason}),
+        });
     }
 
     fn emit_status(&self, runtime: &Runtime, change: StatusChange, error: &ChatError) {

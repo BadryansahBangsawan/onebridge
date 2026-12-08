@@ -1111,12 +1111,13 @@ impl Surface {
         // A provider refreshes a passed access-token expiry on use (freecode and antigravity
         // both refresh before the token lapses), so expiry alone is not a reason to drop it.
         // Per-model cooldowns do not count either: one cooling model leaves the account usable.
-        let blocked = |account: &AccountId| self.router().account_blocked(account);
-        let shared_ready =
-            shared.map(|account| account.status == AccountStatus::Active && !blocked(&account.id));
+        let router = self.router();
+        let blocked = |account: &AccountId| router.account_blocked(account);
+        let failing = |account: &AccountId| router.account_failing(account);
+        let shared = shared.map(|account| SharedAccount::of(account, blocked, failing));
         // A disabled account is deliberately off, so it neither serves nor makes the
         // provider look limited; every other unready account does.
-        let tally = provider_tally(&mine, shared_ready, blocked);
+        let tally = provider_tally(&mine, shared, blocked, failing);
         let health = tally.health(enabled);
         let policy = self.policy_for(id);
         let mut settings = self
@@ -5253,6 +5254,8 @@ pub(crate) struct ProviderTally {
     pub(crate) ready: usize,
     pub(crate) managed: usize,
     pub(crate) disabled: usize,
+    /// Ready accounts whose recent attempts all failed ([`ob_router::Router::account_failing`]).
+    pub(crate) failing: usize,
 }
 
 impl ProviderTally {
@@ -5266,7 +5269,12 @@ impl ProviderTally {
         if self.ready == 0 {
             return "down";
         }
-        if self.ready < self.managed {
+        // Ready but every recent attempt failed: an upstream error leaves the account's status
+        // alone, so without this the provider would stay healthy while nothing works.
+        if self.failing >= self.ready {
+            return "down";
+        }
+        if self.failing > 0 || self.ready < self.managed {
             "limited"
         } else {
             "healthy"
@@ -5274,25 +5282,50 @@ impl ProviderTally {
     }
 }
 
-/// Tally one provider's accounts. `rows` are its account rows; `shared` is `Some(ready)`
-/// when the provider serves through a shared account that has no row; `blocked` is a gate
-/// the router honors for every model (status, account-wide cooldown, pause, lease).
+/// A provider's shared account (the free lane serves without an account row).
+#[derive(Clone, Copy)]
+pub(crate) struct SharedAccount {
+    pub(crate) ready: bool,
+    pub(crate) failing: bool,
+}
+
+impl SharedAccount {
+    /// The shared account as the router sees it: ready unless a gate blocks it.
+    fn of(
+        account: &Account,
+        blocked: impl Fn(&AccountId) -> bool,
+        failing: impl Fn(&AccountId) -> bool,
+    ) -> Self {
+        Self {
+            ready: account.status == AccountStatus::Active && !blocked(&account.id),
+            failing: failing(&account.id),
+        }
+    }
+}
+
+/// Tally one provider's accounts. `rows` are its account rows; `shared` is set when the
+/// provider serves through a shared account that has no row; `blocked` is a gate the router
+/// honors for every model (status, account-wide cooldown, pause, lease); `failing` says the
+/// account's recent attempts all failed, which only lowers health, never readiness.
 pub(crate) fn provider_tally(
     rows: &[&ob_store::AccountRow],
-    shared: Option<bool>,
+    shared: Option<SharedAccount>,
     blocked: impl Fn(&AccountId) -> bool,
+    failing: impl Fn(&AccountId) -> bool,
 ) -> ProviderTally {
     let disabled = rows.iter().filter(|row| row.disabled).count();
-    let ready = rows
+    let ready_rows: Vec<&&ob_store::AccountRow> = rows
         .iter()
         .filter(|row| !row.disabled && row.status == AccountStatus::Active && !blocked(&row.id))
-        .count()
-        + usize::from(shared == Some(true));
+        .collect();
+    let shared_ready = shared.is_some_and(|shared| shared.ready);
     ProviderTally {
         total: rows.len() + usize::from(shared.is_some()),
-        ready,
+        ready: ready_rows.len() + usize::from(shared_ready),
         managed: rows.len() - disabled + usize::from(shared.is_some()),
         disabled,
+        failing: ready_rows.iter().filter(|row| failing(&row.id)).count()
+            + usize::from(shared_ready && shared.is_some_and(|shared| shared.failing)),
     }
 }
 
@@ -5312,7 +5345,11 @@ pub(crate) fn stored_provider_health(
         .iter()
         .filter(|row| row.provider == provider)
         .collect();
-    provider_tally(&mine, shared.contains(provider).then_some(true), |_| false).health(enabled)
+    let shared = shared.contains(provider).then_some(SharedAccount {
+        ready: true,
+        failing: false,
+    });
+    provider_tally(&mine, shared, |_| false, |_| false).health(enabled)
 }
 
 impl Inner {
@@ -5334,11 +5371,12 @@ impl Inner {
             .collect();
         let router = self.router.load_full();
         let blocked = |account: &AccountId| router.account_blocked(account);
-        let shared = builtin.provider.shared_account();
-        let shared_ready = shared
-            .as_ref()
-            .map(|account| account.status == AccountStatus::Active && !blocked(&account.id));
-        Some(provider_tally(&mine, shared_ready, blocked).health(enabled))
+        let failing = |account: &AccountId| router.account_failing(account);
+        let shared = builtin
+            .provider
+            .shared_account()
+            .map(|account| SharedAccount::of(&account, blocked, failing));
+        Some(provider_tally(&mine, shared, blocked, failing).health(enabled))
     }
 }
 
