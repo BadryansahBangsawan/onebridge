@@ -1580,3 +1580,65 @@ async fn login_loopback_validates_early_handles_callbacks_clears_active_and_veri
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn concurrent_cold_requests_share_one_onboarding_and_preserve_project_across_refresh() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).header_delay(40).chunk(
+            r#"{"access_token":"fresh-1","refresh_token":"rot-1","expires_in":3600}"#,
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .header_delay(40)
+            .chunk(r#"{"cloudaicompanionProject":"proj-conc"}"#, 0),
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .header_delay(40)
+            .chunk(r#"{"cloudaicompanionProject":"proj-conc"}"#, 0),
+        stream_fixture(),
+        stream_fixture(),
+        // Subsequent rotation after onboarding
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh-2","refresh_token":"rot-2","expires_in":3600}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let sink = shared_sink();
+    let provider = make_provider(&upstream)
+        .await
+        .with_credential_sink(sink.clone());
+    let mut secret: Value = serde_json::from_str(&credential("old", -60_000)).unwrap();
+    secret.as_object_mut().unwrap().remove("project_id");
+    let mut account = make_account(&secret.to_string());
+    account.meta = json!({});
+
+    let (first, second) = tokio::join!(
+        provider.chat(&account, chat_request("m")),
+        provider.chat(&account, chat_request("m")),
+    );
+    collect(first.expect("first succeeds")).await;
+    collect(second.expect("second succeeds")).await;
+
+    let lcas = upstream
+        .requests()
+        .iter()
+        .filter(|r| r.path == "/v1internal:loadCodeAssist")
+        .count();
+    assert_eq!(
+        lcas, 1,
+        "concurrent cold requests must share one loadCodeAssist onboarding call"
+    );
+
+    provider
+        .rotate_credential(&account)
+        .await
+        .expect("rotate succeeds");
+    let last_saved = sink.saved.lock().unwrap().last().cloned().unwrap();
+    let saved_json: Value = serde_json::from_str(&last_saved.1).unwrap();
+    assert_eq!(
+        saved_json.get("project_id").and_then(Value::as_str),
+        Some("proj-conc"),
+        "token refresh must preserve onboarded project_id in saved secret"
+    );
+}

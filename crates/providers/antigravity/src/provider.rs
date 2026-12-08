@@ -40,6 +40,7 @@ pub struct AntigravityProvider {
     sink: Option<Arc<dyn CredentialSink>>,
     lease: Option<Arc<dyn AccountLease>>,
     refresh_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
+    project_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Last credential obtained by a refresh, keyed by account and tagged with the access token
     /// it superseded so concurrent stale snapshots (including concurrent 401s) share one POST.
     refreshed: Mutex<HashMap<AccountId, CachedRefresh>>,
@@ -62,6 +63,7 @@ impl AntigravityProvider {
             sink: None,
             lease: None,
             refresh_locks: Mutex::new(HashMap::new()),
+            project_locks: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashMap::new()),
             project_cache: Mutex::new(HashMap::new()),
             quota_cache: Mutex::new(HashMap::new()),
@@ -164,6 +166,32 @@ impl AntigravityProvider {
             .clone()
     }
 
+    fn project_lock(&self, id: &AccountId) -> Arc<tokio::sync::Mutex<()>> {
+        self.project_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(id.clone())
+            .or_default()
+            .clone()
+    }
+
+    fn cached_project(&self, id: &AccountId) -> Option<Result<String, ChatError>> {
+        let (cached, at, missing) = self
+            .project_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id)
+            .cloned()?;
+        if missing {
+            let fresh = (at.elapsed().as_millis() as i64) < PROJECT_MISS_TTL_MS;
+            if fresh {
+                return Some(Err(missing_project_error()));
+            }
+            return None;
+        }
+        Some(Ok(cached))
+    }
+
     /// Single-flight refresh: one POST per account, saved through the credential sink.
     /// When `rejected_token` is `Some`, a cached credential is only reused if it already
     /// replaced that exact token; otherwise the latest known refresh token is used to rotate.
@@ -213,8 +241,17 @@ impl AntigravityProvider {
             _ => current.clone(),
         };
 
-        let fresh = oauth::refresh(client, &self.config, &source).await?;
+        let mut fresh = oauth::refresh(client, &self.config, &source).await?;
         if !is_pending {
+            if fresh
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+                && let Some(Ok(cached_proj)) = self.cached_project(&account.id)
+            {
+                fresh.project_id = Some(cached_proj);
+            }
             let source_tag = rejected_token.unwrap_or(&current.access_token).to_string();
             self.refreshed
                 .lock()
@@ -318,17 +355,19 @@ impl AntigravityProvider {
         credential: &mut Credential,
         client: &reqwest::Client,
     ) -> Result<String, ChatError> {
-        match self.project(account, credential, client).await {
-            Ok(project) => Ok(project),
+        let project = match self.project(account, credential, client).await {
+            Ok(project) => project,
             Err(error) if error.upstream_status == Some(401) && credential.can_refresh() => {
                 let rejected = credential.access_token.clone();
                 *credential = self
                     .refresh(account, credential, client, Some(&rejected))
                     .await?;
-                self.project(account, credential, client).await
+                self.project(account, credential, client).await?
             }
-            Err(error) => Err(error),
-        }
+            Err(error) => return Err(error),
+        };
+        credential.project_id = Some(project.clone());
+        Ok(project)
     }
 
     async fn fetch_available_with_refresh(
@@ -364,8 +403,8 @@ impl AntigravityProvider {
         }
     }
 
-    /// Project id from meta, or `loadCodeAssist`/`onboardUser`. An empty answer is cached for
-    /// 10 minutes so retries do not hammer Google's onboarding RPCs.
+    /// Project id from meta, or `loadCodeAssist`/`onboardUser` (single-flight per account).
+    /// An empty answer is cached for 10 minutes so retries do not hammer Google's onboarding RPCs.
     async fn project(
         &self,
         account: &Account,
@@ -380,23 +419,17 @@ impl AntigravityProvider {
         {
             return Ok(project.to_string());
         }
-        let now = Instant::now();
         let is_pending = account.id.0 == "pending";
-        if !is_pending
-            && let Some((cached, at, missing)) = self
-                .project_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(&account.id)
-                .cloned()
-        {
-            let fresh = (at.elapsed().as_millis() as i64) < PROJECT_MISS_TTL_MS;
-            if missing && fresh {
-                return Err(missing_project_error());
-            }
-            if !missing {
-                return Ok(cached);
-            }
+        if !is_pending && let Some(hit) = self.cached_project(&account.id) {
+            return hit;
+        }
+        let lock = (!is_pending).then(|| self.project_lock(&account.id));
+        let _guard = match &lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        if !is_pending && let Some(hit) = self.cached_project(&account.id) {
+            return hit;
         }
         let outcome = onboarding::fetch_project(
             client,
@@ -406,6 +439,7 @@ impl AntigravityProvider {
             self.config.onboard_delay_ms,
         )
         .await?;
+        let now = Instant::now();
         if outcome.missing {
             if !is_pending {
                 self.project_cache
@@ -420,6 +454,14 @@ impl AntigravityProvider {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(account.id.clone(), (outcome.project_id.clone(), now, false));
+            if let Some(entry) = self
+                .refreshed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_mut(&account.id)
+            {
+                entry.credential.project_id = Some(outcome.project_id.clone());
+            }
             if let Some(sink) = &self.sink {
                 let mut updated = credential.clone();
                 updated.project_id = Some(outcome.project_id.clone());
@@ -769,6 +811,10 @@ impl Provider for AntigravityProvider {
     fn retain_accounts(&self, live: &[Account]) {
         let live: HashSet<AccountId> = live.iter().map(|acc| acc.id.clone()).collect();
         self.refresh_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id, _| live.contains(id));
+        self.project_locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|id, _| live.contains(id));
