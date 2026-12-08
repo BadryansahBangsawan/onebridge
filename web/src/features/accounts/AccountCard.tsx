@@ -259,7 +259,7 @@ export function AccountCard({
         )}
 
         <div className="mt-auto flex items-center gap-2 border-t border-line/60 pt-2.5 text-xs text-fg-3">
-          <span className="min-w-0 flex-1 truncate">
+          <span className="line-clamp-2 min-w-0 flex-1 break-words">
             {hasActiveCooldown && a.cooldown_until_ms ? (
               <>
                 {coolingLabel}{" "}
