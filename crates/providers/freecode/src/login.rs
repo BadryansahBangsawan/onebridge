@@ -153,7 +153,9 @@ impl Loginer for FreecodeProvider {
             )
             .await?;
         let status = response.status().as_u16();
-        let body = response.bytes_bounded(super::MAX_ERROR_BODY_BYTES).await?;
+        let body = response
+            .bytes_bounded(super::MAX_ERROR_BODY_BYTES, self.cfg.http.idle_timeout)
+            .await?;
         if !(200..300).contains(&status) {
             return Err(super::api_error(status, &body, None));
         }
@@ -194,6 +196,7 @@ impl Loginer for FreecodeProvider {
         let poller = Poller {
             client: self.client(req.proxy_url.as_deref())?,
             header_timeout: self.cfg.http.header_timeout,
+            idle_timeout: self.cfg.http.idle_timeout,
             url: format!("{}{TOKEN_PATH}", self.cfg.auth_url),
             device_code: issued.device_code,
             private_jwk,
@@ -308,7 +311,9 @@ impl FreecodeProvider {
             return Ok(());
         }
         let retry_after = super::retry_after(response.headers());
-        let body = response.bytes_bounded(super::MAX_ERROR_BODY_BYTES).await?;
+        let body = response
+            .bytes_bounded(super::MAX_ERROR_BODY_BYTES, self.cfg.http.idle_timeout)
+            .await?;
         let mut error = super::api_error(status, &body, retry_after);
         // This is the one place a bare 401/403 is about the credential itself: no
         // account exists yet, so the kind only decides how the login/probe is
@@ -326,6 +331,7 @@ impl FreecodeProvider {
 struct Poller {
     client: reqwest::Client,
     header_timeout: Duration,
+    idle_timeout: Duration,
     url: String,
     device_code: String,
     private_jwk: String,
@@ -442,7 +448,9 @@ impl Poller {
                 false
             };
             let status = response.status().as_u16();
-            let body = super::read_body_bounded(response, super::MAX_ERROR_BODY_BYTES).await?;
+            let body =
+                super::read_body_bounded(response, super::MAX_ERROR_BODY_BYTES, self.idle_timeout)
+                    .await?;
             if status == 400
                 && attempt == 0
                 && has_nonce
