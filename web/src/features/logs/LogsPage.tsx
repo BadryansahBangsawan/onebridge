@@ -592,7 +592,7 @@ export function LogsPage() {
       {log.isSuccess && rows.length > 0 && (
         <div
           className={`grid items-stretch gap-4 ${
-            selected ? "xl:grid-cols-[minmax(0,1fr)_368px]" : "grid-cols-1"
+            selected ? "xl:grid-cols-[minmax(0,1fr)_348px]" : "grid-cols-1"
           }`}
         >
           <RequestTable

@@ -66,6 +66,37 @@ function formatMsDelta(deltaMs: number): string {
   return `${sign}${abs}ms`;
 }
 
+function formatSuccessPct(rate: number): string {
+  if (!Number.isFinite(rate)) return "—";
+  const pct = rate * 100;
+  if (pct <= 0) return "0%";
+  if (pct >= 100) return "100%";
+  return `${Math.round(pct * 10) / 10}%`;
+}
+
+/** Pad daily heatmap series to a contiguous 16-week Monday-aligned calendar grid. */
+function padHeatmapDays(
+  days: { day: string; value: number }[],
+  weeks = 16,
+): { day: string; value: number }[] {
+  const targetLen = weeks * 7;
+  const byDay = new Map(days.map((d) => [d.day, d.value]));
+  const lastRaw = days.at(-1)?.day;
+  const endDate = lastRaw ? new Date(`${lastRaw}T00:00:00Z`) : new Date();
+  if (Number.isNaN(endDate.getTime())) return days;
+  const endUtc = Date.UTC(endDate.getUTCFullYear(), endDate.getUTCMonth(), endDate.getUTCDate());
+  const startRaw = endUtc - (targetLen - 1) * 86_400_000;
+  const startDayOfWeek = (new Date(startRaw).getUTCDay() + 6) % 7;
+  const startUtc = startRaw - startDayOfWeek * 86_400_000;
+  const totalDays = Math.max(targetLen, Math.floor((endUtc - startUtc) / 86_400_000) + 1);
+  const out: { day: string; value: number }[] = [];
+  for (let i = 0; i < totalDays; i++) {
+    const key = new Date(startUtc + i * 86_400_000).toISOString().slice(0, 10);
+    out.push({ day: key, value: byDay.get(key) ?? 0 });
+  }
+  return out;
+}
+
 export function UsagePage() {
   const [days, setDays] = useState<RangeDays>(30);
   const [provider, setProvider] = useState("");
@@ -251,7 +282,10 @@ export function UsagePage() {
   const shareByTokens = shareTotal > 0;
   const shareSum = shareByTokens ? shareTotal : u.by_provider.reduce((s, p) => s + p.requests, 0);
 
-  const heatmapDays = heatmap.data?.daily ?? u.daily;
+  const heatmapDays = padHeatmapDays(
+    (heatmap.data?.daily ?? u.daily).map((d) => ({ day: d.day, value: dayTotal(d) })),
+    16,
+  );
 
   // Stacked Daily tokens: prefer v3 `daily_by_provider`, fallback to `u.daily` In/Out/Cached/Reasoning
   const hasDailyByProvider = Array.isArray(u.daily_by_provider) && u.daily_by_provider.length > 0;
@@ -352,7 +386,7 @@ export function UsagePage() {
         <StaggerItem>
           <UsageKpi
             label="Success rate"
-            value={<CountUp value={successRate} format={formatPercent} />}
+            value={<CountUp value={successRate} format={formatSuccessPct} />}
             delta={
               successDelta != null
                 ? { text: `${successDelta >= 0 ? "+" : ""}${successDelta}%`, good: successDelta >= 0 }
@@ -393,11 +427,7 @@ export function UsagePage() {
               <HeatmapLegend />
             </div>
           </div>
-          <Heatmap
-            days={heatmapDays.map((d) => ({ day: d.day, value: dayTotal(d) }))}
-            format={(n) => `${exact(n)} tokens`}
-            showLegend={false}
-          />
+          <Heatmap days={heatmapDays} format={(n) => `${exact(n)} tokens`} showLegend={false} />
         </section>
 
         <section className="panel flex h-full flex-col p-4 sm:p-[22px]" aria-labelledby="share-title">
@@ -503,7 +533,7 @@ export function UsagePage() {
             </div>
             <div className="flex flex-1 flex-col">
               <div
-                className="flex h-[290px] flex-1 items-end gap-[5px]"
+                className="flex h-[220px] items-end gap-[4px]"
                 role="img"
                 aria-label={providerStack ? "Daily tokens stacked by provider" : "Daily token trend"}
               >
@@ -658,7 +688,7 @@ export function UsagePage() {
                               : "text-bad"
                         }`}
                       >
-                        {formatPercent(m.success_rate)}
+                        {formatSuccessPct(m.success_rate)}
                       </span>
                     </li>
                   ))}
@@ -704,7 +734,7 @@ export function UsagePage() {
                         k.success_rate >= 0.95 ? "text-ok" : k.success_rate >= 0.8 ? "text-warn" : "text-bad"
                       }`}
                     >
-                      {formatPercent(k.success_rate)}
+                      {formatSuccessPct(k.success_rate)}
                     </span>
                   </li>
                 ))}

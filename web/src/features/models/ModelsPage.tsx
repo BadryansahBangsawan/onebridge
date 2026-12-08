@@ -419,15 +419,15 @@ export function ModelsPage() {
         ) : (
           <div
             className={`grid min-w-0 items-stretch gap-4 ${
-              selectedModel ? "xl:grid-cols-[minmax(0,1fr)_368px]" : "grid-cols-1"
+              selectedModel ? "xl:grid-cols-[minmax(0,1fr)_348px]" : "grid-cols-1"
             }`}
           >
             <section
               className="panel flex min-w-0 flex-col gap-1.5 p-2.5 sm:p-3.5"
               aria-label="Model catalog"
             >
-              <div className="hidden grid-cols-[minmax(0,1fr)_72px] gap-3 px-3.5 py-2 text-xs text-fg-3 md:grid">
-                <div className="grid grid-cols-[minmax(0,2.5fr)_52px_108px_48px_56px_112px] gap-2.5">
+              <div className="hidden grid-cols-[minmax(0,1fr)_64px] gap-2 px-3 py-2 text-xs text-fg-3 md:grid">
+                <div className="grid grid-cols-[minmax(190px,2.4fr)_44px_126px_42px_50px_96px] gap-2">
                   <span>Model</span>
                   <span>Ctx</span>
                   <span>Capabilities</span>
@@ -435,7 +435,7 @@ export function ModelsPage() {
                   <span>TTFT</span>
                   <span>Status</span>
                 </div>
-                <span className="text-right">Test</span>
+                <span className="text-right">Action</span>
               </div>
               <ul className="flex min-w-0 flex-col gap-1.5">
                 {current.items.map((m, idx) => {
@@ -455,7 +455,7 @@ export function ModelsPage() {
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ duration: 0.25, delay: Math.min(idx * 0.025, 0.2), ease: easeOutExpo }}
                       aria-current={active ? "true" : undefined}
-                      className={`flex min-w-0 items-center justify-between gap-3 rounded-[13px] border px-2.5 py-2 transition-colors md:grid md:grid-cols-[minmax(0,1fr)_72px] md:gap-3 md:px-3.5 ${
+                      className={`flex min-w-0 items-center justify-between gap-2 rounded-[13px] border px-2.5 py-2 transition-colors md:grid md:grid-cols-[minmax(0,1fr)_64px] md:gap-2 md:px-3 ${
                         active
                           ? "border-line bg-panel-2/70 md:border-lime/45 md:bg-lime/[0.05]"
                           : "border-line bg-panel-2/45 hover:border-line-2 hover:bg-panel-2"
@@ -468,7 +468,7 @@ export function ModelsPage() {
                           setInspectorDismissed(false);
                           if (window.innerWidth < 1280) setMobileSheet(true);
                         }}
-                        className="flex min-w-0 flex-1 items-center gap-3 text-left md:grid md:grid-cols-[minmax(0,2.5fr)_52px_108px_48px_56px_112px] md:gap-2.5"
+                        className="flex min-w-0 flex-1 items-center gap-2.5 text-left md:grid md:grid-cols-[minmax(190px,2.4fr)_44px_126px_42px_50px_96px] md:gap-2"
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-3">
                           <ProviderLogo
@@ -511,7 +511,7 @@ export function ModelsPage() {
                           {formatContext(m.context)}
                         </span>
 
-                        <div className="hidden flex-wrap items-center gap-1 md:flex">
+                        <div className="hidden flex-nowrap items-center gap-1 overflow-hidden md:flex">
                           {m.caps === null ||
                           (m.caps.tools === "unknown" &&
                             m.caps.vision === "unknown" &&

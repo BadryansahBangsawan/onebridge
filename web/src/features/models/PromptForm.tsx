@@ -248,12 +248,12 @@ export function PromptForm({
             <TextArea
               id="fixed-model-prompt"
               invalid={attempted && !!errors.text}
-              rows={8}
+              rows={10}
               value={draft.text}
               onChange={(e) => updateDraft({ text: e.target.value })}
               spellCheck={false}
               placeholder="You are a coding assistant. Answer in the language the user writes in."
-              className="min-h-[176px] flex-1 rounded-[14px] border-lime/35 bg-well p-3.5 text-[13px] leading-relaxed text-fg focus:border-lime"
+              className="min-h-[210px] flex-1 rounded-[14px] border-lime/35 bg-well p-3.5 text-[13px] leading-relaxed text-fg focus:border-lime"
             />
             {attempted && errors.text && (
               <p role="alert" className="text-xs text-bad">

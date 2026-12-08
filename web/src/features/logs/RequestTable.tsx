@@ -8,7 +8,7 @@ import { compact, requestLabel, requestTone } from "../../lib/observe";
 import { useMediaQuery } from "../../lib/useMediaQuery";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 
-const DESKTOP_GRID = "grid-cols-[64px_minmax(0,1fr)_84px_74px_92px_56px_54px_86px]";
+const DESKTOP_GRID = "grid-cols-[58px_minmax(180px,1.6fr)_66px_64px_76px_48px_46px_74px]";
 
 const clockSeconds = new Intl.DateTimeFormat(undefined, {
   hour: "2-digit",
@@ -106,7 +106,7 @@ export function RequestTable({
     <div className="panel flex flex-col overflow-hidden p-2.5 sm:p-3">
       <div
         aria-hidden
-        className={`hidden items-center gap-2.5 px-3.5 py-2 text-xs text-fg-3 lg:grid ${DESKTOP_GRID}`}
+        className={`hidden items-center gap-2 px-3 py-2 text-xs text-fg-3 lg:grid ${DESKTOP_GRID}`}
       >
         <span>Time</span>
         <span>Model</span>
@@ -150,7 +150,7 @@ export function RequestTable({
                 >
                   {/* desktop row */}
                   <div
-                    className={`hidden h-[48px] items-center gap-2.5 px-3.5 text-[12.5px] lg:grid ${DESKTOP_GRID}`}
+                    className={`hidden h-[48px] items-center gap-2 px-3 text-[12.5px] lg:grid ${DESKTOP_GRID}`}
                   >
                     <span className="text-fg-3 num" title={formatDateTime(row.ts_ms)}>
                       {formatClockSeconds(row.ts_ms)}
