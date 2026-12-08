@@ -1921,3 +1921,122 @@ async fn quota_cache_expires_immediately_when_zero_bucket_reset_passes() {
     );
     assert_eq!(upstream.requests().len(), 2);
 }
+
+#[tokio::test]
+async fn quota_429_with_reset_metadata_skips_fold_retry_and_maps_to_quota() {
+    let body = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You have exhausted your capacity on this model. Your quota will reset after 2h30m.","details":[{"metadata":{"quotaResetDelay":"2h30m"}}]}}"#;
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 429).chunk(body, 0),
+        Fixture::new("POST", STREAM, 429).chunk(body, 0),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("tok", 3_600_000));
+
+    let err = provider
+        .chat(&account, chat_request("m"))
+        .await
+        .err()
+        .expect("429 quota error");
+    assert_eq!(
+        upstream.requests().len(),
+        1,
+        "quota 429 with reset metadata must not trigger a bare-429 fold retry"
+    );
+    assert_eq!(err.kind, Kind::Quota);
+    assert_eq!(err.code.as_deref(), Some("QUOTA_EXHAUSTED"));
+    assert_eq!(
+        err.retry_after,
+        Some(std::time::Duration::from_secs(2 * 3600 + 30 * 60))
+    );
+}
+
+#[tokio::test]
+async fn wrapped_non_stream_error_preserves_structured_classification() {
+    let body = r#"{"response":{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com","metadata":{"appeal_url":"https://forms.gle/wrapped-tok"}}]}}}"#;
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE, 200).chunk(body, 0),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut req = chat_request("m");
+    req.extra.insert("stream".into(), json!(false));
+
+    let err = provider
+        .chat(&make_account(&credential("tok", 3_600_000)), req)
+        .await
+        .err()
+        .expect("wrapped error must fail");
+    assert_eq!(err.kind, Kind::Banned);
+    assert_eq!(
+        err.code.as_deref(),
+        Some("TOS_VIOLATION::[verification-url]")
+    );
+}
+
+#[tokio::test]
+async fn duplicate_clean_tool_call_ids_and_non_object_args_translate_correctly() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![stream_fixture()])
+        .await
+        .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut req = chat_request("gemini-4-hydrogen");
+    req.tools = Some(vec![json!({
+        "type": "function",
+        "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}
+    })]);
+    req.messages.push(Message {
+        role: Role::Assistant,
+        content: json!(""),
+        name: None,
+        tool_calls: Some(vec![
+            json!({"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"k\":1}"}}),
+            json!({"id":"call_1","type":"function","function":{"name":"lookup","arguments":"null"}}),
+        ]),
+        tool_call_id: None,
+        reasoning_content: None,
+    });
+    req.messages.push(Message {
+        role: Role::Tool,
+        content: json!("{\"v\":1}"),
+        name: None,
+        tool_calls: None,
+        tool_call_id: Some("call_1".to_string()),
+        reasoning_content: None,
+    });
+    req.messages.push(Message {
+        role: Role::Tool,
+        content: json!("{\"v\":2}"),
+        name: None,
+        tool_calls: None,
+        tool_call_id: Some("call_1".to_string()),
+        reasoning_content: None,
+    });
+
+    collect(
+        provider
+            .chat(&make_account(&credential("tok", 3_600_000)), req)
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    let body: Value = serde_json::from_slice(&upstream.requests()[0].body).unwrap();
+    let model_parts = body["request"]["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(model_parts[0]["functionCall"]["id"], "call_1");
+    assert_eq!(model_parts[1]["functionCall"]["id"], "call_1-2");
+    assert!(
+        model_parts[1]["functionCall"]["args"].is_object(),
+        "non-object JSON arguments must be coerced to an empty object, got: {}",
+        model_parts[1]["functionCall"]["args"]
+    );
+
+    let tool_parts = body["request"]["contents"][2]["parts"].as_array().unwrap();
+    assert_eq!(tool_parts[0]["functionResponse"]["id"], "call_1");
+    assert_eq!(
+        tool_parts[1]["functionResponse"]["id"], "call_1-2",
+        "second duplicate clean tool_call_id must map to call_1-2, not call_1"
+    );
+}

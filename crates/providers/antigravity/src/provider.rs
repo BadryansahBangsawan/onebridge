@@ -862,7 +862,8 @@ impl Provider for AntigravityProvider {
                 .pointer("/error/code")
                 .and_then(Value::as_u64)
                 .unwrap_or(500) as u16;
-            return Err(error::from_upstream(status, text.as_bytes()));
+            let error_json = value.to_string();
+            return Err(error::from_upstream(status, error_json.as_bytes()));
         }
         let mut events = vec![ChatEvent::Start {
             served_model: upstream_model,
