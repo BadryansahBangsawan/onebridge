@@ -997,9 +997,11 @@ impl Stream for Events {
             match this.body.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(chunk))) => match this.scanner.push(&chunk) {
                     Ok(values) => {
+                        // Every line of the chunk is handled: a later line can carry the
+                        // rest of the answer and its done marker. Only a finished turn stops.
                         for value in values {
                             this.handle(&value);
-                            if !this.pending.is_empty() || this.finished {
+                            if this.finished {
                                 break;
                             }
                         }
@@ -1192,6 +1194,44 @@ mod tests {
         Box::pin(futures::stream::iter(
             chunks.into_iter().map(|chunk| Ok(Bytes::from(chunk))),
         ))
+    }
+
+    /// Two JSPB lines can arrive in one network chunk. The line after the one that produced
+    /// an event must still be handled: here it carries the rest of the answer and the done
+    /// marker, and dropping it truncated the answer and failed the turn after the commit.
+    #[tokio::test]
+    async fn two_frames_in_one_chunk_are_both_handled() {
+        let chunk = format!(
+            "{}\n{}\n",
+            line(&inner("954c0abcba24364", "4 Hydrogen", "Hel", "", false)),
+            line(&inner("954c0abcba24364", "4 Hydrogen", "Hello", "", true)),
+        );
+        let events = collect(events(
+            body(vec![chunk]),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            None,
+            false,
+            None,
+            None,
+            true,
+            None,
+            None,
+        ))
+        .await;
+        let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+        assert_eq!(
+            events,
+            vec![
+                ChatEvent::Start {
+                    served_model: "gemini-4-hydrogen".into()
+                },
+                ChatEvent::Delta("Hel".into()),
+                ChatEvent::Delta("lo".into()),
+                ChatEvent::Done(FinishReason::Stop),
+            ]
+        );
     }
 
     #[tokio::test]
