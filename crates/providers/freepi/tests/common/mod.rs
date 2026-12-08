@@ -142,11 +142,21 @@ pub struct Save {
 #[derive(Default)]
 pub struct TestSink {
     saves: Mutex<Vec<Save>>,
+    /// Artificial per-save latency, so a test can prove the request path does not queue
+    /// behind another account's credential write.
+    delay: Duration,
 }
 
 impl TestSink {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_delay(delay: Duration) -> Self {
+        Self {
+            saves: Mutex::new(Vec::new()),
+            delay,
+        }
     }
 
     pub fn saves(&self) -> Vec<Save> {
@@ -172,6 +182,9 @@ impl CredentialSink for TestSink {
         secret: Secret,
         meta_patch: Option<Value>,
     ) -> Result<(), ChatError> {
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
         self.saves
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
