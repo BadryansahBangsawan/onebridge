@@ -798,6 +798,7 @@ impl Router {
             if let Some(pause) = self.provider_pause(&target.provider, Instant::now()) {
                 return Err(pause_error(&pause.code, pause.until, Instant::now()));
             }
+            let admit_started = Instant::now();
             let admission = match self
                 .next_admission(
                     target,
@@ -853,9 +854,8 @@ impl Router {
             match commit {
                 Ok((prefix, rest)) => {
                     let now = Instant::now();
-                    admission
-                        .runtime
-                        .record_ttft(now.duration_since(started), now);
+                    let upstream = now.duration_since(started);
+                    admission.runtime.record_ttft(upstream, now);
                     admission.runtime.mark_served(&target.model, now);
                     self.remember_affinity(request.conversation_key.as_deref(), &account_id);
                     return Ok(Routed {
@@ -863,6 +863,8 @@ impl Router {
                         account: account_id,
                         model: target.model.clone(),
                         attempts,
+                        select_ms: admit_started.elapsed().as_millis() as u64,
+                        upstream_ms: upstream.as_millis() as u64,
                         prompt: prompt.clone(),
                         stream: stream::committed(prefix, rest, admission.into_permit()),
                     });
@@ -1069,9 +1071,14 @@ impl Router {
             break;
         }
         if let Some(runtime) = queue_head {
-            return admission::queue_admit(runtime, policy, deadline)
-                .await
-                .map_err(admit_error);
+            let queued = Instant::now();
+            let admitted = admission::queue_admit(runtime, policy, deadline).await;
+            tracing::debug!(
+                wait_ms = queued.elapsed().as_millis() as u64,
+                account = %runtime.account().id.0,
+                "waited for a permit"
+            );
+            return admitted.map_err(admit_error);
         }
         let retry_after = rpm_retry
             .or_else(|| failures.iter().map(|(_, error)| error.retry_after()).min())
@@ -1430,11 +1437,18 @@ impl Router {
         error: &ChatError,
         recorded: &mut Vec<RecordedCooldown>,
     ) {
+        // An empty stream means the upstream accepted the request and then sent no answer.
+        // That is not proof the account is unhealthy, and this request already fails over;
+        // cooling it would answer 429 for the whole ladder when it is the only account for
+        // the model (the old dsh bridge classified an upstream 5xx as transient, never an
+        // account cooldown).
+        let cool = error.code.as_deref() != Some(UPSTREAM_EMPTY_STREAM);
         let (snapshot, change) = admission.runtime.apply_failure(
             model,
             error,
             &self.config.cooldown_ladder,
             self.config.rate_limit_max,
+            cool,
             Instant::now(),
         );
         if let Some(snapshot) = snapshot {
@@ -1550,6 +1564,10 @@ const SWITCH_BUDGET: usize = 2;
 /// Longest an abandoned (failed, pre-commit) upstream stream may take to close before the
 /// router moves on.
 const ABANDON_WAIT: Duration = Duration::from_secs(1);
+
+/// The upstream ended (or answered with usage/done only) before producing any content.
+/// Fails over like an upstream error but never cools the account.
+const UPSTREAM_EMPTY_STREAM: &str = "upstream_empty_stream";
 
 /// Adaptive first-byte budget (PRD §5.9): `2 ×` the model's p95 TTFT, clamped.
 const DEFAULT_FIRST_BYTE: Duration = Duration::from_secs(30);
@@ -1782,7 +1800,7 @@ impl StallTracker {
 
 fn upstream_empty_stream() -> ChatError {
     ChatError::new(Kind::Upstream, "upstream stream ended before answering")
-        .with_code("upstream_empty_stream")
+        .with_code(UPSTREAM_EMPTY_STREAM)
 }
 
 /// Poll until the first event that actually answers: `Reasoning`, `Delta` or a tool call.

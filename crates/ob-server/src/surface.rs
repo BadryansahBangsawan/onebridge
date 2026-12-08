@@ -2794,6 +2794,9 @@ impl Surface {
                     "account_name": account.as_ref().and_then(|id| accounts.get(id)).cloned(),
                     "message": event.message,
                     "code": event.data.get("code").cloned(),
+                    // Stage timings (PRD §5.9): `request.commit` carries parse/resolve/
+                    // select/upstream milliseconds next to its timestamp.
+                    "data": event.data,
                 })
                 .into()
             })
