@@ -875,6 +875,7 @@ impl Router {
                     admission.runtime.record_ttft(upstream, now);
                     admission.runtime.mark_served(&target.model, now);
                     self.remember_affinity(
+                        policy.conversation_affinity,
                         &target.provider,
                         request.conversation_key.as_deref(),
                         &account_id,
@@ -1419,7 +1420,16 @@ impl Router {
     /// Pin the conversation to the account that just served it. Bounded to
     /// [`AFFINITY_CAP`] entries: when full, expired pins go first and then the least recently
     /// used one, so memory cannot grow without bound and a hot conversation stays.
-    fn remember_affinity(&self, provider: &str, conversation: Option<&str>, account: &AccountId) {
+    fn remember_affinity(
+        &self,
+        enabled: bool,
+        provider: &str,
+        conversation: Option<&str>,
+        account: &AccountId,
+    ) {
+        if !enabled {
+            return;
+        }
         let Some(conversation) = conversation else {
             return;
         };
@@ -1613,6 +1623,123 @@ mod sticky_tests {
         assert!(
             router.switch_group("k", "g", "p", Some(&b), c, now).is_ok(),
             "the duplicate switch spent the second budget slot"
+        );
+    }
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use ob_core::Secret;
+
+    #[derive(Default)]
+    struct NullSink;
+
+    impl EventSink for NullSink {
+        fn emit(&self, _event: Event) {}
+    }
+
+    /// Answers every request with one delta, so `chat_target` reaches its commit point.
+    struct Answering;
+
+    #[async_trait::async_trait]
+    impl Provider for Answering {
+        fn id(&self) -> &str {
+            "fake"
+        }
+
+        async fn models(&self, _account: &Account) -> Result<Vec<Model>, ChatError> {
+            Ok(Vec::new())
+        }
+
+        async fn chat(
+            &self,
+            _account: &Account,
+            request: ChatRequest,
+        ) -> Result<EventStream, ChatError> {
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(ChatEvent::Start {
+                    served_model: request.model,
+                }),
+                Ok(ChatEvent::Delta("hi".to_string())),
+                Ok(ChatEvent::Done(ob_core::FinishReason::Stop)),
+            ])))
+        }
+
+        async fn quota(&self, _account: &Account) -> Result<Quota, ChatError> {
+            Ok(Quota::default())
+        }
+    }
+
+    fn account() -> Account {
+        Account {
+            id: AccountId("a".to_string()),
+            provider: "fake".to_string(),
+            name: "a".to_string(),
+            label: None,
+            group: None,
+            plan: None,
+            priority: 0,
+            status: AccountStatus::Active,
+            proxy_url: None,
+            secret: Secret::new("test-secret"),
+            meta: serde_json::Value::Null,
+        }
+    }
+
+    /// Finding 6: only a provider whose policy keeps conversation affinity may pin accounts;
+    /// the pin map is shared, so everyone else would evict live FreePi pins.
+    async fn pins_after_one_chat(conversation_affinity: bool) -> usize {
+        let config = RouterConfig::default().with_policy(
+            "fake",
+            ProviderPolicy {
+                conversation_affinity,
+                ..ProviderPolicy::default()
+            },
+        );
+        let router = Router::new(
+            config,
+            vec![Arc::new(Answering) as Arc<dyn Provider>],
+            Arc::new(NullSink),
+            None,
+        );
+        router.set_accounts(vec![account()]);
+        let request = ChatRequest {
+            model: "m".to_string(),
+            messages: Vec::new(),
+            tools: None,
+            tool_choice: None,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            stop: None,
+            response_format: None,
+            reasoning_effort: None,
+            extra: serde_json::Map::new(),
+            allow_model_fallback: false,
+            conversation_key: Some("conv-1".to_string()),
+        };
+        let target = Target {
+            provider: "fake".to_string(),
+            model: "m".to_string(),
+        };
+        let routed = router
+            .chat(&target, &AccountFilter::Any, request)
+            .await
+            .unwrap();
+        drop(routed.stream);
+        lock(&router.affinity).len()
+    }
+
+    #[tokio::test]
+    async fn only_affinity_providers_store_pins() {
+        assert_eq!(pins_after_one_chat(true).await, 1);
+        assert_eq!(
+            pins_after_one_chat(false).await,
+            0,
+            "a provider without conversation affinity stored a pin"
         );
     }
 }
