@@ -44,7 +44,7 @@ Configuration comes from flags, then the environment, then `$ONEBRIDGE_HOME/conf
 | `ONEBRIDGE_EGRESS_<PROVIDER>` | Proxy URL per provider (for example `ONEBRIDGE_EGRESS_ANTIGRAVITY`, `ONEBRIDGE_EGRESS_FREE`); Antigravity refuses to start without one except on the Mac (`direct`) |
 | `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID`, `_SECRET` | Antigravity OAuth client (public client values, kept out of the code) |
 | `ONEBRIDGE_HOST_NAME` | Short host label shown in the dashboard and the host selectors (default: the OS hostname) |
-| `ONEBRIDGE_BROWSER_LOGIN` | Default `true` on macOS, `false` elsewhere: Gemini/Antigravity Login with Google opens Chrome on this host. Remote (tunnel) dashboards always get paste instead (`409 browser_login_unavailable`) |
+| `ONEBRIDGE_BROWSER_LOGIN` | Default `true` on macOS, `false` elsewhere: Gemini/Antigravity Login with Google opens Chrome on this host. Where that is not allowed (a remote/tunnel dashboard, or the setting is off), Antigravity hands back the Google link and takes the pasted address the browser lands on (`flow: "redirect"`, `docs/behavior/antigravity.md`); Gemini gets `409 browser_login_unavailable` and takes a pasted credential |
 | `ONEBRIDGE_TZ` | Time zone for the scheduler |
 | `ONEBRIDGE_CF_ACCESS_TEAM`, `ONEBRIDGE_CF_ACCESS_AUD` | Validate Cloudflare Access JWTs on tunnel traffic |
 | `ONEBRIDGE_R2_ACCOUNT_ID`, `_BUCKET`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` | Off-site backups to R2 |
