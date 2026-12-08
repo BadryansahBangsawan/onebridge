@@ -215,3 +215,34 @@ async fn groups_stick_independently() {
     assert_eq!((a_id.as_str(), b_id.as_str()), ("a1", "b1"));
     assert_eq!(again.account.0, "a1");
 }
+
+/// Round 6 ban-risk pass: a ToS flag or a verification demand on one Antigravity account is
+/// a signal about the whole lane. The router answers it and never tries a sibling account.
+#[tokio::test(start_paused = true)]
+async fn an_antigravity_ban_signal_never_moves_to_a_sibling() {
+    for error in [
+        ChatError::new(Kind::Banned, "flagged").with_code("TOS_VIOLATION"),
+        ChatError::new(Kind::Auth, "verify").with_code("VALIDATION_REQUIRED"),
+    ] {
+        let provider = Arc::new(Scripted::new("antigravity"));
+        provider.error("a1", error.clone());
+        provider.ok("a2");
+        let providers: Vec<Arc<dyn Provider>> = vec![provider.clone()];
+        let (router, _) = support::router_with(
+            RouterConfig::default(),
+            providers,
+            vec![
+                grouped("a1", "antigravity", "g"),
+                grouped("a2", "antigravity", "g"),
+            ],
+        );
+        let answered = say(&router, "antigravity/m").await.unwrap_err();
+        assert_eq!(answered.code, error.code);
+        assert_eq!(
+            provider.called_accounts(),
+            vec![AccountId("a1".to_string())],
+            "{:?} must not be followed by a call on another account",
+            error.code
+        );
+    }
+}

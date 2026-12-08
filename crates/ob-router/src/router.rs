@@ -952,7 +952,8 @@ impl Router {
                     }
                     self.record_failure(&admission, &target.model, &error, &mut recorded);
                     let provider_paused =
-                        self.record_scope_pause(&target.provider, &account, &error);
+                        self.record_scope_pause(&target.provider, &account, &error)
+                            || stops_lane(&target.provider, &error);
                     if provider_paused || !failover.allows(&error) {
                         return Err(error);
                     }
@@ -1007,7 +1008,8 @@ impl Router {
                     }
                     self.record_failure(&admission, &target.model, &error, &mut recorded);
                     let provider_paused =
-                        self.record_scope_pause(&target.provider, &account, &error);
+                        self.record_scope_pause(&target.provider, &account, &error)
+                            || stops_lane(&target.provider, &error);
                     if provider_paused || !failover.allows(&error) {
                         return Err(error);
                     }
@@ -2020,6 +2022,7 @@ fn matches_filter(filter: &AccountFilter, account: &Account) -> bool {
 }
 
 pub(crate) const FREEPI: &str = "freepi";
+const ANTIGRAVITY: &str = "antigravity";
 
 /// FreePi models that can only run on an account holding paid credits (PRD §5.9).
 fn requires_credits(model: Option<&Model>) -> bool {
@@ -2067,6 +2070,18 @@ fn egress_key(account: &Account) -> String {
         .filter(|proxy| !proxy.is_empty())
         .unwrap_or("")
         .to_string()
+}
+
+/// A ToS flag or a verification demand on one Antigravity account is a signal about the
+/// whole lane, not the account: the request ends there and no sibling is tried. The provider's
+/// lane breaker refuses every later call until the owner turns the lane back on.
+fn stops_lane(provider: &str, error: &ChatError) -> bool {
+    provider == ANTIGRAVITY
+        && (error.kind == Kind::Banned
+            || error
+                .code
+                .as_deref()
+                .is_some_and(|code| code.eq_ignore_ascii_case("VALIDATION_REQUIRED")))
 }
 
 fn pause_error(code: &str, until: Instant, now: Instant) -> ChatError {
