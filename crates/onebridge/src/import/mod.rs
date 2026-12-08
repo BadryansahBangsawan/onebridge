@@ -855,6 +855,50 @@ mod tests {
     }
 
     #[test]
+    fn commandcode_import_keeps_the_old_bridge_credential_format() {
+        let fixture = Fixture::new();
+        // The exact document `CommandCode-Bridge` stores for an account
+        // (`credentialAuthData`: normalized credential + derived priority).
+        fixture.write(
+            ".cli-proxy-api/commandcode-bridge-0123456789ab.json",
+            r#"{"type":"commandcode-bridge","api_key":"user_old_bridge_key","label":"Go plan","plan":"go","priority_override":8,"priority":8,"models":[{"name":"deepseek/deepseek-v4-pro","alias":"cc-pro"},{"name":"claude-sonnet-5"}]}"#,
+        );
+        // `normalizeCredential` lowercases and trims `type`, so a hand-written file with
+        // another case is still a Command Code credential.
+        fixture.write(
+            ".cli-proxy-api/commandcode-bridge-bbbbbbbbbbbb.json",
+            r#"{"type":" CommandCode-Bridge ","api_key":"user_case_key","plan":"pro"}"#,
+        );
+
+        run(
+            Some(&fixture.store),
+            &fixture.options(Some(Source::Commandcode)),
+        )
+        .unwrap();
+        let mut rows = fixture.accounts();
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let old = &rows[0];
+        assert_eq!(old.plan.as_deref(), Some("go"));
+        assert_eq!(old.priority, 8, "priority_override is the stored priority");
+        assert_eq!(old.label.as_deref(), Some("Go plan"));
+        let account = fixture.store.load_account(&old.id).unwrap();
+        let credential =
+            ob_commandcode::Credential::parse(account.secret.expose(), None, 0, None).unwrap();
+        assert_eq!(credential.api_key(), b"user_old_bridge_key");
+        assert_eq!(
+            credential.resolve_model("cc-pro").as_deref(),
+            Some("deepseek/deepseek-v4-pro")
+        );
+        assert_eq!(
+            credential.resolve_model("claude-sonnet-5").as_deref(),
+            Some("claude-sonnet-5")
+        );
+        assert_eq!(rows[1].plan.as_deref(), Some("pro"));
+        assert_eq!(rows[1].priority, 5);
+    }
+
+    #[test]
     fn agy_profiles_become_secretless_linked_accounts() {
         let fixture = Fixture::new();
         fixture.write(

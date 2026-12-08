@@ -139,7 +139,8 @@ fn load(path: &Path, name: &str) -> Result<(String, Planned), String> {
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .trim();
+        .trim()
+        .to_ascii_lowercase();
     if !kind.is_empty() && kind != "commandcode-bridge" {
         return Err(format!("{} belongs to another provider", path.display()));
     }
