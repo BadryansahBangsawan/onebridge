@@ -258,3 +258,90 @@ async fn a_free_kilo_row_without_a_free_suffix_routes_after_a_failed_catalog_fet
     let body: Value = serde_json::from_slice(&request.body).unwrap();
     assert_eq!(body["model"], json!("stealth/tinsel-alpha"));
 }
+
+#[tokio::test]
+async fn content_after_an_early_usage_frame_still_answers() {
+    // A gateway may report usage in its first frame. The old builder stopped reading after
+    // that frame, so the answer was lost and the router saw `upstream_empty_stream`.
+    let mut chat = ob_core::testkit::Fixture::new("POST", "/chat/completions", 200)
+        .header("content-type", "text/event-stream")
+        .request_body(json!({ "model": "kilo-auto/free" }));
+    chat = chat.chunk(
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":0}}\n\n",
+        0,
+    );
+    chat = chat.chunk(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"pong\"}}]}\n\n",
+        0,
+    );
+    chat = chat.chunk("data: [DONE]\n\n", 0);
+    let upstream = FakeUpstream::start(vec![chat]).await.unwrap();
+    let provider = common::provider(upstream.base_url());
+    let account = common::account(&provider);
+
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("kilo-auto/free"))
+            .await
+            .expect("content after an early usage frame is still an answer"),
+    )
+    .await;
+    let events: Vec<_> = events.into_iter().map(Result::unwrap).collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ob_core::ChatEvent::Delta(text) if text == "pong")),
+        "{events:?}"
+    );
+    let usage = events
+        .iter()
+        .position(|event| matches!(event, ob_core::ChatEvent::Usage(_)))
+        .expect("one usage event");
+    let done = events
+        .iter()
+        .position(|event| matches!(event, ob_core::ChatEvent::Done(_)))
+        .expect("one done event");
+    assert!(usage < done, "usage must precede done: {events:?}");
+}
+
+#[tokio::test]
+async fn a_kilo_frame_with_message_instead_of_delta_is_not_an_empty_stream() {
+    // Some upstreams Kilo forwards ignore `stream: true` and answer one frame with
+    // `message`. Reading only `delta` made that a 502 `upstream_empty_stream`, which cooled
+    // the only account for `stealth/tinsel-alpha`; OFM reads `delta ?? message`.
+    let mut chat = ob_core::testkit::Fixture::new("POST", "/chat/completions", 200)
+        .header("content-type", "text/event-stream")
+        .request_body(json!({ "model": "stealth/tinsel-alpha" }));
+    chat = chat.chunk(
+        "data: {\"model\":\"stealth/tinsel-alpha\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"pong\"},\"finish_reason\":\"stop\"}]}\n\n",
+        0,
+    );
+    chat = chat.chunk("data: [DONE]\n\n", 0);
+    let upstream = FakeUpstream::start(vec![chat]).await.unwrap();
+    let provider = common::provider(upstream.base_url());
+    let account = common::account(&provider);
+
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("stealth/tinsel-alpha"))
+            .await
+            .expect("a message frame is an answer, not an empty stream"),
+    )
+    .await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Ok(ob_core::ChatEvent::Delta(text)) if text == "pong")),
+        "{events:?}"
+    );
+    // One chat is one upstream round trip, cold and warm: the client is shared and the
+    // catalog is never re-fetched on the chat path.
+    assert_eq!(
+        upstream
+            .requests()
+            .iter()
+            .filter(|request| request.method == "POST")
+            .count(),
+        1
+    );
+}
