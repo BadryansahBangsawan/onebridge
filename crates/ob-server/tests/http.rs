@@ -4513,3 +4513,74 @@ async fn logging_in_again_refuses_a_different_upstream_identity() {
     let account = harness.store.load_account(&ob_core::AccountId(id)).unwrap();
     assert_eq!(account.secret.expose_str(), Some("secret-a"));
 }
+
+// --- dashboard v3 aggregates (B1-B7) -------------------------------------------------------
+
+/// A fixed request row, so aggregate math is deterministic instead of timing-dependent.
+fn fixed_request(id: &str, ts_ms: i64, model: &str) -> ob_store::RequestLog {
+    ob_store::RequestLog {
+        id: id.to_string(),
+        ts_ms,
+        key_id: None,
+        model: model.to_string(),
+        served_model: Some(model.to_string()),
+        routed_model: Some(model.to_string()),
+        provider: Some("fake".to_string()),
+        account_id: None,
+        prompt_id: None,
+        prompt_version: None,
+        status: 200,
+        error_code: None,
+        ttft_ms: Some(100),
+        duration_ms: 1_100,
+        tokens_in: 10,
+        tokens_out: 20,
+        tokens_cached: 0,
+        tokens_reasoning: 0,
+        failovers: 0,
+    }
+}
+
+/// The request writer batches; poll until the log has at least `want` rows.
+async fn wait_rows(harness: &Harness, want: usize) -> Vec<Value> {
+    for _ in 0..50 {
+        let (status, value) = admin_call(harness, Method::GET, "/api/admin/requests", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = value["items"].as_array().cloned().unwrap_or_default();
+        if items.len() >= want {
+            return items;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the request log never received {want} rows");
+}
+
+#[tokio::test]
+async fn failovers_only_filters_request_rows() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let now = now_ms();
+    let mut clean = fixed_request("clean", now - 2_000, "fake/clean");
+    clean.failovers = 0;
+    let mut failed = fixed_request("failover", now - 1_000, "fake/failed");
+    failed.failovers = 3;
+    assert!(harness.store.log_request(clean));
+    assert!(harness.store.log_request(failed));
+    wait_rows(&harness, 2).await;
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/requests?failovers_only=true",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = value["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{value}");
+    assert_eq!(items[0]["id"], "failover");
+
+    // Without the flag both rows still come back.
+    let (_, value) = admin_call(&harness, Method::GET, "/api/admin/requests", None).await;
+    assert_eq!(value["items"].as_array().unwrap().len(), 2);
+}

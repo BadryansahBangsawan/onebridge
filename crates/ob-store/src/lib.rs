@@ -150,6 +150,8 @@ pub struct RequestFilter {
     pub error_code: Option<String>,
     pub status: Option<u16>,
     pub key_id: Option<String>,
+    /// Only rows whose request failed over at least once.
+    pub failovers_only: bool,
     /// Keyset pagination: rows older than this id's timestamp.
     pub before_ts_ms: Option<i64>,
     /// Keyset tie-break inside one millisecond.
@@ -2470,6 +2472,9 @@ impl Store {
         if let Some(key_id) = &filter.key_id {
             clauses.push("key_id = ?");
             values.push(Value::Text(key_id.clone()));
+        }
+        if filter.failovers_only {
+            clauses.push("failovers > 0");
         }
         if let Some(before) = filter.before_ts_ms {
             clauses.push("(ts < ? OR (ts = ? AND id < ?))");

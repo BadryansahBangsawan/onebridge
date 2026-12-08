@@ -2700,6 +2700,7 @@ impl Surface {
             error_code: query.error_code.clone(),
             q: query.q.clone(),
             key_id: query.key_id.clone(),
+            failovers_only: query.failovers_only.unwrap_or(false),
             limit,
             ..RequestFilter::default()
         };
@@ -4930,6 +4931,8 @@ pub struct RequestQuery {
     pub status: Option<String>,
     #[serde(default)]
     pub error_code: Option<String>,
+    #[serde(default)]
+    pub failovers_only: Option<bool>,
     #[serde(default)]
     pub q: Option<String>,
     #[serde(default)]
