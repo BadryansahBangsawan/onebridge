@@ -60,6 +60,7 @@ export function AccountsPage() {
   const [managingId, setManagingId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<Account | null>(null);
   const [togglingAutoAdId, setTogglingAutoAdId] = useState<string | null>(null);
+  const [resumingId, setResumingId] = useState<string | null>(null);
   const [autoAdErrors, setAutoAdErrors] = useState<Record<string, string>>({});
   const [bulkDelete, setBulkDelete] = useState(false);
   const [bulkMessage, setBulkMessage] = useState<string | null>(null);
@@ -80,6 +81,8 @@ export function AccountsPage() {
     setBulkMessage(null);
     setRefreshError(null);
     setAddedNotice(null);
+    setTogglingAutoAdId(null);
+    setResumingId(null);
     setAutoAdErrors({});
     setPage(1);
   }, [hostKey]);
@@ -130,6 +133,19 @@ export function AccountsPage() {
     },
     onSettled: (_data, _err, { id }) => {
       setTogglingAutoAdId((cur) => (cur === id ? null : cur));
+    },
+  });
+
+  const resumeAccount = useMutation({
+    mutationFn: (id: string) => api.accounts.update(id, { status: "active" }),
+    onMutate: (id) => {
+      setResumingId(id);
+      setRefreshError(null);
+    },
+    onSuccess: () => refresh(),
+    onError: (err) => setRefreshError(errorText(err)),
+    onSettled: (_data, _err, id) => {
+      setResumingId((cur) => (cur === id ? null : cur));
     },
   });
 
@@ -443,6 +459,8 @@ export function AccountsPage() {
                     onSelect={(next) => toggle(a.id, next)}
                     onManage={() => setManagingId(a.id)}
                     onRelogin={() => openRelogin(a)}
+                    onResume={() => resumeAccount.mutate(a.id)}
+                    resuming={resumingId === a.id}
                     onToggleAutoAd={
                       a.provider === "freepi" ? (next) => toggleAutoAd.mutate({ id: a.id, next }) : undefined
                     }

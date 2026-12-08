@@ -18,6 +18,7 @@ import {
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { type Account, api } from "../../lib/api";
 import { accountTitle, kindLabel } from "../../lib/entities";
+import { isLoginFlowProvider } from "../../lib/providerHealth";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
 import { ErrorState, errorText, Skeleton } from "../../ui/States";
@@ -39,8 +40,6 @@ function readAccountModels(account: Account | null): string[] {
   }
   return out;
 }
-
-const RELOGIN_PROVIDERS = new Set(["gemini", "antigravity", "freepi", "freecode"]);
 
 export function AccountActionsDialog({
   account,
@@ -425,7 +424,7 @@ export function AccountActionsDialog({
               },
             )}
           {onRelogin &&
-            RELOGIN_PROVIDERS.has(a.provider) &&
+            isLoginFlowProvider(a.provider) &&
             action("Log in again", <LogIn size={15} />, () => {
               onClose();
               onRelogin(a);

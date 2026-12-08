@@ -352,6 +352,107 @@ describe("AccountCard", () => {
     fireEvent.click(sw);
     expect(onToggleAutoAd).toHaveBeenCalledWith(false);
   });
+
+  it("shows Expired pill and actionable status/button for expired login-flow and expired token accounts", () => {
+    const now = 1_700_000_000_000;
+    const onRelogin = vi.fn();
+    const expiredFc: Account = {
+      ...makeAccount("a-fc", "fc-main", "freecode"),
+      status: "expired",
+      status_reason: "",
+    };
+    const { rerender } = render(
+      <AccountCard
+        account={expiredFc}
+        selected={false}
+        onSelect={() => {}}
+        onManage={() => {}}
+        onRelogin={onRelogin}
+        now={now}
+      />,
+    );
+    expect(screen.getAllByText("Expired").length).toBeGreaterThan(0);
+    expect(screen.getByText(/Session expired · needs login/i)).toBeTruthy();
+    expect(screen.queryByText("No reset scheduled")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Log in" }));
+    expect(onRelogin).toHaveBeenCalledTimes(1);
+
+    // Active status in DB but expired token_expires_ms must not show green Active pill.
+    const staleToken: Account = {
+      ...makeAccount("a-fp-exp", "fp-exp", "freepi"),
+      status: "active",
+      details: { token_expires_ms: now - 10_000 },
+    };
+    rerender(
+      <AccountCard
+        account={staleToken}
+        selected={false}
+        onSelect={() => {}}
+        onManage={() => {}}
+        onRelogin={onRelogin}
+        now={now}
+      />,
+    );
+    expect(screen.queryByText("Active")).toBeNull();
+    expect(screen.getAllByText("Expired").length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "Log in" })).toBeTruthy();
+
+    // Command Code is API-key only: expired account offers Update key, never Log in.
+    const expiredCc: Account = {
+      ...makeAccount("a-cc-exp", "cc-1", "commandcode"),
+      status: "expired",
+      status_reason: "",
+    };
+    rerender(
+      <AccountCard
+        account={expiredCc}
+        selected={false}
+        onSelect={() => {}}
+        onManage={() => {}}
+        onRelogin={onRelogin}
+        now={now}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Log in" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Update key" })).toBeTruthy();
+    expect(screen.getByText(/API key expired or rejected/i)).toBeTruthy();
+  });
+
+  it("shows Cooling down pill for active accounts with an active cooldown and Resume button for paused accounts", () => {
+    const now = 1_700_000_000_000;
+    const coolingAcc: Account = {
+      ...makeAccount("a-cool-2", "Cool2", "gemini"),
+      status: "active",
+      cooldown_until_ms: now + 30_000,
+      cooldown_reason: "rate_limited",
+    };
+    const { rerender } = render(
+      <AccountCard account={coolingAcc} selected={false} onSelect={() => {}} onManage={() => {}} now={now} />,
+    );
+    expect(screen.queryByText("Active")).toBeNull();
+    expect(screen.getAllByText("Cooling down").length).toBeGreaterThan(0);
+
+    const onResume = vi.fn();
+    const pausedAcc: Account = {
+      ...makeAccount("a-paused", "PausedOne", "freecode"),
+      status: "paused",
+      status_reason: "",
+    };
+    rerender(
+      <AccountCard
+        account={pausedAcc}
+        selected={false}
+        onSelect={() => {}}
+        onManage={() => {}}
+        onResume={onResume}
+        now={now}
+      />,
+    );
+    expect(screen.getByText(/Paused · not serving requests/i)).toBeTruthy();
+    expect(screen.queryByText("No reset scheduled")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    expect(onResume).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("ConfirmDialog", () => {
@@ -537,5 +638,40 @@ describe("AccountsPage", () => {
     if (submitBtn) fireEvent.click(submitBtn);
 
     await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/added to bbserver/i));
+  });
+
+  it("resumes a paused account directly from its card on AccountsPage", async () => {
+    let patchBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/accounts") {
+          return jsonReply(200, [{ ...makeAccount("a-p", "PausedFC", "freecode"), status: "paused" }]);
+        }
+        if (path === "/api/admin/providers") return jsonReply(200, []);
+        if (path === "/api/admin/accounts/a-p" && init?.method === "PATCH") {
+          patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(200, { ...makeAccount("a-p", "PausedFC", "freecode"), status: "active" });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <AccountsPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("PausedFC")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(patchBody).toEqual({ status: "active" }));
   });
 });

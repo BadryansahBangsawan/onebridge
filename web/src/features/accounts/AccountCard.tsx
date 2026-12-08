@@ -8,6 +8,7 @@ import {
   STATUS_LABEL,
   STATUS_TONE,
 } from "../../lib/entities";
+import { effectiveAccountStatus, isLoginFlowProvider } from "../../lib/providerHealth";
 import { formatCountdown } from "../../lib/useNow";
 import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
@@ -40,6 +41,8 @@ export function AccountCard({
   onSelect,
   onManage,
   onRelogin,
+  onResume,
+  resuming = false,
   onToggleAutoAd,
   togglingAutoAd = false,
   autoAdError = null,
@@ -50,14 +53,21 @@ export function AccountCard({
   onSelect: (next: boolean) => void;
   onManage: () => void;
   onRelogin?: () => void;
+  onResume?: () => void;
+  resuming?: boolean;
   onToggleAutoAd?: (next: boolean) => void;
   togglingAutoAd?: boolean;
   autoAdError?: string | null;
   now: number;
 }) {
   const a = account;
-  const cooling = a.status === "cooling";
-  const expired = a.status === "expired";
+  const status = effectiveAccountStatus(a, now);
+  const cooling = status === "cooling";
+  const expired = status === "expired";
+  const paused = status === "paused";
+  const quarantined = status === "quarantined";
+  const exhausted = status === "exhausted";
+  const canRelogin = isLoginFlowProvider(a.provider);
   const hasActiveCooldown = typeof a.cooldown_until_ms === "number" && (a.cooldown_until_ms > now || cooling);
   const cooldownReason = a.cooldown_reason || a.status_reason;
   const resets = a.quota
@@ -95,7 +105,7 @@ export function AccountCard({
           <p className="mt-0.5 truncate text-xs text-fg-3">{accountSecondary(a)}</p>
         </div>
         <div className="shrink-0 sm:hidden">
-          <Pill tone={STATUS_TONE[a.status]}>{STATUS_LABEL[a.status]}</Pill>
+          <Pill tone={STATUS_TONE[status]}>{STATUS_LABEL[status]}</Pill>
         </div>
         <label className="relative hidden size-6 shrink-0 cursor-pointer place-items-center sm:grid">
           <input
@@ -131,7 +141,7 @@ export function AccountCard({
               agy
             </span>
           )}
-          <Pill tone={STATUS_TONE[a.status]}>{STATUS_LABEL[a.status]}</Pill>
+          <Pill tone={STATUS_TONE[status]}>{STATUS_LABEL[status]}</Pill>
         </div>
       </div>
 
@@ -242,6 +252,27 @@ export function AccountCard({
                 </>
               )}
             </>
+          ) : expired ? (
+            <span className="text-bad" title={a.status_reason || undefined}>
+              {a.status_reason ||
+                (canRelogin ? "Session expired · needs login" : "API key expired or rejected")}
+            </span>
+          ) : paused ? (
+            <span title={a.status_reason || undefined}>
+              {a.status_reason || "Paused · not serving requests"}
+            </span>
+          ) : quarantined ? (
+            <span className="text-bad" title={a.status_reason || undefined}>
+              {a.status_reason || "Quarantined · unlock to resume"}
+            </span>
+          ) : exhausted ? (
+            resets ? (
+              <>Exhausted · resets in {formatCountdown(resets, now)}</>
+            ) : (
+              <span className="text-bad" title={a.status_reason || undefined}>
+                {a.status_reason || "Quota exhausted"}
+              </span>
+            )
           ) : resets ? (
             <>Resets in {formatCountdown(resets, now)}</>
           ) : a.status_reason ? (
@@ -256,7 +287,17 @@ export function AccountCard({
             onClick={onRelogin}
             className="inline-flex h-7 shrink-0 items-center rounded-[9px] bg-lime px-2.5 text-[11.5px] font-semibold text-ink transition-colors hover:bg-lime-hover"
           >
-            Log in
+            {canRelogin ? "Log in" : "Update key"}
+          </button>
+        )}
+        {(paused || quarantined) && onResume && (
+          <button
+            type="button"
+            onClick={onResume}
+            disabled={resuming}
+            className="inline-flex h-7 shrink-0 items-center rounded-[9px] border border-line-3 bg-panel-2 px-2.5 text-[11.5px] font-semibold text-fg transition-colors hover:border-lime/50 hover:text-lime disabled:opacity-50"
+          >
+            {resuming ? "Resuming…" : quarantined ? "Unlock" : "Resume"}
           </button>
         )}
         <button

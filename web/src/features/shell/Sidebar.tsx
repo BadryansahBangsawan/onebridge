@@ -1,10 +1,15 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Check, Copy, LogOut, PanelLeftClose, PanelLeftOpen, Plus, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, type Health } from "../../lib/api";
 import { formatMs, HEALTH_LABEL, providerTitle } from "../../lib/entities";
 import { compact } from "../../lib/observe";
+import {
+  deriveProviderState,
+  effectiveAccountStatus,
+  groupAccountsByProvider,
+} from "../../lib/providerHealth";
 import {
   accountsQuery,
   modelsQuery,
@@ -14,6 +19,7 @@ import {
   systemQuery,
 } from "../../lib/queries";
 import { type StreamStatus, subscribeRequests } from "../../lib/stream";
+import { useNow } from "../../lib/useNow";
 import { Sparkline } from "../../ui/Chart";
 import { Mark } from "../../ui/Mark";
 import { ProviderLogo } from "../../ui/ProviderLogo";
@@ -149,17 +155,23 @@ function Nav({ collapsed, rpm, onNavigate }: { collapsed: boolean; rpm: number; 
   const accounts = useQuery(accountsQuery);
   const models = useQuery(modelsQuery);
   const overview = useQuery(overviewQuery);
+  const now = useNow(5000);
+  const accountsByProvider = useMemo(() => groupAccountsByProvider(accounts.data), [accounts.data]);
 
-  const healthyCount = providers.data?.filter((p) => p.health === "healthy").length ?? 0;
+  const healthyCount =
+    providers.data?.filter(
+      (p) =>
+        deriveProviderState(p, accountsByProvider ? (accountsByProvider.get(p.id) ?? []) : undefined, now)
+          .health === "healthy",
+    ).length ?? 0;
   const totalProviders = providers.data?.length ?? 0;
   const issuesCount = accounts.data
-    ? accounts.data.filter(
-        (a) =>
-          a.status === "expired" ||
-          a.status === "exhausted" ||
-          a.status === "quarantined" ||
-          a.status === "degraded",
-      ).length
+    ? accounts.data.filter((a) => {
+        const status = effectiveAccountStatus(a, now);
+        return (
+          status === "expired" || status === "exhausted" || status === "quarantined" || status === "degraded"
+        );
+      }).length
     : (overview.data?.attention.length ?? 0);
 
   function renderBadge(to: string) {
@@ -244,8 +256,15 @@ function Nav({ collapsed, rpm, onNavigate }: { collapsed: boolean; rpm: number; 
 
 function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
   const providers = useQuery(providersQuery);
-  const list = providers.data ?? [];
-  const healthy = list.filter((p) => p.health === "healthy").length;
+  const accounts = useQuery(accountsQuery);
+  const now = useNow(5000);
+  const accountsByProvider = useMemo(() => groupAccountsByProvider(accounts.data), [accounts.data]);
+  const list = (providers.data ?? []).map((p) => ({
+    provider: p,
+    health: deriveProviderState(p, accountsByProvider ? (accountsByProvider.get(p.id) ?? []) : undefined, now)
+      .health,
+  }));
+  const healthy = list.filter((item) => item.health === "healthy").length;
 
   if (list.length === 0) return null;
 
@@ -258,18 +277,18 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
         </span>
       </div>
       <div className="flex items-center justify-between gap-1 py-0.5">
-        {list.slice(0, list.length > 6 ? 5 : 6).map((p) => (
+        {list.slice(0, list.length > 6 ? 5 : 6).map(({ provider: p, health }) => (
           <Link
             key={p.id}
             to="/providers"
             onClick={onNavigate}
-            title={`${providerTitle(p)} · ${HEALTH_LABEL[p.health]}`}
+            title={`${providerTitle(p)} · ${HEALTH_LABEL[health]}`}
             className="relative grid size-8 shrink-0 place-items-center rounded-[8px] transition-transform hover:scale-105"
           >
             <ProviderLogo kind={p.kind} name={providerTitle(p)} size={30} />
             <span
               aria-hidden
-              className={`absolute right-0 bottom-0 size-[9px] rounded-full border-2 border-[#0a0a0b] ${HEALTH_DOT[p.health]}`}
+              className={`absolute right-0 bottom-0 size-[9px] rounded-full border-2 border-[#0a0a0b] ${HEALTH_DOT[health]}`}
             />
           </Link>
         ))}
