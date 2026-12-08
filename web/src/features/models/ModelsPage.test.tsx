@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { BenchRun, Model, Provider } from "../../lib/api";
+import type { Account, BenchRun, Model, Provider, SystemPrompt } from "../../lib/api";
 import { ShellContext } from "../shell/ShellContext";
 import { ModelsPage } from "./ModelsPage";
 
@@ -21,8 +21,27 @@ const PROVIDERS: Provider[] = ["prov-a", "prov-b", "prov-c", "prov-d", "prov-e"]
   removable: true,
 }));
 
+const ACCOUNTS: Account[] = [
+  {
+    id: "acc-1",
+    provider: "prov-a",
+    name: "acc1",
+    label: "Main A",
+    group: "",
+    plan: "pro",
+    priority: 1,
+    status: "active",
+    status_reason: "",
+    quota: [],
+    details: {},
+    proxy_url_set: false,
+    secret_hint: "1234",
+    created_at_ms: 1_700_000_000_000,
+  },
+];
+
 const MODELS: Model[] = [
-  ...PROVIDERS.map((p) => ({
+  ...PROVIDERS.map((p, idx) => ({
     id: `${p.id}/model-1`,
     provider: p.id,
     upstream_id: "model-1",
@@ -30,8 +49,8 @@ const MODELS: Model[] = [
     context: 128_000,
     caps: { tools: "yes" as const, vision: "unknown" as const, reasoning: "unknown" as const },
     status: "ok" as const,
-    new: false,
-    gone: false,
+    new: idx === 1,
+    gone: idx === 4,
     last_seen_ms: 1_700_000_000_000,
   })),
   {
@@ -62,6 +81,19 @@ const BENCH_RUNS: BenchRun[] = [
   },
 ];
 
+const PROMPTS: SystemPrompt[] = [
+  {
+    id: "sp-1",
+    target_kind: "model",
+    target: "prov-a/model-1",
+    mode: "prepend",
+    text: "Be concise.",
+    enabled: true,
+    version: 3,
+    updated_at_ms: 1_700_000_000_000,
+  },
+];
+
 beforeAll(() => {
   Object.defineProperty(window, "innerWidth", { value: 1440, writable: true });
   HTMLDialogElement.prototype.showModal = function showModal() {
@@ -77,22 +109,33 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function stubApi(overrides: Record<string, () => Response> = {}) {
-  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+function stubApi(overrides: Record<string, (init?: RequestInit) => Response> = {}) {
+  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = String(input);
     for (const [pattern, fn] of Object.entries(overrides)) {
-      if (url.includes(pattern)) return fn();
+      if (url.includes(pattern)) return fn(init);
     }
     const json = (data: unknown) =>
       new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
-    if (url.includes("/api/admin/models/test"))
-      return json({ ok: true, model: "prov-a/model-1", latency_ms: 50 });
+    if (url.includes("/api/admin/models/test")) {
+      return json({
+        ok: true,
+        model: "prov-a/model-1",
+        account_id: "acc-1",
+        ttft_ms: 820,
+        latency_ms: 1400,
+        tokens_per_s: 46,
+        sample: "Hello from OneBridge!",
+      });
+    }
+    if (url.includes("/api/admin/bench/run")) return json({ queued: 2 });
     if (url.includes("/api/admin/models")) return json(MODELS);
     if (url.includes("/api/admin/providers")) return json(PROVIDERS);
+    if (url.includes("/api/admin/accounts")) return json(ACCOUNTS);
     if (url.includes("/api/admin/bench")) return json(BENCH_RUNS);
     if (url.includes("/api/admin/auto-profiles")) return json([]);
     if (url.includes("/api/admin/combos")) return json([]);
-    if (url.includes("/api/admin/system-prompts")) return json([]);
+    if (url.includes("/api/admin/system-prompts")) return json(PROMPTS);
     if (url.includes("/api/admin/usage"))
       return json({
         totals: {
@@ -119,9 +162,9 @@ function renderModels() {
         value={{
           caps: {
             browser_login: true,
-            version: "0.1.4",
+            version: "0.1.5",
             auth: "loopback",
-            api_base: "http://127.0.0.1:20194/v1",
+            api_base: "http://127.0.0.1:20198/v1",
           },
           stream: "live",
           openDrawer: () => {},
@@ -135,45 +178,114 @@ function renderModels() {
 }
 
 describe("ModelsPage", () => {
-  it("renders all provider tabs using display names, shows bench score, and mounts only one inspector on desktop", async () => {
+  it("renders provider-only tabs, PROMPT/NEW/GONE badges, synced summary, bench score, and a single inspector", async () => {
     stubApi();
     renderModels();
 
     expect((await screen.findAllByText("Provider 5")).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByRole("region", { name: /^Inspect / })).toHaveLength(1);
     expect(screen.getAllByText("88").length).toBeGreaterThanOrEqual(1);
+
+    // Header synced pill shows counts
+    expect(screen.getByText(/6 synced · 1 new · 1 gone/)).toBeTruthy();
+
+    // Auto / Combos / Aliases tabs were removed from ModelsPage
+    const providerBar = screen.getAllByRole("tablist", {
+      name: "Filter models by provider",
+    })[0] as HTMLElement;
+    expect(within(providerBar).queryByRole("tab", { name: /^Auto/ })).toBeNull();
+    expect(within(providerBar).queryByRole("tab", { name: /^Combos/ })).toBeNull();
+    expect(within(providerBar).queryByRole("tab", { name: /^Aliases/ })).toBeNull();
+
+    // PROMPT / NEW / GONE badges render in the catalog
+    const catalog = screen.getByRole("region", { name: "Model catalog" });
+    expect(within(catalog).getByText("PROMPT")).toBeTruthy();
+    expect(within(catalog).getByText("NEW")).toBeTruthy();
+    expect(within(catalog).getByText("GONE")).toBeTruthy();
   });
 
-  it("isolates draft system prompt text and test errors per model", async () => {
+  it("opens the Run bench dialog from the header button and queues a run", async () => {
+    const fetchSpy = stubApi();
+    renderModels();
+    await screen.findByRole("region", { name: "Model catalog" });
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Run bench" })[0] as HTMLElement);
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("heading", { name: "Run benchmark" })).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Queue run" }));
+    expect(await screen.findByText(/Queued 2 benchmark runs/)).toBeTruthy();
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "/api/admin/bench/run",
+      expect.objectContaining({ method: "POST" }),
+    );
+  });
+
+  it("runs model test with account selector, shows live answer stats, and isolates drafts/errors per model", async () => {
+    let failTest = false;
+    const testPayloads: unknown[] = [];
     stubApi({
-      "/api/admin/models/test": () =>
-        new Response(JSON.stringify({ error: { code: "upstream_failed", message: "Model 1 failed" } }), {
-          status: 502,
-          headers: { "content-type": "application/json" },
-        }),
+      "/api/admin/models/test": (init) => {
+        testPayloads.push(JSON.parse(String(init?.body ?? "{}")));
+        if (failTest) {
+          return new Response(
+            JSON.stringify({ error: { code: "upstream_failed", message: "Model 1 failed" } }),
+            {
+              status: 502,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            model: "prov-a/model-1",
+            account_id: "acc-1",
+            ttft_ms: 820,
+            latency_ms: 1400,
+            tokens_per_s: 46,
+            sample: "Hello from OneBridge!",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+      "/api/admin/system-prompts": () =>
+        new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } }),
     });
     renderModels();
 
     const catalog = await screen.findByRole("region", { name: "Model catalog" });
     await within(catalog).findByText("Provider 1 Model");
 
-    // Trigger a test failure on model-1
-    fireEvent.click(screen.getByRole("button", { name: /^Run$/ }));
+    const inspector = screen.getByRole("region", { name: /^Inspect / });
+    const accountSelect = within(inspector).getByLabelText("Test account") as HTMLSelectElement;
+    await waitFor(() => expect(accountSelect.options.length).toBeGreaterThan(1));
+    fireEvent.change(accountSelect, { target: { value: "acc-1" } });
+
+    fireEvent.click(within(inspector).getByRole("button", { name: /^Run$/ }));
+    expect(await within(inspector).findByText("Hello from OneBridge!")).toBeTruthy();
+    expect(within(inspector).getByText("46 tok/s")).toBeTruthy();
+    expect(within(inspector).getByText(/Main A · Provider 1/)).toBeTruthy();
+    expect(testPayloads[0]).toMatchObject({ model: "prov-a/model-1", account_id: "acc-1" });
+
+    // Trigger failure on model-1, switch to model-2 and ensure error does not leak
+    failTest = true;
+    fireEvent.click(within(inspector).getByRole("button", { name: /^Run$/ }));
     expect(await screen.findByText(/Model 1 failed/)).toBeTruthy();
 
-    // Switch to model-2: model-1's test error must not leak
     fireEvent.click(within(catalog).getByText("Provider 1 Model Two"));
     await waitFor(() => {
       expect(screen.queryByText(/Model 1 failed/)).toBeNull();
     });
 
-    // Switch to System prompt tab, type draft on model-2, then switch back to model-1
-    fireEvent.click(screen.getByRole("tab", { name: "System prompt" }));
+    // Switch to Prompt tab, insert variable, type draft on model-2, then switch back to model-1
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Prompt" }));
     const textarea = (await screen.findByPlaceholderText(
       /You are a coding assistant/,
     )) as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: "Prompt for model 2" } });
-    expect(textarea.value).toBe("Prompt for model 2");
+    fireEvent.click(within(inspector).getByRole("button", { name: "{{date}}" }));
+    expect(textarea.value).toBe("Prompt for model 2 {{date}}");
 
     fireEvent.click(within(catalog).getByText("Provider 1 Model"));
     const nextTextarea = (await screen.findByPlaceholderText(
@@ -182,22 +294,7 @@ describe("ModelsPage", () => {
     expect(nextTextarea.value).toBe("");
   });
 
-  it("opens the New combo dialog from the header CTA and avoids duplicate primary CTA on Auto tab", async () => {
-    stubApi();
-    renderModels();
-    await screen.findByRole("region", { name: "Model catalog" });
-
-    // Clicking header New combo switches to Combos and opens dialog
-    fireEvent.click(screen.getAllByRole("button", { name: "New combo" })[0] as HTMLElement);
-    expect(await screen.findByRole("heading", { name: "New combo" })).toBeTruthy();
-
-    // Switching to Auto tab hides the header New combo CTA so only Auto's New profile is primary
-    fireEvent.click(screen.getAllByRole("tab", { name: /^Auto/ })[0] as HTMLElement);
-    expect((await screen.findAllByRole("button", { name: "New profile" })).length).toBeGreaterThanOrEqual(1);
-    expect(screen.queryByRole("button", { name: "New combo" })).toBeNull();
-  });
-
-  it("handles null ttft_ms in inspector Bench tab and offers a Run bench button", async () => {
+  it("handles null ttft_ms in inspector Bench tab and renders score breakdown + Run bench button", async () => {
     stubApi();
     renderModels();
     await screen.findByRole("region", { name: "Model catalog" });
@@ -205,6 +302,7 @@ describe("ModelsPage", () => {
     const inspector = screen.getByRole("region", { name: /^Inspect / });
     fireEvent.click(within(inspector).getByRole("tab", { name: "Bench" }));
     expect(await within(inspector).findByRole("button", { name: /Run bench/i })).toBeTruthy();
+    expect(within(inspector).getByText("Tools")).toBeTruthy();
   });
 
   it("shows Overridden badge in the table, saves manual overrides, and resets to synced values", async () => {
@@ -259,9 +357,11 @@ describe("ModelsPage", () => {
       }
       if (url.includes("/api/admin/models")) return json([modelState]);
       if (url.includes("/api/admin/providers")) return json(PROVIDERS);
+      if (url.includes("/api/admin/accounts")) return json(ACCOUNTS);
       if (url.includes("/api/admin/bench")) return json([]);
       if (url.includes("/api/admin/auto-profiles")) return json([]);
       if (url.includes("/api/admin/combos")) return json([]);
+      if (url.includes("/api/admin/system-prompts")) return json([]);
       if (url.includes("/api/admin/usage")) {
         return json({
           totals: {
