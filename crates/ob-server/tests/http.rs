@@ -281,6 +281,8 @@ impl Provider for TestProvider {
         request: ChatRequest,
     ) -> Result<EventStream, ChatError> {
         *self.last_request.lock().unwrap() = Some(request.clone());
+        // A provider stage mark, as Gemini sets them; it must reach the commit event.
+        ob_core::stages::mark("headers_ms");
         let behaviour = self
             .model_behaviours
             .lock()
@@ -1086,6 +1088,17 @@ async fn request_detail_has_a_per_attempt_path_and_offsets() {
         .find(|item| item["kind"] == "attempt")
         .unwrap();
     assert_eq!(attempt["model"], "model");
+    // Round 6: the serving attempt's stage timings ride on the commit event.
+    let commit = timeline
+        .iter()
+        .find(|item| item["kind"] == "commit")
+        .unwrap();
+    for stage in ["upstream_ms", "call_ms", "headers_ms"] {
+        assert!(
+            commit["data"][stage].is_u64(),
+            "commit lacks {stage}: {commit}"
+        );
+    }
 }
 
 #[tokio::test]

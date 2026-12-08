@@ -1350,7 +1350,20 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
     // PRD §5.9/§10 staging: where the pre-commit time went. `select_ms` is the router's
     // account selection plus any permit wait for the serving attempt, `upstream_ms` is the
     // provider call up to the first answer. Both are already measured by the router, so
-    // the hot path pays no extra clock reads beyond the two above.
+    // the hot path pays no extra clock reads beyond the two above. The serving attempt's
+    // provider stages (`call_ms`, Gemini's `headers_ms`, `first_text_ms`, `released_ms`, ...)
+    // share `upstream_ms`'s origin: the start of the provider call.
+    let mut data = json!({
+        "attempts": attempts,
+        "parse_ms": parsed.as_millis() as u64,
+        "resolve_ms": resolved.saturating_sub(parsed).as_millis() as u64,
+        "select_ms": routed.select_ms,
+        "upstream_ms": routed.upstream_ms,
+        "route_ms": ttft_ms,
+    });
+    for (stage, ms) in &routed.stages {
+        data[*stage] = json!(ms);
+    }
     request_event(
         &ctx.events,
         &request_id,
@@ -1359,14 +1372,7 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
         Some(&provider),
         Some(&account.0),
         format!("committed after {attempts} attempt(s)"),
-        json!({
-            "attempts": attempts,
-            "parse_ms": parsed.as_millis() as u64,
-            "resolve_ms": resolved.saturating_sub(parsed).as_millis() as u64,
-            "select_ms": routed.select_ms,
-            "upstream_ms": routed.upstream_ms,
-            "route_ms": ttft_ms,
-        }),
+        data,
     );
 
     let mut meta = LogMeta {

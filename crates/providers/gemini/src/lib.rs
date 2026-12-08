@@ -35,7 +35,7 @@ use std::{
 use async_trait::async_trait;
 use ob_core::{
     Account, AccountId, ChatError, ChatRequest, CredentialSink, Event, EventSink, EventStream, Job,
-    JobSpec, Kind, Level, Model, Provider, Quota,
+    JobSpec, Kind, Level, Model, Provider, Quota, stages,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -932,6 +932,7 @@ impl GeminiProvider {
             .header("accept-encoding", "gzip, deflate, br, zstd")
             .header("priority", "u=1, i")
             .body(body);
+        stages::mark("prepared_ms");
         let response = match timeout(self.inner.config.header_timeout, http.send()).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
@@ -949,6 +950,7 @@ impl GeminiProvider {
                 .with_code("header_timeout"));
             }
         };
+        stages::mark("headers_ms");
         let status = response.status().as_u16();
         if status != 200 {
             let location = response

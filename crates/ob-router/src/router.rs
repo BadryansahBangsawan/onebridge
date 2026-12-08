@@ -16,7 +16,7 @@ use arc_swap::ArcSwap;
 use futures::StreamExt;
 use ob_core::{
     Account, AccountId, AccountLease, AccountStatus, ChatError, ChatEvent, ChatRequest, Event,
-    EventSink, EventStream, Kind, Level, Model, Provider, Quota,
+    EventSink, EventStream, Kind, Level, Model, Provider, Quota, stages::Stages,
 };
 use serde_json::json;
 use tokio::time::Instant;
@@ -955,7 +955,10 @@ impl Router {
             self.advance_cursor(&target.provider, admission.runtime.order());
 
             let started = Instant::now();
-            let stream = match provider.chat(&account, request.clone()).await {
+            let stages = Stages::new(started);
+            let called = stages.scope(provider.chat(&account, request.clone())).await;
+            stages.record("call_ms");
+            let stream = match called {
                 Ok(stream) => stream,
                 Err(error) => {
                     // A refusal on this account says nothing about the next one and is not a
@@ -979,15 +982,7 @@ impl Router {
             };
 
             let first_byte = self.first_byte_timeout(&target.provider, &target.model);
-            let commit = match tokio::time::timeout(first_byte, first_commit(stream)).await {
-                Ok(result) => result,
-                // The upstream stalled after its headers: cancel it and fail over (PRD §5.9).
-                Err(_) => Err(ChatError::new(
-                    Kind::Upstream,
-                    "upstream produced no answer within the first-byte budget",
-                )
-                .with_code("upstream_first_byte_timeout")),
-            };
+            let commit = first_commit_within(&stages, first_byte, stream).await;
             match commit {
                 Ok((prefix, rest)) => {
                     *budget = budget.saturating_sub(1);
@@ -1010,6 +1005,7 @@ impl Router {
                         attempts: *attempts,
                         select_ms: started.duration_since(admit_started).as_millis() as u64,
                         upstream_ms: upstream.as_millis() as u64,
+                        stages: stages.marks(),
                         prompt: prompt.clone(),
                         stream: stream::committed(prefix, rest, admission.into_permit()),
                     });
@@ -2232,6 +2228,24 @@ fn upstream_empty_stream() -> ChatError {
 /// Poll until the first event that actually answers: `Reasoning`, `Delta` or a tool call.
 /// `Start`, `Usage` and `Done` alone are not an answer: an upstream that ends (or reports
 /// usage) without content is an empty stream, and the router must fail over (PRD §5.8).
+/// Wait for the commit event within the first-byte budget (PRD §5.9), inside the attempt's
+/// stage clock so the provider's marks land on it.
+async fn first_commit_within(
+    stages: &Arc<Stages>,
+    budget: Duration,
+    stream: EventStream,
+) -> Result<(Vec<ChatEvent>, EventStream), ChatError> {
+    match tokio::time::timeout(budget, stages.scope(first_commit(stream))).await {
+        Ok(result) => result,
+        // The upstream stalled after its headers: cancel it and fail over.
+        Err(_) => Err(ChatError::new(
+            Kind::Upstream,
+            "upstream produced no answer within the first-byte budget",
+        )
+        .with_code("upstream_first_byte_timeout")),
+    }
+}
+
 async fn first_commit(mut stream: EventStream) -> Result<(Vec<ChatEvent>, EventStream), ChatError> {
     let mut prefix = Vec::new();
     while let Some(item) = stream.next().await {

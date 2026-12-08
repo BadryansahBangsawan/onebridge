@@ -17,7 +17,7 @@ use std::{
 
 use bytes::Bytes;
 use futures::Stream;
-use ob_core::{ChatError, ChatEvent, EventStream, FinishReason, Kind};
+use ob_core::{ChatError, ChatEvent, EventStream, FinishReason, Kind, stages};
 use serde_json::Value;
 use tokio::time::{Instant, Sleep, sleep_until};
 
@@ -459,6 +459,7 @@ pub fn events(
         emitted_text: String::new(),
         emitted_reasoning: String::new(),
         saw_frame: false,
+        upstream_chars: 0,
         saw_done: false,
         watchdog: Box::pin(sleep_until(Instant::now() + no_frame_timeout)),
         no_frame_timeout,
@@ -496,6 +497,8 @@ struct Events {
     emitted_text: String,
     emitted_reasoning: String,
     saw_frame: bool,
+    /// Longest answer (text plus thoughts) the upstream has sent so far, released or not.
+    upstream_chars: usize,
     saw_done: bool,
     watchdog: Pin<Box<Sleep>>,
     no_frame_timeout: Duration,
@@ -557,9 +560,22 @@ impl Events {
             || !line.frames.is_empty()
             || !line.activity.is_empty();
         if meaningful {
+            stages::mark("first_frame_ms");
             self.saw_frame = true;
             let deadline = Instant::now() + self.no_frame_timeout;
             self.watchdog.as_mut().reset(deadline);
+        }
+        // Frames are cumulative: the first growth is the first upstream text, even while the
+        // identity check or a gate still holds it back from the client.
+        let upstream_chars = line
+            .frames
+            .iter()
+            .map(|frame| frame.text.len() + frame.thoughts.len())
+            .max()
+            .unwrap_or(0);
+        if upstream_chars > self.upstream_chars {
+            self.upstream_chars = upstream_chars;
+            stages::mark("first_text_ms");
         }
         if !self.started {
             if line.answered_model_id.is_empty() && line.answered_model_label.is_empty() {
@@ -972,7 +988,7 @@ impl Stream for Events {
         let this = self.as_mut().get_mut();
         loop {
             if let Some(item) = this.pending.pop_front() {
-                return Poll::Ready(Some(item));
+                return Poll::Ready(Some(released(item)));
             }
             if this.finished {
                 return Poll::Ready(None);
@@ -1017,13 +1033,24 @@ impl Stream for Events {
                 }
             }
             if let Some(item) = this.pending.pop_front() {
-                return Poll::Ready(Some(item));
+                return Poll::Ready(Some(released(item)));
             }
             if this.finished {
                 return Poll::Ready(None);
             }
         }
     }
+}
+
+/// Marks the first answer event that passed every gate (`released_ms`).
+fn released(item: Result<ChatEvent, ChatError>) -> Result<ChatEvent, ChatError> {
+    if matches!(
+        item,
+        Ok(ChatEvent::Delta(_) | ChatEvent::Reasoning(_) | ChatEvent::ToolCall { .. })
+    ) {
+        stages::mark("released_ms");
+    }
+    item
 }
 
 #[cfg(test)]
