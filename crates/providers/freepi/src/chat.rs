@@ -16,7 +16,7 @@ use bytes::Bytes;
 use futures::{Stream, StreamExt, stream};
 use ob_core::{
     Account, ChatError, ChatEvent, ChatRequest, FinishReason, Kind, Usage,
-    http::{from_reqwest_error, send_with_header_timeout, with_idle_timeout},
+    http::{send_with_header_timeout, with_idle_timeout},
     sse::{SseEvent, SseParser},
 };
 use serde_json::Value;
@@ -123,7 +123,7 @@ impl super::provider::Inner {
 
             let status = response.status().as_u16();
             let headers = response.headers().clone();
-            let raw = read_limited(response, MAX_ERROR_BODY)
+            let raw = read_limited(response, MAX_ERROR_BODY, self.cfg.http.idle_timeout)
                 .await
                 .unwrap_or_default();
             let code = error::error_code(&raw).map(|code| code.to_ascii_lowercase());
@@ -234,7 +234,7 @@ impl super::provider::Inner {
             ));
         }
 
-        let raw = read_limited(response, MAX_CHAT_BODY).await?;
+        let raw = read_limited(response, MAX_CHAT_BODY, self.cfg.http.idle_timeout).await?;
         let value: Value = serde_json::from_slice(&raw).map_err(|error| {
             ChatError::new(
                 Kind::Upstream,
@@ -273,16 +273,18 @@ fn lap(last: &mut Instant) -> u64 {
     us
 }
 
-/// Reads at most `limit` bytes of a body. A larger body is truncated; callers that need more
-/// treat the result as malformed.
+/// Reads at most `limit` bytes of a body, failing when the upstream stalls past `idle`. The
+/// caller may hold the router's and the account's permits, so a silent body must not wait
+/// forever. A larger body is truncated; callers that need more treat the result as malformed.
 pub(crate) async fn read_limited(
     response: reqwest::Response,
     limit: usize,
+    idle: Duration,
 ) -> Result<Vec<u8>, ChatError> {
-    let mut stream = response.bytes_stream();
+    let mut stream = Box::pin(with_idle_timeout(response.bytes_stream(), idle));
     let mut buffer = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(from_reqwest_error)?;
+        let chunk = chunk?;
         let remaining = limit.saturating_sub(buffer.len());
         if remaining == 0 {
             break;

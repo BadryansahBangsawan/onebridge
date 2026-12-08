@@ -76,6 +76,7 @@ impl FreepiProvider {
             config.client_version_ttl,
             config.fallback_client_version.clone(),
             config.http.header_timeout,
+            config.http.idle_timeout,
         ));
         Ok(Self {
             inner: Arc::new(Inner {
@@ -337,12 +338,13 @@ impl Inner {
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         if !response.status().is_success() {
-            let raw = crate::chat::read_limited(response, 256 * 1024)
+            let raw = crate::chat::read_limited(response, 256 * 1024, self.cfg.http.idle_timeout)
                 .await
                 .unwrap_or_default();
             return Err(error::map_upstream(status, &headers, &raw, error::now_ms()));
         }
-        let raw = crate::chat::read_limited(response, 256 * 1024).await?;
+        let raw =
+            crate::chat::read_limited(response, 256 * 1024, self.cfg.http.idle_timeout).await?;
         let value: Value = serde_json::from_slice(&raw).map_err(|error| {
             ChatError::new(
                 Kind::Upstream,

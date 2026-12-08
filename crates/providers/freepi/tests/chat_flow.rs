@@ -7,7 +7,7 @@ mod common;
 use std::{sync::Arc, time::Duration};
 
 use common::*;
-use ob_core::testkit::FakeUpstream;
+use ob_core::testkit::{FakeUpstream, Fixture};
 use ob_core::{ChatEvent, Kind, Provider};
 use serde_json::json;
 
@@ -883,4 +883,44 @@ async fn a_cross_account_refusal_in_a_json_body_is_a_conversation_error() {
     };
     assert_eq!(error.kind, Kind::Conversation);
     assert_eq!(error.code.as_deref(), Some("conversation_foreign"));
+}
+
+/// A stalled error body must idle out (the provider's configured idle timeout) instead of
+/// holding the account permit forever; once it returns, the next chat for the same account
+/// must still get through.
+#[tokio::test]
+async fn a_stalled_error_body_idles_out_instead_of_holding_the_account() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1/chat/completions", 502).stall(),
+        chat_stream("m"),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
+        config.http.idle_timeout = Duration::from_millis(100);
+    });
+    let acc = account(
+        "acc-stalled-error",
+        "t",
+        json!({"session_id": "s", "auto_ad": false}),
+    );
+
+    let error = match tokio::time::timeout(
+        Duration::from_secs(2),
+        freepi.chat(&acc, request("m", true, false)),
+    )
+    .await
+    .expect("a stalled error body must not hold the account forever")
+    {
+        Ok(_) => panic!("a 502 is an upstream error"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, Kind::Upstream, "{error}");
+
+    let events = tokio::time::timeout(Duration::from_secs(2), async {
+        ok_events(collect(freepi.chat(&acc, request("m", true, false)).await.unwrap()).await)
+    })
+    .await
+    .expect("the first attempt must release the account permit");
+    assert!(finishes(&events));
 }
