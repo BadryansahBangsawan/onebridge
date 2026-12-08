@@ -159,7 +159,7 @@ export function RoutingPage() {
         <AnimatePresence mode="wait">
           {tab === "combos" && (
             <TabPanel panelKey="combos">
-              <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_390px]">
+              <div className="grid grid-cols-1 min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_390px]">
                 <div className="flex min-w-0 flex-col gap-4">
                   <CombosPanel
                     embedded

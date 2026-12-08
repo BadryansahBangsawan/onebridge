@@ -231,7 +231,7 @@ function R2Form({ initial }: { initial: Partial<R2Settings> }) {
             label="Upload backups to R2"
           />
         </div>
-        <div className="grid gap-4 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <Field label="Account id" error={attempted ? errors.account_id : undefined}>
             {({ id, described, invalid }) => (
               <TextInput

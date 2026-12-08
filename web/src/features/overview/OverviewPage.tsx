@@ -156,14 +156,14 @@ export function OverviewPage() {
       <Page>
         {header}
         <div
-          className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_380px]"
+          className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_380px]"
           role="status"
           aria-label="Loading overview"
         >
           <Skeleton className="h-[380px]" />
           <Skeleton className="h-[380px]" />
         </div>
-        <div className="mt-4 grid gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
+        <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
           <Skeleton className="h-[340px]" />
           <Skeleton className="h-[340px]" />
         </div>
@@ -282,7 +282,7 @@ export function OverviewPage() {
     <Page>
       {header}
 
-      <div className="grid min-w-0 items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
+      <div className="grid grid-cols-1 min-w-0 items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
         <Reveal>
           <section
             className="panel flex h-full min-w-0 flex-col p-[18px] sm:p-[22px]"
@@ -416,7 +416,7 @@ export function OverviewPage() {
         </Reveal>
       </div>
 
-      <div className="mt-4 grid min-w-0 items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
+      <div className="mt-4 grid grid-cols-1 min-w-0 items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_380px]">
         <Reveal delay={0.08}>
           <section
             className="panel flex h-full min-w-0 flex-col p-[18px] sm:p-[22px]"

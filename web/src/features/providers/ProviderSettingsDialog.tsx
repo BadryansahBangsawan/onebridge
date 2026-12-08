@@ -134,7 +134,7 @@ function SettingsForm({
 
       <fieldset className="flex flex-col gap-3">
         <legend className="mb-1 text-[13px] font-medium">Gates</legend>
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {(Object.keys(GATE_LABEL) as GateKey[]).map((key) => (
             <Field key={key} label={GATE_LABEL[key]}>
               {(ids) => (
