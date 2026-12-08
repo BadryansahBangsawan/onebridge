@@ -554,7 +554,9 @@ export interface RetentionSettings {
 
 export interface EgressEntry {
   proxy_url_set: boolean;
-  proxy_url_hint?: string;
+  proxy_url_hint?: string | null;
+  /** `env`: set by `ONEBRIDGE_EGRESS_<PROVIDER>`, which wins and cannot be edited here. */
+  source?: "env" | "settings";
 }
 
 export type EgressSettings = Record<string, EgressEntry>;

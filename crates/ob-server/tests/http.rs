@@ -647,6 +647,8 @@ struct HarnessOptions {
     /// Overrides the in-memory factory, to drive a real provider crate.
     instance_factory: Option<Arc<dyn InstanceFactory>>,
     router_config: RouterConfig,
+    /// Providers whose egress the daemon took from `ONEBRIDGE_EGRESS_<PROVIDER>`.
+    egress_env: Vec<String>,
 }
 
 impl Default for HarnessOptions {
@@ -665,6 +667,7 @@ impl Default for HarnessOptions {
             host_name: "test-host".to_string(),
             instance_factory: None,
             router_config: RouterConfig::default(),
+            egress_env: Vec::new(),
         }
     }
 }
@@ -720,6 +723,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
             admin_key_origin: "config".to_string(),
             master_key_source: "file".to_string(),
             master_key_file: Some(dir.path().join("master.key").display().to_string()),
+            egress_env: options.egress_env.clone(),
         },
     })
     .await
@@ -5827,6 +5831,40 @@ async fn a_strict_instance_refuses_unknown_models_without_an_upstream_call() {
     assert!(
         !upstream.requests().is_empty(),
         "passthrough did not reach the upstream (status {status})"
+    );
+}
+
+#[tokio::test]
+async fn egress_settings_say_which_providers_the_environment_sets() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            egress_env: vec!["antigravity".to_string()],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/egress",
+        Some(&json!({"freepi": {"proxy_url": "socks5h://127.0.0.1:1080"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, egress) =
+        admin_call(&harness, Method::GET, "/api/admin/settings/egress", None).await;
+    assert_eq!(status, StatusCode::OK, "{egress}");
+    assert_eq!(egress["antigravity"]["source"], "env", "{egress}");
+    assert_eq!(egress["antigravity"]["proxy_url_set"], true, "{egress}");
+    assert_eq!(egress["freepi"]["source"], "settings", "{egress}");
+    assert_eq!(egress["freepi"]["proxy_url_hint"], "1080", "{egress}");
+    // The environment's URL itself never leaves the daemon.
+    assert!(
+        egress["antigravity"]["proxy_url_hint"].is_null(),
+        "{egress}"
     );
 }
 

@@ -113,6 +113,8 @@ pub struct ServerInfo {
     /// `keychain` or `file`.
     pub master_key_source: String,
     pub master_key_file: Option<String>,
+    /// Providers whose egress comes from `ONEBRIDGE_EGRESS_<PROVIDER>`; it outranks Settings.
+    pub egress_env: Vec<String>,
 }
 
 /// The fields of one `provider_instances` row that the provider factory needs.
@@ -3969,9 +3971,22 @@ impl Surface {
                             json!({
                                 "proxy_url_set": secret.is_some(),
                                 "proxy_url_hint": secret.as_ref().and_then(secret_hint),
+                                "source": "settings",
                             }),
                         );
                     }
+                }
+                // The daemon read these at start and they win over Settings; the URL stays in
+                // the daemon's environment.
+                for provider in &self.inner.server.egress_env {
+                    out.insert(
+                        provider.clone(),
+                        json!({
+                            "proxy_url_set": true,
+                            "proxy_url_hint": null,
+                            "source": "env",
+                        }),
+                    );
                 }
                 Ok(Value::Object(out))
             }
