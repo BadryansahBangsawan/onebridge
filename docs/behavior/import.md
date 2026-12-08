@@ -41,3 +41,9 @@ Against the real Mac state: freecode, FreePi and Command Code each one account, 
 ## Importing into a running instance (2026-12-07)
 
 `onebridge import` writes straight to the database; a running `onebridge serve` loads its account pool at start, so it serves CLI-imported accounts only after a restart (`sudo systemctl restart onebridge` on bbserver). Seen on bbserver: Gemini accounts imported with the CLI answered `no_active_account` until the restart. Whether the dashboard route `POST /api/admin/import` needs the same restart is not checked yet. After the restart, a provider whose catalog was empty needs a model sync (`POST /api/admin/models/sync`) before chats resolve.
+
+## Command Code credential format (2026-12-08, v0.1.9)
+
+- The credential `type` is trimmed and lower-cased like `auth.go:normalizeCredential`, so any spelling of `commandcode-bridge` is accepted.
+- A legacy `priority` (1-10) with no `plan` and no `priority_override` is kept as the override, like `auth.go:134-142`.
+- Tests `import::tests::commandcode_import_keeps_the_old_bridge_credential_format`, `::commandcode_import_keeps_legacy_priority_without_plan_or_override`.
