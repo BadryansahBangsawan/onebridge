@@ -1564,6 +1564,71 @@ async fn test_all_checks_every_eligible_provider_and_names_the_rest() {
 }
 
 #[tokio::test]
+async fn test_all_tries_a_listed_healthy_model_and_marks_what_it_skipped() {
+    let provider = Arc::new(TestProvider::with_models(
+        "fake",
+        &["aaa-paid", "mmm-new", "zzz-good"],
+    ));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "zzz-good".to_string(),
+            },
+            ChatEvent::Delta("pong".to_string()),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            extra_providers: vec![("idle".to_string(), Vec::new())],
+            settings: vec![("provider.idle.enabled", json!(true))],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    // The first model in catalog order needs credits and was hidden; the last one passed.
+    let now = now_ms();
+    harness
+        .store
+        .record_model_health(
+            "fake",
+            "aaa-paid",
+            ob_store::ModelHealth::Hard("model_requires_credits".to_string()),
+            now,
+        )
+        .unwrap();
+    harness
+        .store
+        .record_model_health("fake", "zzz-good", ob_store::ModelHealth::Pass, now)
+        .unwrap();
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/test-all",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let results = value["results"].as_array().unwrap();
+    let by_id = |id: &str| {
+        results
+            .iter()
+            .find(|entry| entry["provider"] == id)
+            .unwrap_or_else(|| panic!("missing {id} in {value}"))
+    };
+    let fake = by_id("fake");
+    assert_eq!(fake["model"], "zzz-good", "{fake}");
+    assert_eq!(fake["skipped"], false, "{fake}");
+    let idle = by_id("idle");
+    assert_eq!(idle["skipped"], true, "{idle}");
+    assert_eq!(idle["error"], "no_active_account", "{idle}");
+}
+
+#[tokio::test]
 async fn account_json_exposes_the_router_cooldown() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     provider.behave(

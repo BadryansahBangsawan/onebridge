@@ -210,6 +210,8 @@ export interface TestResult {
 export interface TestAllItem {
   provider: string;
   ok: boolean;
+  /** Not tested (off, no usable account, unknown); absent on servers before 0.1.16. */
+  skipped?: boolean;
   model: string | null;
   latency_ms: number | null;
   error: string | null;

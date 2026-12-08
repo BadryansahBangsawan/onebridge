@@ -996,14 +996,17 @@ impl Surface {
                 return json!({
                     "provider": candidate.id,
                     "ok": value["ok"].as_bool().unwrap_or(false),
+                    "skipped": false,
                     "model": value["model"].clone(),
                     "latency_ms": value["latency_ms"].clone(),
                     "error": value["error"]["code"].as_str(),
                 });
             };
+            // Not tested at all (off, no usable account, unknown id): not a failure.
             json!({
                 "provider": candidate.id,
                 "ok": false,
+                "skipped": true,
                 "model": Value::Null,
                 "latency_ms": Value::Null,
                 "error": reason,
@@ -4630,9 +4633,9 @@ impl Surface {
                 .trim()
                 .trim_start_matches(&format!("{id}/"))
                 .to_string(),
-            _ => match self.inner.store.router_models(id) {
-                Ok(models) if !models.is_empty() => models[0].id.clone(),
-                _ => {
+            _ => match self.model_to_test(id) {
+                Some(model) => model,
+                None => {
                     return json!({
                         "ok": false,
                         "model": Value::Null,
@@ -4648,6 +4651,30 @@ impl Surface {
         };
         self.test_target(&model, target, AccountFilter::Any, "ping")
             .await
+    }
+
+    /// The model a provider test asks for: a listed model the health sweep passed, else one it
+    /// has not failed, else any. Catalog order alone picked hidden and paid-only models, and a
+    /// failed test then cooled the account down for real traffic.
+    fn model_to_test(&self, provider: &str) -> Option<String> {
+        let models: Vec<ob_store::ModelRow> = self
+            .inner
+            .store
+            .list_models(Some(provider))
+            .ok()?
+            .into_iter()
+            .filter(|row| row.state != "gone")
+            .collect();
+        let pick = |test: &dyn Fn(&ob_store::ModelRow) -> bool| {
+            models
+                .iter()
+                .find(|row| test(row))
+                .map(|row| row.id.clone())
+        };
+        pick(&|row| row.listed && row.health == "healthy")
+            .or_else(|| pick(&|row| row.listed && row.health != "unhealthy"))
+            .or_else(|| pick(&|row| row.health != "unhealthy"))
+            .or_else(|| pick(&|_| true))
     }
 
     async fn test_target(

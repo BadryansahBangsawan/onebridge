@@ -165,8 +165,23 @@ describe("ProvidersPage", () => {
       if (path === "/api/admin/test-all" && init?.method === "POST") {
         return jsonReply(200, {
           results: [
-            { provider: "gemini", ok: true, model: "gemini/gemini-2.5-flash", latency_ms: 420, error: null },
-            { provider: "freepi", ok: false, model: null, latency_ms: null, error: "no_active_account" },
+            {
+              provider: "gemini",
+              ok: true,
+              skipped: false,
+              model: "gemini/gemini-2.5-flash",
+              latency_ms: 420,
+              error: null,
+            },
+            {
+              provider: "freepi",
+              ok: false,
+              skipped: true,
+              model: null,
+              latency_ms: null,
+              error: "no_active_account",
+            },
+            // An older server sends no `skipped`: a disabled provider still is not a failure.
             { provider: "freecode", ok: false, model: null, latency_ms: null, error: "disabled" },
           ],
         });
@@ -184,7 +199,8 @@ describe("ProvidersPage", () => {
     expect(screen.getByText("gemini/gemini-2.5-flash")).toBeTruthy();
     expect(screen.getByText(/No active account/i)).toBeTruthy();
     expect(screen.getByText(/Provider is disabled/i)).toBeTruthy();
-    expect(screen.getByText(/1 of 3 passed/i)).toBeTruthy();
+    // Providers it could not test are counted apart, not as failures.
+    expect(screen.getByText("Test all finished: 1 of 1 passed · 2 skipped.")).toBeTruthy();
   });
 
   it("shows an alert when POST /api/admin/test-all fails and updates FreePi auto_ad inline", async () => {
