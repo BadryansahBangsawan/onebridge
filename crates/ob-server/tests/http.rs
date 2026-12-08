@@ -5869,6 +5869,72 @@ async fn egress_settings_say_which_providers_the_environment_sets() {
 }
 
 #[tokio::test]
+async fn an_account_change_records_the_provider_health_it_brings() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let flush = || {
+        harness
+            .store
+            .set_setting("test.flush", &json!(true))
+            .unwrap();
+    };
+    // The last recorded health says down, as after an account expired; the owner then signs
+    // in again, which the router does not report.
+    let seeded = now_ms() + 1;
+    harness.store.append_event(Event {
+        ts_ms: seeded,
+        level: Level::Warn,
+        kind: "provider.health".to_string(),
+        provider: Some("fake".to_string()),
+        account_id: None,
+        request_id: None,
+        message: "provider fake is down".to_string(),
+        data: json!({"id": "fake", "health": "down"}),
+    });
+    flush();
+    let id = harness.store.list_accounts().unwrap()[0].id.0.clone();
+    let rename = |label: &'static str| {
+        let harness = &harness;
+        let id = id.clone();
+        async move {
+            let (status, body) = admin_call(
+                harness,
+                Method::PATCH,
+                &format!("/api/admin/accounts/{id}"),
+                Some(&json!({"label": label})),
+            )
+            .await;
+            assert!(status.is_success(), "{status}: {body}");
+        }
+    };
+    rename("first").await;
+    flush();
+    let since_seed = || -> Vec<String> {
+        harness
+            .store
+            .provider_health_events("fake", seeded, now_ms() + 1_000)
+            .unwrap()
+            .into_iter()
+            .filter(|(ts, _)| *ts >= seeded)
+            .map(|(_, health)| health)
+            .collect()
+    };
+    assert_eq!(since_seed(), vec!["down", "healthy"]);
+
+    // A change that leaves the health as it is records nothing.
+    rename("second").await;
+    flush();
+    assert_eq!(since_seed(), vec!["down", "healthy"]);
+}
+
+#[tokio::test]
 async fn system_doctor_details_read_as_sizes_and_ages() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     let harness = build_harness(provider, HarnessOptions::default()).await;

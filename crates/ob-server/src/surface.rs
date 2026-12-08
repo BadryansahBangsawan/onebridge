@@ -641,8 +641,50 @@ impl Surface {
         }
         self.push_router_data(&router)?;
         self.inner.router.store(Arc::new(router));
+        self.record_provider_health(&live);
         *lock(&self.inner.live) = live;
         Ok(())
+    }
+
+    /// Records a `provider.health` event for each live built-in whose health differs from the
+    /// last one recorded. The router records the changes it makes (an account's status or
+    /// failing flag); a sign-in, a new or deleted account and a provider switched on change
+    /// the health too, and without this the uptime kept counting the provider as down.
+    fn record_provider_health(&self, live: &HashSet<String>) {
+        let now = now_ms();
+        for builtin in &self.inner.builtin {
+            let id = builtin.provider.id();
+            // A provider switched off is down on purpose: no event, so no alert.
+            if !live.contains(id) {
+                continue;
+            }
+            let Some(health) = self.inner.provider_health(id) else {
+                continue;
+            };
+            let last = self
+                .inner
+                .store
+                .provider_health_events(id, now + 1, now + 1)
+                .ok()
+                .and_then(|events| events.last().map(|(_, health)| health.clone()));
+            if last.as_deref() == Some(health) {
+                continue;
+            }
+            self.inner.events.emit(Event {
+                ts_ms: now,
+                level: if health == "down" {
+                    Level::Warn
+                } else {
+                    Level::Info
+                },
+                kind: "provider.health".to_string(),
+                provider: Some(id.to_string()),
+                account_id: None,
+                request_id: None,
+                message: format!("provider {id} is {health}"),
+                data: json!({"id": id, "health": health}),
+            });
+        }
     }
 
     /// Aliases, combos and `gone` models live in the store; the router gets the whole
