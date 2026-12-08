@@ -6216,3 +6216,45 @@ async fn the_dashboard_still_lists_hidden_models_with_their_health() {
     assert_eq!(row["health_reason"], "model_not_found", "{row}");
     assert!(row["health_checked_ms"].as_i64().is_some(), "{row}");
 }
+
+#[tokio::test]
+async fn a_model_the_catalog_dropped_stays_hidden_until_it_passes_again() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = health_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    sweep(&harness).await;
+    assert!(
+        listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/model".to_string())
+    );
+
+    // Two syncs without it: `gone`, hidden at once with the reason.
+    harness.store.sync_models("fake", &[]).unwrap();
+    harness.store.sync_models("fake", &[]).unwrap();
+    let row = admin_model(&harness, "fake/model").await;
+    assert_eq!(row["gone"], true, "{row}");
+    assert_eq!(row["health_reason"], "gone", "{row}");
+
+    // The upstream lists it again: back in the catalog, but not published before a pass.
+    harness.surface.sync_models(Some("fake")).await.unwrap();
+    assert_eq!(admin_model(&harness, "fake/model").await["gone"], false);
+    assert!(
+        !listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/model".to_string())
+    );
+
+    sweep(&harness).await;
+    assert!(
+        listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/model".to_string())
+    );
+}
