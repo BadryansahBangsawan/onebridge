@@ -1,12 +1,13 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Check, Copy, LogOut, PanelLeftClose, PanelLeftOpen, Plus, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { api, type Health } from "../../lib/api";
 import { formatMs, HEALTH_LABEL, providerTitle } from "../../lib/entities";
 import { compact } from "../../lib/observe";
 import {
   accountsQuery,
+  combosQuery,
   modelsQuery,
   overviewQuery,
   peersQuery,
@@ -16,6 +17,7 @@ import {
 import { type StreamStatus, subscribeRequests } from "../../lib/stream";
 import { Sparkline } from "../../ui/Chart";
 import { Mark } from "../../ui/Mark";
+import { motion, spring, useReducedMotion } from "../../ui/motion";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 import { requestsPerMinute, sparkValues } from "../overview/derive";
 import { formatUptime } from "../settings/form";
@@ -58,7 +60,10 @@ function endpointChip(apiBase: string): string {
 
 function compactUptime(seconds: number): string {
   const days = Math.floor(seconds / 86_400);
-  if (days >= 1) return `up ${days} d`;
+  if (days >= 1) {
+    const hours = Math.floor((seconds % 86_400) / 3600);
+    return hours > 0 ? `up ${days}d ${hours}h` : `up ${days}d`;
+  }
   return `up ${formatUptime(seconds)}`;
 }
 
@@ -112,7 +117,9 @@ function Pulse({ rpm }: { rpm: number }) {
           </span>
           <span className="text-[11px] text-fg-3">req/min</span>
         </div>
-        <span className="shrink-0 text-[11.5px] text-fg-3 num">{ttft == null ? "—" : formatMs(ttft)}</span>
+        <span className="shrink-0 text-[11.5px] text-fg-3 num">
+          {ttft == null ? "—" : `p50 ${formatMs(ttft)}`}
+        </span>
       </div>
       <div className="h-[28px]" aria-hidden>
         {spark.length > 1 ? (
@@ -143,10 +150,23 @@ function Pulse({ rpm }: { rpm: number }) {
   );
 }
 
-function Nav({ collapsed, rpm, onNavigate }: { collapsed: boolean; rpm: number; onNavigate?: () => void }) {
+function Nav({
+  collapsed,
+  rpm,
+  pathname,
+  onNavigate,
+}: {
+  collapsed: boolean;
+  rpm: number;
+  pathname?: string;
+  onNavigate?: () => void;
+}) {
   const { stream } = useShell();
+  const navId = useId();
+  const reduce = useReducedMotion() || import.meta.env.MODE === "test";
   const providers = useQuery(providersQuery);
   const accounts = useQuery(accountsQuery);
+  const combos = useQuery(combosQuery);
   const models = useQuery(modelsQuery);
   const overview = useQuery(overviewQuery);
 
@@ -162,7 +182,12 @@ function Nav({ collapsed, rpm, onNavigate }: { collapsed: boolean; rpm: number; 
       ).length
     : (overview.data?.attention.length ?? 0);
 
-  function renderBadge(to: string) {
+  function isItemActive(to: string): boolean {
+    if (!pathname) return false;
+    return to === "/" ? pathname === "/" : pathname === to || pathname.startsWith(`${to}/`);
+  }
+
+  function renderBadge(to: string, active: boolean) {
     if (to === "/logs") {
       return (
         <span className="inline-flex items-center gap-1.5 text-[11px] text-fg-3 num">
@@ -182,6 +207,13 @@ function Nav({ collapsed, rpm, onNavigate }: { collapsed: boolean; rpm: number; 
       return (
         <span className="grid h-[18px] min-w-[20px] place-items-center rounded-[9px] bg-bad/14 px-1.5 text-[11px] leading-none font-bold text-bad num">
           {issuesCount}
+        </span>
+      );
+    }
+    if (to === "/routing" && combos.data) {
+      return (
+        <span className={`text-[11px] font-medium num ${active ? "text-lime" : "text-fg-3"}`}>
+          {combos.data.length}
         </span>
       );
     }
@@ -205,6 +237,7 @@ function Nav({ collapsed, rpm, onNavigate }: { collapsed: boolean; rpm: number; 
           <ul className="flex flex-col gap-0.5">
             {items.map((item, i) => {
               const Icon = item.icon;
+              const active = isItemActive(item.to);
               return (
                 <li key={item.to}>
                   <Link
@@ -213,10 +246,23 @@ function Nav({ collapsed, rpm, onNavigate }: { collapsed: boolean; rpm: number; 
                     activeOptions={{ exact: item.to === "/" }}
                     title={collapsed ? item.label : undefined}
                     aria-label={collapsed ? item.label : undefined}
-                    className={`group flex h-[38px] items-center gap-2.5 rounded-[11px] text-[13px] text-fg-2 transition-colors duration-150 hover:bg-panel-2 hover:text-fg data-[status=active]:bg-lime/[0.06] data-[status=active]:font-semibold data-[status=active]:text-fg ${collapsed ? "justify-center" : "pr-2.5 pl-1"}`}
+                    className={`group relative flex h-[38px] items-center gap-2.5 rounded-[11px] text-[13px] text-fg-2 transition-colors duration-150 hover:bg-panel-2 hover:text-fg data-[status=active]:font-semibold data-[status=active]:text-fg ${
+                      !pathname ? "data-[status=active]:bg-lime/[0.07]" : ""
+                    } ${collapsed ? "justify-center" : "pr-2.5 pl-1"}`}
                   >
+                    {active &&
+                      (reduce ? (
+                        <span aria-hidden className="absolute inset-0 rounded-[11px] bg-lime/[0.07]" />
+                      ) : (
+                        <motion.span
+                          aria-hidden
+                          layoutId={`nav-active-${navId}`}
+                          transition={spring}
+                          className="absolute inset-0 rounded-[11px] bg-lime/[0.07]"
+                        />
+                      ))}
                     {!collapsed && (
-                      <span aria-hidden className="flex h-full w-4 flex-col items-center">
+                      <span aria-hidden className="relative z-10 flex h-full w-4 flex-col items-center">
                         <span className={`w-px flex-1 ${i === 0 ? "" : "bg-line-2"}`} />
                         <span className="grid size-4 place-items-center rounded-full group-data-[status=active]:bg-lime/15">
                           <span className="size-[6px] rounded-full border-[1.5px] border-ring-off bg-panel group-data-[status=active]:size-2 group-data-[status=active]:border-0 group-data-[status=active]:bg-lime group-data-[status=active]:shadow-[0_0_10px_rgb(212_255_58/0.75)]" />
@@ -227,10 +273,12 @@ function Nav({ collapsed, rpm, onNavigate }: { collapsed: boolean; rpm: number; 
                     <Icon
                       size={16}
                       strokeWidth={1.6}
-                      className="shrink-0 text-fg-3 group-hover:text-fg-2 group-data-[status=active]:text-lime"
+                      className="relative z-10 shrink-0 text-fg-3 group-hover:text-fg-2 group-data-[status=active]:text-lime"
                     />
-                    {!collapsed && <span className="flex-1 truncate">{item.label}</span>}
-                    {!collapsed && renderBadge(item.to)}
+                    {!collapsed && <span className="relative z-10 flex-1 truncate">{item.label}</span>}
+                    {!collapsed && (
+                      <span className="relative z-10 shrink-0">{renderBadge(item.to, active)}</span>
+                    )}
                   </Link>
                 </li>
               );
@@ -296,6 +344,8 @@ function peerDotClass(status: string): string {
 
 function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
   const { caps, localCaps, host, selectHost } = useShell();
+  const switchId = useId();
+  const reduce = useReducedMotion() || import.meta.env.MODE === "test";
   const peers = useQuery(peersQuery);
   const peerList = peers.data ?? [];
   const activePeerId = host?.peerId ?? null;
@@ -306,7 +356,7 @@ function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
       : (typeof window !== "undefined" ? window.location.hostname.split(".")[0] : "Local") || "Local";
   const localName =
     host?.localName || localCaps?.host_name?.trim() || caps.host_name?.trim() || fallbackLocal;
-  const localLabel = `This host (${localName})`;
+  const localTitle = `This host (${localName})`;
 
   function choose(peerId: string | null) {
     selectHost?.(peerId);
@@ -315,33 +365,20 @@ function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
 
   return (
     <div className="flex flex-col gap-1.5">
-      <div className="flex items-center justify-between gap-2 px-1">
-        <span className="text-[10px] font-semibold tracking-[0.08em] text-fg-4 uppercase">Host</span>
-        {host?.isPeer ? (
-          <span
-            className={`truncate text-[11px] font-medium ${host.down ? "text-bad" : "text-lime"}`}
-            title={`Viewing ${host.name}`}
-          >
-            {host.down ? "Peer offline" : `Viewing ${host.name}`}
-          </span>
-        ) : (
-          <span className="text-[11px] text-fg-3">Local</span>
-        )}
-      </div>
       {peerList.length === 0 ? (
-        <div className="flex items-center justify-between gap-1 rounded-[14px] border border-line bg-panel p-1">
+        <div className="flex items-center justify-between gap-1 rounded-[12px] border border-line bg-panel p-1">
           <span
-            title={localLabel}
-            className="inline-flex h-8 min-w-0 flex-1 items-center gap-2 rounded-[10px] bg-line-2 px-2.5 text-xs font-semibold text-fg"
+            title={localTitle}
+            className="inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[9px] bg-line-2 px-2.5 text-xs font-semibold text-fg"
           >
             <span className="size-1.5 shrink-0 rounded-full bg-ok" />
-            <span className="truncate">{localLabel}</span>
+            <span className="truncate">{localName}</span>
           </span>
           <Link
             to="/settings"
             hash="peers"
             onClick={onNavigate}
-            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-[10px] px-2 text-xs text-fg-3 transition-colors hover:bg-panel-2 hover:text-fg-2"
+            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-[9px] px-2 text-xs text-fg-3 transition-colors hover:bg-panel-2 hover:text-fg-2"
             title="Add peer host in Settings"
           >
             <Plus size={12} />
@@ -351,21 +388,32 @@ function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
       ) : (
         <fieldset
           aria-label="Host"
-          className="m-0 flex flex-col gap-1 rounded-[14px] border border-line bg-panel p-1"
+          className={`m-0 gap-1 rounded-[12px] border border-line bg-panel p-1 ${
+            peerList.length === 1 ? "grid grid-cols-2" : "flex flex-wrap"
+          }`}
         >
           <button
             type="button"
             aria-pressed={activePeerId === null}
             onClick={() => choose(null)}
-            title={localLabel}
-            className={`inline-flex h-8 w-full min-w-0 items-center gap-2 rounded-[10px] px-2.5 text-left text-xs transition-colors ${
-              activePeerId === null
-                ? "bg-line-2 font-semibold text-fg"
-                : "font-medium text-fg-3 hover:bg-panel-2 hover:text-fg-2"
+            title={localTitle}
+            className={`relative inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[9px] px-2 text-xs transition-colors ${
+              activePeerId === null ? "font-semibold text-fg" : "font-medium text-fg-3 hover:text-fg-2"
             }`}
           >
-            <span className="size-1.5 shrink-0 rounded-full bg-ok" />
-            <span className="min-w-0 flex-1 truncate">{localLabel}</span>
+            {activePeerId === null &&
+              (reduce ? (
+                <span aria-hidden className="absolute inset-0 rounded-[9px] bg-line-2" />
+              ) : (
+                <motion.span
+                  aria-hidden
+                  layoutId={`host-seg-${switchId}`}
+                  transition={spring}
+                  className="absolute inset-0 rounded-[9px] bg-line-2"
+                />
+              ))}
+            <span className="relative z-10 size-1.5 shrink-0 rounded-full bg-ok" />
+            <span className="relative z-10 truncate">{localName}</span>
           </button>
           {peerList.map((peer) => {
             const active = activePeerId === peer.id;
@@ -376,17 +424,25 @@ function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
                 aria-pressed={active}
                 onClick={() => choose(peer.id)}
                 title={`${peer.name} (${peer.url})`}
-                className={`inline-flex h-8 w-full min-w-0 items-center gap-2 rounded-[10px] px-2.5 text-left text-xs transition-colors ${
-                  active
-                    ? "bg-line-2 font-semibold text-fg"
-                    : "font-medium text-fg-3 hover:bg-panel-2 hover:text-fg-2"
+                className={`relative inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[9px] px-2 text-xs transition-colors ${
+                  active ? "font-semibold text-fg" : "font-medium text-fg-3 hover:text-fg-2"
                 }`}
               >
-                <span className={`size-1.5 shrink-0 rounded-full ${peerDotClass(peer.status)}`} />
-                <span className="min-w-0 flex-1 truncate">{peer.name}</span>
-                {peer.status === "down" && (
-                  <span className="shrink-0 text-[10.5px] font-medium text-bad">Down</span>
-                )}
+                {active &&
+                  (reduce ? (
+                    <span aria-hidden className="absolute inset-0 rounded-[9px] bg-line-2" />
+                  ) : (
+                    <motion.span
+                      aria-hidden
+                      layoutId={`host-seg-${switchId}`}
+                      transition={spring}
+                      className="absolute inset-0 rounded-[9px] bg-line-2"
+                    />
+                  ))}
+                <span
+                  className={`relative z-10 size-1.5 shrink-0 rounded-full ${peerDotClass(peer.status)}`}
+                />
+                <span className="relative z-10 truncate">{peer.name}</span>
               </button>
             );
           })}
@@ -426,11 +482,13 @@ function SignOut({ compact }: { compact: boolean }) {
 
 export function Sidebar({
   collapsed,
+  pathname,
   onToggle,
   onClose,
   onNavigate,
 }: {
   collapsed: boolean;
+  pathname?: string;
   onToggle?: () => void;
   onClose?: () => void;
   onNavigate?: () => void;
@@ -476,7 +534,7 @@ export function Sidebar({
           )}
         </div>
         {!collapsed && <Pulse rpm={rpm} />}
-        <Nav collapsed={collapsed} rpm={rpm} onNavigate={onNavigate} />
+        <Nav collapsed={collapsed} rpm={rpm} pathname={pathname} onNavigate={onNavigate} />
       </div>
 
       <div className="flex flex-col gap-3">

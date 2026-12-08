@@ -1,14 +1,27 @@
 import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
 import { systemPromptsQuery } from "../../lib/queries";
 import { ErrorState, Skeleton } from "../../ui/States";
 import { PromptForm } from "./PromptForm";
 import { promptFor } from "./prompt";
 
-/** The model panel's System prompt tab: the prompt for exactly this model, created on first save. */
-export function ModelPrompt({ modelId }: { modelId: string }) {
-  const prompts = useQuery(systemPromptsQuery({ target_kind: "model", target: modelId }));
+/** The model inspector's Prompt tab: edits the prompt for this model (or its provider default). */
+export function ModelPrompt({
+  modelId,
+  provider,
+  providerDisplay,
+}: {
+  modelId: string;
+  provider?: string;
+  providerDisplay?: string;
+}) {
+  const [scope, setScope] = useState<"model" | "provider">("model");
+  const targetKind = scope;
+  const targetValue = scope === "model" ? modelId : (provider ?? modelId.split("/")[0] ?? "");
 
-  if (prompts.isPending) return <Skeleton className="h-44" />;
+  const prompts = useQuery(systemPromptsQuery({ target_kind: targetKind, target: targetValue }));
+
+  if (prompts.isPending) return <Skeleton className="h-52" />;
   if (prompts.isError) {
     return (
       <div className="rounded-xl border border-line">
@@ -17,12 +30,22 @@ export function ModelPrompt({ modelId }: { modelId: string }) {
     );
   }
 
-  const prompt = promptFor(prompts.data, "model", modelId) ?? null;
+  const prompt = promptFor(prompts.data, targetKind, targetValue) ?? null;
+  const scopeOptions = provider
+    ? ([
+        { value: "model", label: "This model" },
+        { value: "provider", label: `Provider (${providerDisplay || provider})` },
+      ] as const)
+    : undefined;
+
   return (
     <PromptForm
-      key={`${modelId}:${prompt?.id ?? "new"}`}
+      key={`${targetKind}:${targetValue}:${prompt?.id ?? "new"}:${prompt?.version ?? 0}`}
       initial={prompt}
-      fixedTarget={{ kind: "model", target: modelId }}
+      fixedTarget={{ kind: targetKind, target: targetValue }}
+      scopeOptions={scopeOptions}
+      activeScope={scope}
+      onScopeChange={setScope}
       sources={{ models: [], combos: [], providers: [] }}
     />
   );

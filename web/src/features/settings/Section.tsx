@@ -21,14 +21,14 @@ export function Section({
 }) {
   return (
     <section className={`panel p-5 sm:p-[22px] ${className}`} aria-labelledby={`${id}-title`}>
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
+      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
+        <div className="min-w-[140px] flex-1">
           <h2 id={`${id}-title`} className="text-[15.5px] font-semibold">
             {title}
           </h2>
           {description && <p className="mt-1 text-[12.5px] leading-relaxed text-fg-3">{description}</p>}
         </div>
-        {headerAction && <div className="shrink-0">{headerAction}</div>}
+        {headerAction && <div className="max-w-full shrink-0">{headerAction}</div>}
       </div>
       <div className="mt-4">{children}</div>
     </section>

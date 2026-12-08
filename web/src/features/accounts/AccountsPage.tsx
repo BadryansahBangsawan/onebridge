@@ -1,7 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Activity,
   ArrowDown,
   ArrowUp,
+  ArrowUpDown,
   FilterX,
   Pause,
   Play,
@@ -20,6 +22,14 @@ import { accountsQuery, providersQuery } from "../../lib/queries";
 import { useNow } from "../../lib/useNow";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
+import {
+  AnimatePresence,
+  easeOutExpo,
+  motion,
+  Stagger,
+  StaggerItem,
+  useReducedMotion,
+} from "../../ui/motion";
 import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
 import { Pager } from "../../ui/Pager";
@@ -66,11 +76,14 @@ export function AccountsPage() {
   const [autoAdErrors, setAutoAdErrors] = useState<Record<string, string>>({});
   const [bulkDelete, setBulkDelete] = useState(false);
   const [bulkMessage, setBulkMessage] = useState<string | null>(null);
+  const [priorityOpen, setPriorityOpen] = useState(false);
+  const [bulkPriority, setBulkPriority] = useState("1");
   const [refreshingQuota, setRefreshingQuota] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const [addedNotice, setAddedNotice] = useState<AddedAccountInfo | null>(null);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const now = useNow(1000);
+  const reduce = useReducedMotion() || import.meta.env.MODE === "test";
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset selection and modals when switching hosts
   useEffect(() => {
@@ -81,6 +94,7 @@ export function AccountsPage() {
     setDeleting(null);
     setBulkDelete(false);
     setBulkMessage(null);
+    setPriorityOpen(false);
     setRefreshError(null);
     setAddedNotice(null);
     setTogglingAutoAdId(null);
@@ -167,11 +181,16 @@ export function AccountsPage() {
   });
 
   const bulk = useMutation({
-    mutationFn: async (action: "paused" | "active" | "probe" | "up" | "down" | "delete") => {
+    mutationFn: async (
+      action: "paused" | "active" | "probe" | "up" | "down" | "delete" | { kind: "priority"; value: number },
+    ) => {
       const ids = [...selected];
       const byId = new Map(all.map((a) => [a.id, a]));
       const results = await Promise.allSettled(
         ids.map((id) => {
+          if (typeof action !== "string") {
+            return api.accounts.update(id, { priority: action.value });
+          }
           if (action === "delete") return api.accounts.remove(id);
           if (action === "probe") return api.accounts.probe(id);
           if (action === "up") {
@@ -190,6 +209,7 @@ export function AccountsPage() {
     },
     onSuccess: (_data, action) => {
       setBulkMessage(null);
+      setPriorityOpen(false);
       if (action === "delete") setSelected(new Set());
       refresh();
     },
@@ -221,6 +241,26 @@ export function AccountsPage() {
     setAddingProvider(account.provider);
     setAddingOpen(true);
   }
+
+  const readyCount = all.filter((a) => a.status === "active").length;
+  const needActionCount = all.filter(
+    (a) => a.status === "expired" || a.status === "quarantined" || a.status === "exhausted",
+  ).length;
+  const selectedAccounts = all.filter((a) => selected.has(a.id));
+  const hasPausedSelected = selectedAccounts.some((a) => a.status === "paused" || a.status === "quarantined");
+
+  const headerBadge =
+    accounts.data && all.length > 0 ? (
+      <span className="inline-flex h-6 items-center rounded-full border border-line-2 bg-panel px-2.5 text-xs text-fg-3 num">
+        {all.length} total · {readyCount} ready
+        {needActionCount > 0 ? (
+          <>
+            {" · "}
+            <span className="font-medium text-bad">{needActionCount} need action</span>
+          </>
+        ) : null}
+      </span>
+    ) : undefined;
 
   const providerOptions = [
     { value: "", label: "All", badge: all.length },
@@ -259,19 +299,24 @@ export function AccountsPage() {
       )}
       <Button
         variant="primary"
-        size="icon"
         onClick={() => openAdd()}
         aria-label="Add account"
-        className="sm:hidden"
+        className="h-[38px] px-3.5 text-[13px] sm:hidden"
       >
-        <Plus size={17} />
+        <Plus size={15} />
+        Add
       </Button>
     </>
   );
 
   return (
     <Page>
-      <PageHeader title="Accounts" count={accounts.data ? all.length : undefined} actions={headerActions} />
+      <PageHeader
+        title="Accounts"
+        count={accounts.data ? all.length : undefined}
+        badge={headerBadge}
+        actions={headerActions}
+      />
 
       {accounts.isPending && (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" role="status" aria-label="Loading accounts">
@@ -453,27 +498,30 @@ export function AccountsPage() {
             </section>
           ) : (
             <>
-              <div className="grid min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+              <Stagger className="grid min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-4">
                 {current.items.map((a) => (
-                  <AccountCard
-                    key={a.id}
-                    account={a}
-                    providerKind={kindFor(a.provider)}
-                    now={now}
-                    selected={selected.has(a.id)}
-                    onSelect={(next) => toggle(a.id, next)}
-                    onManage={() => setManagingId(a.id)}
-                    onRelogin={() => openRelogin(a)}
-                    onResume={() => resumeAccount.mutate(a.id)}
-                    resuming={resumingId === a.id}
-                    onToggleAutoAd={
-                      a.provider === "freepi" ? (next) => toggleAutoAd.mutate({ id: a.id, next }) : undefined
-                    }
-                    togglingAutoAd={togglingAutoAdId === a.id}
-                    autoAdError={autoAdErrors[a.id] ?? null}
-                  />
+                  <StaggerItem key={a.id}>
+                    <AccountCard
+                      account={a}
+                      providerKind={kindFor(a.provider)}
+                      now={now}
+                      selected={selected.has(a.id)}
+                      onSelect={(next) => toggle(a.id, next)}
+                      onManage={() => setManagingId(a.id)}
+                      onRelogin={() => openRelogin(a)}
+                      onResume={() => resumeAccount.mutate(a.id)}
+                      resuming={resumingId === a.id}
+                      onToggleAutoAd={
+                        a.provider === "freepi"
+                          ? (next) => toggleAutoAd.mutate({ id: a.id, next })
+                          : undefined
+                      }
+                      togglingAutoAd={togglingAutoAdId === a.id}
+                      autoAdError={autoAdErrors[a.id] ?? null}
+                    />
+                  </StaggerItem>
                 ))}
-              </div>
+              </Stagger>
               <div className="mt-5">
                 <Pager
                   page={current.page}
@@ -486,73 +534,137 @@ export function AccountsPage() {
             </>
           )}
 
-          {selected.size > 0 && (
-            <div
-              role="toolbar"
-              aria-label="Bulk actions"
-              className="fixed bottom-5 left-1/2 z-20 flex max-w-[calc(100vw-24px)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-[18px] border border-line-3 bg-elevated/95 px-3 py-2 shadow-[0_16px_40px_rgb(0_0_0/0.55)] backdrop-blur-md"
-            >
-              <span className="px-1.5 text-[13px] font-semibold num">{selected.size} selected</span>
-              <span aria-hidden className="mx-0.5 h-5 w-px bg-line-3" />
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => bulk.mutate("probe")}
-                disabled={bulk.isPending}
+          <AnimatePresence>
+            {selected.size > 0 && (
+              <motion.div
+                role="toolbar"
+                aria-label="Bulk actions"
+                initial={reduce ? false : { opacity: 0, y: 16 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={reduce ? undefined : { opacity: 0, y: 12 }}
+                transition={{ duration: 0.24, ease: easeOutExpo }}
+                className="fixed bottom-5 left-1/2 z-20 flex max-w-[calc(100vw-24px)] -translate-x-1/2 flex-col items-center gap-2 rounded-[16px] border border-line-3 bg-elevated/95 px-3 py-2 shadow-[0_16px_40px_rgb(0_0_0/0.6)] backdrop-blur-md"
               >
-                <RefreshCw size={13} />
-                Probe
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => bulk.mutate("paused")}
-                disabled={bulk.isPending}
-              >
-                <Pause size={13} />
-                Pause
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => bulk.mutate("active")}
-                disabled={bulk.isPending}
-              >
-                <Play size={13} />
-                Resume
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => bulk.mutate("up")} disabled={bulk.isPending}>
-                <ArrowUp size={13} />
-                Move up
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => bulk.mutate("down")} disabled={bulk.isPending}>
-                <ArrowDown size={13} />
-                Move down
-              </Button>
-              <Button
-                size="sm"
-                variant="danger"
-                onClick={() => setBulkDelete(true)}
-                disabled={bulk.isPending}
-              >
-                <Trash2 size={13} />
-                Remove
-              </Button>
-              <button
-                type="button"
-                onClick={() => setSelected(new Set())}
-                aria-label="Clear selection"
-                className="grid size-7 place-items-center rounded-lg text-fg-3 hover:bg-panel-2 hover:text-fg"
-              >
-                <X size={14} />
-              </button>
-              {bulkMessage && (
-                <p role="alert" className="w-full px-1 text-center text-xs text-bad">
-                  {bulkMessage}
-                </p>
-              )}
-            </div>
-          )}
+                <div className="flex flex-wrap items-center justify-center gap-1.5">
+                  <span className="px-1.5 text-[13px] font-semibold num">{selected.size} selected</span>
+                  <span aria-hidden className="mx-0.5 h-5 w-px bg-line-3" />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => bulk.mutate("probe")}
+                    disabled={bulk.isPending}
+                  >
+                    <Activity size={13} />
+                    Probe
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => bulk.mutate("paused")}
+                    disabled={bulk.isPending}
+                  >
+                    <Pause size={13} />
+                    Pause
+                  </Button>
+                  {hasPausedSelected && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => bulk.mutate("active")}
+                      disabled={bulk.isPending}
+                    >
+                      <Play size={13} />
+                      Resume
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-expanded={priorityOpen}
+                    onClick={() => setPriorityOpen((v) => !v)}
+                    disabled={bulk.isPending}
+                  >
+                    <ArrowUpDown size={13} />
+                    Priority
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    onClick={() => setBulkDelete(true)}
+                    disabled={bulk.isPending}
+                  >
+                    <Trash2 size={13} />
+                    Remove
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelected(new Set());
+                      setPriorityOpen(false);
+                    }}
+                    aria-label="Clear selection"
+                    className="grid size-7 place-items-center rounded-lg text-fg-3 hover:bg-panel-2 hover:text-fg"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+
+                {priorityOpen && (
+                  <div className="flex flex-wrap items-center justify-center gap-2 border-t border-line-2 pt-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => bulk.mutate("up")}
+                      disabled={bulk.isPending}
+                    >
+                      <ArrowUp size={13} />
+                      +1
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => bulk.mutate("down")}
+                      disabled={bulk.isPending}
+                    >
+                      <ArrowDown size={13} />
+                      -1
+                    </Button>
+                    <div className="flex items-center gap-1.5">
+                      <label htmlFor="bulk-priority-input" className="text-xs text-fg-3">
+                        Set:
+                      </label>
+                      <input
+                        id="bulk-priority-input"
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={bulkPriority}
+                        onChange={(e) => setBulkPriority(e.target.value)}
+                        className="h-8 w-16 rounded-lg border border-line-2 bg-panel px-2 text-xs text-fg num focus:border-lime focus:outline-none"
+                      />
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={bulk.isPending}
+                        onClick={() => {
+                          const n = Math.max(0, Math.trunc(Number(bulkPriority) || 0));
+                          bulk.mutate({ kind: "priority", value: n });
+                        }}
+                      >
+                        Apply
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {bulkMessage && (
+                  <p role="alert" className="w-full px-1 text-center text-xs text-bad">
+                    {bulkMessage}
+                  </p>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
         </>
       )}
 

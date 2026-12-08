@@ -4,6 +4,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiError, isUnauthorized } from "./lib/api";
 import { routeTree } from "./routeTree.gen";
+import { MotionProvider } from "./ui/motion";
 import "./styles.css";
 
 function onAuthLost(err: unknown) {
@@ -45,7 +46,9 @@ if (root) {
   createRoot(root).render(
     <StrictMode>
       <QueryClientProvider client={queryClient}>
-        <RouterProvider router={router} />
+        <MotionProvider>
+          <RouterProvider router={router} />
+        </MotionProvider>
       </QueryClientProvider>
     </StrictMode>,
   );

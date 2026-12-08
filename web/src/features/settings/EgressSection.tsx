@@ -17,8 +17,8 @@ export function EgressSection() {
   return (
     <Section
       id="egress"
-      title="Egress per provider"
-      description="Where upstream calls leave from. Send a provider's traffic through a dedicated proxy."
+      title="Per-provider egress"
+      description="Route IP-restricted providers through a dedicated proxy or residential tunnel. Leave blank for direct egress."
     >
       {egress.isPending ? (
         <Skeleton className="h-24" />
@@ -66,55 +66,65 @@ function EgressForm({ initial, providers }: { initial: EgressSettings; providers
 
   return (
     <form onSubmit={submit} noValidate>
-      <div className="flex flex-col gap-2">
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         {providers.map((p) => {
           const stored = initial[p];
           const e = edits[p];
           const value = e?.value ?? "";
           const clearing = e?.clear ?? false;
           const error = e && !clearing ? proxyUrlError(value) : null;
+          const hasProxy = !clearing && (Boolean(value.trim()) || Boolean(stored?.proxy_url_set));
           const state = clearing
             ? "will be removed"
             : stored?.proxy_url_set
               ? `Proxy •••${stored.proxy_url_hint ?? ""}`
               : "Direct";
           return (
-            <div key={p} className="flex flex-col gap-1.5 rounded-[12px] bg-panel-2 px-3 py-2">
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
-                <div className="flex min-w-0 items-center gap-2.5 sm:w-[176px] sm:shrink-0">
-                  <ProviderLogo kind={p} name={kindLabel(p)} size={24} />
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-[13px] font-semibold leading-tight">{kindLabel(p)}</p>
-                    <p className="truncate text-[11px] text-fg-3 num">{state}</p>
-                  </div>
+            <div
+              key={p}
+              className={`flex flex-col gap-2 rounded-[13px] border p-3 transition-colors ${
+                hasProxy ? "border-lime/30 bg-olive-tint/60" : "border-line bg-panel-2/60"
+              }`}
+            >
+              <div className="flex items-center gap-2.5">
+                <ProviderLogo kind={p} name={kindLabel(p)} size={26} />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-[13px] font-semibold leading-tight text-fg">{kindLabel(p)}</p>
+                  <p
+                    className={`truncate text-[11.5px] num ${
+                      clearing ? "text-warn" : hasProxy ? "font-medium text-lime" : "text-fg-3"
+                    }`}
+                  >
+                    {state}
+                  </p>
                 </div>
-                <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                  <TextInput
-                    aria-label={`Proxy URL for ${kindLabel(p)}`}
-                    value={clearing ? "" : value}
-                    onChange={(e2) => edit(p, { value: e2.target.value, clear: false })}
-                    placeholder={
-                      stored?.proxy_url_set ? "New proxy URL (blank keeps current)" : "Direct (or socks5://…)"
+              </div>
+              <div className="flex min-w-0 items-center gap-1.5">
+                <TextInput
+                  aria-label={`Proxy URL for ${kindLabel(p)}`}
+                  value={clearing ? "" : value}
+                  onChange={(e2) => edit(p, { value: e2.target.value, clear: false })}
+                  placeholder={
+                    stored?.proxy_url_set ? "New proxy URL (blank keeps)" : "Direct (or socks5://…)"
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  disabled={clearing}
+                  invalid={!!error}
+                  className="h-8 min-w-0 flex-1 bg-panel text-xs"
+                />
+                {stored?.proxy_url_set && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-8 px-2"
+                    onClick={() =>
+                      clearing ? edit(p, { value: "", clear: false }) : edit(p, { value: "", clear: true })
                     }
-                    spellCheck={false}
-                    autoComplete="off"
-                    disabled={clearing}
-                    invalid={!!error}
-                    className="h-8 min-w-0 flex-1 bg-panel text-xs"
-                  />
-                  {stored?.proxy_url_set && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-8 px-2"
-                      onClick={() =>
-                        clearing ? edit(p, { value: "", clear: false }) : edit(p, { value: "", clear: true })
-                      }
-                    >
-                      {clearing ? "Undo" : "Clear"}
-                    </Button>
-                  )}
-                </div>
+                  >
+                    {clearing ? "Undo" : "Clear"}
+                  </Button>
+                )}
               </div>
               {error && (
                 <p role="alert" className="text-xs text-bad">

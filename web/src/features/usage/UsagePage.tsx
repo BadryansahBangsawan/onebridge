@@ -1,26 +1,37 @@
 import { useQuery } from "@tanstack/react-query";
-import { ChartSpline, TrendingDown, TrendingUp } from "lucide-react";
-import { useState } from "react";
+import { ChartSpline, KeyRound, TrendingDown, TrendingUp } from "lucide-react";
+import { useMemo, useState } from "react";
 import type { UsageDay } from "../../lib/api";
 import { formatMs, kindColor, kindLabel } from "../../lib/entities";
 import { compact, exact, formatDay, formatPercent, safeShare, totalTokens } from "../../lib/observe";
-import { providersQuery, usageQuery } from "../../lib/queries";
+import { keysQuery, providersQuery } from "../../lib/queries";
 import { Heatmap, HeatmapLegend } from "../../ui/Chart";
+import {
+  CountUp,
+  easeOutExpo,
+  motion,
+  Reveal,
+  Stagger,
+  StaggerItem,
+  useReducedMotion,
+} from "../../ui/motion";
 import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 import { Segmented } from "../../ui/Segmented";
 import { Empty, ErrorState, Skeleton } from "../../ui/States";
 import { shortModelName } from "../logs/RequestTable";
+import { type UsageDailyByProvider, type UsagePerformanceModel, v3UsageQuery } from "./api";
 
-const SERIES = [
+const TOKEN_SERIES = [
   { key: "tokens_in", label: "In", color: "#7aa2ff" },
   { key: "tokens_out", label: "Out", color: "#2dd4bf" },
   { key: "tokens_cached", label: "Cached", color: "#f472b6" },
   { key: "tokens_reasoning", label: "Reasoning", color: "#a78bfa" },
 ] as const;
 
-type Days = 7 | 30 | 112;
+type RangeDays = 7 | 30 | 90;
+type PerfTab = "model" | "key";
 
 const dayTotal = (d: UsageDay) =>
   totalTokens({
@@ -30,21 +41,76 @@ const dayTotal = (d: UsageDay) =>
     reasoning: d.tokens_reasoning,
   });
 
-function halfDelta(values: number[]): number | null {
-  if (values.length < 2) return null;
-  const mid = Math.floor(values.length / 2);
-  const first = values.slice(0, mid).reduce((a, b) => a + b, 0);
-  const second = values.slice(mid).reduce((a, b) => a + b, 0);
-  if (first <= 0) return null;
-  return Math.round(((second - first) / first) * 100);
+function pctDelta(current: number, previous: number | null | undefined): number | null {
+  if (previous == null || !Number.isFinite(previous) || previous <= 0) return null;
+  return Math.round(((current - previous) / previous) * 100);
+}
+
+function ppDelta(current: number, previous: number | null | undefined): number | null {
+  if (previous == null || !Number.isFinite(previous)) return null;
+  return Math.round((current - previous) * 1000) / 10;
+}
+
+function msDelta(current: number | null | undefined, previous: number | null | undefined): number | null {
+  if (current == null || previous == null || !Number.isFinite(current) || !Number.isFinite(previous)) {
+    return null;
+  }
+  return Math.round(current - previous);
+}
+
+function formatMsDelta(deltaMs: number): string {
+  const sign = deltaMs > 0 ? "+" : "-";
+  const abs = Math.abs(deltaMs);
+  if (abs >= 1000) return `${sign}${(abs / 1000).toFixed(2)}s`;
+  if (abs >= 100) return `${sign}${(abs / 1000).toFixed(2)}s`;
+  return `${sign}${abs}ms`;
+}
+
+function formatSuccessPct(rate: number): string {
+  if (!Number.isFinite(rate)) return "—";
+  const pct = rate * 100;
+  if (pct <= 0) return "0%";
+  if (pct >= 100) return "100%";
+  return `${Math.round(pct * 10) / 10}%`;
+}
+
+/** Pad daily heatmap series to a contiguous 16-week Monday-aligned calendar grid. */
+function padHeatmapDays(
+  days: { day: string; value: number }[],
+  weeks = 16,
+): { day: string; value: number }[] {
+  const targetLen = weeks * 7;
+  const byDay = new Map(days.map((d) => [d.day, d.value]));
+  const lastRaw = days.at(-1)?.day;
+  const endDate = lastRaw ? new Date(`${lastRaw}T00:00:00Z`) : new Date();
+  if (Number.isNaN(endDate.getTime())) return days;
+  const endUtc = Date.UTC(endDate.getUTCFullYear(), endDate.getUTCMonth(), endDate.getUTCDate());
+  const startRaw = endUtc - (targetLen - 1) * 86_400_000;
+  const startDayOfWeek = (new Date(startRaw).getUTCDay() + 6) % 7;
+  const startUtc = startRaw - startDayOfWeek * 86_400_000;
+  const totalDays = Math.max(targetLen, Math.floor((endUtc - startUtc) / 86_400_000) + 1);
+  const out: { day: string; value: number }[] = [];
+  for (let i = 0; i < totalDays; i++) {
+    const key = new Date(startUtc + i * 86_400_000).toISOString().slice(0, 10);
+    out.push({ day: key, value: byDay.get(key) ?? 0 });
+  }
+  return out;
 }
 
 export function UsagePage() {
-  const [days, setDays] = useState<Days>(30);
+  const [days, setDays] = useState<RangeDays>(30);
   const [provider, setProvider] = useState("");
-  const usage = useQuery(usageQuery(days, provider || undefined));
-  const heatmap = useQuery(usageQuery(112, provider || undefined));
+  const [keyId, setKeyId] = useState("");
+  const [perfTab, setPerfTab] = useState<PerfTab>("model");
+  const [hoveredDay, setHoveredDay] = useState<string | null>(null);
+  const reduceMotion = useReducedMotion();
+
+  const usage = useQuery(v3UsageQuery(days, provider || undefined, keyId || undefined));
+  const heatmap = useQuery(v3UsageQuery(112, provider || undefined, keyId || undefined));
   const providers = useQuery(providersQuery);
+  const keys = useQuery(keysQuery);
+
+  const keyOptions = useMemo(() => (keys.data ?? []).filter((k) => k.revoked_at_ms === null), [keys.data]);
 
   const header = (
     <PageHeader
@@ -54,11 +120,11 @@ export function UsagePage() {
           <Segmented
             ariaLabel="Usage timeframe"
             value={String(days)}
-            onChange={(v) => setDays(Number(v) as Days)}
+            onChange={(v) => setDays(Number(v) as RangeDays)}
             options={[
               { value: "7", label: "7d" },
               { value: "30", label: "30d" },
-              { value: "112", label: "16w" },
+              { value: "90", label: "90d" },
             ]}
           />
           <label className="hidden items-center gap-2 text-xs text-fg-3 sm:flex">
@@ -77,15 +143,69 @@ export function UsagePage() {
               ))}
             </select>
           </label>
+          <label className="hidden items-center gap-2 text-xs text-fg-3 md:flex">
+            <span className="sr-only">API key</span>
+            <select
+              aria-label="Filter by API key"
+              value={keyId}
+              onChange={(e) => setKeyId(e.target.value)}
+              className="h-[38px] rounded-xl border border-line bg-panel pl-3 pr-8 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none"
+            >
+              <option value="">All API keys</option>
+              {keyOptions.map((k) => (
+                <option key={k.id} value={k.id}>
+                  {k.name}
+                </option>
+              ))}
+            </select>
+          </label>
         </>
       }
     />
+  );
+
+  const mobileFilters = (
+    <div className="mb-3 grid grid-cols-2 gap-2 md:hidden">
+      <label className="flex items-center gap-2 text-xs text-fg-3 sm:hidden">
+        <span className="sr-only">Provider</span>
+        <select
+          aria-label="Filter by provider (mobile)"
+          value={provider}
+          onChange={(e) => setProvider(e.target.value)}
+          className="h-[36px] w-full rounded-xl border border-line bg-panel pl-3 pr-8 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none"
+        >
+          <option value="">All providers</option>
+          {(providers.data ?? []).map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.display || p.id}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="flex items-center gap-2 text-xs text-fg-3">
+        <span className="sr-only">API key</span>
+        <select
+          aria-label="Filter by API key (mobile)"
+          value={keyId}
+          onChange={(e) => setKeyId(e.target.value)}
+          className="h-[36px] w-full rounded-xl border border-line bg-panel pl-3 pr-8 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none"
+        >
+          <option value="">All API keys</option>
+          {keyOptions.map((k) => (
+            <option key={k.id} value={k.id}>
+              {k.name}
+            </option>
+          ))}
+        </select>
+      </label>
+    </div>
   );
 
   if (usage.isPending) {
     return (
       <Page>
         {header}
+        {mobileFilters}
         <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4" role="status" aria-label="Loading usage">
           {["tokens", "requests", "success", "ttft"].map((k) => (
             <Skeleton key={k} className="h-[112px]" />
@@ -107,6 +227,7 @@ export function UsagePage() {
     return (
       <Page>
         {header}
+        {mobileFilters}
         <section className="panel">
           <ErrorState error={usage.error} onRetry={() => usage.refetch()} retrying={usage.isFetching} />
         </section>
@@ -121,10 +242,11 @@ export function UsagePage() {
     return (
       <Page>
         {header}
+        {mobileFilters}
         <section className="panel">
           <Empty icon={<ChartSpline size={20} />} title="No usage yet">
-            {provider
-              ? `This provider has no requests in the last ${days} days.`
+            {provider || keyId
+              ? `No requests matched these filters in the last ${days} days.`
               : "Token totals, daily heat and per-model performance build up from the request log."}
           </Empty>
         </section>
@@ -145,64 +267,153 @@ export function UsagePage() {
     reasoning: u.totals.tokens_reasoning,
   });
   const successRate = Math.max(0, 1 - u.totals.error_rate);
-  const trend = u.daily.slice(-30);
-  const trendMax = Math.max(1, ...trend.map(dayTotal));
+  const errorCount = Math.round(u.totals.requests * u.totals.error_rate);
+  const reqPerDay = Math.round(u.totals.requests / Math.max(1, days));
+  const rangeLabel = `${days} days`;
+
+  // Real period-over-period deltas from `previous` (hidden when server omits `previous`)
+  const prev = u.previous ?? null;
+  const tokensDelta = prev ? pctDelta(tokens, prev.tokens) : null;
+  const reqDelta = prev ? pctDelta(u.totals.requests, prev.requests) : null;
+  const successDelta = prev ? ppDelta(successRate, prev.success_rate) : null;
+  const ttftDelta = prev ? msDelta(u.totals.ttft_p50_ms, prev.ttft_p50_ms) : null;
+
   const shareTotal = u.by_provider.reduce((s, p) => s + p.tokens, 0);
   const shareByTokens = shareTotal > 0;
   const shareSum = shareByTokens ? shareTotal : u.by_provider.reduce((s, p) => s + p.requests, 0);
-  const rangeLabel = days === 112 ? "16 weeks" : `${days} days`;
 
-  const heatmapDays = heatmap.data?.daily ?? u.daily;
-  const tokensDelta = halfDelta(u.daily.map(dayTotal));
-  const reqDelta = halfDelta(u.daily.map((d) => d.requests));
+  const heatmapDays = padHeatmapDays(
+    (heatmap.data?.daily ?? u.daily).map((d) => ({ day: d.day, value: dayTotal(d) })),
+    16,
+  );
+
+  // Stacked Daily tokens: prefer v3 `daily_by_provider`, fallback to `u.daily` In/Out/Cached/Reasoning
+  const hasDailyByProvider = Array.isArray(u.daily_by_provider) && u.daily_by_provider.length > 0;
+
+  const providerStack = (() => {
+    if (!hasDailyByProvider) return null;
+    const rows = u.daily_by_provider as UsageDailyByProvider[];
+    const totalsByProvider = new Map<string, number>();
+    const dayMap = new Map<string, Map<string, number>>();
+    for (const d of u.daily) {
+      dayMap.set(d.day, new Map());
+    }
+    for (const item of rows) {
+      totalsByProvider.set(item.provider, (totalsByProvider.get(item.provider) ?? 0) + item.tokens);
+      const bucket = dayMap.get(item.day) ?? new Map<string, number>();
+      bucket.set(item.provider, (bucket.get(item.provider) ?? 0) + item.tokens);
+      dayMap.set(item.day, bucket);
+    }
+    const orderedProviders = [...totalsByProvider.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+    const orderedDays = [...dayMap.keys()].sort().slice(-30);
+    const series = orderedDays.map((day) => {
+      const bucket = dayMap.get(day) ?? new Map<string, number>();
+      const segments = orderedProviders
+        .map((p) => ({ provider: p, tokens: bucket.get(p) ?? 0 }))
+        .filter((seg) => seg.tokens > 0);
+      const total = segments.reduce((sum, seg) => sum + seg.tokens, 0);
+      return { day, total, segments };
+    });
+    const max = Math.max(1, ...series.map((s) => s.total));
+    return { providers: orderedProviders, series, max };
+  })();
+
+  const fallbackTrend = u.daily.slice(-30);
+  const fallbackMax = Math.max(1, ...fallbackTrend.map(dayTotal));
+  const chartDays = providerStack ? providerStack.series.map((s) => s.day) : fallbackTrend.map((d) => d.day);
+  const chartMax = providerStack ? providerStack.max : fallbackMax;
+
   const xTicks = (
-    trend.length >= 5
+    chartDays.length >= 5
       ? [
-          trend[0],
-          trend[Math.floor(trend.length * 0.25)],
-          trend[Math.floor(trend.length * 0.5)],
-          trend[Math.floor(trend.length * 0.75)],
-          trend.at(-1),
-        ].filter((d): d is UsageDay => Boolean(d))
-      : trend
+          chartDays[0],
+          chartDays[Math.floor(chartDays.length * 0.25)],
+          chartDays[Math.floor(chartDays.length * 0.5)],
+          chartDays[Math.floor(chartDays.length * 0.75)],
+          chartDays.at(-1),
+        ].filter((d): d is string => Boolean(d))
+      : chartDays
   )
-    .filter((d, i, arr) => arr.findIndex((x) => x.day === d.day) === i)
-    .map((d) => ({ day: d.day, label: formatDay(d.day) }));
+    .filter((d, i, arr) => arr.indexOf(d) === i)
+    .map((day) => ({ day, label: formatDay(day) }));
+
+  // Performance rows: prefer v3 `performance.by_model` / `performance.by_key`, fallback to `u.by_model`
+  const modelPerfRows: UsagePerformanceModel[] = u.performance?.by_model
+    ? u.performance.by_model
+    : u.by_model.map((m) => ({
+        provider: m.provider,
+        model: m.model,
+        requests: m.requests,
+        success_rate: m.success_rate,
+        ttft_p50_ms: m.ttft_p50_ms,
+        tok_s: m.tokens_per_s,
+      }));
+  const hasByKey = u.performance?.by_key !== undefined;
+  const activePerfTab: PerfTab = hasByKey ? perfTab : "model";
+  const keyPerfRows = u.performance?.by_key ?? [];
+  const detailCapped = u.detail_days != null && u.detail_days < days;
 
   return (
     <Page>
       {header}
+      {mobileFilters}
 
-      <div className="mb-3 sm:hidden">
-        <label className="flex items-center gap-2 text-xs text-fg-3">
-          <span className="sr-only">Provider</span>
-          <select
-            aria-label="Filter by provider (mobile)"
-            value={provider}
-            onChange={(e) => setProvider(e.target.value)}
-            className="h-[36px] w-full rounded-xl border border-line bg-panel pl-3 pr-8 text-[13px] text-fg-2 focus:border-lime/50 focus:outline-none"
-          >
-            <option value="">All providers</option>
-            {(providers.data ?? []).map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.display || p.id}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
+      <Stagger className="grid grid-cols-2 gap-2.5 sm:gap-4 lg:grid-cols-4">
+        <StaggerItem>
+          <UsageKpi
+            label="Tokens"
+            value={<CountUp value={tokens} format={compact} />}
+            delta={
+              tokensDelta != null
+                ? { text: `${tokensDelta >= 0 ? "+" : ""}${tokensDelta}%`, good: tokensDelta >= 0 }
+                : null
+            }
+            subtext={`${rangeLabel} · excl. cached`}
+          />
+        </StaggerItem>
+        <StaggerItem>
+          <UsageKpi
+            label="Requests"
+            value={<CountUp value={u.totals.requests} format={exact} />}
+            delta={
+              reqDelta != null
+                ? { text: `${reqDelta >= 0 ? "+" : ""}${reqDelta}%`, good: reqDelta >= 0 }
+                : null
+            }
+            subtext={`${exact(reqPerDay)} / day avg`}
+          />
+        </StaggerItem>
+        <StaggerItem>
+          <UsageKpi
+            label="Success rate"
+            value={<CountUp value={successRate} format={formatSuccessPct} />}
+            delta={
+              successDelta != null
+                ? { text: `${successDelta >= 0 ? "+" : ""}${successDelta}%`, good: successDelta >= 0 }
+                : null
+            }
+            subtext={`${exact(errorCount)} ${errorCount === 1 ? "error" : "errors"}`}
+          />
+        </StaggerItem>
+        <StaggerItem>
+          <UsageKpi
+            label="TTFT p50"
+            value={u.totals.ttft_p50_ms == null ? "—" : formatMs(u.totals.ttft_p50_ms)}
+            delta={ttftDelta != null ? { text: formatMsDelta(ttftDelta), good: ttftDelta <= 0 } : null}
+            subtext={
+              ttftDelta != null
+                ? ttftDelta <= 0
+                  ? `Faster than prev ${days}d`
+                  : `Slower than prev ${days}d`
+                : detailCapped
+                  ? `Last ${u.detail_days}d detail`
+                  : `Median first token`
+            }
+          />
+        </StaggerItem>
+      </Stagger>
 
-      <div className="grid grid-cols-2 gap-2.5 sm:gap-4 lg:grid-cols-4">
-        <UsageKpi label="Tokens" value={compact(tokens)} delta={tokensDelta} />
-        <UsageKpi label="Requests" value={exact(u.totals.requests)} delta={reqDelta} />
-        <UsageKpi label="Success rate" value={formatPercent(successRate)} />
-        <UsageKpi
-          label="TTFT p50"
-          value={u.totals.ttft_p50_ms == null ? "—" : formatMs(u.totals.ttft_p50_ms)}
-        />
-      </div>
-
-      <div className="mt-4 grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_372px]">
+      <Reveal delay={0.05} className="mt-4 grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_372px]">
         <section className="panel flex h-full flex-col p-4 sm:p-[22px]" aria-labelledby="heatmap-title">
           <div className="mb-3 flex items-center justify-between gap-3 sm:mb-4 sm:items-end">
             <div>
@@ -216,44 +427,48 @@ export function UsagePage() {
               <HeatmapLegend />
             </div>
           </div>
-          <Heatmap
-            days={heatmapDays.map((d) => ({ day: d.day, value: dayTotal(d) }))}
-            format={(n) => `${exact(n)} tokens`}
-            showLegend={false}
-          />
+          <Heatmap days={heatmapDays} format={(n) => `${exact(n)} tokens`} showLegend={false} />
         </section>
 
         <section className="panel flex h-full flex-col p-4 sm:p-[22px]" aria-labelledby="share-title">
-          <h2 id="share-title" className="text-[15px] font-semibold sm:text-base">
-            By provider
-          </h2>
-          <p className="mt-0.5 hidden text-xs text-fg-3 sm:block">
-            {shareByTokens ? `${compact(tokens)} tokens · ${rangeLabel}` : `By requests · ${rangeLabel}`}
-          </p>
+          <div className="flex items-baseline justify-between gap-2">
+            <h2 id="share-title" className="text-[15px] font-semibold sm:text-base">
+              By provider
+            </h2>
+            <p className="text-xs text-fg-3 num">
+              {shareByTokens ? `${compact(tokens)} tokens · ${rangeLabel}` : `By requests · ${rangeLabel}`}
+            </p>
+          </div>
           {u.by_provider.length === 0 ? (
             <PanelEmpty>No provider breakdown for this range.</PanelEmpty>
           ) : (
             <>
               <div
-                className="mt-3 flex h-2 w-full gap-[3px] sm:mt-4 sm:h-2.5"
+                className="mt-3.5 flex h-2 w-full gap-[3px] sm:mt-4 sm:h-2.5"
                 role="img"
                 aria-label="Provider share"
               >
-                {u.by_provider.map((p) => (
-                  <div
-                    key={p.provider}
-                    className="h-full rounded-[5px]"
-                    style={{
-                      width: `${safeShare(shareByTokens ? p.tokens : p.requests, shareSum)}%`,
-                      background: kindColor(providerKind(p.provider)),
-                    }}
-                    title={`${providerName(p.provider)}: ${formatPercent(
-                      shareSum > 0 ? (shareByTokens ? p.tokens : p.requests) / shareSum : 0,
-                    )}`}
-                  />
-                ))}
+                {u.by_provider.map((p) => {
+                  const pct = safeShare(shareByTokens ? p.tokens : p.requests, shareSum);
+                  return (
+                    <motion.div
+                      key={p.provider}
+                      initial={reduceMotion ? false : { scaleX: 0 }}
+                      animate={{ scaleX: 1 }}
+                      transition={{ duration: 0.55, ease: easeOutExpo }}
+                      className="h-full origin-left rounded-[5px]"
+                      style={{
+                        width: `${pct}%`,
+                        background: kindColor(providerKind(p.provider)),
+                      }}
+                      title={`${providerName(p.provider)}: ${formatPercent(
+                        shareSum > 0 ? (shareByTokens ? p.tokens : p.requests) / shareSum : 0,
+                      )}`}
+                    />
+                  );
+                })}
               </div>
-              <ul className="mt-3 flex flex-col gap-1.5 sm:mt-4 sm:gap-2">
+              <ul className="mt-3.5 flex flex-col gap-1.5 sm:mt-4 sm:gap-2">
                 {u.by_provider.map((p) => (
                   <li key={p.provider} className="flex items-center gap-2.5 py-0.5 text-[13px]">
                     <ProviderLogo kind={providerKind(p.provider)} name={providerName(p.provider)} size={24} />
@@ -272,68 +487,124 @@ export function UsagePage() {
             </>
           )}
         </section>
-      </div>
+      </Reveal>
 
-      <div className="mt-4 grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_440px]">
+      <Reveal delay={0.1} className="mt-4 grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_440px]">
         <section className="panel hidden h-full flex-col p-[22px] md:flex" aria-labelledby="trend-title">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <h2 id="trend-title" className="text-base font-semibold">
                 Daily tokens
               </h2>
-              <p className="mt-0.5 text-xs text-fg-3">Stacked token types · last {trend.length} days</p>
+              <p className="mt-0.5 text-xs text-fg-3">
+                {providerStack
+                  ? `Stacked by provider · last ${providerStack.series.length} days`
+                  : `Stacked token types · last ${fallbackTrend.length} days`}
+              </p>
             </div>
             <div className="flex flex-wrap items-center gap-3.5 text-xs text-fg-2">
-              {SERIES.map((s) => (
-                <span key={s.key} className="inline-flex items-center gap-1.5">
-                  <span aria-hidden className="size-2 rounded-[2px]" style={{ background: s.color }} />
-                  {s.label}
-                </span>
-              ))}
+              {providerStack
+                ? providerStack.providers.map((p) => (
+                    <span key={p} className="inline-flex items-center gap-1.5">
+                      <span
+                        aria-hidden
+                        className="size-2 rounded-[2px]"
+                        style={{ background: kindColor(providerKind(p)) }}
+                      />
+                      {providerName(p)}
+                    </span>
+                  ))
+                : TOKEN_SERIES.map((s) => (
+                    <span key={s.key} className="inline-flex items-center gap-1.5">
+                      <span aria-hidden className="size-2 rounded-[2px]" style={{ background: s.color }} />
+                      {s.label}
+                    </span>
+                  ))}
             </div>
           </div>
 
           <div className="mt-5 flex flex-1 items-stretch gap-3">
             <div className="flex flex-col justify-between pb-6 text-[11px] text-fg-3 num">
-              <span>{compact(trendMax)}</span>
-              {trendMax > 3 && <span>{compact(Math.round(trendMax * 0.75))}</span>}
-              {trendMax > 1 && <span>{compact(Math.round(trendMax * 0.5))}</span>}
-              {trendMax > 3 && <span>{compact(Math.round(trendMax * 0.25))}</span>}
+              <span>{compact(chartMax)}</span>
+              {chartMax > 3 && <span>{compact(Math.round(chartMax * 0.75))}</span>}
+              {chartMax > 1 && <span>{compact(Math.round(chartMax * 0.5))}</span>}
+              {chartMax > 3 && <span>{compact(Math.round(chartMax * 0.25))}</span>}
               <span>0</span>
             </div>
             <div className="flex flex-1 flex-col">
               <div
-                className="flex h-[320px] flex-1 items-end gap-[5px]"
+                className="flex h-[220px] items-end gap-[4px]"
                 role="img"
-                aria-label="Daily token trend"
+                aria-label={providerStack ? "Daily tokens stacked by provider" : "Daily token trend"}
               >
-                {trend.map((d) => {
-                  const total = dayTotal(d);
-                  return (
-                    <div
-                      key={d.day}
-                      className="flex h-full flex-1 flex-col-reverse justify-start gap-[2px]"
-                      title={`${formatDay(d.day)}: ${exact(total)} tokens (${SERIES.map(
-                        (s) => `${s.label} ${exact(d[s.key])}`,
-                      ).join(", ")})`}
-                    >
-                      {SERIES.map((s) =>
-                        d[s.key] > 0 ? (
+                {providerStack
+                  ? providerStack.series.map((d, idx) => (
+                      <motion.div
+                        key={d.day}
+                        initial={reduceMotion ? false : { scaleY: 0 }}
+                        animate={{ scaleY: 1 }}
+                        transition={{
+                          duration: 0.45,
+                          delay: Math.min(idx * 0.015, 0.35),
+                          ease: easeOutExpo,
+                        }}
+                        onMouseEnter={() => setHoveredDay(d.day)}
+                        onMouseLeave={() => setHoveredDay((cur) => (cur === d.day ? null : cur))}
+                        className={`flex h-full flex-1 origin-bottom flex-col-reverse justify-start gap-[2px] transition-opacity ${
+                          hoveredDay && hoveredDay !== d.day ? "opacity-55" : "opacity-100"
+                        }`}
+                        title={`${formatDay(d.day)}: ${exact(d.total)} tokens (${d.segments
+                          .map((seg) => `${providerName(seg.provider)} ${exact(seg.tokens)}`)
+                          .join(", ")})`}
+                      >
+                        {[...d.segments].reverse().map((seg) => (
                           <div
-                            key={s.key}
+                            key={seg.provider}
                             className="rounded-[3px]"
                             style={{
-                              height: `${(d[s.key] / trendMax) * 100}%`,
-                              background: s.color,
-                              opacity: 0.85,
+                              height: `${(seg.tokens / chartMax) * 100}%`,
+                              background: kindColor(providerKind(seg.provider)),
+                              opacity: 0.88,
                               minHeight: 3,
                             }}
                           />
-                        ) : null,
-                      )}
-                    </div>
-                  );
-                })}
+                        ))}
+                      </motion.div>
+                    ))
+                  : fallbackTrend.map((d, idx) => {
+                      const total = dayTotal(d);
+                      return (
+                        <motion.div
+                          key={d.day}
+                          initial={reduceMotion ? false : { scaleY: 0 }}
+                          animate={{ scaleY: 1 }}
+                          transition={{
+                            duration: 0.45,
+                            delay: Math.min(idx * 0.015, 0.35),
+                            ease: easeOutExpo,
+                          }}
+                          className="flex h-full flex-1 origin-bottom flex-col-reverse justify-start gap-[2px]"
+                          title={`${formatDay(d.day)}: ${exact(total)} tokens (${TOKEN_SERIES.map(
+                            (s) => `${s.label} ${exact(d[s.key])}`,
+                          ).join(", ")})`}
+                        >
+                          {TOKEN_SERIES.map((s) =>
+                            d[s.key] > 0 ? (
+                              <div
+                                key={s.key}
+                                className="rounded-[3px]"
+                                style={{
+                                  height: `${(d[s.key] / chartMax) * 100}%`,
+                                  background: s.color,
+                                  opacity: 0.85,
+                                  minHeight: 3,
+                                }}
+                              />
+                            ) : null,
+                          )}
+                        </motion.div>
+                      );
+                    })}
               </div>
               {xTicks.length > 0 && (
                 <div className="mt-2.5 flex items-center justify-between text-[11px] text-fg-3 num">
@@ -348,60 +619,130 @@ export function UsagePage() {
 
         <section
           className="panel flex h-full flex-col overflow-hidden p-4 sm:p-[22px]"
-          aria-labelledby="models-title"
+          aria-labelledby="perf-title"
         >
-          <div className="mb-3">
-            <h2 id="models-title" className="text-[15px] font-semibold sm:text-base">
-              Per model
-            </h2>
-            <p className="mt-0.5 text-xs text-fg-3">Speed and reliability · {rangeLabel}</p>
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <h2 id="perf-title" className="text-[15px] font-semibold sm:text-base">
+                Performance
+              </h2>
+              <p className="mt-0.5 text-xs text-fg-3">
+                {detailCapped
+                  ? `Per-request metrics · last ${u.detail_days}d`
+                  : `Speed and reliability · ${rangeLabel}`}
+              </p>
+            </div>
+            {hasByKey && (
+              <Segmented
+                surface="inset"
+                size="sm"
+                ariaLabel="Performance breakdown"
+                value={activePerfTab}
+                onChange={setPerfTab}
+                options={[
+                  { value: "model", label: "Per model" },
+                  { value: "key", label: "By key" },
+                ]}
+              />
+            )}
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-[13px]">
-              <thead>
-                <tr className="text-[11px] text-fg-3">
-                  <th className="py-2 pr-2 font-medium">Model</th>
-                  <th className="px-2 py-2 text-right font-medium whitespace-nowrap">TTFT</th>
-                  <th className="px-2 py-2 text-right font-medium whitespace-nowrap">tok/s</th>
-                  <th className="py-2 pl-2 text-right font-medium whitespace-nowrap">Success</th>
-                </tr>
-              </thead>
-              <tbody>
-                {u.by_model.slice(0, 10).map((m) => (
-                  <tr key={`${m.provider}-${m.model}`}>
-                    <td
-                      className="max-w-[220px] py-2 pr-2"
-                      title={`${providerName(m.provider)} · ${m.model}`}
+
+          {activePerfTab === "model" ? (
+            modelPerfRows.length === 0 ? (
+              <PanelEmpty>No model performance rows for this range.</PanelEmpty>
+            ) : (
+              <div className="flex flex-col gap-1.5 overflow-x-auto">
+                <div className="grid grid-cols-[minmax(0,1fr)_56px_48px_54px] gap-2 px-3 py-1 text-[11px] text-fg-3">
+                  <span>Model</span>
+                  <span className="text-right">TTFT</span>
+                  <span className="text-right">tok/s</span>
+                  <span className="text-right">Success</span>
+                </div>
+                <ul className="flex flex-col gap-1.5">
+                  {modelPerfRows.slice(0, 10).map((m) => (
+                    <li
+                      key={`${m.provider}-${m.model}`}
+                      title={`${providerName(m.provider)} · ${m.model} · ${exact(m.requests)} requests`}
+                      className="grid grid-cols-[minmax(0,1fr)_56px_48px_54px] items-center gap-2 rounded-[12px] border border-line bg-panel-2/50 px-3 py-2 text-[12.5px]"
                     >
-                      <div className="flex items-center gap-2.5">
+                      <div className="flex min-w-0 items-center gap-2">
                         <ProviderLogo
                           kind={providerKind(m.provider)}
                           name={providerName(m.provider)}
-                          size={24}
+                          size={22}
                         />
                         <span className="truncate font-medium text-fg">{shortModelName(m.model)}</span>
                       </div>
-                    </td>
-                    <td className="px-2 py-2 text-right whitespace-nowrap text-fg-2 num">
-                      {m.ttft_p50_ms == null ? "—" : formatMs(m.ttft_p50_ms)}
-                    </td>
-                    <td className="px-2 py-2 text-right whitespace-nowrap text-fg-2 num">
-                      {m.tokens_per_s == null ? "—" : Math.round(m.tokens_per_s)}
-                    </td>
-                    <td
-                      className={`py-2 pl-2 text-right font-semibold whitespace-nowrap num ${
-                        m.success_rate >= 0.95 ? "text-ok" : m.success_rate >= 0.8 ? "text-warn" : "text-bad"
+                      <span className="text-right whitespace-nowrap text-fg-2 num">
+                        {m.ttft_p50_ms == null ? "—" : formatMs(m.ttft_p50_ms)}
+                      </span>
+                      <span className="text-right whitespace-nowrap text-fg-2 num">
+                        {m.tok_s == null ? "—" : Math.round(m.tok_s)}
+                      </span>
+                      <span
+                        className={`text-right font-semibold whitespace-nowrap num ${
+                          m.success_rate >= 0.95
+                            ? "text-ok"
+                            : m.success_rate >= 0.8
+                              ? "text-warn"
+                              : "text-bad"
+                        }`}
+                      >
+                        {formatSuccessPct(m.success_rate)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )
+          ) : keyPerfRows.length === 0 ? (
+            <PanelEmpty>No API key performance rows for this range.</PanelEmpty>
+          ) : (
+            <div className="flex flex-col gap-1.5 overflow-x-auto">
+              <div className="grid grid-cols-[minmax(0,1fr)_56px_48px_54px] gap-2 px-3 py-1 text-[11px] text-fg-3">
+                <span>API key</span>
+                <span className="text-right">TTFT</span>
+                <span className="text-right">tok/s</span>
+                <span className="text-right">Success</span>
+              </div>
+              <ul className="flex flex-col gap-1.5">
+                {keyPerfRows.slice(0, 10).map((k) => (
+                  <li
+                    key={k.key_id}
+                    title={`${k.key_name} · ${exact(k.requests)} requests · ${compact(k.tokens)} tokens`}
+                    className="grid grid-cols-[minmax(0,1fr)_56px_48px_54px] items-center gap-2 rounded-[12px] border border-line bg-panel-2/50 px-3 py-2 text-[12.5px]"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="grid size-[22px] shrink-0 place-items-center rounded-[6px] bg-raise text-lime">
+                        <KeyRound size={11} />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="truncate font-medium text-fg">{k.key_name}</p>
+                        <p className="truncate text-[10.5px] text-fg-3 num">
+                          {compact(k.requests)} req · {compact(k.tokens)} tok
+                        </p>
+                      </div>
+                    </div>
+                    <span className="text-right whitespace-nowrap text-fg-2 num">
+                      {k.ttft_p50_ms == null ? "—" : formatMs(k.ttft_p50_ms)}
+                    </span>
+                    <span className="text-right whitespace-nowrap text-fg-2 num">
+                      {k.tok_s == null ? "—" : Math.round(k.tok_s)}
+                    </span>
+                    <span
+                      className={`text-right font-semibold whitespace-nowrap num ${
+                        k.success_rate >= 0.95 ? "text-ok" : k.success_rate >= 0.8 ? "text-warn" : "text-bad"
                       }`}
                     >
-                      {formatPercent(m.success_rate)}
-                    </td>
-                  </tr>
+                      {formatSuccessPct(k.success_rate)}
+                    </span>
+                  </li>
                 ))}
-              </tbody>
-            </table>
-          </div>
+              </ul>
+            </div>
+          )}
         </section>
-      </div>
+      </Reveal>
     </Page>
   );
 }
@@ -410,32 +751,33 @@ function UsageKpi({
   label,
   value,
   delta,
-  deltaSuffix = "%",
+  subtext,
 }: {
   label: string;
-  value: string;
-  delta?: number | null;
-  deltaSuffix?: string;
+  value: React.ReactNode;
+  delta?: { text: string; good: boolean } | null;
+  subtext?: string;
 }) {
-  const showDelta = delta !== undefined && delta !== null;
-  const good = (delta ?? 0) >= 0;
   return (
-    <div className="panel flex flex-col justify-start gap-2 rounded-[18px] p-3.5 sm:justify-between sm:gap-2.5 sm:rounded-[22px] sm:p-5">
-      <p className="text-xs text-fg-2 sm:text-[13px]">{label}</p>
-      <div className="flex flex-col items-start gap-1 sm:flex-row sm:items-end sm:justify-between sm:gap-2">
+    <div className="panel flex h-full flex-col justify-between gap-2.5 rounded-[18px] p-3.5 transition-colors hover:border-line-2 sm:rounded-[22px] sm:p-5">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs text-fg-2 sm:text-[13px]">{label}</p>
+        {delta && (
+          <span
+            className={`inline-flex h-5 items-center gap-1 rounded-full px-2 text-[11px] font-semibold num ${
+              delta.good ? "bg-ok/12 text-ok" : "bg-bad/12 text-bad"
+            }`}
+          >
+            {delta.good ? <TrendingUp size={11} /> : <TrendingDown size={11} />}
+            {delta.text}
+          </span>
+        )}
+      </div>
+      <div className="flex flex-col items-start justify-between gap-1 sm:flex-row sm:items-end sm:gap-2">
         <p className="text-[22px] leading-none font-semibold tracking-[-0.025em] text-fg sm:text-[30px] num">
           {value}
         </p>
-        {showDelta && (
-          <span
-            className={`inline-flex items-center gap-1 text-xs font-semibold num sm:h-6 sm:rounded-full sm:px-2 ${
-              good ? "text-ok sm:bg-ok/12" : "text-bad sm:bg-bad/12"
-            }`}
-          >
-            {good ? <TrendingUp size={12} /> : <TrendingDown size={12} />}
-            {good ? `+${delta}${deltaSuffix}` : `${delta}${deltaSuffix}`}
-          </span>
-        )}
+        {subtext && <span className="truncate text-[11px] text-fg-3 num">{subtext}</span>}
       </div>
     </div>
   );

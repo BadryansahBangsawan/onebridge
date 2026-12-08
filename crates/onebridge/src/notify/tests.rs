@@ -502,7 +502,9 @@ async fn provider_down_pool_eta_and_backup_failure_use_their_own_keys() {
         account_id: None,
         request_id: None,
         message: "pool gemini is running dry".to_string(),
-        data: json!({"provider": "gemini", "eta_ms": now_ms() + 20 * 60_000}),
+        // Half a minute past 20m, so the clock moving on before the message is built
+        // cannot turn "20m" into "19m".
+        data: json!({"provider": "gemini", "eta_ms": now_ms() + 20 * 60_000 + 30_000}),
     };
     notifier.handle(&eta).await;
     assert_eq!(fixture.api.sent().len(), 2);

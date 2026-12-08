@@ -1,4 +1,5 @@
-import type { RequestFilters, RequestRow, TimelineEntry } from "../../lib/api";
+import type { RequestRow } from "../../lib/api";
+import type { V3RequestFilters, V3TimelineEntry } from "./api";
 
 export type TimeRange = "all" | "15m" | "1h" | "24h" | "7d" | "custom";
 
@@ -9,6 +10,7 @@ export interface LogFilters {
   account_id?: string;
   key_id?: string;
   error_code?: string;
+  failovers_only?: boolean;
 }
 
 export interface LogSearchState {
@@ -18,6 +20,7 @@ export interface LogSearchState {
   account_id: string;
   key_id: string;
   error_code: string;
+  failovers_only: boolean;
   range: TimeRange;
   since_ms?: number;
   until_ms?: number;
@@ -30,6 +33,7 @@ export const EMPTY_FILTERS: LogFilters = {
   account_id: "",
   key_id: "",
   error_code: "",
+  failovers_only: false,
 };
 
 export const DEFAULT_LOG_SEARCH: LogSearchState = {
@@ -39,6 +43,7 @@ export const DEFAULT_LOG_SEARCH: LogSearchState = {
   account_id: "",
   key_id: "",
   error_code: "",
+  failovers_only: false,
   range: "24h",
 };
 
@@ -80,6 +85,7 @@ export function parseLogSearchParams(input: string | URLSearchParams): LogSearch
     account_id: params.get("account_id") ?? "",
     key_id: params.get("key_id") ?? "",
     error_code: params.get("error_code") ?? "",
+    failovers_only: params.get("failovers_only") === "true" || params.get("failovers_only") === "1",
     range,
   };
   if (range === "custom") {
@@ -98,6 +104,7 @@ export function serializeLogSearchParams(state: LogSearchState): URLSearchParams
   if (state.account_id) params.set("account_id", state.account_id);
   if (state.key_id) params.set("key_id", state.key_id);
   if (state.error_code) params.set("error_code", state.error_code);
+  if (state.failovers_only) params.set("failovers_only", "true");
   if (state.range !== "24h") params.set("range", state.range);
   if (state.range === "custom") {
     if (state.since_ms !== undefined) params.set("since", String(state.since_ms));
@@ -120,13 +127,24 @@ export function fromDateTimeLocal(value: string): number | undefined {
 }
 
 export function hasFilters(f: LogFilters): boolean {
-  return Boolean(f.q.trim() || f.provider || f.status || f.account_id || f.key_id || f.error_code);
+  return Boolean(
+    f.q.trim() || f.provider || f.status || f.account_id || f.key_id || f.error_code || f.failovers_only,
+  );
+}
+
+/** Count of filters living inside the "More filters" drawer (status=ok, error_code, range=all|custom). */
+export function extraFilterCount(state: LogSearchState): number {
+  let n = 0;
+  if (state.status === "ok") n += 1;
+  if (state.error_code) n += 1;
+  if (state.range === "all" || state.range === "custom") n += 1;
+  return n;
 }
 
 /** Trims search text and drops empty values so the contract query stays clean. */
-export function toRequestFilters(f: LogFilters, extra: RequestFilters = {}): RequestFilters {
+export function toRequestFilters(f: LogFilters, extra: V3RequestFilters = {}): V3RequestFilters {
   const q = f.q.trim();
-  const out: RequestFilters = {
+  const out: V3RequestFilters = {
     ...extra,
     q: q || undefined,
     provider: f.provider || undefined,
@@ -135,6 +153,7 @@ export function toRequestFilters(f: LogFilters, extra: RequestFilters = {}): Req
   if (f.account_id) out.account_id = f.account_id;
   if (f.key_id) out.key_id = f.key_id;
   if (f.error_code) out.error_code = f.error_code;
+  if (f.failovers_only) out.failovers_only = true;
   return out;
 }
 
@@ -152,6 +171,7 @@ export function matchesFilters(
     | "key_name"
     | "status"
     | "error_code"
+    | "failovers"
   > & { ts_ms?: number },
   f: LogFilters,
   bounds?: { since_ms?: number; until_ms?: number },
@@ -162,6 +182,7 @@ export function matchesFilters(
   if (f.account_id && row.account_id !== f.account_id) return false;
   if (f.key_id && row.key_id !== f.key_id) return false;
   if (f.error_code && row.error_code !== f.error_code) return false;
+  if (f.failovers_only && (row.failovers ?? 0) <= 0) return false;
   if (bounds?.since_ms !== undefined && row.ts_ms !== undefined && row.ts_ms < bounds.since_ms) return false;
   if (bounds?.until_ms !== undefined && row.ts_ms !== undefined && row.ts_ms > bounds.until_ms) return false;
   const q = f.q.trim().toLowerCase();
@@ -177,9 +198,12 @@ export function matchesFilters(
   ].some((v) => v.toLowerCase().includes(q));
 }
 
-/** Milliseconds since the first timeline entry. The request row's `ts_ms` is written when the
- * request ends, so it cannot be the base: every offset would be negative. */
-export function timelineOffset(timeline: TimelineEntry[], index: number): number {
+/** Milliseconds since request start: prefers explicit server `offset_ms` when present, otherwise derives from ts_ms. */
+export function timelineOffset(timeline: V3TimelineEntry[], index: number): number {
+  const entry = timeline[index];
+  if (entry?.offset_ms != null && Number.isFinite(entry.offset_ms)) {
+    return Math.max(0, entry.offset_ms);
+  }
   const first = timeline[0]?.ts_ms ?? 0;
-  return Math.max(0, (timeline[index]?.ts_ms ?? first) - first);
+  return Math.max(0, (entry?.ts_ms ?? first) - first);
 }

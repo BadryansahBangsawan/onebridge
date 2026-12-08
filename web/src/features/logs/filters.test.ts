@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { RequestRow } from "../../lib/api";
 import {
   DEFAULT_LOG_SEARCH,
+  extraFilterCount,
   hasFilters,
   matchesFilters,
   parseLogSearchParams,
@@ -34,16 +35,20 @@ describe("log filters", () => {
       provider: undefined,
       status: undefined,
     });
-    expect(toRequestFilters({ q: "  ", provider: "gemini", status: "ok" }, { limit: 50 })).toEqual({
+    expect(
+      toRequestFilters({ q: "  ", provider: "gemini", status: "ok", failovers_only: true }, { limit: 50 }),
+    ).toEqual({
       q: undefined,
       provider: "gemini",
       status: "ok",
+      failovers_only: true,
       limit: 50,
     });
     expect(hasFilters({ q: " ", provider: "", status: "" })).toBe(false);
+    expect(hasFilters({ q: "", provider: "", status: "", failovers_only: true })).toBe(true);
   });
 
-  it("matches live rows against provider, status and text, case-insensitively", () => {
+  it("matches live rows against provider, status, failovers_only and text, case-insensitively", () => {
     expect(matchesFilters(row, { q: "", provider: "", status: "" })).toBe(true);
     expect(matchesFilters(row, { q: "RATE", provider: "", status: "" })).toBe(true);
     expect(matchesFilters(row, { q: "laptop", provider: "", status: "" })).toBe(true);
@@ -59,9 +64,13 @@ describe("log filters", () => {
     expect(matchesFilters(row, { q: "", provider: "", status: "", key_id: "key-2" })).toBe(false);
     expect(matchesFilters(row, { q: "", provider: "", status: "", error_code: "rate_limited" })).toBe(true);
     expect(matchesFilters(row, { q: "", provider: "", status: "", error_code: "ads_required" })).toBe(false);
+    expect(matchesFilters(row, { q: "", provider: "", status: "", failovers_only: true })).toBe(true);
+    expect(
+      matchesFilters({ ...row, failovers: 0 }, { q: "", provider: "", status: "", failovers_only: true }),
+    ).toBe(false);
   });
 
-  it("round-trips filters and custom date range through URL search params", () => {
+  it("round-trips filters, failovers_only and custom date range through URL search params", () => {
     expect(parseLogSearchParams("")).toEqual(DEFAULT_LOG_SEARCH);
     const params = serializeLogSearchParams({
       q: "gemini",
@@ -70,12 +79,13 @@ describe("log filters", () => {
       account_id: "acc-1",
       key_id: "key-1",
       error_code: "rate_limited",
+      failovers_only: true,
       range: "custom",
       since_ms: 1733500000000,
       until_ms: 1733586400000,
     });
     expect(params.toString()).toBe(
-      "q=gemini&provider=gemini&status=error&account_id=acc-1&key_id=key-1&error_code=rate_limited&range=custom&since=1733500000000&until=1733586400000",
+      "q=gemini&provider=gemini&status=error&account_id=acc-1&key_id=key-1&error_code=rate_limited&failovers_only=true&range=custom&since=1733500000000&until=1733586400000",
     );
     expect(parseLogSearchParams(params)).toEqual({
       q: "gemini",
@@ -84,11 +94,14 @@ describe("log filters", () => {
       account_id: "acc-1",
       key_id: "key-1",
       error_code: "rate_limited",
+      failovers_only: true,
       range: "custom",
       since_ms: 1733500000000,
       until_ms: 1733586400000,
     });
     expect(serializeLogSearchParams(DEFAULT_LOG_SEARCH).toString()).toBe("");
+    expect(extraFilterCount(DEFAULT_LOG_SEARCH)).toBe(0);
+    expect(extraFilterCount({ ...DEFAULT_LOG_SEARCH, error_code: "quota", range: "all" })).toBe(2);
   });
 });
 
@@ -125,6 +138,15 @@ describe("timelineOffset", () => {
 
   it("counts from the first entry, not from the request end", () => {
     expect(timeline.map((_, i) => timelineOffset(timeline, i))).toEqual([0, 2465, 2549]);
+  });
+
+  it("prefers explicit offset_ms from v3 server entries when present", () => {
+    const withOffsets = [
+      { ...timeline[0], offset_ms: 0 },
+      { ...timeline[1], offset_ms: 212 },
+      { ...timeline[2], offset_ms: 940 },
+    ] as Parameters<typeof timelineOffset>[0];
+    expect(withOffsets.map((_, i) => timelineOffset(withOffsets, i))).toEqual([0, 212, 940]);
   });
 
   it("is zero for an empty timeline", () => {

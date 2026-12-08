@@ -12,6 +12,7 @@ mod catalog;
 mod combo;
 mod config;
 pub mod forecast;
+mod policy;
 mod resolve;
 mod router;
 mod runtime;
@@ -25,6 +26,11 @@ pub use catalog::CatalogEntry;
 pub use combo::{Combo, ComboMode};
 pub use config::{ProviderPolicy, RouterConfig, Strategy};
 pub use forecast::{Sample, eta_exhausted};
+pub use policy::{ErrorClass, FailoverPolicy, class_of};
 pub use resolve::{Entry, Target};
 pub use router::{AccountFilter, PromptHook, Router};
 pub use stream::Routed;
+
+/// The request id `ob-server` stashes in `ChatRequest.extra` so router events join the
+/// request log's timeline (`ob-server` re-exports this name; the value is part of the seam).
+pub const REQUEST_ID_EXTRA: &str = "_onebridge_request_id";

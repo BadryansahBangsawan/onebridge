@@ -82,6 +82,13 @@ pub(crate) async fn delete_provider(State(ctx): State<Ctx>, Path(id): Path<Strin
     empty(ctx.surface.delete_provider(&id))
 }
 
+pub(crate) async fn test_connection(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    result(ctx.surface.test_connection(body).await, false)
+}
+
 #[derive(Default, serde::Deserialize)]
 pub(crate) struct ProviderTestBody {
     #[serde(default)]
@@ -244,6 +251,11 @@ pub(crate) async fn sync_models(
 #[derive(serde::Deserialize)]
 pub(crate) struct TestModelBody {
     model: String,
+    #[serde(default)]
+    account_id: Option<String>,
+    /// Custom user message; the default is the short built-in ping.
+    #[serde(default)]
+    prompt: Option<String>,
 }
 
 pub(crate) async fn test_model(
@@ -253,7 +265,16 @@ pub(crate) async fn test_model(
     if body.model.trim().is_empty() {
         return failure(ApiError::new(400, "model_required", "model is required"));
     }
-    ok(ctx.surface.test_model(&body.model).await)
+    result(
+        ctx.surface
+            .test_model(
+                &body.model,
+                body.account_id.as_deref(),
+                body.prompt.as_deref(),
+            )
+            .await,
+        false,
+    )
 }
 
 // --- observe (.briefs/m3-observe-contract.md) ----------------------------------------------
@@ -302,21 +323,29 @@ pub(crate) struct UsageQuery {
     days: Option<u32>,
     #[serde(default)]
     provider: Option<String>,
+    /// Filters every aggregate to one API key.
+    #[serde(default)]
+    key: Option<String>,
 }
 
 pub(crate) async fn usage(State(ctx): State<Ctx>, Query(query): Query<UsageQuery>) -> Response {
     let days = query.days.unwrap_or(7);
-    if !matches!(days, 7 | 30 | 112) {
-        return failure(ApiError::invalid("days must be 7, 30 or 112"));
+    if !matches!(days, 7 | 30 | 90 | 112) {
+        return failure(ApiError::invalid("days must be 7, 30, 90 or 112"));
     }
     result(
-        ctx.surface.usage_json(days, query.provider.as_deref()),
+        ctx.surface
+            .usage_json(days, query.provider.as_deref(), query.key.as_deref()),
         false,
     )
 }
 
 pub(crate) async fn overview(State(ctx): State<Ctx>) -> Response {
     result(ctx.surface.overview_json(), false)
+}
+
+pub(crate) async fn doctor(State(ctx): State<Ctx>) -> Response {
+    ok(ctx.surface.doctor_json())
 }
 
 // --- manage (.briefs/m3-manage-contract.md) ------------------------------------------------
@@ -335,6 +364,17 @@ pub(crate) async fn put_combo(
 
 pub(crate) async fn delete_combo(State(ctx): State<Ctx>, Path(name): Path<String>) -> Response {
     empty(ctx.surface.delete_combo(&name))
+}
+
+pub(crate) async fn routing_policy(State(ctx): State<Ctx>) -> Response {
+    ok(ctx.surface.routing_policy_json())
+}
+
+pub(crate) async fn put_routing_policy(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    result(ctx.surface.put_routing_policy(body), false)
 }
 
 pub(crate) async fn list_aliases(State(ctx): State<Ctx>) -> Response {

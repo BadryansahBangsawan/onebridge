@@ -80,7 +80,7 @@ export function ImportSection() {
         foundSources.length > 0 ? (
           <Button
             size="sm"
-            variant="primary"
+            variant="secondary"
             onClick={() => startImport("all")}
             disabled={runImport.isPending}
             busy={runImport.isPending && activeTarget === "all"}

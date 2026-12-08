@@ -103,10 +103,16 @@ function jsonReply(body: unknown) {
 }
 
 describe("HostSwitch in Sidebar", () => {
-  it("lists This host (<host_name>) and peers as buttons and switches active host on click", async () => {
+  it("lists local host and peers in a segmented control, shows Configure/Routing with combos badge, and switches active host on click", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const path = String(input);
       if (path === "/api/admin/peers") return jsonReply([BB_PEER]);
+      if (path === "/api/admin/combos") {
+        return jsonReply([
+          { name: "coding-free", mode: "fallback", stickiness: 0, steps: [], updated_at_ms: 1 },
+          { name: "vision-pro", mode: "fallback", stickiness: 0, steps: [], updated_at_ms: 1 },
+        ]);
+      }
       if (path === "/api/admin/overview") {
         return jsonReply({
           today: { requests: 0, tokens: 0, error_rate: 0, ttft_p50_ms: null },
@@ -148,13 +154,18 @@ describe("HostSwitch in Sidebar", () => {
             selectHost,
           }}
         >
-          <Sidebar collapsed={false} />
+          <Sidebar collapsed={false} pathname="/routing" />
         </ShellContext.Provider>
       </QueryClientProvider>,
     );
 
-    const localBtn = await screen.findByRole("button", { name: /This host \(mac\)/i });
-    const peerBtn = await screen.findByRole("button", { name: /bbserver/i });
+    expect(screen.getByText("Configure")).toBeTruthy();
+    const routingLink = screen.getByRole("link", { name: /Routing/i });
+    expect(routingLink.getAttribute("href")).toBe("/routing");
+    await waitFor(() => expect(routingLink.textContent).toContain("2"));
+
+    const localBtn = await screen.findByRole("button", { name: /^mac$/i });
+    const peerBtn = await screen.findByRole("button", { name: /^bbserver$/i });
     expect(localBtn.getAttribute("aria-pressed")).toBe("true");
     expect(peerBtn.getAttribute("aria-pressed")).toBe("false");
 

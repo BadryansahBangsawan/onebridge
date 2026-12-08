@@ -135,6 +135,16 @@ pub struct RequestLog {
     pub failovers: u8,
 }
 
+/// One `(model, key)` pair's use over a window (dashboard v3 A2). A combo "uses" a request
+/// when `requests.model` equals the combo name.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ComboUsageRow {
+    pub model: String,
+    pub key_id: Option<String>,
+    pub requests: i64,
+    pub failures: i64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RequestFilter {
     pub since_ms: Option<i64>,
@@ -150,6 +160,8 @@ pub struct RequestFilter {
     pub error_code: Option<String>,
     pub status: Option<u16>,
     pub key_id: Option<String>,
+    /// Only rows whose request failed over at least once.
+    pub failovers_only: bool,
     /// Keyset pagination: rows older than this id's timestamp.
     pub before_ts_ms: Option<i64>,
     /// Keyset tie-break inside one millisecond.
@@ -320,6 +332,29 @@ pub struct UsageDayRow {
     pub tokens_reasoning: i64,
 }
 
+/// One non-null TTFT sample with the key and model it belongs to.
+#[derive(Clone, Debug, Default)]
+pub struct UsageTtftRow {
+    pub key_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub ttft_ms: u32,
+}
+
+/// Per key/model counters for the usage performance tables.
+#[derive(Clone, Debug, Default)]
+pub struct UsagePerfRow {
+    pub key_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    /// Sum of `duration_ms - ttft_ms` over rows with a TTFT, for tokens/s.
+    pub tok_duration_ms: i64,
+}
+
 /// One combo chain (PRD §5.9): the stored form the router and the dashboard share.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ComboRow {
@@ -329,7 +364,18 @@ pub struct ComboRow {
     pub stickiness: u32,
     /// Client-facing model ids in chain order.
     pub steps: Vec<String>,
+    /// Contract classes that let the walk continue; JSON array in the row (dashboard v3 A1).
+    pub step_over: Vec<String>,
     pub updated_at_ms: Option<i64>,
+}
+
+/// The step-over classes a combo gets when none are chosen (dashboard v3 A1): every
+/// pre-commit routing class, which is today's behaviour.
+pub fn default_step_over() -> Vec<String> {
+    ["quota", "rate_limit", "capacity", "server_error"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 /// One free-lane availability probe result (PRD §5.6.1): `available`, `unavailable` or
@@ -1437,16 +1483,20 @@ impl Store {
     pub fn combos(&self) -> Result<Vec<ComboRow>> {
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT name, mode, stickiness, steps, updated_at FROM combos ORDER BY name",
+                "SELECT name, mode, stickiness, steps, step_over, updated_at
+                 FROM combos ORDER BY name",
             )?;
             let rows = stmt.query_map([], |row| {
                 let steps: String = row.get(3)?;
+                let step_over: String = row.get(4)?;
                 Ok(ComboRow {
                     name: row.get(0)?,
                     mode: row.get(1)?,
                     stickiness: row.get::<_, i64>(2)?.max(1) as u32,
                     steps: serde_json::from_str(&steps).unwrap_or_default(),
-                    updated_at_ms: row.get(4)?,
+                    step_over: serde_json::from_str(&step_over)
+                        .unwrap_or_else(|_| default_step_over()),
+                    updated_at_ms: row.get(5)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -1457,6 +1507,8 @@ impl Store {
         })
     }
 
+    /// Insert or update a combo without touching its step-over list: MCP and older callers
+    /// keep whatever the row already has (a new row gets the contract default).
     pub fn upsert_combo(
         &self,
         name: &str,
@@ -1464,21 +1516,36 @@ impl Store {
         stickiness: u32,
         steps: &[String],
     ) -> Result<()> {
+        self.upsert_combo_with_step_over(name, mode, stickiness, steps, None)
+    }
+
+    /// `step_over: None` keeps the stored list (contract A1: omitted means unchanged).
+    pub fn upsert_combo_with_step_over(
+        &self,
+        name: &str,
+        mode: &str,
+        stickiness: u32,
+        steps: &[String],
+        step_over: Option<&[String]>,
+    ) -> Result<()> {
         let name = name.to_string();
         let mode = mode.to_string();
         let stickiness = i64::from(stickiness.max(1));
         let steps = serde_json::to_string(steps)?;
+        let step_over = step_over.map(serde_json::to_string).transpose()?;
+        let default_json = serde_json::to_string(&default_step_over())?;
         let now = db::now_ms();
         self.write(move |conn| {
             conn.execute(
-                "INSERT INTO combos (name, mode, stickiness, steps, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO combos (name, mode, stickiness, steps, step_over, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, COALESCE(?5, ?6), ?7)
                  ON CONFLICT(name) DO UPDATE SET
                      mode = excluded.mode,
                      stickiness = excluded.stickiness,
                      steps = excluded.steps,
+                     step_over = COALESCE(?5, combos.step_over),
                      updated_at = excluded.updated_at",
-                params![name, mode, stickiness, steps, now],
+                params![name, mode, stickiness, steps, step_over, default_json, now],
             )?;
             Ok(())
         })
@@ -1978,6 +2045,17 @@ impl Store {
         })
     }
 
+    /// Total failovers in request rows since `since_ms`, for the overview KPI.
+    pub fn failovers_since(&self, since_ms: i64) -> Result<i64> {
+        self.inner.readers.with(|conn| {
+            Ok(conn.query_row(
+                "SELECT COALESCE(SUM(failovers), 0) FROM requests WHERE ts >= ?1",
+                [since_ms],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     // --- M3 admin: request log, events, usage -----------------------------------------
 
     pub fn request_by_id(&self, id: &str) -> Result<Option<RequestLog>> {
@@ -1992,6 +2070,67 @@ impl Store {
                     raw_request,
                 )
                 .optional()?)
+        })
+    }
+
+    /// Request-log use per `(model, key)` since a time, for combo stats (dashboard v3 A2).
+    pub fn combo_usage(&self, since_ms: i64) -> Result<Vec<ComboUsageRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT model, key_id, COUNT(*),
+                        COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), 0)
+                 FROM requests WHERE ts >= ?1 GROUP BY model, key_id",
+            )?;
+            let rows = stmt.query_map([since_ms], |row| {
+                Ok(ComboUsageRow {
+                    model: row.get(0)?,
+                    key_id: row.get(1)?,
+                    requests: row.get(2)?,
+                    failures: row.get(3)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Events of one kind since a time, newest first (dashboard v3 A2: the combo's last
+    /// step-over) and the request timeline (A4).
+    pub fn events_of_kind_since(
+        &self,
+        kind: &str,
+        since_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<Event>> {
+        let kind = kind.to_string();
+        let limit = i64::from(limit.min(1000));
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT ts, level, kind, provider, account_id, request_id, message, data
+                 FROM events WHERE kind = ?1 AND ts >= ?2 ORDER BY ts DESC, id DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![kind, since_ms, limit], |row| {
+                let level: String = row.get(1)?;
+                let data: String = row.get(7)?;
+                Ok(Event {
+                    ts_ms: row.get(0)?,
+                    level: writer::level_from_str(&level),
+                    kind: row.get(2)?,
+                    provider: row.get(3)?,
+                    account_id: row.get::<_, Option<String>>(4)?.map(AccountId),
+                    request_id: row.get(5)?,
+                    message: row.get(6)?,
+                    data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
         })
     }
 
@@ -2029,6 +2168,7 @@ impl Store {
         since_ms: i64,
         until_ms: i64,
         provider: Option<&str>,
+        key_id: Option<&str>,
     ) -> Result<Vec<UsageAggRow>> {
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
@@ -2039,9 +2179,10 @@ impl Store {
                         COALESCE(SUM(duration_ms), 0)
                  FROM requests
                  WHERE ts >= ?1 AND ts <= ?2 AND (?3 IS NULL OR provider = ?3)
+                   AND (?4 IS NULL OR key_id = ?4)
                  GROUP BY provider, model ORDER BY provider, model",
             )?;
-            let rows = stmt.query_map(params![since_ms, until_ms, provider], |row| {
+            let rows = stmt.query_map(params![since_ms, until_ms, provider, key_id], |row| {
                 Ok(UsageAggRow {
                     provider: row.get(0)?,
                     model: row.get(1)?,
@@ -2068,16 +2209,95 @@ impl Store {
         since_ms: i64,
         until_ms: i64,
         provider: Option<&str>,
-    ) -> Result<Vec<(String, String, u32)>> {
+        key_id: Option<&str>,
+    ) -> Result<Vec<UsageTtftRow>> {
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT COALESCE(provider, ''), model, ttft_ms FROM requests
+                "SELECT key_id, COALESCE(provider, ''), model, ttft_ms FROM requests
                  WHERE ts >= ?1 AND ts <= ?2 AND ttft_ms IS NOT NULL
-                   AND (?3 IS NULL OR provider = ?3)",
+                   AND (?3 IS NULL OR provider = ?3) AND (?4 IS NULL OR key_id = ?4)",
             )?;
-            let rows = stmt.query_map(params![since_ms, until_ms, provider], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            let rows = stmt.query_map(params![since_ms, until_ms, provider, key_id], |row| {
+                Ok(UsageTtftRow {
+                    key_id: row.get(0)?,
+                    provider: row.get(1)?,
+                    model: row.get(2)?,
+                    ttft_ms: row.get(3)?,
+                })
             })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Per key, provider and model counters for the usage performance tables.
+    pub fn usage_perf_rows(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        provider: Option<&str>,
+        key_id: Option<&str>,
+    ) -> Result<Vec<UsagePerfRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT key_id, COALESCE(provider, ''), model, COUNT(*),
+                        SUM(CASE WHEN status = 200 THEN 0 ELSE 1 END),
+                        COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0),
+                        COALESCE(SUM(CASE WHEN ttft_ms IS NOT NULL
+                                          THEN MAX(duration_ms - ttft_ms, 0) ELSE 0 END), 0)
+                 FROM requests
+                 WHERE ts >= ?1 AND ts <= ?2
+                   AND (?3 IS NULL OR provider = ?3) AND (?4 IS NULL OR key_id = ?4)
+                 GROUP BY key_id, provider, model ORDER BY provider, model",
+            )?;
+            let rows = stmt.query_map(params![since_ms, until_ms, provider, key_id], |row| {
+                Ok(UsagePerfRow {
+                    key_id: row.get(0)?,
+                    provider: row.get(1)?,
+                    model: row.get(2)?,
+                    requests: row.get(3)?,
+                    errors: row.get(4)?,
+                    tokens_in: row.get(5)?,
+                    tokens_out: row.get(6)?,
+                    tok_duration_ms: row.get(7)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Tokens per day and provider, from the retained request rows (the daily rollup has no
+    /// provider dimension, so history older than the request window is not covered here).
+    pub fn usage_days_by_provider(
+        &self,
+        days: u32,
+        utc_offset_minutes: i32,
+        provider: Option<&str>,
+        key_id: Option<&str>,
+    ) -> Result<Vec<(String, String, i64)>> {
+        let offset = format!("{} minutes", utc_offset_minutes);
+        let offset_secs = i64::from(utc_offset_minutes) * 60;
+        let window = format!("-{} days", days.max(1) - 1);
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT date(ts / 1000 + ?1, 'unixepoch') AS day, provider,
+                        COALESCE(SUM(tokens_in + tokens_out), 0)
+                 FROM requests
+                 WHERE date(ts / 1000 + ?1, 'unixepoch') >= date('now', ?2, ?3)
+                   AND (?4 IS NULL OR provider = ?4) AND (?5 IS NULL OR key_id = ?5)
+                 GROUP BY day, provider ORDER BY day, provider",
+            )?;
+            let rows = stmt.query_map(
+                params![offset_secs, window, offset, provider, key_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row?);
@@ -2200,6 +2420,56 @@ impl Store {
                 keys,
                 error_codes,
             })
+        })
+    }
+
+    /// Events of one kind since `since_ms`, optionally for one provider.
+    pub fn count_events(&self, kind: &str, provider: Option<&str>, since_ms: i64) -> Result<i64> {
+        self.inner.readers.with(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM events
+                 WHERE kind = ?1 AND ts >= ?2 AND (?3 IS NULL OR provider = ?3)",
+                params![kind, since_ms, provider],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    /// The last `provider.health` event before the window plus every one inside it, ordered,
+    /// so the caller can integrate a health timeline. The health value lives in `data`.
+    pub fn provider_health_events(
+        &self,
+        provider: &str,
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<Vec<(i64, String)>> {
+        self.inner.readers.with(|conn| {
+            let mut out = Vec::new();
+            let seed: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT ts, data FROM events
+                     WHERE kind = 'provider.health' AND provider = ?1 AND ts < ?2
+                     ORDER BY ts DESC, id DESC LIMIT 1",
+                    params![provider, since_ms],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some(seed) = seed {
+                out.push(health_event_row(seed));
+            }
+            let mut stmt = conn.prepare(
+                "SELECT ts, data FROM events
+                 WHERE kind = 'provider.health' AND provider = ?1
+                   AND ts >= ?2 AND ts <= ?3
+                 ORDER BY ts, id",
+            )?;
+            let rows = stmt.query_map(params![provider, since_ms, until_ms], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            for row in rows {
+                out.push(health_event_row(row?));
+            }
+            Ok(out)
         })
     }
 
@@ -2470,6 +2740,9 @@ impl Store {
         if let Some(key_id) = &filter.key_id {
             clauses.push("key_id = ?");
             values.push(Value::Text(key_id.clone()));
+        }
+        if filter.failovers_only {
+            clauses.push("failovers > 0");
         }
         if let Some(before) = filter.before_ts_ms {
             clauses.push("(ts < ? OR (ts = ? AND id < ?))");
@@ -2951,6 +3224,14 @@ impl RawApiKey {
             revoked_at_ms: self.revoked_at,
         })
     }
+}
+
+fn health_event_row((ts, data): (i64, String)) -> (i64, String) {
+    let health = serde_json::from_str::<serde_json::Value>(&data)
+        .ok()
+        .and_then(|value| value.get("health")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string());
+    (ts, health)
 }
 
 fn raw_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLog> {

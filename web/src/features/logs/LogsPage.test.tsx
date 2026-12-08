@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Capabilities, RequestRow } from "../../lib/api";
@@ -49,9 +49,9 @@ function jsonReply(status: number, body?: unknown) {
 
 const CAPS: Capabilities = {
   browser_login: true,
-  version: "0.1.4",
+  version: "0.1.5",
   auth: "loopback",
-  api_base: "http://127.0.0.1:20199/v1",
+  api_base: "http://127.0.0.1:20198/v1",
   host_name: "mac",
 };
 
@@ -70,7 +70,7 @@ const SAMPLE_ROW: RequestRow = {
   ttft_ms: 320,
   duration_ms: 1100,
   tokens: { in: 120, out: 40, cached: 30, reasoning: 10 },
-  failovers: 0,
+  failovers: 1,
 };
 
 function renderLogs() {
@@ -87,7 +87,7 @@ function renderLogs() {
 }
 
 describe("LogsPage", () => {
-  it("loads account, key and error_code options from /api/admin/requests/facets and syncs filters to URL search params", async () => {
+  it("loads facets, keeps Error code/Status/Date range behind More filters, supports Failovers toggle, and renders routing path chips", async () => {
     const requestUrls: string[] = [];
     vi.stubGlobal(
       "fetch",
@@ -103,7 +103,41 @@ describe("LogsPage", () => {
           });
         }
         if (path.startsWith("/api/admin/requests/req_")) {
-          return jsonReply(200, { ...SAMPLE_ROW, timeline: [] });
+          return jsonReply(200, {
+            ...SAMPLE_ROW,
+            path: [
+              {
+                provider: "gemini",
+                account_id: "acc-0",
+                account_name: "acc4",
+                model: "gemini/gemini-2.5-pro",
+                outcome: "failed",
+                code: "quota",
+                duration_ms: 210,
+              },
+              {
+                provider: "gemini",
+                account_id: "acc-1",
+                account_name: "gem-main",
+                model: "gemini/gemini-2.5-pro",
+                outcome: "served",
+                code: null,
+                duration_ms: 890,
+              },
+            ],
+            timeline: [
+              { ts_ms: 1733550000000, offset_ms: 0, kind: "received", message: "Key omp-mac" },
+              {
+                ts_ms: 1733550000210,
+                offset_ms: 210,
+                kind: "error",
+                account_name: "acc4",
+                code: "quota",
+                message: "Upstream 429",
+              },
+              { ts_ms: 1733550000320, offset_ms: 320, kind: "first_token", message: "SSE stream started" },
+            ],
+          });
         }
         if (path.startsWith("/api/admin/requests")) {
           requestUrls.push(path);
@@ -115,6 +149,17 @@ describe("LogsPage", () => {
 
     renderLogs();
 
+    // Primary range segmented has only 15m/1h/24h/7d
+    const rangeBar = screen.getByRole("tablist", { name: "Log timeframe" });
+    expect(within(rangeBar).getByRole("tab", { name: "15m" })).toBeTruthy();
+    expect(within(rangeBar).getByRole("tab", { name: "7d" })).toBeTruthy();
+    expect(within(rangeBar).queryByRole("tab", { name: "All" })).toBeNull();
+    expect(within(rangeBar).queryByRole("tab", { name: "Custom" })).toBeNull();
+
+    // Error code is hidden until More filters is opened
+    expect(screen.queryByLabelText("Error code")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /More filters/i }));
+
     const accountSelect = (await screen.findByLabelText("Account")) as HTMLSelectElement;
     const keySelect = (await screen.findByLabelText("API key")) as HTMLSelectElement;
     const errorSelect = (await screen.findByLabelText("Error code")) as HTMLSelectElement;
@@ -123,32 +168,41 @@ describe("LogsPage", () => {
     expect(keySelect.options.length).toBeGreaterThan(1);
     expect(errorSelect.options.length).toBeGreaterThan(1);
 
+    // Toggle Failovers and select account, key, error code
+    fireEvent.click(screen.getByRole("button", { name: "Failovers" }));
     fireEvent.change(accountSelect, { target: { value: "acc-1" } });
     fireEvent.change(keySelect, { target: { value: "key-1" } });
     fireEvent.change(errorSelect, { target: { value: "rate_limited" } });
 
     await waitFor(() => {
       const last = requestUrls.at(-1) ?? "";
+      expect(last).toContain("failovers_only=true");
       expect(last).toContain("account_id=acc-1");
       expect(last).toContain("key_id=key-1");
       expect(last).toContain("error_code=rate_limited");
     });
 
     const params = new URLSearchParams(window.location.search);
+    expect(params.get("failovers_only")).toBe("true");
     expect(params.get("account_id")).toBe("acc-1");
     expect(params.get("key_id")).toBe("key-1");
     expect(params.get("error_code")).toBe("rate_limited");
 
-    // Request detail shows error code and cached/reasoning tokens. "Error code" is also the
-    // filter label, so wait for the detail itself: it reappears once the filtered list lands.
-    expect(await screen.findByText(/30 cached · 10 reasoning/i)).toBeTruthy();
+    // Request detail side panel shows Routing path chips, offset_ms timeline, and cached/reasoning tokens
+    const detail = await screen.findByRole("complementary", { name: "Request details" });
+    expect(await within(detail).findByText("acc4 · quota")).toBeTruthy();
+    expect(within(detail).getByText("gem-main · 200")).toBeTruthy();
+    expect(within(detail).getByText("+210 ms")).toBeTruthy();
+    expect(within(detail).getByText(/30 cached · 10 reasoning/i)).toBeTruthy();
+    expect(within(detail).getByRole("button", { name: "Copy ID" })).toBeTruthy();
+    expect(within(detail).getByRole("link", { name: /Open gem-main/i })).toBeTruthy();
 
-    // Clear resets filters and URL search params.
+    // Clear resets filters and URL search params
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
     await waitFor(() => expect(window.location.search).toBe(""));
   });
 
-  it("initializes filters and custom date range from URL search params and sends since_ms/until_ms", async () => {
+  it("initializes filters and custom date range from URL search params and auto-opens More filters", async () => {
     window.history.replaceState(
       null,
       "",

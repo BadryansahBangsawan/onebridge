@@ -65,6 +65,23 @@ describe("toNewProvider", () => {
       headers: { "X-Org": "acme" },
       model_source: "fetch",
       models: undefined,
+      unknown_models: "passthrough",
+    });
+  });
+
+  it("includes strict unknown_models and optional proxy/gates when provided", () => {
+    expect(
+      toNewProvider({
+        ...base,
+        unknown_models: "strict",
+        proxy_url: "socks5://127.0.0.1:1080",
+        rpm: "60",
+        concurrency: "4",
+      }),
+    ).toMatchObject({
+      unknown_models: "strict",
+      proxy_url: "socks5://127.0.0.1:1080",
+      gates: { rpm: 60, concurrency: 4 },
     });
   });
 

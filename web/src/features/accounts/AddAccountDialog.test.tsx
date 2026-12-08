@@ -157,7 +157,7 @@ describe("AddAccountDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Sign in to FreePi" }));
 
     await waitFor(() => expect(screen.getByText("5D69-Z5SJ")).toBeTruthy());
-    expect(screen.getByRole("link", { name: /Open sign-in page/i }).getAttribute("href")).toBe(
+    expect(screen.getByRole("link", { name: /Open sign-in link/i }).getAttribute("href")).toBe(
       "https://freepi.ai/connect#t=secret-token",
     );
 
@@ -205,7 +205,7 @@ describe("AddAccountDialog", () => {
 
     renderDialog();
     fireEvent.click(screen.getByRole("button", { name: "freecode" }));
-    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "fc-work" } });
+    fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "fc-work" } });
     fireEvent.change(screen.getByLabelText(/^Group/i), { target: { value: "team" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in to freecode" }));
 
@@ -217,7 +217,7 @@ describe("AddAccountDialog", () => {
     await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/Access denied by user/), {
       timeout: 2000,
     });
-    expect((screen.getByLabelText(/^Name/i) as HTMLInputElement).value).toBe("fc-work");
+    expect((screen.getByLabelText(/Account name/i) as HTMLInputElement).value).toBe("fc-work");
     expect((screen.getByLabelText(/^Group/i) as HTMLInputElement).value).toBe("team");
   });
 
@@ -251,15 +251,15 @@ describe("AddAccountDialog", () => {
 
     renderDialog();
     fireEvent.click(screen.getByRole("button", { name: "FreePi" }));
-    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "fp-main" } });
+    fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "fp-main" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in to FreePi" }));
 
     await waitFor(() => expect(screen.getByText("ABCD-1234")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel sign-in" }));
 
     await waitFor(() => expect(cancelledIds).toEqual(["fp-cancel"]));
     await waitFor(() => expect(screen.getByText(/Sign-in was cancelled/i)).toBeTruthy());
-    expect((screen.getByLabelText(/^Name/i) as HTMLInputElement).value).toBe("fp-main");
+    expect((screen.getByLabelText(/Account name/i) as HTMLInputElement).value).toBe("fp-main");
   });
 
   it("cancels an in-flight login session when the dialog is closed via Close button", async () => {
@@ -317,7 +317,7 @@ describe("AddAccountDialog", () => {
     const onClose = vi.fn();
     renderDialog({ browserLogin: false, onClose });
 
-    const browserOption = screen.getByRole("button", { name: /Isolated browser/i }) as HTMLButtonElement;
+    const browserOption = screen.getByRole("button", { name: /Isolated Chrome/i }) as HTMLButtonElement;
     expect(browserOption.disabled).toBe(true);
 
     const cookiesJson = JSON.stringify([
@@ -327,7 +327,7 @@ describe("AddAccountDialog", () => {
       { name: "OSID", value: "o1" },
     ]);
     fireEvent.change(screen.getByLabelText("Cookies"), { target: { value: cookiesJson } });
-    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "gem1" } });
+    fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "gem1" } });
     fireEvent.click(screen.getByRole("button", { name: "Add account" }));
 
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
@@ -355,7 +355,7 @@ describe("AddAccountDialog", () => {
     renderDialog();
     fireEvent.click(screen.getByRole("button", { name: "Command Code" }));
     fireEvent.change(screen.getByLabelText("API key"), { target: { value: "user_badkey" } });
-    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "cc1" } });
+    fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "cc1" } });
     fireEvent.click(screen.getByRole("button", { name: "Add account" }));
 
     await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/Key rejected by upstream/));
@@ -388,11 +388,11 @@ describe("AddAccountDialog", () => {
 
     renderDialog();
     fireEvent.click(screen.getByRole("button", { name: "freecode" }));
-    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "fc-exp-name" } });
+    fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "fc-exp-name" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in to freecode" }));
 
     await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/This attempt expired/i));
-    expect((screen.getByLabelText(/^Name/i) as HTMLInputElement).value).toBe("fc-exp-name");
+    expect((screen.getByLabelText(/Account name/i) as HTMLInputElement).value).toBe("fc-exp-name");
   });
 
   it("shows antigravity when registered, validates Command Code keys inline, and supports Gemini popup when browser_login is true", async () => {
@@ -426,7 +426,7 @@ describe("AddAccountDialog", () => {
     // Command Code rejects non-user_ key inline without calling POST /api/admin/accounts and preserves input.
     fireEvent.click(screen.getByRole("button", { name: "Command Code" }));
     fireEvent.change(screen.getByLabelText("API key"), { target: { value: "sk-wrong" } });
-    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "cc1" } });
+    fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "cc1" } });
     fireEvent.click(screen.getByRole("button", { name: "Add account" }));
     expect(screen.getByText(/Command Code API keys start with user_/i)).toBeTruthy();
     expect(screen.getByLabelText("API key").getAttribute("aria-invalid")).toBe("true");
@@ -514,7 +514,7 @@ describe("AddAccountDialog", () => {
     fireEvent.change(hostSelect, { target: { value: "peer-bb" } });
     fireEvent.click(screen.getByRole("button", { name: /Launch browser/i }));
 
-    await waitFor(() => expect(screen.getByText(/bbserver/i)).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText(/bbserver/i).length).toBeGreaterThan(0));
     expect(startBody).toMatchObject({ provider: "gemini", target_peer: "peer-bb" });
 
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1), { timeout: 2000 });
@@ -581,12 +581,12 @@ describe("AddAccountDialog", () => {
     renderDialog({ browserLogin: true, hostName: "mac" });
     const hostSelect = await screen.findByLabelText("Add to");
     fireEvent.change(hostSelect, { target: { value: "peer-bb" } });
-    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "gem-bb" } });
+    fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "gem-bb" } });
     fireEvent.click(screen.getByRole("button", { name: /Launch browser/i }));
 
     await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/Could not reach bbserver/i));
     expect(screen.getByRole("alert").textContent).toMatch(/Connection timed out to bbserver/i);
-    expect((screen.getByLabelText(/^Name/i) as HTMLInputElement).value).toBe("gem-bb");
+    expect((screen.getByLabelText(/Account name/i) as HTMLInputElement).value).toBe("gem-bb");
 
     fireEvent.click(screen.getByRole("button", { name: /Launch browser/i }));
     await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/bbserver rejected/i));
@@ -680,7 +680,7 @@ describe("AddAccountDialog", () => {
     // API key only: no browser launch, OAuth sign-in, or cookie paste controls.
     expect(screen.queryByRole("button", { name: /Launch browser/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /Sign in/i })).toBeNull();
-    expect(screen.queryByRole("button", { name: /Isolated browser/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Isolated Chrome/i })).toBeNull();
     expect(screen.queryByLabelText("Cookies")).toBeNull();
 
     const keyInput = screen.getByLabelText("API key") as HTMLInputElement;
@@ -693,7 +693,7 @@ describe("AddAccountDialog", () => {
 
     // Bare "user_" prefix is also rejected on submit and never calls login or accounts endpoints.
     fireEvent.change(keyInput, { target: { value: "user_" } });
-    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "cc-main" } });
+    fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "cc-main" } });
     fireEvent.click(screen.getByRole("button", { name: "Add account" }));
     expect(screen.getByText(/Command Code API keys start with user_/i)).toBeTruthy();
     expect(fetchMock.mock.calls.some(([p]) => p === "/api/admin/login/start")).toBe(false);

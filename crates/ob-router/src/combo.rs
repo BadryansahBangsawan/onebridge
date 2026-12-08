@@ -10,7 +10,7 @@ use std::{
     sync::Mutex,
 };
 
-use crate::runtime::lock;
+use crate::{policy::ErrorClass, runtime::lock};
 
 /// How a combo picks its starting step.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,6 +31,9 @@ pub struct Combo {
     pub steps: Vec<String>,
     /// Turns one round-robin step serves before the start moves on. `0` is treated as `1`.
     pub stickiness: u32,
+    /// Failure classes that let the walk continue on the next step (dashboard v3 A1). A class
+    /// that is not listed returns its error to the client instead.
+    pub step_over: Vec<ErrorClass>,
 }
 
 impl Combo {
@@ -40,6 +43,7 @@ impl Combo {
             mode: ComboMode::Fallback,
             steps,
             stickiness: 1,
+            step_over: ErrorClass::STEPS.to_vec(),
         }
     }
 
@@ -49,6 +53,7 @@ impl Combo {
             mode: ComboMode::RoundRobin,
             steps,
             stickiness: stickiness.max(1),
+            step_over: ErrorClass::STEPS.to_vec(),
         }
     }
 }

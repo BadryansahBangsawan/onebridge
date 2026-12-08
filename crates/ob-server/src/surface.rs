@@ -598,6 +598,9 @@ impl Surface {
             self.inner.events.clone() as Arc<dyn EventSink>,
             None,
         );
+        if let Some(policy) = self.stored_failover_policy()? {
+            router.set_failover_policy(policy);
+        }
         router.set_prompt_hook(Arc::new(StorePromptHook {
             store: self.inner.store.clone(),
         }));
@@ -674,6 +677,11 @@ impl Surface {
                 },
                 stickiness: row.stickiness.max(1),
                 steps: row.steps,
+                step_over: row
+                    .step_over
+                    .iter()
+                    .filter_map(|class| ob_router::ErrorClass::parse(class))
+                    .collect(),
             })
             .collect();
         router.set_combos(combos);
@@ -811,7 +819,11 @@ impl Surface {
         let stats = self.provider_stats_24h()?;
         let mut out = Vec::new();
         for builtin in &self.inner.builtin {
-            out.push(self.builtin_provider_json(builtin, &accounts, &models, &stats)?);
+            let mut value = self.builtin_provider_json(builtin, &accounts, &models, &stats)?;
+            if builtin.provider.id() == "antigravity" {
+                value["antigravity"] = self.antigravity_json()?;
+            }
+            out.push(value);
         }
         for row in self.inner.store.provider_instances()? {
             out.push(self.instance_provider_json(&row, &accounts, &models, &stats));
@@ -918,6 +930,74 @@ impl Surface {
         Ok(json!({ "results": results }))
     }
 
+    /// Share of the last 24 hours the provider was not `down`, from its recorded
+    /// `provider.health` transitions. `None` when the timeline does not reach the window
+    /// start, because the time before the first known event is not measurable.
+    fn provider_uptime_pct(&self, id: &str) -> Option<f64> {
+        let now = now_ms();
+        let since = now - 86_400_000;
+        let events = self
+            .inner
+            .store
+            .provider_health_events(id, since, now)
+            .ok()?;
+        let (seed_ts, seed_health) = events.first()?;
+        if *seed_ts > since {
+            return None;
+        }
+        let mut healthy = seed_health != "down";
+        let mut cursor = since;
+        let mut up_ms = 0i64;
+        for (next_ts, next_health) in events.iter().skip(1) {
+            let next_ts = (*next_ts).max(since);
+            if healthy {
+                up_ms += next_ts - cursor;
+            }
+            cursor = next_ts;
+            healthy = next_health != "down";
+        }
+        if healthy {
+            up_ms += now - cursor;
+        }
+        let total = now - since;
+        (total > 0).then(|| ((up_ms as f64) / (total as f64) * 1000.0).round() / 10.0)
+    }
+
+    /// The Antigravity card block: switches in the last day, the lowest weekly quota left
+    /// across its accounts, and the provider's reserve. Each is real stored data or null.
+    fn antigravity_json(&self) -> Result<Value, ApiError> {
+        let since = now_ms() - 86_400_000;
+        let switches =
+            self.inner
+                .store
+                .count_events("account.switch", Some("antigravity"), since)?;
+        let accounts = self.inner.store.list_accounts()?;
+        let owned: HashSet<String> = accounts
+            .into_iter()
+            .filter(|row| row.provider == "antigravity")
+            .map(|row| row.id.0)
+            .collect();
+        let mut weekly: Option<f64> = None;
+        for (account, quota) in self.inner.store.quotas()? {
+            if !owned.contains(&account.0) {
+                continue;
+            }
+            for bucket in quota
+                .buckets
+                .iter()
+                .filter(|bucket| bucket.bucket == "week")
+            {
+                weekly = Some(weekly.map_or(bucket.remaining, |low| low.min(bucket.remaining)));
+            }
+        }
+        let reserve = self.policy_for("antigravity").reserve * 100.0;
+        Ok(json!({
+            "switches_24h": switches,
+            "weekly_left_pct": weekly.map(|left| (left * 1000.0).round() / 10.0),
+            "reserve": (reserve * 10.0).round() / 10.0,
+        }))
+    }
+
     /// Per-provider request counts, error counts and TTFT p50 over the last 24 hours.
     /// Bench traffic writes no `requests` rows, so it is not counted (PRD §5.16, §7).
     fn provider_stats_24h(&self) -> Result<HashMap<String, Value>, ApiError> {
@@ -995,7 +1075,7 @@ impl Surface {
         models: &[ob_store::ModelRow],
         stats: &HashMap<String, Value>,
     ) -> Value {
-        self.provider_json(
+        let mut value = self.provider_json(
             &row.id,
             "openai-compat",
             row.display.as_deref().unwrap_or(&row.id),
@@ -1005,7 +1085,9 @@ impl Surface {
             models,
             None,
             stats.get(&row.id),
-        )
+        );
+        value["unknown_models"] = json!(row.mode);
+        value
     }
 
     #[expect(
@@ -1053,6 +1135,15 @@ impl Surface {
             .iter()
             .filter(|row| row.provider == id && row.state != "gone")
             .count();
+        let mut stats_24h = stats.cloned().unwrap_or_else(|| {
+            json!({
+                "requests": 0,
+                "errors": 0,
+                "success_rate": null,
+                "ttft_p50_ms": null,
+            })
+        });
+        stats_24h["uptime_pct"] = json!(self.provider_uptime_pct(id));
         json!({
             "id": id,
             "kind": kind,
@@ -1074,12 +1165,7 @@ impl Surface {
             },
             "settings": settings,
             "removable": removable,
-            "stats_24h": stats.cloned().unwrap_or_else(|| json!({
-                "requests": 0,
-                "errors": 0,
-                "success_rate": null,
-                "ttft_p50_ms": null,
-            })),
+            "stats_24h": stats_24h,
         })
     }
 
@@ -1116,14 +1202,8 @@ impl Surface {
     }
 
     pub async fn add_provider(&self, body: Value) -> Result<Value, ApiError> {
-        let body: AddProvider = serde_json::from_value(body)
-            .map_err(|error| ApiError::invalid(format!("invalid provider: {error}")))?;
-        let id = body.id.trim().to_string();
-        if id.is_empty() || id.contains('/') {
-            return Err(ApiError::invalid(
-                "id must be non-empty and must not contain '/'",
-            ));
-        }
+        let input = parse_provider_input(body)?;
+        let id = input.id.clone();
         if let Some(clash) = self.reserved_id(&id) {
             return Err(ApiError::new(400, "id_reserved", clash));
         }
@@ -1132,58 +1212,16 @@ impl Surface {
                 "provider id `{id}` is already in use"
             )));
         }
-        let auth = match body.auth.as_deref().unwrap_or("none") {
-            "bearer" => "bearer",
-            "header" => "header",
-            "none" => "none",
-            other => {
-                return Err(ApiError::invalid(format!(
-                    "auth must be bearer, header or none, not `{other}`"
-                )));
-            }
-        };
-        if auth != "none" && body.secret.is_none() {
-            return Err(ApiError::invalid("secret is required for this auth kind"));
-        }
-        if auth == "header" && body.auth_header.as_deref().unwrap_or("").is_empty() {
-            return Err(ApiError::invalid("auth_header is required for header auth"));
-        }
-        let base_url = body.base_url.trim().trim_end_matches('/').to_string();
-        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
-            return Err(ApiError::invalid("base_url must be an http(s) URL"));
-        }
-        let model_source = match body.model_source.as_deref().unwrap_or("fetch") {
-            "fetch" => "fetch",
-            "static" => "static",
-            other => {
-                return Err(ApiError::invalid(format!(
-                    "model_source must be fetch or static, not `{other}`"
-                )));
-            }
-        };
-        if model_source == "static" && body.models.as_deref().unwrap_or(&[]).is_empty() {
-            return Err(ApiError::invalid(
-                "models are required for model_source static",
-            ));
-        }
-        let models: Vec<String> = body
-            .models
-            .unwrap_or_default()
-            .into_iter()
-            .map(|model| model.trim().to_string())
-            .filter(|model| !model.is_empty())
-            .collect();
-        let secret = body.secret.map(Secret::new);
         let spec = InstanceSpec {
             id: id.clone(),
-            base_url: base_url.clone(),
-            auth_kind: auth.to_string(),
-            auth_header: body.auth_header.clone(),
-            secret: secret.clone(),
-            headers: body.headers.clone().unwrap_or_default(),
-            model_source: model_source.to_string(),
-            models: models.clone(),
-            mode: "passthrough".to_string(),
+            base_url: input.base_url.clone(),
+            auth_kind: input.auth.clone(),
+            auth_header: input.auth_header.clone(),
+            secret: input.secret.clone(),
+            headers: input.headers.clone(),
+            model_source: input.model_source.clone(),
+            models: input.models.clone(),
+            mode: input.mode.clone(),
             egress: None,
         };
         let factory =
@@ -1194,19 +1232,19 @@ impl Surface {
         let row = NewProviderInstance {
             id: id.clone(),
             kind: "openai-compat".to_string(),
-            base_url,
-            auth_kind: auth.to_string(),
-            auth_header: spec.auth_header.clone(),
-            secret,
-            headers: spec.headers.clone(),
-            model_source: model_source.to_string(),
-            models: models.clone(),
-            mode: "passthrough".to_string(),
+            base_url: input.base_url.clone(),
+            auth_kind: input.auth.clone(),
+            auth_header: input.auth_header.clone(),
+            secret: input.secret.clone(),
+            headers: input.headers.clone(),
+            model_source: input.model_source.clone(),
+            models: input.models.clone(),
+            mode: input.mode.clone(),
             egress: None,
             rpm: None,
             concurrency: None,
             disabled: false,
-            display: body.display.clone(),
+            display: input.display.clone(),
         };
         self.inner.store.upsert_provider_instance(row)?;
         let stored = self
@@ -1216,8 +1254,9 @@ impl Surface {
             .into_iter()
             .find(|stored| stored.id == id)
             .ok_or_else(|| ApiError::internal("instance vanished after save"))?;
-        if model_source == "static" {
-            let models: Vec<Model> = models
+        if input.model_source == "static" {
+            let models: Vec<Model> = input
+                .models
                 .iter()
                 .map(|model| Model {
                     id: model.clone(),
@@ -1240,9 +1279,101 @@ impl Surface {
         Ok(self.instance_provider_json(&stored, &accounts, &models, &stats))
     }
 
+    /// `POST /api/admin/providers/test-connection`: builds the upstream from the same body
+    /// `add_provider` takes, fetches its catalog and saves nothing. The secret is never echoed,
+    /// including when an upstream error happens to contain it.
+    pub async fn test_connection(&self, body: Value) -> Result<Value, ApiError> {
+        let input = parse_provider_input(body)?;
+        let spec = InstanceSpec {
+            id: input.id.clone(),
+            base_url: input.base_url.clone(),
+            auth_kind: input.auth.clone(),
+            auth_header: input.auth_header.clone(),
+            secret: input.secret.clone(),
+            headers: input.headers.clone(),
+            model_source: input.model_source.clone(),
+            models: input.models.clone(),
+            mode: input.mode.clone(),
+            egress: None,
+        };
+        let factory =
+            self.inner.factory.as_ref().ok_or_else(|| {
+                ApiError::invalid("openai-compat providers are not available here")
+            })?;
+        let account = Account {
+            id: AccountId("test-connection".to_string()),
+            provider: input.id.clone(),
+            name: "test-connection".to_string(),
+            label: None,
+            group: None,
+            plan: None,
+            priority: 0,
+            status: AccountStatus::Active,
+            proxy_url: None,
+            secret: input
+                .secret
+                .clone()
+                .unwrap_or_else(|| Secret::new(Vec::new())),
+            meta: Value::Null,
+        };
+        let started = Instant::now();
+        let checked = async {
+            let provider = factory.build(&spec)?;
+            tokio::time::timeout(PROBE_TIMEOUT, provider.models(&account))
+                .await
+                .map_err(|_| {
+                    ChatError::new(Kind::Upstream, "the upstream did not answer in time")
+                        .with_code("upstream_timeout")
+                })?
+        }
+        .await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        match checked {
+            Ok(models) => {
+                let sample: Vec<&str> = models
+                    .iter()
+                    .take(10)
+                    .map(|model| model.id.as_str())
+                    .collect();
+                Ok(json!({
+                    "ok": true,
+                    "latency_ms": latency_ms,
+                    "models_found": models.len(),
+                    "sample_models": sample,
+                    "error": Value::Null,
+                }))
+            }
+            Err(error) => {
+                let mut message = error.to_string();
+                if let Some(secret) = input.secret.as_ref().and_then(Secret::expose_str)
+                    && !secret.is_empty()
+                {
+                    message = message.replace(secret, "***");
+                }
+                Ok(json!({
+                    "ok": false,
+                    "latency_ms": latency_ms,
+                    "models_found": 0,
+                    "sample_models": [],
+                    "error": message,
+                }))
+            }
+        }
+    }
+
     pub async fn patch_provider(&self, id: &str, body: Value) -> Result<Value, ApiError> {
         let body: PatchProvider = serde_json::from_value(body)
             .map_err(|error| ApiError::invalid(format!("invalid patch: {error}")))?;
+        let mode = match body.unknown_models.as_deref() {
+            None => None,
+            Some("passthrough") => Some("passthrough".to_string()),
+            Some("strict") => Some("strict".to_string()),
+            Some(other) => {
+                return Err(ApiError::invalid(format!(
+                    "unknown_models must be passthrough or strict, not `{other}`"
+                )));
+            }
+        };
         if let Some(enabled) = body.enabled {
             self.inner
                 .store
@@ -1291,6 +1422,9 @@ impl Surface {
         let mut instances = lock(&self.inner.instances);
         if let Some(index) = instances.iter().position(|entry| entry.provider.id() == id) {
             let mut row = instances[index].row.clone();
+            if let Some(mode) = &mode {
+                row.mode = mode.clone();
+            }
             if let Some(enabled) = body.enabled {
                 row.disabled = !enabled;
             }
@@ -1353,6 +1487,10 @@ impl Surface {
             }
         } else if !self.provider_known(id) {
             return Err(ApiError::not_found(id));
+        } else if mode.is_some() {
+            return Err(ApiError::invalid(
+                "unknown_models is only available for openai-compat providers",
+            ));
         }
         drop(instances);
         self.rebuild()?;
@@ -2700,6 +2838,7 @@ impl Surface {
             error_code: query.error_code.clone(),
             q: query.q.clone(),
             key_id: query.key_id.clone(),
+            failovers_only: query.failovers_only.unwrap_or(false),
             limit,
             ..RequestFilter::default()
         };
@@ -2771,48 +2910,38 @@ impl Surface {
         let accounts = self.account_names();
         let keys = self.key_names();
         let mut value = request_row_json(&row, &keys, &accounts);
-        let timeline: Vec<Value> = self
-            .inner
-            .store
-            .events_for_request(id)?
-            .into_iter()
-            .filter_map(|event| {
-                let kind = match event.kind.as_str() {
-                    "request.attempt" => "attempt",
-                    "request.failover" => "failover",
-                    "request.commit" => "commit",
-                    "request.error" => "error",
-                    "request.done" => "done",
-                    _ => return None,
-                };
-                let account = event.account_id.as_ref().map(|id| id.0.clone());
-                json!({
-                    "ts_ms": event.ts_ms,
-                    "kind": kind,
-                    "provider": event.provider,
-                    "account_id": account,
-                    "account_name": account.as_ref().and_then(|id| accounts.get(id)).cloned(),
-                    "message": event.message,
-                    "code": event.data.get("code").cloned(),
-                    // Stage timings (PRD §5.9): `request.commit` carries parse/resolve/
-                    // select/upstream milliseconds next to its timestamp.
-                    "data": event.data,
-                })
-                .into()
-            })
-            .collect();
-        value["timeline"] = Value::Array(timeline);
+        let events = self.inner.store.events_for_request(id)?;
+        // The row is written when the request ends, so the log's `duration_ms` gives its start.
+        let start_ms = row.ts_ms.saturating_sub(i64::from(row.duration_ms));
+        value["timeline"] = request_timeline(&row, &events, start_ms, &accounts);
+        value["path"] = request_path(&events, &accounts);
         Ok(value)
     }
 
-    pub fn usage_json(&self, days: u32, provider: Option<&str>) -> Result<Value, ApiError> {
+    pub fn usage_json(
+        &self,
+        days: u32,
+        provider: Option<&str>,
+        key_id: Option<&str>,
+    ) -> Result<Value, ApiError> {
         let now = now_ms();
-        let since = now.saturating_sub(i64::from(days) * 86_400_000);
-        let models = self.inner.store.usage_models(since, now, provider)?;
+        let window_ms = i64::from(days) * 86_400_000;
+        let since = now.saturating_sub(window_ms);
+        let models = self
+            .inner
+            .store
+            .usage_models(since, now, provider, key_id)?;
         let mut ttft: std::collections::HashMap<(String, String), Vec<u32>> =
             std::collections::HashMap::new();
-        for (model_provider, model, value) in self.inner.store.usage_ttft(since, now, provider)? {
-            ttft.entry((model_provider, model)).or_default().push(value);
+        let mut ttft_by_key: std::collections::HashMap<String, Vec<u32>> =
+            std::collections::HashMap::new();
+        for row in self.inner.store.usage_ttft(since, now, provider, key_id)? {
+            if let Some(key) = row.key_id {
+                ttft_by_key.entry(key).or_default().push(row.ttft_ms);
+            }
+            ttft.entry((row.provider, row.model))
+                .or_default()
+                .push(row.ttft_ms);
         }
         let mut totals_requests = 0i64;
         let mut totals_errors = 0i64;
@@ -2876,6 +3005,128 @@ impl Surface {
                 })
             })
             .collect();
+        let daily_by_provider: Vec<Value> = self
+            .inner
+            .store
+            .usage_days_by_provider(days, self.inner.utc_offset_minutes, provider, key_id)?
+            .into_iter()
+            .map(|(day, provider, tokens)| {
+                json!({
+                    "day": day,
+                    "provider": provider,
+                    "tokens": tokens,
+                })
+            })
+            .collect();
+
+        // The period before this one, for the dashboard's deltas.
+        let previous_since = since.saturating_sub(window_ms);
+        let previous_models =
+            self.inner
+                .store
+                .usage_models(previous_since, since - 1, provider, key_id)?;
+        let previous_requests: i64 = previous_models.iter().map(|row| row.requests).sum();
+        let previous_errors: i64 = previous_models.iter().map(|row| row.errors).sum();
+        let previous_tokens: i64 = previous_models
+            .iter()
+            .map(|row| row.tokens_in + row.tokens_out)
+            .sum();
+        let mut previous_ttft: Vec<u32> = self
+            .inner
+            .store
+            .usage_ttft(previous_since, since - 1, provider, key_id)?
+            .into_iter()
+            .map(|row| row.ttft_ms)
+            .collect();
+        let previous = json!({
+            "requests": previous_requests,
+            "tokens": previous_tokens,
+            "success_rate": (previous_requests > 0)
+                .then(|| (previous_requests - previous_errors) as f64 / previous_requests as f64),
+            "ttft_p50_ms": percentile_50(&mut previous_ttft),
+        });
+
+        // Per model and per key performance, including tok/s from the fixed rows.
+        let perf = self
+            .inner
+            .store
+            .usage_perf_rows(since, now, provider, key_id)?;
+        let mut perf_by_model: BTreeMap<(String, String), (i64, i64, i64, i64)> = BTreeMap::new();
+        let mut perf_by_key: BTreeMap<String, (i64, i64, i64, i64, i64)> = BTreeMap::new();
+        for row in perf {
+            let model_entry = perf_by_model
+                .entry((row.provider.clone(), row.model.clone()))
+                .or_default();
+            model_entry.0 += row.requests;
+            model_entry.1 += row.errors;
+            model_entry.2 += row.tokens_out;
+            model_entry.3 += row.tok_duration_ms;
+            if let Some(key) = &row.key_id {
+                let key_entry = perf_by_key.entry(key.clone()).or_default();
+                key_entry.0 += row.requests;
+                key_entry.1 += row.errors;
+                key_entry.2 += row.tokens_in + row.tokens_out;
+                key_entry.3 += row.tokens_out;
+                key_entry.4 += row.tok_duration_ms;
+            }
+        }
+        let perf_by_model: Vec<Value> = perf_by_model
+            .into_iter()
+            .map(
+                |((provider, model), (requests, errors, tokens_out, tok_ms))| {
+                    let mut samples = ttft
+                        .get(&(provider.clone(), model.clone()))
+                        .cloned()
+                        .unwrap_or_default();
+                    json!({
+                        "provider": provider,
+                        "model": model,
+                        "requests": requests,
+                        "success_rate": (requests > 0)
+                            .then(|| (requests - errors) as f64 / requests as f64),
+                        "ttft_p50_ms": percentile_50(&mut samples),
+                        "tok_s": tokens_per_second(tokens_out, tok_ms),
+                    })
+                },
+            )
+            .collect();
+        let keys = self.key_names();
+        let perf_by_key: Vec<Value> = perf_by_key
+            .into_iter()
+            .map(|(key, (requests, errors, tokens, tokens_out, tok_ms))| {
+                let mut samples = ttft_by_key.remove(&key).unwrap_or_default();
+                json!({
+                    "key_id": key,
+                    "key_name": keys.get(&key).cloned(),
+                    "requests": requests,
+                    "tokens": tokens,
+                    "success_rate": (requests > 0)
+                        .then(|| (requests - errors) as f64 / requests as f64),
+                    "ttft_p50_ms": percentile_50(&mut samples),
+                    "tok_s": tokens_per_second(tokens_out, tok_ms),
+                })
+            })
+            .collect();
+
+        // Per-request aggregates stop at the request retention; the daily rollup does not.
+        let request_days = self
+            .inner
+            .store
+            .setting("retention")
+            .ok()
+            .flatten()
+            .and_then(|value| value.get("request_days").and_then(Value::as_u64))
+            .or_else(|| {
+                self.inner
+                    .store
+                    .setting("retention_days")
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.as_u64())
+            })
+            .unwrap_or(14);
+        let detail_days = days.min(u32::try_from(request_days).unwrap_or(u32::MAX));
+
         Ok(json!({
             "totals": {
                 "requests": totals_requests,
@@ -2887,6 +3138,7 @@ impl Surface {
                 "ttft_p50_ms": percentile_50(&mut all_ttft),
             },
             "daily": daily,
+            "daily_by_provider": daily_by_provider,
             "by_provider": by_provider
                 .into_iter()
                 .map(|(provider, (requests, tokens))| {
@@ -2894,13 +3146,64 @@ impl Surface {
                 })
                 .collect::<Vec<_>>(),
             "by_model": by_model,
+            "previous": previous,
+            "performance": {
+                "by_model": perf_by_model,
+                "by_key": perf_by_key,
+            },
+            "detail_days": detail_days,
         }))
+    }
+
+    /// `POST /api/admin/doctor`: the CLI's read-only start checks against the live process.
+    /// A running daemon holds the home lock, so the lock step is inherent rather than probed,
+    /// and no check ever reads a secret value.
+    pub fn doctor_json(&self) -> Value {
+        use crate::doctor::{Check, Status, backup_age, newest_backup, now_ms};
+        let info = &self.inner.server;
+        let admin = if info.admin_key_set {
+            format!("admin key set ({})", info.admin_key_origin)
+        } else {
+            "admin key unset".to_string()
+        };
+        let mut checks = vec![Check::ok(
+            "config",
+            format!("bind {}:{}, {admin}", info.bind, info.port),
+        )];
+        let db = self.inner.store.db_path();
+        checks.push(Check::ok(
+            "store",
+            format!(
+                "{} ({} bytes)",
+                db.display(),
+                self.inner.store.db_size_bytes()
+            ),
+        ));
+        checks.push(Check::ok("master key", info.master_key_source.clone()));
+        match db.parent().map(|home| newest_backup(&home.join("backups"))) {
+            Some(Ok(found)) => checks.push(backup_age(now_ms(), found.map(|(_, ms)| ms))),
+            Some(Err(error)) => checks.push(Check::fail("backup", error.to_string())),
+            None => checks.push(Check::fail("backup", "store has no home directory")),
+        }
+        json!({
+            "checks": checks
+                .iter()
+                .map(|check| json!({
+                    "name": check.name,
+                    "ok": check.status == Status::Ok,
+                    "detail": check.detail,
+                }))
+                .collect::<Vec<_>>(),
+        })
     }
 
     pub fn overview_json(&self) -> Result<Value, ApiError> {
         let now = now_ms();
         let today_start = now - now.rem_euclid(86_400_000);
-        let today_models = self.inner.store.usage_models(today_start, now, None)?;
+        let today_models = self
+            .inner
+            .store
+            .usage_models(today_start, now, None, None)?;
         let requests: i64 = today_models.iter().map(|row| row.requests).sum();
         let errors: i64 = today_models.iter().map(|row| row.errors).sum();
         let tokens: i64 = today_models
@@ -2910,15 +3213,30 @@ impl Surface {
         let mut ttft: Vec<u32> = self
             .inner
             .store
-            .usage_ttft(today_start, now, None)?
+            .usage_ttft(today_start, now, None, None)?
             .into_iter()
-            .map(|(_, _, value)| value)
+            .map(|row| row.ttft_ms)
             .collect();
         let error_rate = if requests > 0 {
             errors as f64 / requests as f64
         } else {
             0.0
         };
+        let failovers = self.inner.store.failovers_since(today_start)?;
+        // Yesterday's same slice of the day, so a partial day is compared fairly.
+        let yesterday_models = self.inner.store.usage_models(
+            today_start - 86_400_000,
+            now - 86_400_000,
+            None,
+            None,
+        )?;
+        let yesterday_requests: i64 = yesterday_models.iter().map(|row| row.requests).sum();
+        let requests_delta_pct = (yesterday_requests > 0).then(|| {
+            let delta = (requests - yesterday_requests) as f64 / yesterday_requests as f64 * 100.0;
+            (delta * 10.0).round() / 10.0
+        });
+        let success_rate = (requests > 0).then(|| (requests - errors) as f64 / requests as f64);
+        let ttft_p50 = percentile_50(&mut ttft);
         let minute_now = (now / 60_000) * 60_000;
         let observed: std::collections::HashMap<i64, (i64, i64)> = self
             .inner
@@ -3001,11 +3319,20 @@ impl Surface {
             })
             .collect();
         Ok(json!({
+            "kpis": {
+                "requests_today": requests,
+                "requests_delta_pct": requests_delta_pct,
+                "tokens_today": tokens,
+                "success_rate": success_rate,
+                "errors_today": errors,
+                "ttft_p50_ms": ttft_p50,
+                "failovers_today": failovers,
+            },
             "today": {
                 "requests": requests,
                 "tokens": tokens,
                 "error_rate": error_rate,
-                "ttft_p50_ms": percentile_50(&mut ttft),
+                "ttft_p50_ms": ttft_p50,
             },
             "per_minute": per_minute,
             "providers": providers,
@@ -3040,14 +3367,42 @@ impl Surface {
 
     pub fn combos_json(&self) -> Result<Value, ApiError> {
         let gone: HashSet<(String, String)> = self.gone_models()?.into_iter().collect();
-        let out: Vec<Value> = self
-            .inner
-            .store
-            .combos()?
+        let rows = self.inner.store.combos()?;
+        let stats = self.combo_stats(rows.iter().map(|row| row.name.as_str()))?;
+        let out: Vec<Value> = rows
             .into_iter()
-            .map(|row| combo_json(&row, &gone, self.router().as_ref()))
+            .map(|row| {
+                let (stats, used_by) = stats
+                    .get(&row.name)
+                    .cloned()
+                    .unwrap_or_else(|| (Value::Null, json!([])));
+                combo_json(&row, &gone, self.router().as_ref(), stats, used_by)
+            })
             .collect();
         Ok(Value::Array(out))
+    }
+
+    /// 24h stats for the given combos (dashboard v3 A2), from the request log and the
+    /// `combo.step_over` events. One pass of each query for the whole list.
+    fn combo_stats<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Result<HashMap<String, (Value, Value)>, ApiError> {
+        let since = now_ms() - 86_400_000;
+        let usage = self.inner.store.combo_usage(since)?;
+        let keys = self.key_names();
+        let step_overs = self
+            .inner
+            .store
+            .events_of_kind_since("combo.step_over", since, 200)?;
+        Ok(names
+            .map(|name| {
+                (
+                    name.to_string(),
+                    combo_stats_json(name, &usage, &keys, &step_overs),
+                )
+            })
+            .collect())
     }
 
     pub fn put_combo(&self, name: &str, body: Value) -> Result<Value, ApiError> {
@@ -3111,9 +3466,35 @@ impl Surface {
             .map(|step| step.trim().to_string())
             .filter(|step| !step.is_empty())
             .collect();
-        self.inner
-            .store
-            .upsert_combo(name, mode, body.stickiness.unwrap_or(1), &steps)?;
+        let stored = self.inner.store.combos()?;
+        let step_over: Vec<String> = match body.step_over {
+            Some(list) => {
+                let mut classes = Vec::with_capacity(list.len());
+                for value in list {
+                    let class =
+                        ob_router::ErrorClass::parse(&value).filter(|class| class.is_step_over());
+                    let Some(class) = class else {
+                        return Err(ApiError::invalid(format!(
+                            "step_over must be one of quota, rate_limit, capacity, server_error, not `{value}`"
+                        )));
+                    };
+                    classes.push(class.as_str().to_string());
+                }
+                classes
+            }
+            None => stored
+                .iter()
+                .find(|row| row.name == name)
+                .map(|row| row.step_over.clone())
+                .unwrap_or_else(ob_store::default_step_over),
+        };
+        self.inner.store.upsert_combo_with_step_over(
+            name,
+            mode,
+            body.stickiness.unwrap_or(1),
+            &steps,
+            Some(&step_over),
+        )?;
         self.refresh_router_data()?;
         let row = self
             .inner
@@ -3123,7 +3504,17 @@ impl Surface {
             .find(|row| row.name == name)
             .ok_or_else(|| ApiError::internal("combo vanished after save"))?;
         let gone: HashSet<(String, String)> = self.gone_models()?.into_iter().collect();
-        Ok(combo_json(&row, &gone, self.router().as_ref()))
+        let (stats, used_by) = self
+            .combo_stats(std::iter::once(name))?
+            .remove(name)
+            .unwrap_or_else(|| (Value::Null, json!([])));
+        Ok(combo_json(
+            &row,
+            &gone,
+            self.router().as_ref(),
+            stats,
+            used_by,
+        ))
     }
 
     pub fn delete_combo(&self, name: &str) -> Result<(), ApiError> {
@@ -3132,6 +3523,89 @@ impl Surface {
         }
         self.refresh_router_data()?;
         Ok(())
+    }
+
+    /// Global account-failover policy (dashboard v3 contract A3). Read from the live router:
+    /// a PUT is visible to the next request without a restart.
+    pub fn routing_policy_json(&self) -> Value {
+        failover_policy_json(&self.router().failover_policy())
+    }
+
+    pub fn put_routing_policy(&self, body: Value) -> Result<Value, ApiError> {
+        #[derive(Deserialize)]
+        struct PolicyBody {
+            #[serde(default)]
+            max_attempts: Option<u32>,
+            #[serde(default)]
+            failover_on: Option<Vec<String>>,
+        }
+        let body: PolicyBody = serde_json::from_value(body)
+            .map_err(|error| ApiError::invalid(format!("invalid routing policy: {error}")))?;
+        let current = self.router().failover_policy();
+        let max_attempts = body
+            .max_attempts
+            .map_or(current.max_attempts, |value| value as usize);
+        if !(1..=10).contains(&max_attempts) {
+            return Err(ApiError::invalid("max_attempts must be 1-10"));
+        }
+        let failover_on = match body.failover_on {
+            Some(list) => {
+                let mut classes = Vec::with_capacity(list.len());
+                for value in list {
+                    let Some(class) = ob_router::ErrorClass::parse(&value) else {
+                        return Err(ApiError::invalid(format!(
+                            "failover_on must be quota, rate_limit, capacity, server_error or auth, not `{value}`"
+                        )));
+                    };
+                    classes.push(class);
+                }
+                classes
+            }
+            None => current.failover_on,
+        };
+        let policy = ob_router::FailoverPolicy::new(max_attempts, failover_on);
+        self.inner.store.set_setting(
+            FAILOVER_POLICY_KEY,
+            &json!({
+                "max_attempts": policy.max_attempts,
+                "failover_on": policy
+                    .failover_on
+                    .iter()
+                    .map(|class| class.as_str())
+                    .collect::<Vec<_>>(),
+            }),
+        )?;
+        self.router().set_failover_policy(policy.clone());
+        Ok(failover_policy_json(&policy))
+    }
+
+    /// The persisted policy, parsed leniently (an unknown class or an out-of-range budget
+    /// falls back to today's default rather than refusing to start).
+    fn stored_failover_policy(&self) -> Result<Option<ob_router::FailoverPolicy>, ApiError> {
+        let Some(value) = self.inner.store.setting(FAILOVER_POLICY_KEY)? else {
+            return Ok(None);
+        };
+        let Some(max_attempts) = value.get("max_attempts").and_then(Value::as_u64) else {
+            return Ok(None);
+        };
+        let max_attempts = usize::try_from(max_attempts).unwrap_or(4);
+        if !(1..=10).contains(&max_attempts) {
+            return Ok(None);
+        }
+        let failover_on: Vec<ob_router::ErrorClass> = value
+            .get("failover_on")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(ob_router::ErrorClass::parse)
+                    .collect()
+            })
+            .unwrap_or_else(|| ob_router::ErrorClass::ALL.to_vec());
+        Ok(Some(ob_router::FailoverPolicy::new(
+            max_attempts,
+            failover_on,
+        )))
     }
 
     pub fn aliases_json(&self) -> Result<Value, ApiError> {
@@ -3908,14 +4382,39 @@ impl Surface {
         resolve_prompt_from(&self.inner.store, requested, target)
     }
 
-    pub async fn test_model(&self, model: &str) -> Value {
+    pub async fn test_model(
+        &self,
+        model: &str,
+        account_id: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Result<Value, ApiError> {
+        let prompt = match prompt.map(str::trim).filter(|prompt| !prompt.is_empty()) {
+            Some(prompt) if prompt.chars().count() > 2000 => {
+                return Err(ApiError::invalid("prompt must be at most 2000 characters"));
+            }
+            Some(prompt) => prompt.to_string(),
+            None => "ping".to_string(),
+        };
         let entry = ob_router::Entry::V1;
         let model = model.trim().to_string();
         let target = match self.router().resolve(entry, &model) {
             Ok(target) => target,
-            Err(error) => return test_error(&model, 0, &error),
+            Err(error) => return Ok(test_error(&model, 0, &error)),
         };
-        self.test_target(&model, target).await
+        let filter = match account_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                let account = self.inner.store.load_account(&AccountId(id.to_string()))?;
+                if account.provider != target.provider {
+                    return Err(ApiError::invalid(format!(
+                        "account `{id}` does not belong to provider `{}`",
+                        target.provider
+                    )));
+                }
+                AccountFilter::Account(AccountId(id.to_string()))
+            }
+            None => AccountFilter::Any,
+        };
+        Ok(self.test_target(&model, target, filter, &prompt).await)
     }
 
     pub async fn test_provider(&self, id: &str, model: Option<&str>) -> Value {
@@ -3948,15 +4447,22 @@ impl Surface {
             provider: id.to_string(),
             model: model.clone(),
         };
-        self.test_target(&model, target).await
+        self.test_target(&model, target, AccountFilter::Any, "ping")
+            .await
     }
 
-    async fn test_target(&self, model: &str, target: Target) -> Value {
+    async fn test_target(
+        &self,
+        model: &str,
+        target: Target,
+        filter: AccountFilter,
+        prompt: &str,
+    ) -> Value {
         let request = ChatRequest {
             model: target.model.clone(),
             messages: vec![ob_core::Message {
                 role: Role::User,
-                content: json!("ping"),
+                content: json!(prompt),
                 name: None,
                 tool_calls: None,
                 tool_call_id: None,
@@ -3975,11 +4481,7 @@ impl Surface {
             conversation_key: Some(format!("admin-test:{model}")),
         };
         let started = Instant::now();
-        let routed = match self
-            .router()
-            .chat(&target, &AccountFilter::Any, request)
-            .await
-        {
+        let routed = match self.router().chat(&target, &filter, request).await {
             Ok(routed) => routed,
             Err(error) => return test_error(model, started.elapsed().as_millis() as u64, &error),
         };
@@ -3987,6 +4489,9 @@ impl Surface {
         let account_id = routed.account.0;
         let mut stream = routed.stream;
         let mut sample = String::new();
+        let mut first_token: Option<Instant> = None;
+        let mut last_token: Option<Instant> = None;
+        let mut tokens_out: Option<u64> = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -3995,11 +4500,14 @@ impl Surface {
             }
             match tokio::time::timeout(remaining, stream.next()).await {
                 Ok(Some(Ok(ChatEvent::Delta(text)))) => {
-                    sample.push_str(&text);
-                    if sample.len() >= 200 {
-                        break;
+                    let now = Instant::now();
+                    first_token.get_or_insert(now);
+                    last_token = Some(now);
+                    if sample.len() < 200 {
+                        sample.push_str(&text);
                     }
                 }
+                Ok(Some(Ok(ChatEvent::Usage(usage)))) => tokens_out = Some(usage.output),
                 Ok(Some(Ok(ChatEvent::Done(_)))) | Ok(None) => break,
                 Ok(Some(Ok(_))) => {}
                 Ok(Some(Err(error))) => {
@@ -4009,12 +4517,22 @@ impl Surface {
             }
         }
         sample.truncate(200);
+        let tokens_per_s = match (tokens_out, first_token, last_token) {
+            (Some(out), Some(first), Some(last)) => {
+                let seconds = last.saturating_duration_since(first).as_secs_f64();
+                (out > 0 && seconds > 0.0).then(|| out as f64 / seconds)
+            }
+            _ => None,
+        };
+        let account_name = self.account_names().get(&account_id).cloned();
         json!({
             "ok": true,
             "model": model,
             "account_id": account_id,
+            "account_name": account_name,
             "ttft_ms": ttft_ms,
             "latency_ms": started.elapsed().as_millis() as u64,
+            "tokens_per_s": tokens_per_s,
             "sample": sample,
         })
     }
@@ -4326,6 +4844,96 @@ fn spec_from_row(row: &ProviderInstanceRow, secret: Option<Secret>) -> InstanceS
     }
 }
 
+/// One validated provider registration, shared by add and test-connection.
+struct ProviderInput {
+    id: String,
+    display: Option<String>,
+    base_url: String,
+    /// `bearer`, `header` or `none`.
+    auth: String,
+    auth_header: Option<String>,
+    secret: Option<Secret>,
+    headers: BTreeMap<String, String>,
+    /// `fetch` or `static`.
+    model_source: String,
+    models: Vec<String>,
+    /// `passthrough` or `strict`.
+    mode: String,
+}
+
+fn parse_provider_input(body: Value) -> Result<ProviderInput, ApiError> {
+    let body: AddProvider = serde_json::from_value(body)
+        .map_err(|error| ApiError::invalid(format!("invalid provider: {error}")))?;
+    let id = body.id.trim().to_string();
+    if id.is_empty() || id.contains('/') {
+        return Err(ApiError::invalid(
+            "id must be non-empty and must not contain '/'",
+        ));
+    }
+    let auth = match body.auth.as_deref().unwrap_or("none") {
+        "bearer" => "bearer",
+        "header" => "header",
+        "none" => "none",
+        other => {
+            return Err(ApiError::invalid(format!(
+                "auth must be bearer, header or none, not `{other}`"
+            )));
+        }
+    };
+    if auth != "none" && body.secret.is_none() {
+        return Err(ApiError::invalid("secret is required for this auth kind"));
+    }
+    if auth == "header" && body.auth_header.as_deref().unwrap_or("").is_empty() {
+        return Err(ApiError::invalid("auth_header is required for header auth"));
+    }
+    let base_url = body.base_url.trim().trim_end_matches('/').to_string();
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        return Err(ApiError::invalid("base_url must be an http(s) URL"));
+    }
+    let model_source = match body.model_source.as_deref().unwrap_or("fetch") {
+        "fetch" => "fetch",
+        "static" => "static",
+        other => {
+            return Err(ApiError::invalid(format!(
+                "model_source must be fetch or static, not `{other}`"
+            )));
+        }
+    };
+    if model_source == "static" && body.models.as_deref().unwrap_or(&[]).is_empty() {
+        return Err(ApiError::invalid(
+            "models are required for model_source static",
+        ));
+    }
+    let models: Vec<String> = body
+        .models
+        .unwrap_or_default()
+        .into_iter()
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty())
+        .collect();
+    let mode = match body.unknown_models.as_deref().unwrap_or("passthrough") {
+        "passthrough" => "passthrough".to_string(),
+        "strict" => "strict".to_string(),
+        other => {
+            return Err(ApiError::invalid(format!(
+                "unknown_models must be passthrough or strict, not `{other}`"
+            )));
+        }
+    };
+    Ok(ProviderInput {
+        id,
+        display: body.display,
+        base_url,
+        auth: auth.to_string(),
+        auth_header: body.auth_header,
+        secret: body.secret.map(Secret::new),
+        headers: body.headers.unwrap_or_default(),
+        model_source: model_source.to_string(),
+        models,
+        mode,
+    })
+}
+
 #[derive(Default, Deserialize)]
 struct AddProvider {
     id: String,
@@ -4344,6 +4952,9 @@ struct AddProvider {
     model_source: Option<String>,
     #[serde(default)]
     models: Option<Vec<String>>,
+    /// `passthrough` (default) or `strict`.
+    #[serde(default)]
+    unknown_models: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -4358,6 +4969,9 @@ struct PatchProvider {
     settings: Option<Value>,
     #[serde(default)]
     display: Option<String>,
+    /// `passthrough` or `strict`; openai-compat instances only.
+    #[serde(default)]
+    unknown_models: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -4794,7 +5408,7 @@ fn apply_gates(policy: &mut ob_router::ProviderPolicy, gates: &serde_json::Map<S
 }
 
 /// The request id the server stashes in `ChatRequest.extra` for the tracking wrapper.
-pub const REQUEST_ID_EXTRA: &str = "_onebridge_request_id";
+pub const REQUEST_ID_EXTRA: &str = ob_router::REQUEST_ID_EXTRA;
 
 /// Wraps every router provider so each account attempt and pre-commit failure becomes an
 /// `events` row with the request id, which the Logs timeline reads (PRD §5.9, observe
@@ -4851,7 +5465,11 @@ impl Provider for TrackingProvider {
                         account_id: Some(account.id.clone()),
                         request_id: Some(id.clone()),
                         message: format!("attempt on {} failed: {}", account.name, error.message),
-                        data: json!({"code": error.envelope_code(), "model": model}),
+                        data: json!({
+                            "code": error.envelope_code(),
+                            "class": ob_router::class_of(&error).map(|class| class.as_str()),
+                            "model": model,
+                        }),
                     });
                 }
                 Err(error)
@@ -4934,6 +5552,8 @@ pub struct RequestQuery {
     #[serde(default)]
     pub error_code: Option<String>,
     #[serde(default)]
+    pub failovers_only: Option<bool>,
+    #[serde(default)]
     pub q: Option<String>,
     #[serde(default)]
     pub cursor: Option<String>,
@@ -4947,6 +5567,9 @@ struct ComboBody {
     #[serde(default)]
     stickiness: Option<u32>,
     steps: Vec<String>,
+    /// Contract A1: absent keeps the stored list; a new combo gets every pre-commit class.
+    #[serde(default)]
+    step_over: Option<Vec<String>>,
     #[serde(default)]
     force: Option<bool>,
 }
@@ -4982,6 +5605,292 @@ struct PeerBody {
 }
 
 /// One `requests` row as the dashboard sees it (observe contract).
+/// The Logs side panel's per-attempt timeline (dashboard v3 A4): the stored request events
+/// plus `received`, `routed` (from the commit) and `first_token` (from TTFT), each with its
+/// offset from the request start and the model the attempt used where known.
+fn request_timeline(
+    row: &ob_store::RequestLog,
+    events: &[Event],
+    start_ms: i64,
+    accounts: &HashMap<String, String>,
+) -> Value {
+    // `received` is always the first entry: the row's start is estimated from `duration_ms`,
+    // and under load the estimate can land a millisecond after the first attempt's event.
+    let received = json!({
+        "ts_ms": start_ms,
+        "offset_ms": 0,
+        "kind": "received",
+        "provider": row.provider,
+        "account_id": row.account_id.as_ref().map(|id| id.0.clone()),
+        "account_name": row
+            .account_id
+            .as_ref()
+            .and_then(|id| accounts.get(&id.0))
+            .cloned(),
+        "model": row.model,
+        "message": "request received",
+        "code": Value::Null,
+    });
+    // Entries sort by timestamp, then by their recorded order, so two events that share a
+    // millisecond keep the order they were written in.
+    let mut items: Vec<(i64, usize, Value)> = Vec::with_capacity(events.len() + 2);
+    let mut seq = 0_usize;
+    for event in events {
+        let kind = match event.kind.as_str() {
+            "request.attempt" => "attempt",
+            "request.failover" => "failover",
+            "request.commit" => "commit",
+            "request.error" => "error",
+            "request.done" => "done",
+            _ => continue,
+        };
+        let account = event.account_id.as_ref().map(|id| id.0.clone());
+        let model = if event.kind == "request.commit" {
+            row.routed_model.clone()
+        } else {
+            event
+                .data
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        items.push((
+            event.ts_ms,
+            seq,
+            json!({
+                "ts_ms": event.ts_ms,
+                "offset_ms": (event.ts_ms - start_ms).max(0),
+                "kind": kind,
+                "provider": event.provider,
+                "account_id": account,
+                "account_name": account.as_ref().and_then(|id| accounts.get(id)).cloned(),
+                "model": model,
+                "message": event.message,
+                "code": event.data.get("code").cloned(),
+                // Stage timings (PRD §5.9): `request.commit` carries parse/resolve/
+                // select/upstream milliseconds next to its timestamp.
+                "data": event.data.clone(),
+            }),
+        ));
+        seq += 1;
+        // `routed` names the same moment as `commit` for the v3 timeline; older clients keep
+        // reading `commit` unchanged.
+        if event.kind == "request.commit" {
+            items.push((
+                event.ts_ms,
+                seq,
+                json!({
+                    "ts_ms": event.ts_ms,
+                    "offset_ms": (event.ts_ms - start_ms).max(0),
+                    "kind": "routed",
+                    "provider": event.provider,
+                    "account_id": account,
+                    "account_name": account.as_ref().and_then(|id| accounts.get(id)).cloned(),
+                    "model": row.routed_model,
+                    "message": event.message,
+                    "code": Value::Null,
+                }),
+            ));
+            seq += 1;
+        }
+    }
+    if let Some(ttft) = row.ttft_ms {
+        let ts = start_ms + i64::from(ttft);
+        items.push((
+            ts,
+            seq,
+            json!({
+                "ts_ms": ts,
+                "offset_ms": i64::from(ttft),
+                "kind": "first_token",
+                "provider": row.provider,
+                "account_id": row.account_id.as_ref().map(|id| id.0.clone()),
+                "account_name": row
+                    .account_id
+                    .as_ref()
+                    .and_then(|id| accounts.get(&id.0))
+                    .cloned(),
+                "model": row.served_model.clone().or(row.routed_model.clone()),
+                "message": "first token",
+                "code": Value::Null,
+            }),
+        ));
+    }
+    items.sort_by_key(|(ts, seq, _)| (*ts, *seq));
+    let mut timeline = Vec::with_capacity(items.len() + 1);
+    timeline.push(received);
+    timeline.extend(items.into_iter().map(|(_, _, value)| value));
+    Value::Array(timeline)
+}
+
+#[cfg(test)]
+mod timeline_order_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn row() -> ob_store::RequestLog {
+        ob_store::RequestLog {
+            id: "r1".to_string(),
+            ts_ms: 10_050,
+            duration_ms: 50,
+            model: "combo:x".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn event(ts_ms: i64, kind: &str) -> Event {
+        Event {
+            ts_ms,
+            level: Level::Info,
+            kind: kind.to_string(),
+            provider: None,
+            account_id: None,
+            request_id: Some("r1".to_string()),
+            message: kind.to_string(),
+            data: json!({}),
+        }
+    }
+
+    fn kinds(timeline: &Value) -> Vec<&str> {
+        timeline
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["kind"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn received_is_first_even_when_an_attempt_event_predates_the_start_estimate() {
+        // The row's start is `ts_ms - duration_ms`; timer rounding under load can put the
+        // first attempt one millisecond before that estimate.
+        let events = vec![event(9_999, "request.attempt")];
+        let timeline = request_timeline(&row(), &events, 10_000, &HashMap::new());
+        assert_eq!(kinds(&timeline), vec!["received", "attempt"]);
+        assert_eq!(timeline[0]["offset_ms"], 0);
+        assert_eq!(timeline[1]["offset_ms"], 0, "a negative offset is clamped");
+    }
+
+    #[test]
+    fn equal_millisecond_events_keep_their_recorded_order() {
+        let events = vec![
+            event(10_010, "request.attempt"),
+            event(10_010, "request.failover"),
+        ];
+        let timeline = request_timeline(&row(), &events, 10_000, &HashMap::new());
+        assert_eq!(kinds(&timeline), vec!["received", "attempt", "failover"]);
+    }
+}
+
+/// The routing-path chips (dashboard v3 A4): every account attempt in order, the failed ones
+/// with their class, the served one, and chain steps that were skipped before an attempt.
+fn request_path(events: &[Event], accounts: &HashMap<String, String>) -> Value {
+    struct Attempt {
+        provider: Option<String>,
+        account_id: Option<String>,
+        model: Option<String>,
+        outcome: &'static str,
+        code: Option<String>,
+        started_ms: i64,
+        duration_ms: i64,
+    }
+    let mut path: Vec<Attempt> = Vec::new();
+    let mut open: Option<usize> = None;
+    for event in events {
+        match event.kind.as_str() {
+            "request.attempt" => {
+                path.push(Attempt {
+                    provider: event.provider.clone(),
+                    account_id: event.account_id.as_ref().map(|id| id.0.clone()),
+                    model: event
+                        .data
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    outcome: "failed",
+                    code: None,
+                    started_ms: event.ts_ms,
+                    duration_ms: 0,
+                });
+                open = Some(path.len() - 1);
+            }
+            "request.failover" => {
+                if let Some(index) = open.take() {
+                    let attempt = &mut path[index];
+                    attempt.code = failover_code(event);
+                    attempt.duration_ms = (event.ts_ms - attempt.started_ms).max(0);
+                }
+            }
+            "request.commit" => {
+                if let Some(index) = open.take() {
+                    let attempt = &mut path[index];
+                    attempt.outcome = "served";
+                    attempt.code = None;
+                    attempt.duration_ms = (event.ts_ms - attempt.started_ms).max(0);
+                }
+            }
+            "combo.step_skipped" | "auto.step_skipped" => {
+                path.push(Attempt {
+                    provider: None,
+                    account_id: None,
+                    model: event
+                        .data
+                        .get("step")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    outcome: "skipped",
+                    code: event
+                        .data
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    started_ms: event.ts_ms,
+                    duration_ms: 0,
+                });
+            }
+            _ => {}
+        }
+    }
+    Value::Array(
+        path.into_iter()
+            .map(|attempt| {
+                json!({
+                    "provider": attempt.provider,
+                    "account_id": attempt.account_id,
+                    "account_name": attempt
+                        .account_id
+                        .as_ref()
+                        .and_then(|id| accounts.get(id))
+                        .cloned(),
+                    "model": attempt.model,
+                    "outcome": attempt.outcome,
+                    "code": attempt.code,
+                    "duration_ms": attempt.duration_ms,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The contract class of a failed attempt. New events carry `class`; events written before
+/// dashboard v3 are mapped from their envelope code.
+fn failover_code(event: &Event) -> Option<String> {
+    if let Some(class) = event.data.get("class").and_then(Value::as_str) {
+        return Some(class.to_string());
+    }
+    let code = event.data.get("code").and_then(Value::as_str)?;
+    let class = match code {
+        "quota_exhausted" => "quota",
+        "rate_limited" => "rate_limit",
+        "model_at_capacity" => "capacity",
+        "upstream_auth" | "upstream_account_banned" => "auth",
+        other if other.starts_with("upstream") => "server_error",
+        _ => return None,
+    };
+    Some(class.to_string())
+}
+
 pub(crate) fn request_row_json(
     row: &ob_store::RequestLog,
     keys: &HashMap<String, String>,
@@ -5016,6 +5925,11 @@ pub(crate) fn request_row_json(
 fn parse_cursor(cursor: &str) -> Option<(i64, String)> {
     let (ts, id) = cursor.split_once(':')?;
     Some((ts.parse().ok()?, id.to_string()))
+}
+
+/// Output tokens per second over the measured generation time, `None` without data.
+fn tokens_per_second(tokens_out: i64, tok_duration_ms: i64) -> Option<f64> {
+    (tok_duration_ms > 0).then(|| tokens_out as f64 / (tok_duration_ms as f64 / 1000.0))
 }
 
 /// Lower median of the samples; `None` when nothing was measured.
@@ -5152,10 +6066,28 @@ fn valid_combo_name(name: &str) -> bool {
             .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
+/// Where the dashboard's failover policy is persisted (contract A3).
+const FAILOVER_POLICY_KEY: &str = "routing.failover_policy";
+
+fn failover_policy_json(policy: &ob_router::FailoverPolicy) -> Value {
+    json!({
+        "max_attempts": policy.max_attempts,
+        "failover_on": policy
+            .failover_on
+            .iter()
+            .map(|class| class.as_str())
+            .collect::<Vec<_>>(),
+        // Read-only: the router only ever fails over before the first token (contract A3).
+        "first_token_only": true,
+    })
+}
+
 fn combo_json(
     row: &ob_store::ComboRow,
     gone_models: &HashSet<(String, String)>,
     router: &Router,
+    stats: Value,
+    used_by: Value,
 ) -> Value {
     let steps: Vec<Value> = row
         .steps
@@ -5173,8 +6105,55 @@ fn combo_json(
         "mode": row.mode,
         "stickiness": row.stickiness,
         "steps": steps,
+        "step_over": row.step_over,
+        "stats": stats,
+        "used_by": used_by,
         "updated_at_ms": row.updated_at_ms,
     })
+}
+
+/// The v3 combo card's numbers (contract A2). `success_rate` is null until a request lands,
+/// and `last_step_over` is the newest `combo.step_over` event for this combo in the window.
+fn combo_stats_json(
+    name: &str,
+    usage: &[ob_store::ComboUsageRow],
+    keys: &HashMap<String, String>,
+    step_overs: &[Event],
+) -> (Value, Value) {
+    let mut requests = 0_i64;
+    let mut failures = 0_i64;
+    let mut used_by: Vec<&str> = Vec::new();
+    for row in usage.iter().filter(|row| row.model == name) {
+        requests += row.requests;
+        failures += row.failures;
+        if let Some(key) = row.key_id.as_deref() {
+            used_by.push(keys.get(key).map_or(key, String::as_str));
+        }
+    }
+    used_by.sort_unstable();
+    used_by.dedup();
+    let chain = format!("combo:{name}");
+    let last_step_over = step_overs
+        .iter()
+        .find(|event| event.data.get("chain").and_then(Value::as_str) == Some(chain.as_str()))
+        .map(|event| {
+            json!({
+                "ts_ms": event.ts_ms,
+                "from": event.data.get("from"),
+                "to": event.data.get("to"),
+                "code": event.data.get("code"),
+            })
+        });
+    (
+        json!({
+            "requests_24h": requests,
+            "success_rate": (requests > 0)
+                .then(|| (requests - failures) as f64 / requests as f64),
+            "clients": used_by.len(),
+            "last_step_over": last_step_over,
+        }),
+        json!(used_by),
+    )
 }
 
 fn alias_json(row: ob_store::AliasRow) -> Value {

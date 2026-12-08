@@ -38,17 +38,13 @@ export function PeersSection() {
       id="peers"
       title="Peers"
       description="Other OneBridge hosts this dashboard can switch to. The admin key is sealed and shown only by its last four characters."
-    >
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <p className="text-[13px] text-fg-2">
-          {peers.data ? `${peers.data.length} peer${peers.data.length === 1 ? "" : "s"} configured.` : " "}
-        </p>
+      headerAction={
         <Button variant="primary" size="sm" onClick={() => setAdding(true)}>
           <Plus size={14} />
           Add peer
         </Button>
-      </div>
-
+      }
+    >
       {peers.isPending && <Skeleton className="h-20" />}
       {peers.isError && (
         <LoadError error={peers.error} onRetry={() => peers.refetch()} retrying={peers.isFetching} />
@@ -68,7 +64,7 @@ export function PeersSection() {
       )}
 
       {peers.data && peers.data.length > 0 && (
-        <ul className="flex flex-col gap-2" aria-label="Peers">
+        <ul className="flex flex-col gap-2.5" aria-label="Peers">
           {peers.data.map((p) => (
             <PeerRow key={p.id} peer={p} onDelete={() => setDeleting(p)} />
           ))}
@@ -111,15 +107,19 @@ function PeerRow({ peer, onDelete }: { peer: Peer; onDelete: () => void }) {
     onSettled: () => void qc.invalidateQueries({ queryKey: ["peers"] }),
   });
   return (
-    <li className="rounded-xl border border-line-2 bg-panel-2 px-4 py-3">
+    <li className="rounded-[13px] border border-line bg-panel-2/60 px-4 py-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <p className="flex flex-wrap items-center gap-2">
-            <span className="text-[13px] font-semibold">{peer.name}</span>
+            <span className="text-[13.5px] font-semibold text-fg">{peer.name}</span>
             <Pill tone={STATUS_TONE[peer.status]}>{STATUS_LABEL[peer.status]}</Pill>
-            {peer.cf_client_id_set && <span className="text-[11px] text-fg-3">Cloudflare Access</span>}
+            {peer.cf_client_id_set && (
+              <span className="rounded-md bg-raise px-1.5 py-0.5 text-[11px] text-fg-3">
+                Cloudflare Access
+              </span>
+            )}
           </p>
-          <p className="mt-0.5 truncate text-xs text-fg-3 num" title={peer.url}>
+          <p className="mt-1 truncate font-mono text-xs text-fg-3 num" title={peer.url}>
             {peer.url}
           </p>
           <p className="mt-0.5 text-xs text-fg-3">
@@ -129,7 +129,7 @@ function PeerRow({ peer, onDelete }: { peer: Peer; onDelete: () => void }) {
         </div>
         <div className="flex items-center gap-2">
           <Button size="sm" onClick={() => test.mutate()} disabled={test.isPending} busy={test.isPending}>
-            {test.isPending ? "Testing…" : "Test"}
+            {test.isPending ? "Testing…" : "Test peer"}
           </Button>
           <Button size="sm" variant="ghost" aria-label={`Delete peer ${peer.name}`} onClick={onDelete}>
             <Trash2 size={14} />

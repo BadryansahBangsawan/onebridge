@@ -1,13 +1,26 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, ChevronRight, Eye, EyeOff, Globe, KeyRound } from "lucide-react";
+import {
+  Activity,
+  AlertCircle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Globe,
+  KeyRound,
+  Loader2,
+} from "lucide-react";
 import { type FormEvent, useState } from "react";
-import { api } from "../../lib/api";
+import { ApiError } from "../../lib/api";
+import { formatMs } from "../../lib/entities";
 import { useOnce } from "../../lib/useOnce";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
 import { Field, TextArea, TextInput } from "../../ui/Fields";
 import { Segmented } from "../../ui/Segmented";
 import { errorText } from "../../ui/States";
+import { providersApi, type TestConnectionResponse } from "./api";
 import { EMPTY_PROVIDER_FORM, type ProviderForm, toNewProvider, validateProviderForm } from "./form";
 
 export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -16,10 +29,12 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
   const [touched, setTouched] = useState(false);
   const [showSecret, setShowSecret] = useState(false);
   const [showExtra, setShowExtra] = useState(false);
+  const [testResult, setTestResult] = useState<TestConnectionResponse | null>(null);
+  const [testUnsupported, setTestUnsupported] = useState(false);
   const errors = touched ? validateProviderForm(form) : {};
 
   const create = useMutation({
-    mutationFn: () => api.providers.create(toNewProvider(form)),
+    mutationFn: () => providersApi.create(toNewProvider(form)),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
       void qc.invalidateQueries({ queryKey: ["models"] });
@@ -28,8 +43,25 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
   });
   const send = useOnce(() => create.mutateAsync());
 
-  const set = <K extends keyof ProviderForm>(key: K, value: ProviderForm[K]) =>
+  const testConn = useMutation({
+    mutationFn: () => providersApi.testConnection(toNewProvider(form)),
+    onMutate: () => {
+      setTestResult(null);
+      setTestUnsupported(false);
+    },
+    onSuccess: (res) => setTestResult(res),
+    onError: (err) => {
+      if (err instanceof ApiError && err.status === 404) {
+        setTestUnsupported(true);
+      }
+    },
+  });
+
+  const set = <K extends keyof ProviderForm>(key: K, value: ProviderForm[K]) => {
     setForm((f) => ({ ...f, [key]: value }));
+    setTestResult(null);
+    setTestUnsupported(false);
+  };
 
   function close() {
     onClose();
@@ -38,8 +70,17 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
       setTouched(false);
       setShowSecret(false);
       setShowExtra(false);
+      setTestResult(null);
+      setTestUnsupported(false);
       create.reset();
+      testConn.reset();
     }, 200);
+  }
+
+  function runTest() {
+    setTouched(true);
+    if (Object.keys(validateProviderForm(form)).length > 0) return;
+    testConn.mutate();
   }
 
   function submit(e: FormEvent) {
@@ -49,13 +90,28 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
     void send();
   }
 
+  const samplePreview = testResult?.sample_models.slice(0, 3) ?? [];
+  const moreModels = Math.max(0, (testResult?.models_found ?? 0) - samplePreview.length);
+
   return (
     <Dialog
       open={open}
       onClose={close}
-      title="Add provider"
-      subtitle="Any OpenAI-compatible endpoint. No rebuild needed."
-      width={600}
+      title="Add custom provider"
+      subtitle="Register any OpenAI-compatible bridge or endpoint — no binary rebuild needed."
+      width={620}
+      footerLeft={
+        <Button
+          variant="secondary"
+          onClick={runTest}
+          disabled={testConn.isPending || create.isPending}
+          busy={testConn.isPending}
+          className="h-10 rounded-[12px] bg-panel-2 px-4 text-[13px]"
+        >
+          {testConn.isPending ? <Loader2 size={14} className="animate-spin" /> : <Activity size={14} />}
+          {testConn.isPending ? "Testing…" : "Test connection"}
+        </Button>
+      }
       footer={
         <>
           <Button variant="secondary" onClick={close} className="h-10 rounded-[12px] bg-panel-2 px-4 text-sm">
@@ -67,16 +123,16 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
             form="add-provider"
             disabled={create.isPending}
             busy={create.isPending}
-            className="h-10 rounded-[12px] px-4 text-sm"
+            className="h-10 rounded-[12px] px-5 text-sm"
           >
             {create.isPending ? "Adding…" : "Add provider"}
           </Button>
         </>
       }
     >
-      <form id="add-provider" onSubmit={submit} noValidate className="flex flex-col gap-[18px]">
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="Name">
+      <form id="add-provider" onSubmit={submit} noValidate className="flex flex-col gap-4">
+        <div className="grid gap-3.5 sm:grid-cols-2">
+          <Field label="Display name">
             {(ids) => (
               <TextInput
                 {...ids}
@@ -87,7 +143,7 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
               />
             )}
           </Field>
-          <Field label="Model prefix" error={errors.id}>
+          <Field label="Model prefix / slug" error={errors.id}>
             {(ids) => (
               <TextInput
                 {...ids}
@@ -96,6 +152,7 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
                 placeholder="nexa"
                 autoComplete="off"
                 spellCheck={false}
+                className="font-mono"
               />
             )}
           </Field>
@@ -114,7 +171,7 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
                 onChange={(e) => set("base_url", e.target.value)}
                 placeholder="https://api.nexa.dev/v1"
                 inputMode="url"
-                className="pl-10"
+                className="pl-10 font-mono"
                 autoComplete="off"
                 spellCheck={false}
               />
@@ -123,7 +180,7 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
         </Field>
 
         <div className="flex flex-col gap-[7px]">
-          <span className="text-[13px] font-medium text-fg-2">Auth</span>
+          <span className="text-[13px] font-medium text-fg-2">Authentication</span>
           <Segmented
             ariaLabel="Authentication"
             surface="inset"
@@ -154,7 +211,7 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
         )}
 
         {form.auth !== "none" && (
-          <Field label="API key" error={errors.secret}>
+          <Field label="API key (sealed with AES-256-GCM)" error={errors.secret}>
             {(ids) => (
               <div className="relative">
                 <KeyRound
@@ -166,7 +223,7 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
                   type={showSecret ? "text" : "password"}
                   value={form.secret}
                   onChange={(e) => set("secret", e.target.value)}
-                  className="pr-11 pl-10 num"
+                  className="pr-11 pl-10 font-mono num"
                   placeholder="sk-…"
                   autoComplete="off"
                   spellCheck={false}
@@ -185,19 +242,36 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
           </Field>
         )}
 
-        <div className="flex flex-col gap-[7px]">
-          <span className="text-[13px] font-medium text-fg-2">Models from</span>
-          <Segmented
-            ariaLabel="Model source"
-            surface="inset"
-            fullWidth
-            value={form.model_source}
-            onChange={(model_source) => set("model_source", model_source)}
-            options={[
-              { value: "fetch", label: "GET /models" },
-              { value: "static", label: "Manual list" },
-            ]}
-          />
+        <div className="grid gap-3.5 sm:grid-cols-2">
+          <div className="flex flex-col gap-[7px]">
+            <span className="text-[13px] font-medium text-fg-2">Model catalog source</span>
+            <Segmented
+              ariaLabel="Model catalog source"
+              surface="inset"
+              fullWidth
+              value={form.model_source}
+              onChange={(model_source) => set("model_source", model_source)}
+              options={[
+                { value: "fetch", label: "GET /models" },
+                { value: "static", label: "Manual list" },
+              ]}
+            />
+          </div>
+
+          <div className="flex flex-col gap-[7px]">
+            <span className="text-[13px] font-medium text-fg-2">Unknown models</span>
+            <Segmented
+              ariaLabel="Unknown models"
+              surface="inset"
+              fullWidth
+              value={form.unknown_models}
+              onChange={(unknown_models) => set("unknown_models", unknown_models)}
+              options={[
+                { value: "passthrough", label: "Passthrough" },
+                { value: "strict", label: "Strict 404" },
+              ]}
+            />
+          </div>
         </div>
 
         {form.model_source === "static" && (
@@ -210,27 +284,110 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
                 rows={3}
                 placeholder={"coder-2\ncoder-2-mini"}
                 spellCheck={false}
-                className="num"
+                className="font-mono num"
               />
             )}
           </Field>
         )}
 
+        {testResult && (
+          <div
+            role={testResult.ok ? "status" : "alert"}
+            className={`flex items-start gap-3 rounded-xl border px-4 py-3 ${
+              testResult.ok ? "border-ok/30 bg-ok/[0.08]" : "border-bad/30 bg-bad/10"
+            }`}
+          >
+            {testResult.ok ? (
+              <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-ok" />
+            ) : (
+              <AlertCircle size={18} className="mt-0.5 shrink-0 text-bad" />
+            )}
+            <div className="min-w-0 flex-1">
+              <p className={`text-[13.5px] font-semibold ${testResult.ok ? "text-fg" : "text-bad"}`}>
+                {testResult.ok
+                  ? `Connected · ${testResult.models_found} ${testResult.models_found === 1 ? "model" : "models"} discovered`
+                  : testResult.error || "Connection test failed"}
+              </p>
+              {testResult.ok && (
+                <p className="mt-0.5 truncate font-mono text-xs text-fg-2 num">
+                  {samplePreview.length > 0 ? samplePreview.join(", ") : "No sample models returned"}
+                  {moreModels > 0 ? ` + ${moreModels} more` : ""}
+                  {` · ${formatMs(testResult.latency_ms)}`}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {testUnsupported && (
+          <p
+            role="status"
+            className="rounded-xl border border-line-2 bg-panel-2 px-3.5 py-2.5 text-xs text-fg-2"
+          >
+            Connection pre-test isn&apos;t supported on this host version yet. You can still add the provider.
+          </p>
+        )}
+
+        {testConn.isError && !testUnsupported && (
+          <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+            {errorText(testConn.error)}
+          </p>
+        )}
+
         <div className="flex flex-col gap-3">
           <button
             type="button"
+            aria-expanded={showExtra}
             onClick={() => setShowExtra((v) => !v)}
-            className="inline-flex w-fit items-center gap-1.5 text-[13px] font-medium text-fg-2 transition-colors hover:text-fg"
+            className="inline-flex w-fit items-center gap-1.5 text-[12.5px] font-medium text-fg-3 transition-colors hover:text-fg"
           >
-            {showExtra ? (
-              <ChevronDown size={14} className="text-fg-3" />
-            ) : (
-              <ChevronRight size={14} className="text-fg-3" />
-            )}
-            Extra headers
+            {showExtra ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            Egress proxy, RPM / concurrency limits, and extra headers
           </button>
           {showExtra && (
-            <div className="rounded-[14px] border border-line-2 bg-panel-2/60 p-3.5">
+            <div className="flex flex-col gap-3 rounded-[14px] border border-line-2 bg-panel-2/60 p-3.5">
+              <Field label="Egress proxy URL" hint="Optional SOCKS5 or HTTP proxy for this provider.">
+                {(ids) => (
+                  <TextInput
+                    {...ids}
+                    value={form.proxy_url}
+                    onChange={(e) => set("proxy_url", e.target.value)}
+                    placeholder="socks5://127.0.0.1:1080"
+                    spellCheck={false}
+                    className="font-mono"
+                  />
+                )}
+              </Field>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="RPM limit" error={errors.rpm}>
+                  {(ids) => (
+                    <TextInput
+                      {...ids}
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={form.rpm}
+                      onChange={(e) => set("rpm", e.target.value)}
+                      placeholder="60"
+                      className="num"
+                    />
+                  )}
+                </Field>
+                <Field label="Concurrency limit" error={errors.concurrency}>
+                  {(ids) => (
+                    <TextInput
+                      {...ids}
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={form.concurrency}
+                      onChange={(e) => set("concurrency", e.target.value)}
+                      placeholder="4"
+                      className="num"
+                    />
+                  )}
+                </Field>
+              </div>
               <Field label="Custom headers" error={errors.headers} hint="Optional. One Name: value per line.">
                 {(ids) => (
                   <TextArea
@@ -240,7 +397,7 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
                     rows={2}
                     placeholder="X-Org: acme"
                     spellCheck={false}
-                    className="num"
+                    className="font-mono num"
                   />
                 )}
               </Field>

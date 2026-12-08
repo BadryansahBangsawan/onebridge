@@ -1,8 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { SettingsPage } from "../../routes/_app/settings";
+import { ShellContext } from "../shell/ShellContext";
 import { R2Section, TelegramSection } from "./NotificationsSection";
 import { PeersSection } from "./PeersSection";
+import { SystemSection } from "./SystemSection";
 
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal = function showModal() {
@@ -20,7 +23,25 @@ afterEach(() => {
 
 function wrap(ui: React.ReactNode) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
+  return render(
+    <QueryClientProvider client={qc}>
+      <ShellContext.Provider
+        value={{
+          caps: {
+            browser_login: true,
+            version: "0.1.5",
+            auth: "loopback",
+            api_base: "http://127.0.0.1:20198/v1",
+          },
+          stream: "live",
+          openDrawer: () => {},
+          openCommand: () => {},
+        }}
+      >
+        {ui}
+      </ShellContext.Provider>
+    </QueryClientProvider>,
+  );
 }
 
 describe("Settings sections", () => {
@@ -107,7 +128,7 @@ describe("Settings sections", () => {
     });
   });
 
-  it("shows inline Name validation error in AddPeerDialog and refreshes peer status after Test", async () => {
+  it("shows inline Name validation error in AddPeerDialog and refreshes peer status after Test peer", async () => {
     let tested = false;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
@@ -137,8 +158,8 @@ describe("Settings sections", () => {
     wrap(<PeersSection />);
     expect(await screen.findByText("Not checked")).toBeTruthy();
 
-    // Test invalidates peer query so pill updates to Reachable
-    fireEvent.click(screen.getByRole("button", { name: "Test" }));
+    // Test peer invalidates peer query so pill updates to Reachable
+    fireEvent.click(screen.getByRole("button", { name: "Test peer" }));
     expect(await screen.findByText("Reachable")).toBeTruthy();
 
     // Add peer blank Name shows inline error
@@ -147,5 +168,104 @@ describe("Settings sections", () => {
     expect(dialog.querySelector("form")).not.toBeNull();
     fireEvent.click(screen.getAllByRole("button", { name: "Add peer" }).at(-1) as HTMLElement);
     expect(await screen.findByText("Give the peer a name.")).toBeTruthy();
+  });
+
+  it("runs POST /api/admin/doctor from SystemSection and updates check results", async () => {
+    const doctorCalls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.includes("/api/admin/doctor") && method === "POST") {
+        doctorCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            checks: [
+              { name: "Database", ok: true, detail: "SQLite WAL · 41 MB" },
+              { name: "Peer Mac", ok: false, detail: "Timeout" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          version: "0.1.5",
+          uptime_s: 1200,
+          home: "/Users/me/.onebridge",
+          db_size_bytes: 2048,
+          last_backup_ms: null,
+          doctor: [{ check: "Database", ok: true, detail: "OK" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    wrap(<SystemSection />);
+    expect(await screen.findByText("All checks pass")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Run doctor" }));
+    await waitFor(() => expect(doctorCalls).toHaveLength(1));
+    expect(await screen.findByText("Peer Mac")).toBeTruthy();
+    expect(screen.getByText("Warnings")).toBeTruthy();
+  });
+
+  it("switches across all 5 Settings tabs and opens API docs & curl dialog", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
+      if (url.includes("/api/admin/settings/retention"))
+        return json({ request_days: 14, events_days: 30, backup_keep: 7 });
+      if (url.includes("/api/admin/settings/egress")) return json({});
+      if (url.includes("/api/admin/settings/telegram"))
+        return json({ enabled: false, chat_id: "", bot_token_set: false });
+      if (url.includes("/api/admin/settings/r2"))
+        return json({
+          enabled: false,
+          account_id: "",
+          bucket: "",
+          access_key_id: "",
+          secret_set: false,
+          prefix: "onebridge/",
+          keep_days: 30,
+        });
+      if (url.includes("/api/admin/settings/agy")) return json({ reserve_percent: 5 });
+      if (url.includes("/api/admin/settings/bench")) return json({ nightly_budget: {}, hour: "02:00" });
+      if (url.includes("/api/admin/system"))
+        return json({
+          version: "0.1.5",
+          uptime_s: 3600,
+          home: "~/.onebridge",
+          db_size_bytes: 1024,
+          last_backup_ms: null,
+          doctor: [],
+        });
+      if (url.includes("/api/admin/import/sources")) return json({ sources: [] });
+      return json([]);
+    });
+
+    wrap(<SettingsPage />);
+
+    // Default tab is Access & Keys
+    expect(await screen.findByRole("tab", { name: "Access & Keys", selected: true })).toBeTruthy();
+
+    // Open API docs & curl dialog
+    fireEvent.click(screen.getAllByRole("button", { name: "API docs & curl" })[0] as HTMLElement);
+    expect(await screen.findByRole("heading", { name: "API reference" })).toBeTruthy();
+    fireEvent.click(screen.getAllByRole("button", { name: "Close" })[0] as HTMLElement);
+
+    // Switch through remaining tabs
+    fireEvent.click(screen.getByRole("tab", { name: "Peers & Egress" }));
+    expect(await screen.findByRole("heading", { name: "Per-provider egress" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Alerts & R2 Backup" }));
+    expect(await screen.findByRole("heading", { name: "Telegram" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Cloudflare R2" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Retention & Bench" }));
+    expect(await screen.findByRole("heading", { name: "Nightly benchmark" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("tab", { name: "System & Import" }));
+    expect(await screen.findByRole("heading", { name: "System & doctor" })).toBeTruthy();
   });
 });

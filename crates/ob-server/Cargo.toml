@@ -42,6 +42,8 @@ rust-embed = { workspace = true, optional = true }
 ob-core = { workspace = true, features = ["testkit"] }
 # The M1 end-to-end test drives the real Command Code provider against a fake upstream.
 ob-commandcode.workspace = true
+# The provider connection test drives the real OpenAI-compatible client against a fake upstream.
+ob-openai-compat.workspace = true
 tempfile.workspace = true
 tower = { workspace = true, features = ["util"] }
 

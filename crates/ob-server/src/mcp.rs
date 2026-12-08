@@ -129,6 +129,11 @@ impl ComboStore for TableComboStore {
                         },
                         stickiness: row.stickiness.max(1),
                         steps: row.steps,
+                        step_over: row
+                            .step_over
+                            .iter()
+                            .filter_map(|class| ob_router::ErrorClass::parse(class))
+                            .collect(),
                     })
                     .collect()
             })
@@ -1605,7 +1610,11 @@ impl McpServer {
                 wait.as_secs().max(1)
             ));
         }
-        let value = self.surface.test_model(&model).await;
+        let value = self
+            .surface
+            .test_model(&model, None, None)
+            .await
+            .map_err(|error| error.message)?;
         if value.get("ok").and_then(Value::as_bool) == Some(false) {
             return Err(match value.get("error") {
                 Some(Value::String(message)) => message.clone(),
@@ -1860,6 +1869,7 @@ impl McpServer {
             },
             steps,
             stickiness,
+            step_over: ob_router::ErrorClass::STEPS.to_vec(),
         };
         storage.upsert(combo.clone())?;
         let all = storage.list()?;

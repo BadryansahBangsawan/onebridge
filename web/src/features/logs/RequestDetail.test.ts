@@ -17,8 +17,8 @@ const row: RequestRow = {
   failovers: 0,
 } as RequestRow;
 
-describe("lifecycleSteps without a recorded timeline", () => {
-  it("shows only times the request row actually carries", () => {
+describe("lifecycleSteps", () => {
+  it("shows only times the request row actually carries without a recorded timeline", () => {
     const offsets = lifecycleSteps(row, [])
       .map((s) => s.offset)
       .filter(Boolean);
@@ -30,5 +30,25 @@ describe("lifecycleSteps without a recorded timeline", () => {
       .map((s) => s.subtitle)
       .join(" ");
     expect(text).not.toContain("/v1/");
+  });
+
+  it("formats v3 per-attempt timeline entries using offset_ms and model", () => {
+    const steps = lifecycleSteps(row, [
+      { ts_ms: 1000, offset_ms: 0, kind: "received", message: "Key omp-mac" },
+      {
+        ts_ms: 1212,
+        offset_ms: 212,
+        kind: "error",
+        account_name: "acc4",
+        model: "gemini/gemini-3.1-pro",
+        code: "quota",
+        message: "Upstream 429",
+      },
+      { ts_ms: 1940, offset_ms: 940, kind: "first_token", message: "SSE stream started" },
+    ]);
+    expect(steps.map((s) => s.offset)).toEqual(["+0 ms", "+212 ms", "+940 ms"]);
+    expect(steps[1]?.title).toBe("acc4 failed");
+    expect(steps[1]?.subtitle).toContain("gemini-3.1-pro");
+    expect(steps[2]?.title).toBe("First token");
   });
 });
