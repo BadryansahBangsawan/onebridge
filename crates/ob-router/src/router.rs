@@ -818,13 +818,17 @@ impl Router {
             let account_id = account.id.clone();
             tried.push(account_id.clone());
             attempts += 1;
-            *budget = budget.saturating_sub(1);
             self.advance_cursor(&target.provider, admission.runtime.order());
 
             let started = Instant::now();
             let stream = match provider.chat(&account, request.clone()).await {
                 Ok(stream) => stream,
                 Err(error) => {
+                    // A refusal on this account says nothing about the next one and is not a
+                    // spent attempt; only the tried set bounds those tries (each account once).
+                    if error.kind != Kind::Conversation {
+                        *budget = budget.saturating_sub(1);
+                    }
                     self.record_failure(&admission, &target.model, &error, &mut recorded);
                     let provider_paused =
                         self.record_scope_pause(&target.provider, &account, &error);
@@ -852,6 +856,7 @@ impl Router {
             };
             match commit {
                 Ok((prefix, rest)) => {
+                    *budget = budget.saturating_sub(1);
                     let now = Instant::now();
                     admission
                         .runtime
@@ -872,6 +877,9 @@ impl Router {
                     });
                 }
                 Err(error) => {
+                    if error.kind != Kind::Conversation {
+                        *budget = budget.saturating_sub(1);
+                    }
                     self.record_failure(&admission, &target.model, &error, &mut recorded);
                     let provider_paused =
                         self.record_scope_pause(&target.provider, &account, &error);
