@@ -205,9 +205,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         Arc::new(crate::notify::HttpTelegram::new()),
         Arc::new(crate::notify::StoreNotificationState::new(store.clone())),
     ));
-    let utc_offset_minutes = jiff::tz::TimeZone::get(&config.tz.value)
-        .map(|tz| tz.to_offset(jiff::Timestamp::now()).seconds())
-        .unwrap_or(0);
+    let utc_offset_minutes = utc_offset_minutes(&config.tz.value, jiff::Timestamp::now());
     let surface = Surface::assemble(Assembly {
         store: store.clone(),
         events: Arc::new(events.clone()),
@@ -1126,10 +1124,26 @@ fn timestamp(ms: Option<i64>) -> String {
         .unwrap_or_else(|_| ms.to_string())
 }
 
+/// The zone's UTC offset at `now`, in minutes; 0 for an unknown zone.
+fn utc_offset_minutes(zone: &str, now: jiff::Timestamp) -> i32 {
+    jiff::tz::TimeZone::get(zone)
+        .map(|tz| tz.to_offset(now).seconds() / 60)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ob_core::Secret;
+
+    #[test]
+    fn the_zone_offset_is_in_minutes() {
+        let now = jiff::Timestamp::now();
+        assert_eq!(utc_offset_minutes("Asia/Jayapura", now), 540);
+        assert_eq!(utc_offset_minutes("Asia/Kolkata", now), 330);
+        assert_eq!(utc_offset_minutes("UTC", now), 0);
+        assert_eq!(utc_offset_minutes("Not/AZone", now), 0);
+    }
 
     #[test]
     fn scopes_parse_from_the_cli_spelling() {
