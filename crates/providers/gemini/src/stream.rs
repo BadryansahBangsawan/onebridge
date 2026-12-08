@@ -565,8 +565,8 @@ impl Events {
             let deadline = Instant::now() + self.no_frame_timeout;
             self.watchdog.as_mut().reset(deadline);
         }
-        // Frames are cumulative: the first growth is the first upstream text, even while the
-        // identity check or a gate still holds it back from the client.
+        // Frames are cumulative: growth means the upstream is writing the answer, even while
+        // the identity check or a gate still holds it back from the client.
         let upstream_chars = line
             .frames
             .iter()
@@ -576,6 +576,7 @@ impl Events {
         if upstream_chars > self.upstream_chars {
             self.upstream_chars = upstream_chars;
             stages::mark("first_text_ms");
+            stages::progress();
         }
         if !self.started {
             if line.answered_model_id.is_empty() && line.answered_model_label.is_empty() {
@@ -1492,6 +1493,92 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// Round 6 (F2): with tools the gate holds every byte until the turn ends, so the router
+    /// sees no delta while the upstream writes. Each new upstream text frame must still be
+    /// reported as progress, so the first-byte budget does not kill a live answer.
+    #[tokio::test(start_paused = true)]
+    async fn held_tool_turn_text_is_reported_as_upstream_progress() {
+        let frames: Vec<String> = [
+            "Let me think",
+            "Let me think about it.",
+            "Let me think about it. Done.",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            format!(
+                "{}\n",
+                line(&inner(
+                    "954c0abcba24364",
+                    "4 Hydrogen",
+                    text,
+                    "",
+                    index == 2
+                ))
+            )
+        })
+        .collect();
+        // One frame every 20 s: the whole turn takes 60 s, longer than the 30 s budget.
+        let paced = futures::StreamExt::then(futures::stream::iter(frames), |frame| async move {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            Ok::<Bytes, ChatError>(Bytes::from(frame))
+        });
+        let mut stream = events(
+            Box::pin(paced),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(180),
+            Some(tool_contract()),
+            false,
+            None,
+            None,
+            true,
+            None,
+            None,
+        );
+        let begin = Instant::now();
+        let stages = ob_core::stages::Stages::new(begin);
+        let mut progress = Vec::new();
+        let first_answer = stages
+            .scope(async {
+                loop {
+                    let item = futures::StreamExt::next(&mut stream)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    progress.push(stages.last_progress().map(|at| at - begin));
+                    if !matches!(item, ChatEvent::Start { .. }) {
+                        return (item, begin.elapsed());
+                    }
+                }
+            })
+            .await;
+        assert!(
+            matches!(first_answer.0, ChatEvent::Delta(_)),
+            "{first_answer:?}"
+        );
+        assert_eq!(
+            first_answer.1,
+            Duration::from_secs(60),
+            "the gate held the text to the end"
+        );
+        // Start came with the first frame at 20 s and already counted as progress; the last
+        // progress is the final frame at 60 s.
+        assert_eq!(
+            progress.first().copied().flatten(),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            stages.last_progress().map(|at| at - begin),
+            Some(Duration::from_secs(60))
+        );
+        let names: Vec<&str> = stages.marks().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(
+            names,
+            vec!["first_frame_ms", "first_text_ms", "released_ms"]
+        );
     }
 
     #[tokio::test]

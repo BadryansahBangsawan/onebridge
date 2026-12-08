@@ -2228,21 +2228,33 @@ fn upstream_empty_stream() -> ChatError {
 /// Poll until the first event that actually answers: `Reasoning`, `Delta` or a tool call.
 /// `Start`, `Usage` and `Done` alone are not an answer: an upstream that ends (or reports
 /// usage) without content is an empty stream, and the router must fail over (PRD §5.8).
-/// Wait for the commit event within the first-byte budget (PRD §5.9), inside the attempt's
-/// stage clock so the provider's marks land on it.
+/// Wait for the commit event. The first-byte budget (PRD §5.9) runs from the provider call's
+/// return and restarts at every upstream progress the provider reports: a provider that holds
+/// answer text back (Gemini's apology and tool gates) is producing an answer, not stalled.
+/// Only a budget with no commit and no progress cancels the attempt.
 async fn first_commit_within(
     stages: &Arc<Stages>,
     budget: Duration,
     stream: EventStream,
 ) -> Result<(Vec<ChatEvent>, EventStream), ChatError> {
-    match tokio::time::timeout(budget, stages.scope(first_commit(stream))).await {
-        Ok(result) => result,
-        // The upstream stalled after its headers: cancel it and fail over.
-        Err(_) => Err(ChatError::new(
-            Kind::Upstream,
-            "upstream produced no answer within the first-byte budget",
-        )
-        .with_code("upstream_first_byte_timeout")),
+    let commit = stages.scope(first_commit(stream));
+    tokio::pin!(commit);
+    let mut deadline = Instant::now() + budget;
+    loop {
+        match tokio::time::timeout_at(deadline, &mut commit).await {
+            Ok(result) => return result,
+            Err(_) => match stages.last_progress() {
+                Some(at) if at + budget > Instant::now() => deadline = at + budget,
+                // The upstream stalled after its headers: cancel it and fail over.
+                _ => {
+                    return Err(ChatError::new(
+                        Kind::Upstream,
+                        "upstream produced no answer within the first-byte budget",
+                    )
+                    .with_code("upstream_first_byte_timeout"));
+                }
+            },
+        }
     }
 }
 

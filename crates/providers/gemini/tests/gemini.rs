@@ -686,6 +686,7 @@ async fn a_served_turn_marks_every_latency_stage() {
     );
     let times: Vec<u64> = stages.marks().into_iter().map(|(_, ms)| ms).collect();
     assert!(times.windows(2).all(|pair| pair[0] <= pair[1]), "{times:?}");
+    assert!(stages.last_progress().is_some());
 }
 
 #[tokio::test]
