@@ -598,6 +598,9 @@ impl Surface {
             self.inner.events.clone() as Arc<dyn EventSink>,
             None,
         );
+        if let Some(policy) = self.stored_failover_policy()? {
+            router.set_failover_policy(policy);
+        }
         router.set_prompt_hook(Arc::new(StorePromptHook {
             store: self.inner.store.clone(),
         }));
@@ -3199,6 +3202,90 @@ impl Surface {
         self.refresh_router_data()?;
         Ok(())
     }
+
+    /// Global account-failover policy (dashboard v3 contract A3). Read from the live router:
+    /// a PUT is visible to the next request without a restart.
+    pub fn routing_policy_json(&self) -> Value {
+        failover_policy_json(&self.router().failover_policy())
+    }
+
+    pub fn put_routing_policy(&self, body: Value) -> Result<Value, ApiError> {
+        #[derive(Deserialize)]
+        struct PolicyBody {
+            #[serde(default)]
+            max_attempts: Option<u32>,
+            #[serde(default)]
+            failover_on: Option<Vec<String>>,
+        }
+        let body: PolicyBody = serde_json::from_value(body)
+            .map_err(|error| ApiError::invalid(format!("invalid routing policy: {error}")))?;
+        let current = self.router().failover_policy();
+        let max_attempts = body
+            .max_attempts
+            .map_or(current.max_attempts, |value| value as usize);
+        if !(1..=10).contains(&max_attempts) {
+            return Err(ApiError::invalid("max_attempts must be 1-10"));
+        }
+        let failover_on = match body.failover_on {
+            Some(list) => {
+                let mut classes = Vec::with_capacity(list.len());
+                for value in list {
+                    let Some(class) = ob_router::ErrorClass::parse(&value) else {
+                        return Err(ApiError::invalid(format!(
+                            "failover_on must be quota, rate_limit, capacity, server_error or auth, not `{value}`"
+                        )));
+                    };
+                    classes.push(class);
+                }
+                classes
+            }
+            None => current.failover_on,
+        };
+        let policy = ob_router::FailoverPolicy::new(max_attempts, failover_on);
+        self.inner.store.set_setting(
+            FAILOVER_POLICY_KEY,
+            &json!({
+                "max_attempts": policy.max_attempts,
+                "failover_on": policy
+                    .failover_on
+                    .iter()
+                    .map(|class| class.as_str())
+                    .collect::<Vec<_>>(),
+            }),
+        )?;
+        self.router().set_failover_policy(policy.clone());
+        Ok(failover_policy_json(&policy))
+    }
+
+    /// The persisted policy, parsed leniently (an unknown class or an out-of-range budget
+    /// falls back to today's default rather than refusing to start).
+    fn stored_failover_policy(&self) -> Result<Option<ob_router::FailoverPolicy>, ApiError> {
+        let Some(value) = self.inner.store.setting(FAILOVER_POLICY_KEY)? else {
+            return Ok(None);
+        };
+        let Some(max_attempts) = value.get("max_attempts").and_then(Value::as_u64) else {
+            return Ok(None);
+        };
+        let max_attempts = usize::try_from(max_attempts).unwrap_or(4);
+        if !(1..=10).contains(&max_attempts) {
+            return Ok(None);
+        }
+        let failover_on: Vec<ob_router::ErrorClass> = value
+            .get("failover_on")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(ob_router::ErrorClass::parse)
+                    .collect()
+            })
+            .unwrap_or_else(|| ob_router::ErrorClass::ALL.to_vec());
+        Ok(Some(ob_router::FailoverPolicy::new(
+            max_attempts,
+            failover_on,
+        )))
+    }
+
     pub fn aliases_json(&self) -> Result<Value, ApiError> {
         let out: Vec<Value> = self
             .inner
@@ -5220,6 +5307,20 @@ fn valid_combo_name(name: &str) -> bool {
 
 /// Where the dashboard's failover policy is persisted (contract A3).
 const FAILOVER_POLICY_KEY: &str = "routing.failover_policy";
+
+fn failover_policy_json(policy: &ob_router::FailoverPolicy) -> Value {
+    json!({
+        "max_attempts": policy.max_attempts,
+        "failover_on": policy
+            .failover_on
+            .iter()
+            .map(|class| class.as_str())
+            .collect::<Vec<_>>(),
+        // Read-only: the router only ever fails over before the first token (contract A3).
+        "first_token_only": true,
+    })
+}
+
 fn combo_json(
     row: &ob_store::ComboRow,
     gone_models: &HashSet<(String, String)>,

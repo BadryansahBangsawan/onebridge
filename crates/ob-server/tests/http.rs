@@ -3075,6 +3075,69 @@ async fn combo_stats_and_used_by_come_from_the_request_log() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(combo["stats"]["requests_24h"], 3);
 }
+
+#[tokio::test]
+async fn routing_policy_round_trips_validates_and_persists() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    let (status, policy) =
+        admin_call(&harness, Method::GET, "/api/admin/routing/policy", None).await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    assert_eq!(policy["max_attempts"], 3);
+    assert_eq!(
+        policy["failover_on"],
+        json!(["quota", "rate_limit", "capacity", "server_error", "auth"])
+    );
+    assert_eq!(policy["first_token_only"], true);
+
+    let (status, policy) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/routing/policy",
+        Some(&json!({
+            "max_attempts": 1,
+            "failover_on": ["quota", "server_error"],
+            "first_token_only": false,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    assert_eq!(policy["max_attempts"], 1);
+    assert_eq!(policy["failover_on"], json!(["quota", "server_error"]));
+    // Read-only, always true, whatever the body says.
+    assert_eq!(policy["first_token_only"], true);
+
+    // The live router answers the next GET, and the store holds the same policy.
+    let (status, policy) =
+        admin_call(&harness, Method::GET, "/api/admin/routing/policy", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(policy["max_attempts"], 1);
+    assert_eq!(policy["failover_on"], json!(["quota", "server_error"]));
+    let stored = harness
+        .store
+        .setting("routing.failover_policy")
+        .unwrap()
+        .expect("policy persisted");
+    assert_eq!(stored["max_attempts"], 1);
+    assert_eq!(stored["failover_on"], json!(["quota", "server_error"]));
+
+    for body in [
+        json!({"max_attempts": 0}),
+        json!({"max_attempts": 11}),
+        json!({"failover_on": ["bogus"]}),
+    ] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::PUT,
+            "/api/admin/routing/policy",
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {value}");
+    }
+}
+
 #[tokio::test]
 async fn combo_step_over_is_stored_validated_and_returned() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));

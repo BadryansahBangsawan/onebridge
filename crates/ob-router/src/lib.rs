@@ -26,7 +26,7 @@ pub use catalog::CatalogEntry;
 pub use combo::{Combo, ComboMode};
 pub use config::{ProviderPolicy, RouterConfig, Strategy};
 pub use forecast::{Sample, eta_exhausted};
-pub use policy::{ErrorClass, class_of};
+pub use policy::{ErrorClass, FailoverPolicy, class_of};
 pub use resolve::{Entry, Target};
 pub use router::{AccountFilter, PromptHook, Router};
 pub use stream::Routed;
