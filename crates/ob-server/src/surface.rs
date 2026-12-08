@@ -2820,13 +2820,13 @@ impl Surface {
             std::collections::HashMap::new();
         let mut ttft_by_key: std::collections::HashMap<String, Vec<u32>> =
             std::collections::HashMap::new();
-        for (row_key, model_provider, model, value) in
-            self.inner.store.usage_ttft(since, now, provider, key_id)?
-        {
-            if let Some(key) = row_key {
-                ttft_by_key.entry(key).or_default().push(value);
+        for row in self.inner.store.usage_ttft(since, now, provider, key_id)? {
+            if let Some(key) = row.key_id {
+                ttft_by_key.entry(key).or_default().push(row.ttft_ms);
             }
-            ttft.entry((model_provider, model)).or_default().push(value);
+            ttft.entry((row.provider, row.model))
+                .or_default()
+                .push(row.ttft_ms);
         }
         let mut totals_requests = 0i64;
         let mut totals_errors = 0i64;
@@ -2921,7 +2921,7 @@ impl Surface {
             .store
             .usage_ttft(previous_since, since - 1, provider, key_id)?
             .into_iter()
-            .map(|(_, _, _, value)| value)
+            .map(|row| row.ttft_ms)
             .collect();
         let previous = json!({
             "requests": previous_requests,
@@ -3058,13 +3058,28 @@ impl Surface {
             .store
             .usage_ttft(today_start, now, None, None)?
             .into_iter()
-            .map(|(_, _, _, value)| value)
+            .map(|row| row.ttft_ms)
             .collect();
         let error_rate = if requests > 0 {
             errors as f64 / requests as f64
         } else {
             0.0
         };
+        let failovers = self.inner.store.failovers_since(today_start)?;
+        // Yesterday's same slice of the day, so a partial day is compared fairly.
+        let yesterday_models = self.inner.store.usage_models(
+            today_start - 86_400_000,
+            now - 86_400_000,
+            None,
+            None,
+        )?;
+        let yesterday_requests: i64 = yesterday_models.iter().map(|row| row.requests).sum();
+        let requests_delta_pct = (yesterday_requests > 0).then(|| {
+            let delta = (requests - yesterday_requests) as f64 / yesterday_requests as f64 * 100.0;
+            (delta * 10.0).round() / 10.0
+        });
+        let success_rate = (requests > 0).then(|| (requests - errors) as f64 / requests as f64);
+        let ttft_p50 = percentile_50(&mut ttft);
         let minute_now = (now / 60_000) * 60_000;
         let observed: std::collections::HashMap<i64, (i64, i64)> = self
             .inner
@@ -3147,11 +3162,20 @@ impl Surface {
             })
             .collect();
         Ok(json!({
+            "kpis": {
+                "requests_today": requests,
+                "requests_delta_pct": requests_delta_pct,
+                "tokens_today": tokens,
+                "success_rate": success_rate,
+                "errors_today": errors,
+                "ttft_p50_ms": ttft_p50,
+                "failovers_today": failovers,
+            },
             "today": {
                 "requests": requests,
                 "tokens": tokens,
                 "error_rate": error_rate,
-                "ttft_p50_ms": percentile_50(&mut ttft),
+                "ttft_p50_ms": ttft_p50,
             },
             "per_minute": per_minute,
             "providers": providers,

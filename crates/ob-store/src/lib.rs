@@ -322,6 +322,15 @@ pub struct UsageDayRow {
     pub tokens_reasoning: i64,
 }
 
+/// One non-null TTFT sample with the key and model it belongs to.
+#[derive(Clone, Debug, Default)]
+pub struct UsageTtftRow {
+    pub key_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub ttft_ms: u32,
+}
+
 /// Per key/model counters for the usage performance tables.
 #[derive(Clone, Debug, Default)]
 pub struct UsagePerfRow {
@@ -1994,6 +2003,17 @@ impl Store {
         })
     }
 
+    /// Total failovers in request rows since `since_ms`, for the overview KPI.
+    pub fn failovers_since(&self, since_ms: i64) -> Result<i64> {
+        self.inner.readers.with(|conn| {
+            Ok(conn.query_row(
+                "SELECT COALESCE(SUM(failovers), 0) FROM requests WHERE ts >= ?1",
+                [since_ms],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     // --- M3 admin: request log, events, usage -----------------------------------------
 
     pub fn request_by_id(&self, id: &str) -> Result<Option<RequestLog>> {
@@ -2087,7 +2107,7 @@ impl Store {
         until_ms: i64,
         provider: Option<&str>,
         key_id: Option<&str>,
-    ) -> Result<Vec<(Option<String>, String, String, u32)>> {
+    ) -> Result<Vec<UsageTtftRow>> {
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT key_id, COALESCE(provider, ''), model, ttft_ms FROM requests
@@ -2095,7 +2115,12 @@ impl Store {
                    AND (?3 IS NULL OR provider = ?3) AND (?4 IS NULL OR key_id = ?4)",
             )?;
             let rows = stmt.query_map(params![since_ms, until_ms, provider, key_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok(UsageTtftRow {
+                    key_id: row.get(0)?,
+                    provider: row.get(1)?,
+                    model: row.get(2)?,
+                    ttft_ms: row.get(3)?,
+                })
             })?;
             let mut out = Vec::new();
             for row in rows {

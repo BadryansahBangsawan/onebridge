@@ -4586,6 +4586,69 @@ async fn failovers_only_filters_request_rows() {
 }
 
 #[tokio::test]
+async fn overview_kpis_cover_today_and_the_same_slice_yesterday() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let now = now_ms();
+    let day = 86_400_000i64;
+    let today_start = now - now.rem_euclid(day);
+    // Halfway through today, so the rows are never in the neighbouring day.
+    let offset = (now - today_start) / 2;
+    let today_ts = today_start + offset;
+    let yesterday_ts = today_start - day + offset;
+
+    let mut rows = Vec::new();
+    for index in 0..4 {
+        rows.push(fixed_request(
+            &format!("today-{index}"),
+            today_ts,
+            "fake/model",
+        ));
+    }
+    rows[1].status = 500;
+    rows[1].error_code = Some("upstream_error".to_string());
+    rows[1].ttft_ms = None;
+    rows[2].failovers = 2;
+    for index in 0..2 {
+        rows.push(fixed_request(
+            &format!("yesterday-{index}"),
+            yesterday_ts,
+            "fake/model",
+        ));
+    }
+    for row in rows {
+        assert!(harness.store.log_request(row));
+    }
+    wait_rows(&harness, 6).await;
+
+    let (status, overview) = admin_call(&harness, Method::GET, "/api/admin/overview", None).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    let kpis = &overview["kpis"];
+    assert_eq!(kpis["requests_today"], 4, "{kpis}");
+    assert_eq!(kpis["requests_delta_pct"], 100.0, "{kpis}");
+    assert_eq!(kpis["tokens_today"], 120, "{kpis}");
+    assert_eq!(kpis["success_rate"], 0.75, "{kpis}");
+    assert_eq!(kpis["errors_today"], 1, "{kpis}");
+    assert_eq!(kpis["ttft_p50_ms"], 100, "{kpis}");
+    assert_eq!(kpis["failovers_today"], 2, "{kpis}");
+    // The existing today block is unchanged.
+    assert_eq!(overview["today"]["requests"], 4);
+}
+
+#[tokio::test]
+async fn overview_kpis_have_no_delta_without_yesterday() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let (status, overview) = admin_call(&harness, Method::GET, "/api/admin/overview", None).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["kpis"]["requests_today"], 0);
+    assert!(
+        overview["kpis"]["requests_delta_pct"].is_null(),
+        "{overview}"
+    );
+}
+
+#[tokio::test]
 async fn usage_filters_by_key_and_reports_previous_period_and_performance() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     let harness = build_harness(provider, HarnessOptions::default()).await;
