@@ -63,7 +63,7 @@ enum Outcome {
     StopProvider,
     /// An upstream rate limit or quota answer: no verdict for this model. The sweep goes on
     /// unless the answer left the provider without a usable account (an account-wide cooldown
-    /// such as FreePi `hourly_ceiling`). Live bbserver 2026-12-09: a model-scoped 429
+    /// such as FreePi `hourly_ceiling`). Live bbserver 2026-12-08: a model-scoped 429
     /// (`model_requires_credits`, `model_substitution`) used to end the whole provider's sweep.
     Limited,
     /// Not a statement about the model (no usable account, an account-level refusal).
