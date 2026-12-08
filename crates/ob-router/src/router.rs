@@ -857,7 +857,11 @@ impl Router {
                         .runtime
                         .record_ttft(now.duration_since(started), now);
                     admission.runtime.mark_served(&target.model, now);
-                    self.remember_affinity(request.conversation_key.as_deref(), &account_id);
+                    self.remember_affinity(
+                        &target.provider,
+                        request.conversation_key.as_deref(),
+                        &account_id,
+                    );
                     return Ok(Routed {
                         provider: target.provider.clone(),
                         account: account_id,
@@ -1026,20 +1030,35 @@ impl Router {
             snapshot.accounts.len(),
             now,
         );
-        if let Some(key) = conversation
-            && let Some(preferred) = self.affinity_account(key, now)
-            && let Some(index) = ready
-                .iter()
-                .position(|(runtime, _)| runtime.account().id == preferred)
-        {
-            let preferred = ready.remove(index);
-            ready.insert(0, preferred);
-        }
         ready.retain(|(runtime, _)| !tried.contains(&runtime.account().id));
         // PRD §5.9: regular FreePi traffic uses accounts without paid credits first; the
         // stable sort keeps the strategy's own order inside each credit class.
         if target.provider == FREEPI && !credit_only {
             ready.sort_by_key(|(runtime, _)| has_credits(&runtime.account()));
+        }
+
+        // Conversation affinity: an eligible pinned account goes first. When it is only
+        // waiting for its own slot or the minimum gap, the request waits for that permit
+        // instead of borrowing a sibling, so an upstream that refuses a conversation on any
+        // other account (FreePi) never sees it there. RPM exhaustion is not a wait: the bucket
+        // refills on its own schedule, so that case falls back to normal selection.
+        if policy.conversation_affinity
+            && let Some(conversation) = conversation
+            && let Some(preferred) = self.affinity_account(&target.provider, conversation, now)
+            && let Some(index) = ready
+                .iter()
+                .position(|(runtime, _)| runtime.account().id == preferred)
+        {
+            let (runtime, _) = ready.remove(index);
+            match admission::try_admit(&runtime, policy) {
+                Ok(admission) => return Ok(admission),
+                Err(AdmitError::Busy { .. }) => {
+                    return admission::queue_admit(&runtime, policy, deadline)
+                        .await
+                        .map_err(admit_error);
+                }
+                Err(AdmitError::Rpm { .. }) => {}
+            }
         }
 
         if ready.is_empty() {
@@ -1342,29 +1361,47 @@ impl Router {
         self.cursors[index].store((order + 1) % total, Ordering::Relaxed);
     }
 
-    fn affinity_account(&self, key: &str, now: Instant) -> Option<AccountId> {
+    /// The pin of one conversation on one provider. The provider is part of the map key so
+    /// the same conversation on two providers never shares an account.
+    fn affinity_account(
+        &self,
+        provider: &str,
+        conversation: &str,
+        now: Instant,
+    ) -> Option<AccountId> {
+        let key = affinity_key(provider, conversation);
         let affinity = lock(&self.affinity);
         affinity
-            .get(key)
+            .get(&key)
             .filter(|cached| now.duration_since(cached.at) < self.config.session_affinity)
             .map(|cached| cached.account.clone())
     }
 
-    fn remember_affinity(&self, key: Option<&str>, account: &AccountId) {
-        let Some(key) = key else {
+    /// Pin the conversation to the account that just served it. Bounded to
+    /// [`AFFINITY_CAP`] entries: when full, expired pins go first and then the least recently
+    /// used one, so memory cannot grow without bound and a hot conversation stays.
+    fn remember_affinity(&self, provider: &str, conversation: Option<&str>, account: &AccountId) {
+        let Some(conversation) = conversation else {
             return;
         };
         let now = Instant::now();
         let mut affinity = lock(&self.affinity);
-        if affinity.len() >= 4096 {
-            affinity
-                .retain(|_, cached| now.duration_since(cached.at) < self.config.session_affinity);
-            if affinity.len() >= 4096 {
-                affinity.clear();
+        if affinity.len() >= AFFINITY_CAP {
+            let ttl = self.config.session_affinity;
+            affinity.retain(|_, cached| now.duration_since(cached.at) < ttl);
+            while affinity.len() >= AFFINITY_CAP {
+                let Some(oldest) = affinity
+                    .iter()
+                    .min_by_key(|(_, cached)| cached.at)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                affinity.remove(&oldest);
             }
         }
         affinity.insert(
-            key.to_string(),
+            affinity_key(provider, conversation),
             Affinity {
                 account: account.clone(),
                 at: now,
@@ -1626,6 +1663,16 @@ fn has_credits(account: &Account) -> bool {
             _ => false,
         })
 }
+
+/// Map key of a conversation pin: the provider plus the client-derived conversation key. The
+/// same conversation on two providers must not share an account.
+fn affinity_key(provider: &str, conversation: &str) -> String {
+    format!("{provider}\u{1f}{conversation}")
+}
+
+/// Bound of the conversation → account map; expired pins are dropped first, then the least
+/// recently used (PRD §5.1: bounded in-memory state, never a disk read on the request path).
+const AFFINITY_CAP: usize = 10_000;
 
 /// One egress per proxy URL; every unproxied account shares the direct egress.
 fn egress_key(account: &Account) -> String {
