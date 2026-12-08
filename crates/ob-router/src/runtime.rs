@@ -295,54 +295,58 @@ impl Runtime {
             Kind::Banned => transition(&mut state.status, AccountStatus::Quarantined),
             _ => None,
         };
-        let snapshot = if cool && matches!(err.kind, Kind::Quota | Kind::RateLimit | Kind::Upstream)
-        {
+        let snapshot = if matches!(err.kind, Kind::Quota | Kind::RateLimit | Kind::Upstream) {
             let previous = state.cooldowns.get(model).cloned();
-            let step = previous.as_ref().map_or(0, |c| c.step + 1);
-            let ladder_step = ladder
-                .get(step.min(ladder.len().saturating_sub(1)))
-                .copied()
-                .unwrap_or(Duration::from_secs(60));
-            let mut duration = err.retry_after.unwrap_or(ladder_step);
-            if err.kind == Kind::RateLimit {
-                duration = duration.min(rate_limit_max);
-            }
-            // The step is stored even when the cooldown is short: the ladder is per
-            // account+model and only a successful answer resets it.
-            state.cooldowns.insert(
-                model.to_string(),
-                Cooldown {
-                    until: now + duration,
-                    step,
-                    reason: err.code.clone(),
-                    bypass_free_unlimited: false,
-                },
-            );
-            // FreePi hourly caps cover every model of the account; a daily cap covers paid
-            // models only (PRD §5.6.1). Other providers' quota codes stay per account+model. Both keep the model cooldown above as well, so the
-            // account-limit ladder still advances on each failure.
-            let code = err
-                .code
-                .as_deref()
-                .filter(|_| self.provider == crate::router::FREEPI)
-                .map(str::to_ascii_lowercase);
-            let account_scope = code.as_deref().and_then(|code| {
-                if HOURLY_ACCOUNT_CODES.contains(&code) {
-                    Some(false)
-                } else if DAILY_ACCOUNT_CODES.contains(&code) {
-                    Some(true)
-                } else {
-                    None
+            if cool {
+                let step = previous.as_ref().map_or(0, |c| c.step + 1);
+                let ladder_step = ladder
+                    .get(step.min(ladder.len().saturating_sub(1)))
+                    .copied()
+                    .unwrap_or(Duration::from_secs(60));
+                let mut duration = err.retry_after.unwrap_or(ladder_step);
+                if err.kind == Kind::RateLimit {
+                    duration = duration.min(rate_limit_max);
                 }
-            });
-            if let Some(bypass_free_unlimited) = account_scope {
-                state.account_cooldown = Some(Cooldown {
-                    until: now + duration,
-                    step,
-                    reason: err.code.clone(),
-                    bypass_free_unlimited,
+                // The step is stored even when the cooldown is short: the ladder is per
+                // account+model and only a successful answer resets it.
+                state.cooldowns.insert(
+                    model.to_string(),
+                    Cooldown {
+                        until: now + duration,
+                        step,
+                        reason: err.code.clone(),
+                        bypass_free_unlimited: false,
+                    },
+                );
+                // FreePi hourly caps cover every model of the account; a daily cap covers
+                // paid models only (PRD §5.6.1). Other providers' quota codes stay per
+                // account+model. Both keep the model cooldown above as well, so the
+                // account-limit ladder still advances on each failure.
+                let code = err
+                    .code
+                    .as_deref()
+                    .filter(|_| self.provider == crate::router::FREEPI)
+                    .map(str::to_ascii_lowercase);
+                let account_scope = code.as_deref().and_then(|code| {
+                    if HOURLY_ACCOUNT_CODES.contains(&code) {
+                        Some(false)
+                    } else if DAILY_ACCOUNT_CODES.contains(&code) {
+                        Some(true)
+                    } else {
+                        None
+                    }
                 });
+                if let Some(bypass_free_unlimited) = account_scope {
+                    state.account_cooldown = Some(Cooldown {
+                        until: now + duration,
+                        step,
+                        reason: err.code.clone(),
+                        bypass_free_unlimited,
+                    });
+                }
             }
+            // Even a failure that does not cool keeps its `last_fail`, and the snapshot lets
+            // the stall tracker undo that when the whole conversation is at fault.
             Some(FailureSnapshot {
                 runtime: Arc::clone(self),
                 model: model.to_string(),
