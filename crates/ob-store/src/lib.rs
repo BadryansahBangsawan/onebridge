@@ -2320,6 +2320,56 @@ impl Store {
         })
     }
 
+    /// Events of one kind since `since_ms`, optionally for one provider.
+    pub fn count_events(&self, kind: &str, provider: Option<&str>, since_ms: i64) -> Result<i64> {
+        self.inner.readers.with(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM events
+                 WHERE kind = ?1 AND ts >= ?2 AND (?3 IS NULL OR provider = ?3)",
+                params![kind, since_ms, provider],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    /// The last `provider.health` event before the window plus every one inside it, ordered,
+    /// so the caller can integrate a health timeline. The health value lives in `data`.
+    pub fn provider_health_events(
+        &self,
+        provider: &str,
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<Vec<(i64, String)>> {
+        self.inner.readers.with(|conn| {
+            let mut out = Vec::new();
+            let seed: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT ts, data FROM events
+                     WHERE kind = 'provider.health' AND provider = ?1 AND ts < ?2
+                     ORDER BY ts DESC, id DESC LIMIT 1",
+                    params![provider, since_ms],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some(seed) = seed {
+                out.push(health_event_row(seed));
+            }
+            let mut stmt = conn.prepare(
+                "SELECT ts, data FROM events
+                 WHERE kind = 'provider.health' AND provider = ?1
+                   AND ts >= ?2 AND ts <= ?3
+                 ORDER BY ts, id",
+            )?;
+            let rows = stmt.query_map(params![provider, since_ms, until_ms], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            for row in rows {
+                out.push(health_event_row(row?));
+            }
+            Ok(out)
+        })
+    }
+
     /// Requests and errors per minute since `since_ms`, for the overview sparkline.
     pub fn requests_per_minute(&self, since_ms: i64) -> Result<Vec<(i64, i64, i64)>> {
         self.inner.readers.with(|conn| {
@@ -3071,6 +3121,14 @@ impl RawApiKey {
             revoked_at_ms: self.revoked_at,
         })
     }
+}
+
+fn health_event_row((ts, data): (i64, String)) -> (i64, String) {
+    let health = serde_json::from_str::<serde_json::Value>(&data)
+        .ok()
+        .and_then(|value| value.get("health")?.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string());
+    (ts, health)
 }
 
 fn raw_request(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLog> {

@@ -4736,3 +4736,114 @@ async fn usage_filters_by_key_and_reports_previous_period_and_performance() {
     assert_eq!(usage["detail_days"], 14, "{usage}");
     assert_eq!(usage["totals"]["requests"], 5, "{usage}");
 }
+
+#[tokio::test]
+async fn provider_stats_include_uptime_and_the_antigravity_block() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "model".to_string(),
+            },
+            ChatEvent::Delta("hi".to_string()),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            extra_providers: vec![
+                ("antigravity".to_string(), Vec::new()),
+                ("idle".to_string(), Vec::new()),
+            ],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let agy = harness
+        .store
+        .upsert_account(account("antigravity", "agy", 0, None))
+        .unwrap();
+    harness
+        .store
+        .save_quota(
+            &agy,
+            &Quota {
+                buckets: vec![QuotaBucket {
+                    bucket: "week".to_string(),
+                    group: None,
+                    remaining: 0.42,
+                    total: Some(100.0),
+                    reset_at_ms: None,
+                    synthetic: false,
+                }],
+            },
+        )
+        .unwrap();
+
+    let now = now_ms();
+    let health = |ts: i64, state: &str| ob_core::Event {
+        ts_ms: ts,
+        level: ob_core::Level::Info,
+        kind: "provider.health".to_string(),
+        provider: Some("fake".to_string()),
+        account_id: None,
+        request_id: None,
+        message: format!("provider fake is {state}"),
+        data: json!({"id": "fake", "health": state}),
+    };
+    // Healthy before the window, down for six hours, healthy again: 18 of 24 hours up.
+    harness.events.emit(health(now - 25 * 3_600_000, "healthy"));
+    harness.events.emit(health(now - 12 * 3_600_000, "down"));
+    harness.events.emit(health(now - 6 * 3_600_000, "healthy"));
+    for offset in [3_600_000i64, 1_800_000] {
+        harness.events.emit(ob_core::Event {
+            ts_ms: now - offset,
+            level: ob_core::Level::Info,
+            kind: "account.switch".to_string(),
+            provider: Some("antigravity".to_string()),
+            account_id: Some(agy.clone()),
+            request_id: None,
+            message: "sticky switch".to_string(),
+            data: json!({"from": "a", "to": "agy", "group": "g"}),
+        });
+    }
+
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_for_request(&harness).await;
+
+    let mut providers = Value::Null;
+    for _ in 0..50 {
+        let (status, value) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let fake = provider_row(&value, "fake");
+        if fake["stats_24h"]["uptime_pct"] == 75.0
+            && provider_row(&value, "antigravity")["antigravity"]["switches_24h"] == 2
+        {
+            providers = value;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let fake = provider_row(&providers, "fake");
+    assert_eq!(fake["stats_24h"]["uptime_pct"], 75.0, "{fake}");
+    let agy_card = provider_row(&providers, "antigravity");
+    assert_eq!(agy_card["antigravity"]["switches_24h"], 2, "{agy_card}");
+    assert_eq!(
+        agy_card["antigravity"]["weekly_left_pct"], 42.0,
+        "{agy_card}"
+    );
+    assert_eq!(agy_card["antigravity"]["reserve"], 5.0, "{agy_card}");
+    // A provider with no health history reports unknown, never an invented uptime.
+    assert!(
+        provider_row(&providers, "idle")["stats_24h"]["uptime_pct"].is_null(),
+        "{providers}"
+    );
+    assert!(
+        provider_row(&providers, "idle")["antigravity"].is_null(),
+        "{providers}"
+    );
+}

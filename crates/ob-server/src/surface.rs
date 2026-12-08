@@ -811,7 +811,11 @@ impl Surface {
         let stats = self.provider_stats_24h()?;
         let mut out = Vec::new();
         for builtin in &self.inner.builtin {
-            out.push(self.builtin_provider_json(builtin, &accounts, &models, &stats)?);
+            let mut value = self.builtin_provider_json(builtin, &accounts, &models, &stats)?;
+            if builtin.provider.id() == "antigravity" {
+                value["antigravity"] = self.antigravity_json()?;
+            }
+            out.push(value);
         }
         for row in self.inner.store.provider_instances()? {
             out.push(self.instance_provider_json(&row, &accounts, &models, &stats));
@@ -916,6 +920,74 @@ impl Surface {
         .collect::<Vec<Value>>()
         .await;
         Ok(json!({ "results": results }))
+    }
+
+    /// Share of the last 24 hours the provider was not `down`, from its recorded
+    /// `provider.health` transitions. `None` when the timeline does not reach the window
+    /// start, because the time before the first known event is not measurable.
+    fn provider_uptime_pct(&self, id: &str) -> Option<f64> {
+        let now = now_ms();
+        let since = now - 86_400_000;
+        let events = self
+            .inner
+            .store
+            .provider_health_events(id, since, now)
+            .ok()?;
+        let (seed_ts, seed_health) = events.first()?;
+        if *seed_ts > since {
+            return None;
+        }
+        let mut healthy = seed_health != "down";
+        let mut cursor = since;
+        let mut up_ms = 0i64;
+        for (next_ts, next_health) in events.iter().skip(1) {
+            let next_ts = (*next_ts).max(since);
+            if healthy {
+                up_ms += next_ts - cursor;
+            }
+            cursor = next_ts;
+            healthy = next_health != "down";
+        }
+        if healthy {
+            up_ms += now - cursor;
+        }
+        let total = now - since;
+        (total > 0).then(|| ((up_ms as f64) / (total as f64) * 1000.0).round() / 10.0)
+    }
+
+    /// The Antigravity card block: switches in the last day, the lowest weekly quota left
+    /// across its accounts, and the provider's reserve. Each is real stored data or null.
+    fn antigravity_json(&self) -> Result<Value, ApiError> {
+        let since = now_ms() - 86_400_000;
+        let switches =
+            self.inner
+                .store
+                .count_events("account.switch", Some("antigravity"), since)?;
+        let accounts = self.inner.store.list_accounts()?;
+        let owned: HashSet<String> = accounts
+            .into_iter()
+            .filter(|row| row.provider == "antigravity")
+            .map(|row| row.id.0)
+            .collect();
+        let mut weekly: Option<f64> = None;
+        for (account, quota) in self.inner.store.quotas()? {
+            if !owned.contains(&account.0) {
+                continue;
+            }
+            for bucket in quota
+                .buckets
+                .iter()
+                .filter(|bucket| bucket.bucket == "week")
+            {
+                weekly = Some(weekly.map_or(bucket.remaining, |low| low.min(bucket.remaining)));
+            }
+        }
+        let reserve = self.policy_for("antigravity").reserve * 100.0;
+        Ok(json!({
+            "switches_24h": switches,
+            "weekly_left_pct": weekly.map(|left| (left * 1000.0).round() / 10.0),
+            "reserve": (reserve * 10.0).round() / 10.0,
+        }))
     }
 
     /// Per-provider request counts, error counts and TTFT p50 over the last 24 hours.
@@ -1053,6 +1125,15 @@ impl Surface {
             .iter()
             .filter(|row| row.provider == id && row.state != "gone")
             .count();
+        let mut stats_24h = stats.cloned().unwrap_or_else(|| {
+            json!({
+                "requests": 0,
+                "errors": 0,
+                "success_rate": null,
+                "ttft_p50_ms": null,
+            })
+        });
+        stats_24h["uptime_pct"] = json!(self.provider_uptime_pct(id));
         json!({
             "id": id,
             "kind": kind,
@@ -1074,12 +1155,7 @@ impl Surface {
             },
             "settings": settings,
             "removable": removable,
-            "stats_24h": stats.cloned().unwrap_or_else(|| json!({
-                "requests": 0,
-                "errors": 0,
-                "success_rate": null,
-                "ttft_p50_ms": null,
-            })),
+            "stats_24h": stats_24h,
         })
     }
 
