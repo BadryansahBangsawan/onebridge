@@ -125,6 +125,10 @@ struct AccountState {
     req_id: AtomicI64,
 }
 
+/// How often the warm job re-checks the per-account caches. It only spends a request when one
+/// is actually stale, so the interval bounds staleness rather than upstream traffic.
+const WARM_EVERY: Duration = Duration::from_secs(5 * 60);
+
 pub(crate) fn default_initial_req_id() -> i64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1160,6 +1164,14 @@ impl Provider for GeminiProvider {
                     inner: Arc::clone(&self.inner),
                 }),
             },
+            JobSpec {
+                name: "gemini_warm",
+                every: WARM_EVERY,
+                timeout: Duration::from_secs(60),
+                job: Arc::new(WarmJob {
+                    provider: self.clone(),
+                }),
+            },
         ]
     }
 }
@@ -1487,6 +1499,63 @@ impl Job for RotateJob {
                         .unwrap_or_else(|e| e.into_inner()) =
                         Some(now + Duration::from_secs(5 * 60));
                 }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The scheduler job that keeps the two cold-start round trips off the chat hot path: the
+/// `/app` token (gsb `PrewarmXSRF`) and the `otAQ7b` catalog (gsb refreshes the registry in the
+/// background). It only spends a request when the cache is actually stale, and it never fails
+/// the whole job: an expired account is the quota/chat path's verdict to report.
+struct WarmJob {
+    provider: GeminiProvider,
+}
+
+#[async_trait]
+impl Job for WarmJob {
+    async fn run(&self) -> Result<(), ChatError> {
+        let inner = &self.provider.inner;
+        let states: Vec<Arc<AccountState>> = inner
+            .accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let live = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for state in states {
+            let account = state
+                .account
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if live
+                .as_ref()
+                .is_some_and(|live| !live.contains(&account.id))
+            {
+                continue;
+            }
+            let Ok(client) = self.provider.client(&account) else {
+                continue;
+            };
+            let Ok(tokens) = self.provider.tokens(&client, &account.id, &state).await else {
+                continue;
+            };
+            let stale = state
+                .catalog
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_none_or(|(fetched, models)| {
+                    fetched.elapsed() >= inner.config.catalog_ttl || models.is_empty()
+                });
+            if stale {
+                let _ = self
+                    .provider
+                    .fetch_catalog(&client, &account, &state, &tokens, false)
+                    .await;
             }
         }
         Ok(())

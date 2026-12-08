@@ -249,6 +249,117 @@ async fn concurrent_cold_chats_share_one_bootstrap_and_catalog_fetch() {
     );
 }
 
+/// The warm job is the only thing that spends the catalog round trip while nobody is chatting:
+/// a fresh cache costs nothing, a stale one is refreshed once, and the token is left alone
+/// while it is still inside `bootstrap_ttl`.
+#[tokio::test]
+async fn the_warm_job_refreshes_a_stale_catalog_and_a_fresh_one_costs_nothing() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture_at(200_000),
+        models_fixture_at(300_000),
+    ])
+    .await
+    .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        catalog_ttl: Duration::from_millis(50),
+        initial_req_id: Some(100_000),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let account = account(cookie());
+    // Creates the account state and fills both caches.
+    provider.models(&account).await.unwrap();
+    let warm = provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_warm")
+        .expect("the warm job is scheduled");
+    warm.job.run().await.unwrap();
+    assert_eq!(
+        upstream.requests().len(),
+        2,
+        "a fresh cache costs no request"
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    warm.job.run().await.unwrap();
+    assert_eq!(
+        count_requests(&upstream, "rpcids=otAQ7b"),
+        2,
+        "the stale catalog is refreshed once"
+    );
+    assert_eq!(
+        count_requests(&upstream, "/app"),
+        1,
+        "fresh tokens are not bootstrapped again"
+    );
+}
+
+/// With a 50 ms catalog TTL and 40 ms per round trip: the first chat after the cache goes stale
+/// pays `otAQ7b` + the turn (80 ms); the same chat after the warm job pays the turn only.
+#[tokio::test]
+async fn a_stale_catalog_costs_a_round_trip_unless_the_warm_job_ran() {
+    let answer: Value =
+        serde_json::from_str(include_str!("fixtures/stream_answer_inner.json")).unwrap();
+    async fn chat_after_ttl(with_warm: bool, answer: &Value) -> (usize, u128) {
+        let upstream = FakeUpstream::start(vec![
+            app_fixture().header_delay(40),
+            models_fixture_at(200_000).header_delay(40),
+            models_fixture_at(300_000).header_delay(40),
+            stream_fixture(300_000, answer).header_delay(40),
+            stream_fixture(400_000, answer).header_delay(40),
+        ])
+        .await
+        .unwrap();
+        let config = GeminiConfig {
+            base_url: upstream.base_url().to_string(),
+            rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+            rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+            catalog_ttl: Duration::from_millis(50),
+            header_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(5),
+            no_frame_timeout: Duration::from_secs(5),
+            initial_req_id: Some(100_000),
+            ..Default::default()
+        };
+        let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+        let account = account(cookie());
+        provider.models(&account).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if with_warm {
+            provider
+                .jobs()
+                .into_iter()
+                .find(|spec| spec.name == "gemini_warm")
+                .unwrap()
+                .job
+                .run()
+                .await
+                .unwrap();
+        }
+        let before = upstream.requests().len();
+        let started = std::time::Instant::now();
+        let stream = provider
+            .chat(&account, normal_request("gemini-4-hydrogen"))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed().as_millis();
+        collect(stream).await;
+        (upstream.requests().len() - before, elapsed)
+    }
+    let (before_rtt, before_ms) = chat_after_ttl(false, &answer).await;
+    let (after_rtt, after_ms) = chat_after_ttl(true, &answer).await;
+    assert_eq!(before_rtt, 2, "stale catalog: catalog + turn");
+    assert_eq!(after_rtt, 1, "warm job: turn only");
+    eprintln!(
+        "stale-catalog chat: {before_rtt} rtt {before_ms}ms before, {after_rtt} rtt {after_ms}ms after"
+    );
+}
+
 #[tokio::test]
 async fn provider_contract_passes() {
     let answer: Value =
