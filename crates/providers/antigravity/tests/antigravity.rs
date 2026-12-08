@@ -1642,3 +1642,110 @@ async fn concurrent_cold_requests_share_one_onboarding_and_preserve_project_acro
         "token refresh must preserve onboarded project_id in saved secret"
     );
 }
+
+#[tokio::test]
+async fn multi_hop_rotation_does_not_replay_revoked_refresh_token_for_stale_snapshot() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"tok-1","refresh_token":"ref-1","expires_in":3600}"#,
+            0,
+        ),
+        stream_fixture(),
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"tok-2","refresh_token":"ref-2","expires_in":3600}"#,
+            0,
+        ),
+        // If the provider replays ref-0, Google answers refresh_token_reused
+        Fixture::new("POST", "/token", 400).chunk(r#"{"error":"refresh_token_reused"}"#, 0),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let stale_s0 = make_account(&credential("tok-0", -60_000));
+
+    // Hop 1: tok-0/ref-0 -> tok-1/ref-1
+    collect(provider.chat(&stale_s0, chat_request("m")).await.unwrap()).await;
+    // Hop 2: tok-1/ref-1 -> tok-2/ref-2
+    provider
+        .rotate_credential(&stale_s0)
+        .await
+        .expect("second rotation succeeds");
+    // Stale snapshot S0 arrives again: must reuse tok-2 without replaying ref-0
+    collect(
+        provider
+            .chat(&stale_s0, chat_request("m"))
+            .await
+            .expect("stale snapshot must reuse tok-2 instead of replaying ref-0"),
+    )
+    .await;
+
+    let token_posts: Vec<_> = upstream
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/token")
+        .collect();
+    assert_eq!(token_posts.len(), 2, "must not issue a 3rd /token POST");
+    let last_chat = upstream
+        .requests()
+        .into_iter()
+        .rfind(|r| r.path == STREAM)
+        .unwrap();
+    assert_eq!(
+        last_chat.headers.get("authorization").map(String::as_str),
+        Some("Bearer tok-2")
+    );
+}
+
+#[tokio::test]
+async fn relogin_with_empty_access_token_does_not_reuse_previous_account_token() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"tok-a1","refresh_token":"ref-a1","expires_in":3600}"#,
+            0,
+        ),
+        stream_fixture(),
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"tok-b1","refresh_token":"ref-b1","expires_in":3600}"#,
+            0,
+        ),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let acc_a = make_account(
+        &json!({
+            "access_token": "",
+            "refresh_token": "ref-a",
+            "expires_at_ms": 0,
+            "project_id": "proj-test",
+        })
+        .to_string(),
+    );
+    collect(provider.chat(&acc_a, chat_request("m")).await.unwrap()).await;
+
+    // Re-login replaces the credential on the same account id with a brand-new refresh_token
+    // and empty access_token.
+    let acc_b = make_account(
+        &json!({
+            "access_token": "",
+            "refresh_token": "ref-b",
+            "expires_at_ms": 0,
+            "project_id": "proj-test",
+        })
+        .to_string(),
+    );
+    collect(provider.chat(&acc_b, chat_request("m")).await.unwrap()).await;
+
+    let last_chat = upstream
+        .requests()
+        .into_iter()
+        .rfind(|r| r.path == STREAM)
+        .unwrap();
+    assert_eq!(
+        last_chat.headers.get("authorization").map(String::as_str),
+        Some("Bearer tok-b1"),
+        "new login with empty access_token must refresh ref-b, not reuse tok-a1"
+    );
+}

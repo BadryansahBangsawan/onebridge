@@ -26,12 +26,67 @@ const MODEL_MISS_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 /// An empty onboarding answer is cached for this long (9router `projectNoCacheTTL`).
 const PROJECT_MISS_TTL_MS: i64 = 10 * 60 * 1000;
 
+/// Maximum entries kept in a rotation chain's lineage sets (index 0 stays pinned to the
+/// original stored snapshot so long-lived stale snapshots never replay revoked tokens).
+const MAX_LINEAGE_TOKENS: usize = 64;
+
 #[derive(Clone)]
 struct CachedRefresh {
-    /// The access token this refresh replaced, so concurrent callers holding the same stale
-    /// snapshot reuse the rotated credential while a newly re-logged-in token bypasses it.
-    source_access_token: String,
+    /// Non-empty access tokens this rotation chain has already superseded.
+    superseded_access_tokens: Vec<String>,
+    /// Non-empty refresh tokens this rotation chain has already superseded.
+    superseded_refresh_tokens: Vec<String>,
     credential: Credential,
+}
+
+impl CachedRefresh {
+    fn matches_snapshot(&self, cred: &Credential) -> bool {
+        let access = cred.access_token.trim();
+        if !access.is_empty()
+            && (self.credential.access_token == access
+                || self
+                    .superseded_access_tokens
+                    .iter()
+                    .any(|tok| tok == access))
+        {
+            return true;
+        }
+        if let Some(refresh) = cred
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|tok| !tok.is_empty())
+            && (self.credential.refresh_token.as_deref() == Some(refresh)
+                || self
+                    .superseded_refresh_tokens
+                    .iter()
+                    .any(|tok| tok == refresh))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn supersedes(&self, cred: &Credential, rejected_token: Option<&str>) -> bool {
+        if let Some(tok) = rejected_token.map(str::trim).filter(|tok| !tok.is_empty())
+            && self.superseded_access_tokens.iter().any(|old| old == tok)
+        {
+            return true;
+        }
+        self.matches_snapshot(cred)
+    }
+}
+
+fn push_lineage(list: &mut Vec<String>, token: &str) {
+    let token = token.trim();
+    if token.is_empty() || list.iter().any(|existing| existing == token) {
+        return;
+    }
+    if list.len() >= MAX_LINEAGE_TOKENS && list.len() > 1 {
+        // Keep index 0 (oldest snapshot token) and evict the oldest intermediate hop.
+        list.remove(1);
+    }
+    list.push(token.to_string());
 }
 
 pub struct AntigravityProvider {
@@ -218,8 +273,7 @@ impl AntigravityProvider {
         };
 
         if let Some(entry) = &cached {
-            let supersedes_caller = entry.source_access_token == current.access_token
-                || rejected_token.is_some_and(|tok| entry.source_access_token == tok);
+            let supersedes_caller = entry.supersedes(current, rejected_token);
             let still_fresh = !entry.credential.needs_refresh(now);
             let not_rejected =
                 rejected_token.is_none_or(|tok| entry.credential.access_token != tok);
@@ -228,17 +282,24 @@ impl AntigravityProvider {
             }
         }
 
-        // If a previous refresh rotated the refresh_token and that newer access_token is now
-        // what needs refreshing, use the cached credential so we never replay an old token.
-        let source = match &cached {
-            Some(entry)
-                if rejected_token.is_some_and(|tok| entry.credential.access_token == tok)
-                    || entry.source_access_token == current.access_token
-                    || entry.credential.access_token == current.access_token =>
-            {
-                entry.credential.clone()
-            }
-            _ => current.clone(),
+        // If a previous refresh rotated the refresh_token and that newer access_token (or an
+        // earlier snapshot from the same lineage) is now what needs refreshing, use the cached
+        // credential so we never replay an already-rotated refresh token.
+        let same_lineage = cached.as_ref().is_some_and(|entry| {
+            rejected_token.is_some_and(|tok| {
+                let tok = tok.trim();
+                !tok.is_empty()
+                    && (entry.credential.access_token == tok
+                        || entry.superseded_access_tokens.iter().any(|old| old == tok))
+            }) || entry.matches_snapshot(current)
+        });
+        let source = if same_lineage {
+            cached
+                .as_ref()
+                .map(|entry| entry.credential.clone())
+                .unwrap_or_else(|| current.clone())
+        } else {
+            current.clone()
         };
 
         let mut fresh = oauth::refresh(client, &self.config, &source).await?;
@@ -252,14 +313,43 @@ impl AntigravityProvider {
             {
                 fresh.project_id = Some(cached_proj);
             }
-            let source_tag = rejected_token.unwrap_or(&current.access_token).to_string();
+            let (mut superseded_access_tokens, mut superseded_refresh_tokens) = if same_lineage {
+                cached
+                    .map(|entry| {
+                        (
+                            entry.superseded_access_tokens,
+                            entry.superseded_refresh_tokens,
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            if source.access_token != fresh.access_token {
+                push_lineage(&mut superseded_access_tokens, &source.access_token);
+            }
+            if current.access_token != fresh.access_token {
+                push_lineage(&mut superseded_access_tokens, &current.access_token);
+            }
+            if let Some(tok) = rejected_token
+                && tok != fresh.access_token
+            {
+                push_lineage(&mut superseded_access_tokens, tok);
+            }
+            if let Some(ref_tok) = source.refresh_token.as_deref() {
+                push_lineage(&mut superseded_refresh_tokens, ref_tok);
+            }
+            if let Some(ref_tok) = current.refresh_token.as_deref() {
+                push_lineage(&mut superseded_refresh_tokens, ref_tok);
+            }
             self.refreshed
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(
                     account.id.clone(),
                     CachedRefresh {
-                        source_access_token: source_tag,
+                        superseded_access_tokens,
+                        superseded_refresh_tokens,
                         credential: fresh.clone(),
                     },
                 );
@@ -330,8 +420,7 @@ impl AntigravityProvider {
             None
         };
         if let Some(cached) = cached
-            && (cached.source_access_token == credential.access_token
-                || cached.credential.access_token == credential.access_token)
+            && cached.matches_snapshot(&credential)
         {
             if !cached.credential.needs_refresh(now) {
                 return Ok(cached.credential);
