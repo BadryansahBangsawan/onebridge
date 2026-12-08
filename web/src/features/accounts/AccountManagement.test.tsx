@@ -375,10 +375,10 @@ describe("AccountCard", () => {
     expect(screen.getAllByText("Expired").length).toBeGreaterThan(0);
     expect(screen.getByText(/Session expired · needs login/i)).toBeTruthy();
     expect(screen.queryByText("No reset scheduled")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Log in" }));
+    fireEvent.click(screen.getByRole("button", { name: "Re-login" }));
     expect(onRelogin).toHaveBeenCalledTimes(1);
 
-    // Custom openai-compat whose provider id happens to be "freecode" must never get Log in.
+    // Custom openai-compat whose provider id happens to be "freecode" must never get Re-login.
     rerender(
       <AccountCard
         account={expiredFc}
@@ -390,11 +390,11 @@ describe("AccountCard", () => {
         now={now}
       />,
     );
-    expect(screen.queryByRole("button", { name: "Log in" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Re-login" })).toBeNull();
     expect(screen.getByRole("button", { name: "Update key" })).toBeTruthy();
     expect(screen.getByText(/API key expired or rejected/i)).toBeTruthy();
 
-    // Command Code is API-key only: expired account offers Update key, never Log in.
+    // Command Code is API-key only: expired account offers Update key, never Re-login.
     const expiredCc: Account = {
       ...makeAccount("a-cc-exp", "cc-1", "commandcode"),
       status: "expired",
@@ -411,7 +411,7 @@ describe("AccountCard", () => {
         now={now}
       />,
     );
-    expect(screen.queryByRole("button", { name: "Log in" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Re-login" })).toBeNull();
     expect(screen.getByRole("button", { name: "Update key" })).toBeTruthy();
     expect(screen.getByText(/API key expired or rejected/i)).toBeTruthy();
   });
@@ -631,7 +631,7 @@ describe("AccountsPage", () => {
     fireEvent.change(hostSelect, { target: { value: "peer-bb" } });
     fireEvent.click(screen.getByRole("button", { name: "Command Code" }));
     fireEvent.change(screen.getByLabelText("API key"), { target: { value: "user_valid123" } });
-    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "cc-bb" } });
+    fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "cc-bb" } });
     const submitBtn = screen.getAllByRole("button", { name: "Add account" }).at(-1);
     expect(submitBtn).toBeDefined();
     if (submitBtn) fireEvent.click(submitBtn);
@@ -718,6 +718,50 @@ describe("AccountsPage", () => {
     );
 
     await waitFor(() => expect(screen.getByRole("button", { name: "Update key" })).toBeTruthy());
-    expect(screen.queryByRole("button", { name: "Log in" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Re-login" })).toBeNull();
+  });
+
+  it("shows header counts pill and supports bulk Priority setting via PATCH", async () => {
+    let priorityPatch: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/accounts") {
+          return jsonReply(200, [
+            makeAccount("a1", "Alpha"),
+            { ...makeAccount("a2", "Beta"), status: "expired" },
+          ]);
+        }
+        if (path === "/api/admin/providers") return jsonReply(200, []);
+        if (path === "/api/admin/accounts/a1" && init?.method === "PATCH") {
+          priorityPatch = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(200, { ...makeAccount("a1", "Alpha"), priority: 5 });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <AccountsPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText(/2 total · 1 ready/i)).toBeTruthy());
+    expect(screen.getByText(/1 need action/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByLabelText("Select Alpha"));
+    fireEvent.click(screen.getByRole("button", { name: "Priority" }));
+    fireEvent.change(screen.getByLabelText("Set:"), { target: { value: "5" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+
+    await waitFor(() => expect(priorityPatch).toEqual({ priority: 5 }));
   });
 });

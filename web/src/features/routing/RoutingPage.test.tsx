@@ -1,0 +1,258 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { Capabilities } from "../../lib/api";
+import { ShellContext } from "../shell/ShellContext";
+import { RoutingPage } from "./RoutingPage";
+
+beforeAll(() => {
+  HTMLDialogElement.prototype.showModal = function showModal() {
+    this.setAttribute("open", "");
+  };
+  HTMLDialogElement.prototype.close = function close() {
+    this.removeAttribute("open");
+  };
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+const CAPS: Capabilities = {
+  browser_login: true,
+  version: "0.1.10",
+  auth: "loopback",
+  api_base: "http://127.0.0.1:20140/v1",
+  host_name: "mac",
+};
+
+function jsonReply(status: number, body?: unknown) {
+  return new Response(body === undefined ? null : JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+describe("RoutingPage", () => {
+  it("renders combos with GONE steps, inline combo editor with step_over chips, auto profiles, and Global Failover Policy form", async () => {
+    let putComboBody: Record<string, unknown> | null = null;
+    let putPolicyBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (input === "/api/admin/combos") {
+          return jsonReply(200, [
+            {
+              name: "coding-free",
+              mode: "fallback",
+              stickiness: 0,
+              steps: [
+                { model: "freecode/gpt-5.5", gone: false },
+                { model: "freepi/glm-5.3-flash", gone: false },
+              ],
+              step_over: ["quota", "rate_limit", "capacity", "server_error"],
+              stats: {
+                requests_24h: 842,
+                success_rate: 0.994,
+                clients: 2,
+                last_step_over: {
+                  ts_ms: 1_700_000_000_000,
+                  from: "freecode/gpt-5.5",
+                  to: "freepi/glm-5.3-flash",
+                  code: "quota",
+                },
+              },
+              used_by: ["omp-mac", "9router"],
+              updated_at_ms: 1_700_000_000_000,
+            },
+            {
+              name: "recommended-free",
+              mode: "round-robin",
+              stickiness: 2,
+              steps: [
+                { model: "freepi/glm-5.3-flash", gone: false },
+                { model: "free/iceman-free", gone: true },
+              ],
+              step_over: ["quota", "rate_limit"],
+              updated_at_ms: 1_700_000_000_000,
+            },
+          ]);
+        }
+        if (input === "/api/admin/combos/coding-free" && init?.method === "PUT") {
+          putComboBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(200, { name: "coding-free", ...putComboBody });
+        }
+        if (input === "/api/admin/models") {
+          return jsonReply(200, [
+            {
+              id: "freecode/gpt-5.5",
+              provider: "freecode",
+              upstream_id: "gpt-5.5",
+              display: "GPT-5.5",
+              context: 200_000,
+              caps: { tools: "yes", vision: "no", reasoning: "yes" },
+              status: "ok",
+              new: false,
+              gone: false,
+              last_seen_ms: 1,
+            },
+            {
+              id: "freepi/glm-5.3-flash",
+              provider: "freepi",
+              upstream_id: "glm-5.3-flash",
+              display: "GLM-5.3 Flash",
+              context: 128_000,
+              caps: { tools: "yes", vision: "no", reasoning: "yes" },
+              status: "ok",
+              new: false,
+              gone: false,
+              last_seen_ms: 1,
+            },
+          ]);
+        }
+        if (input === "/api/admin/auto-profiles") {
+          return jsonReply(200, [
+            {
+              name: "auto/coding",
+              required: { tools: true, vision: false, reasoning: true, min_context: 128_000 },
+              allow_providers: [],
+              deny_providers: [],
+              weights: { success: 0.5, ttft: 0.3, bench: 0.2 },
+              candidates: [{ model: "freepi/glm-5.3-flash", score: 0.92 }],
+              seed: true,
+            },
+          ]);
+        }
+        if (input === "/api/admin/aliases") {
+          return jsonReply(200, [
+            { id: "a1", kind: "prefix", provider: "gemini", from: "gsb/", to: "gemini/", source: "seed" },
+          ]);
+        }
+        if (input === "/api/admin/routing/policy" && (!init || init.method === "GET")) {
+          return jsonReply(200, {
+            max_attempts: 4,
+            failover_on: ["quota", "rate_limit", "capacity", "server_error", "auth"],
+            first_token_only: true,
+          });
+        }
+        if (input === "/api/admin/routing/policy" && init?.method === "PUT") {
+          putPolicyBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(200, { ...putPolicyBody, first_token_only: true });
+        }
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply(200, {
+            totals: {
+              requests: 0,
+              tokens_in: 0,
+              tokens_out: 0,
+              tokens_cached: 0,
+              tokens_reasoning: 0,
+              error_rate: 0,
+            },
+            daily: [],
+            by_provider: [],
+            by_model: [],
+          });
+        }
+        return jsonReply(200, []);
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <RoutingPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getAllByText("combo:coding-free").length).toBeGreaterThan(0));
+    expect(screen.getByText(/Failover only before first token/i)).toBeTruthy();
+    expect(screen.getAllByText("GONE").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("auto/coding").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("92").length).toBeGreaterThan(0);
+
+    // Toggle off Capacity step-over chip and save combo in inline editor
+    fireEvent.click(screen.getByRole("button", { name: "Capacity" }));
+    fireEvent.click(screen.getByRole("button", { name: /Save combo/i }));
+    await waitFor(() =>
+      expect(putComboBody).toMatchObject({
+        mode: "fallback",
+        step_over: ["quota", "rate_limit", "server_error"],
+      }),
+    );
+
+    // Switch to Global Failover Policy tab and save policy
+    fireEvent.click(screen.getByRole("tab", { name: "Global Failover Policy" }));
+    await waitFor(() =>
+      expect(screen.getByText(/Failover only before first token \(enforced\)/i)).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Auth / Banned" }));
+    fireEvent.click(screen.getByRole("button", { name: /Save policy/i }));
+    await waitFor(() =>
+      expect(putPolicyBody).toEqual({
+        max_attempts: 4,
+        failover_on: ["quota", "rate_limit", "capacity", "server_error"],
+      }),
+    );
+  });
+
+  it("hides step_over chips and shows fallback notice on Global Failover Policy when talking to an older peer", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "/api/admin/combos") {
+          return jsonReply(200, [
+            {
+              name: "legacy",
+              mode: "fallback",
+              stickiness: 0,
+              steps: [{ model: "gemini/gemini-2.5-pro", gone: false }],
+              updated_at_ms: 1,
+            },
+          ]);
+        }
+        if (input === "/api/admin/routing/policy") return jsonReply(404);
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply(200, {
+            totals: {
+              requests: 0,
+              tokens_in: 0,
+              tokens_out: 0,
+              tokens_cached: 0,
+              tokens_reasoning: 0,
+              error_rate: 0,
+            },
+            daily: [],
+            by_provider: [],
+            by_model: [],
+          });
+        }
+        return jsonReply(200, []);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <RoutingPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getAllByText("combo:legacy").length).toBeGreaterThan(0));
+    expect(screen.queryByText(/Step over to next model on/i)).toBeNull();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Global Failover Policy" }));
+    await waitFor(() => expect(screen.getByText(/isn't exposed on this host version yet/i)).toBeTruthy());
+  });
+});

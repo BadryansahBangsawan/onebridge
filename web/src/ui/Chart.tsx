@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { areaGeometry, HEAT_CLASS, heatLevel } from "../lib/observe";
+import { easeOutExpo, motion, useReducedMotion } from "./motion";
 
 function smoothLinePath(points: { x: number; y: number }[], maxY: number, minY: number): string {
   if (points.length === 0) return "";
@@ -66,6 +67,7 @@ export function AreaChart({
   errors,
   ticks,
   labelFor,
+  ttftFor,
   format = (v) => String(v),
   height = 240,
   mobileHeight,
@@ -76,6 +78,7 @@ export function AreaChart({
   errors?: number[];
   ticks?: string[];
   labelFor: (index: number) => string;
+  ttftFor?: (index: number) => string | null;
   format?: (value: number) => string;
   height?: number;
   mobileHeight?: number;
@@ -84,6 +87,7 @@ export function AreaChart({
 }) {
   const rawId = useId();
   const id = rawId.replace(/[^a-zA-Z0-9_-]/g, "");
+  const reduce = useReducedMotion() || import.meta.env.MODE === "test";
   const [hover, setHover] = useState<number | null>(null);
   const W = 1000;
   const H = 240;
@@ -104,12 +108,13 @@ export function AreaChart({
             const step = errors.length > 1 ? W / (errors.length - 1) : W / 2;
             const cx = errors.length > 1 ? i * step : W / 2;
             const barH = Math.max(10, Math.round((err / maxErr) * 44));
-            return { x: Math.round((cx - 2) * 10) / 10, barH, err };
+            return { idx: i, x: Math.round((cx - 2) * 10) / 10, barH, err };
           })
-          .filter((b): b is { x: number; barH: number; err: number } => b !== null)
+          .filter((b): b is { idx: number; x: number; barH: number; err: number } => b !== null)
       : [];
   const label = `${name} chart, ${values.length} points, peak ${format(peak)}`;
   const hoveredErr = hover !== null && errors ? (errors[hover] ?? 0) : undefined;
+  const hoveredTtft = hover !== null && ttftFor ? ttftFor(hover) : null;
 
   return (
     <div className="flex flex-col gap-2">
@@ -155,7 +160,18 @@ export function AreaChart({
               className="hidden sm:block"
             />
           ))}
-          {smoothArea && <path d={smoothArea} fill={`url(#fill-${id})`} />}
+          {smoothArea &&
+            (reduce ? (
+              <path d={smoothArea} fill={`url(#fill-${id})`} />
+            ) : (
+              <motion.path
+                d={smoothArea}
+                fill={`url(#fill-${id})`}
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                transition={{ duration: 0.65, ease: easeOutExpo }}
+              />
+            ))}
           {errorBars.map((b) => (
             <rect
               key={`bar-${b.x}`}
@@ -165,20 +181,34 @@ export function AreaChart({
               height={b.barH}
               rx={3}
               fill="var(--color-bad)"
-              fillOpacity={0.7}
+              fillOpacity={hover === b.idx ? 0.95 : 0.48}
             />
           ))}
-          {smoothLine && (
-            <path
-              d={smoothLine}
-              fill="none"
-              stroke="var(--color-lime)"
-              strokeWidth="2.4"
-              strokeLinejoin="round"
-              strokeLinecap="round"
-              vectorEffect="non-scaling-stroke"
-            />
-          )}
+          {smoothLine &&
+            (reduce ? (
+              <path
+                d={smoothLine}
+                fill="none"
+                stroke="var(--color-lime)"
+                strokeWidth="2.4"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+                vectorEffect="non-scaling-stroke"
+              />
+            ) : (
+              <motion.path
+                d={smoothLine}
+                fill="none"
+                stroke="var(--color-lime)"
+                strokeWidth="2.4"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+                vectorEffect="non-scaling-stroke"
+                initial={{ pathLength: 0, opacity: 0.4 }}
+                animate={{ pathLength: 1, opacity: 1 }}
+                transition={{ duration: 0.85, ease: easeOutExpo }}
+              />
+            ))}
           {point && (
             <line
               x1={point.x}
@@ -229,6 +259,12 @@ export function AreaChart({
                     {hoveredErr}
                   </p>
                   <p className="text-[10px] text-fg-3">errors</p>
+                </div>
+              )}
+              {hoveredTtft && (
+                <div>
+                  <p className="text-sm leading-tight font-semibold text-fg num">{hoveredTtft}</p>
+                  <p className="text-[10px] text-fg-3">TTFT</p>
                 </div>
               )}
             </div>

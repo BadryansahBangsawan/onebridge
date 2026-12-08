@@ -1,9 +1,18 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Account, Capabilities, Provider } from "../../lib/api";
 import { ShellContext } from "../shell/ShellContext";
 import { ProvidersPage } from "./ProvidersPage";
+
+vi.mock("@tanstack/react-router", () => ({
+  Link: ({ children, to, ...rest }: { children: ReactNode; to: string; [k: string]: unknown }) => (
+    <a href={to} {...rest}>
+      {children}
+    </a>
+  ),
+}));
 
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal = function showModal() {
@@ -392,5 +401,61 @@ describe("ProvidersPage", () => {
     await waitFor(() => expect(screen.getByText("0 of 1 account ready")).toBeTruthy());
     expect(screen.getByText("Down")).toBeTruthy();
     expect(screen.getByText(/1 blocked/i)).toBeTruthy();
+  });
+
+  it("renders Failover & combos link to /routing, uptime_pct, Antigravity stats, free lane Models link, and custom bridge row", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/providers") {
+          return jsonReply(200, [
+            {
+              ...makeProvider({
+                id: "gemini",
+                kind: "gemini",
+                display: "Gemini Web",
+                stats_24h: { requests: 100, errors: 1, success_rate: 0.99, ttft_p50_ms: 800 },
+              }),
+              stats_24h: {
+                requests: 100,
+                errors: 1,
+                success_rate: 0.99,
+                ttft_p50_ms: 800,
+                uptime_pct: 99.8,
+              },
+            },
+            makeProvider({ id: "free", kind: "free", display: "Free lane", accounts_total: 0, models: 12 }),
+            {
+              ...makeProvider({ id: "antigravity", kind: "antigravity", display: "Antigravity" }),
+              antigravity: { switches_24h: 3, weekly_left_pct: 74, reserve: 5 },
+            },
+            {
+              ...makeProvider({
+                id: "nexa",
+                kind: "openai-compat",
+                display: "Nexa",
+                removable: true,
+                models: 14,
+              }),
+              base_url: "https://api.nexa.dev/v1",
+              unknown_models: "passthrough",
+            },
+          ]);
+        }
+        return jsonReply(200, []);
+      }),
+    );
+
+    renderProviders();
+    await waitFor(() => expect(screen.getByText("Gemini Web")).toBeTruthy());
+
+    const routingLink = screen.getByRole("link", { name: /Failover & combos/i });
+    expect(routingLink.getAttribute("href")).toBe("/routing");
+    expect(screen.getByText("99.8% uptime")).toBeTruthy();
+    expect(screen.getByText("Switches")).toBeTruthy();
+    expect(screen.getByText("74%")).toBeTruthy();
+    expect(screen.getByText("5%")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Models" }).getAttribute("href")).toBe("/models");
+    expect(screen.getByRole("button", { name: /Custom bridge/i })).toBeTruthy();
   });
 });

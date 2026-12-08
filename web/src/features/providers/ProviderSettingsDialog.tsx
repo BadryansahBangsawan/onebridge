@@ -1,12 +1,14 @@
 import { type QueryClient, useMutation, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useState } from "react";
-import { api, type Gates, type Provider, type Strategy } from "../../lib/api";
+import type { Gates, Provider, Strategy } from "../../lib/api";
 import { providerTitle, STRATEGY_HINT, STRATEGY_LABEL } from "../../lib/entities";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
 import { Field, Select, TextInput } from "../../ui/Fields";
+import { Segmented } from "../../ui/Segmented";
 import { errorText } from "../../ui/States";
 import { Toggle } from "../../ui/Toggle";
+import { type ProviderV3, providersApi, type UnknownModelsMode } from "./api";
 
 const STRATEGIES: Strategy[] = ["rotate", "lru", "priority", "fill-first", "sticky"];
 type GateKey = "rpm" | "concurrency" | "queue_wait_ms" | "min_interval_ms";
@@ -49,17 +51,23 @@ function SettingsForm({
   onClose: () => void;
   qc: QueryClient;
 }) {
+  const p3 = provider as ProviderV3;
   const [strategy, setStrategy] = useState<Strategy>(provider.strategy);
   const [gates, setGates] = useState<Gates>(provider.gates);
   const [reserve, setReserve] = useState(provider.gates.reserve_percent ?? 5);
   const [display, setDisplay] = useState(provider.display);
+  const initialUnknown =
+    (p3.unknown_models ?? (provider.settings.unknown_models as UnknownModelsMode | undefined)) === "strict"
+      ? "strict"
+      : "passthrough";
+  const [unknownModels, setUnknownModels] = useState<UnknownModelsMode>(initialUnknown);
   const autoAd = provider.settings.auto_ad === true;
   const [autoAdOn, setAutoAdOn] = useState(autoAd);
   const [error, setError] = useState<string | null>(null);
 
   const save = useMutation({
     mutationFn: () =>
-      api.providers.update(provider.id, {
+      providersApi.update(provider.id, {
         strategy,
         gates: {
           rpm: gates.rpm,
@@ -69,6 +77,7 @@ function SettingsForm({
           ...(strategy === "sticky" ? { reserve_percent: reserve } : {}),
         },
         display: display.trim() || undefined,
+        ...(provider.kind === "openai-compat" ? { unknown_models: unknownModels } : {}),
         ...(provider.kind === "freepi" ? { settings: { ...provider.settings, auto_ad: autoAdOn } } : {}),
       }),
     onSuccess: () => {
@@ -162,6 +171,23 @@ function SettingsForm({
           </Field>
         )}
       </fieldset>
+
+      {provider.kind === "openai-compat" && (
+        <div className="flex flex-col gap-[7px]">
+          <span className="text-[13px] font-medium text-fg-2">Unknown models</span>
+          <Segmented
+            ariaLabel="Unknown models"
+            surface="inset"
+            fullWidth
+            value={unknownModels}
+            onChange={setUnknownModels}
+            options={[
+              { value: "passthrough", label: "Passthrough" },
+              { value: "strict", label: "Strict 404" },
+            ]}
+          />
+        </div>
+      )}
 
       {provider.kind === "freepi" && (
         <div className="flex items-center justify-between gap-4 rounded-xl border border-line px-3 py-2.5">

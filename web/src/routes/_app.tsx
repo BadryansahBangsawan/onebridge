@@ -197,9 +197,9 @@ function AppShell() {
           className="pointer-events-none fixed top-[-260px] left-[120px] -z-10 h-[700px] w-[1000px] bg-[radial-gradient(ellipse_500px_350px_at_50%_50%,rgb(212_255_58/0.09),transparent)]"
         />
         <aside
-          className={`sticky top-0 hidden h-dvh shrink-0 overflow-y-auto transition-[width] duration-200 ease-[var(--ease-out-expo)] lg:block ${collapsed ? "w-[72px]" : "w-[232px]"}`}
+          className={`sticky top-0 hidden h-dvh shrink-0 overflow-y-auto border-r border-line/70 transition-[width] duration-200 ease-[var(--ease-out-expo)] lg:block ${collapsed ? "w-[72px]" : "w-[232px]"}`}
         >
-          <Sidebar collapsed={collapsed} onToggle={toggle} />
+          <Sidebar collapsed={collapsed} pathname={pathname} onToggle={toggle} />
         </aside>
         {/* biome-ignore lint/a11y/useKeyWithClickEvents: backdrop click is a mouse shortcut; keyboard users close with Escape (onCancel) */}
         <dialog
@@ -219,7 +219,12 @@ function AppShell() {
             tabIndex={-1}
             className="h-full overflow-y-auto rounded-[28px] border border-[#2a2a2f] bg-panel shadow-[0_24px_60px_rgba(0,0,0,0.69)] outline-none"
           >
-            <Sidebar collapsed={false} onClose={() => setDrawer(false)} onNavigate={() => setDrawer(false)} />
+            <Sidebar
+              collapsed={false}
+              pathname={pathname}
+              onClose={() => setDrawer(false)}
+              onNavigate={() => setDrawer(false)}
+            />
           </div>
         </dialog>
         <main id="main-content" className="min-w-0 flex-1 px-4 pt-4 pb-8 sm:px-6 lg:px-8 lg:pt-[22px]">

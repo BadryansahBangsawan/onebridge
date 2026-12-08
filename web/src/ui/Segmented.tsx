@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useId } from "react";
+import { motion, spring, useReducedMotion } from "./motion";
 
 export interface SegmentOption<T extends string> {
   value: T;
@@ -6,7 +7,7 @@ export interface SegmentOption<T extends string> {
   badge?: ReactNode;
 }
 
-/** Single-container segmented control matching Pairdraw v2 tab & range pills. */
+/** Single-container segmented control with spring-gliding active pill indicator. */
 export function Segmented<T extends string>({
   options,
   value,
@@ -26,13 +27,16 @@ export function Segmented<T extends string>({
   fullWidth?: boolean;
   className?: string;
 }) {
+  const layoutGroupId = useId();
+  const reduce = useReducedMotion() || import.meta.env.MODE === "test";
   const pad = size === "sm" ? "p-[3px] rounded-[10px]" : "p-1 rounded-[12px]";
+  const radius = size === "sm" ? "rounded-[7px]" : fullWidth ? "rounded-[9px]" : "rounded-[8px]";
   const btn =
     size === "sm"
-      ? "h-6 px-2.5 text-[12px] rounded-[7px]"
+      ? `h-6 px-2.5 text-[12px] ${radius}`
       : fullWidth
-        ? "h-[34px] px-2.5 text-[12.5px] rounded-[9px]"
-        : "h-[30px] px-3 text-[12.5px] rounded-[8px]";
+        ? `h-[34px] px-2.5 text-[12.5px] ${radius}`
+        : `h-[30px] px-3 text-[12.5px] ${radius}`;
   const shell = surface === "inset" ? "border border-line-2 bg-panel-2" : "border border-line bg-panel";
 
   return (
@@ -50,15 +54,26 @@ export function Segmented<T extends string>({
             role="tab"
             aria-selected={active}
             onClick={() => onChange(opt.value)}
-            className={`inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
+            className={`relative inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors ${
               fullWidth ? "flex-auto" : "shrink-0"
-            } ${btn} ${
-              active ? "bg-line-2 font-semibold text-fg" : "font-medium text-fg-2/80 hover:text-fg"
-            }`}
+            } ${btn} ${active ? "font-semibold text-fg" : "font-medium text-fg-2/80 hover:text-fg"}`}
           >
-            <span className="truncate">{opt.label}</span>
+            {active &&
+              (reduce ? (
+                <span aria-hidden className={`absolute inset-0 bg-line-2 ${radius}`} />
+              ) : (
+                <motion.span
+                  aria-hidden
+                  layoutId={`seg-${layoutGroupId}`}
+                  transition={spring}
+                  className={`absolute inset-0 bg-line-2 ${radius}`}
+                />
+              ))}
+            <span className="relative z-10 truncate">{opt.label}</span>
             {opt.badge !== undefined && (
-              <span className={`text-[11px] num ${active ? "text-fg-2" : "text-fg-4"}`}>{opt.badge}</span>
+              <span className={`relative z-10 text-[11px] num ${active ? "text-fg-2" : "text-fg-4"}`}>
+                {opt.badge}
+              </span>
             )}
           </button>
         );

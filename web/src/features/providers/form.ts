@@ -1,15 +1,19 @@
-import type { NewProvider } from "../../lib/api";
+import type { NewProviderV3, UnknownModelsMode } from "./api";
 
 export interface ProviderForm {
   id: string;
   display: string;
   base_url: string;
-  auth: NewProvider["auth"];
+  auth: NewProviderV3["auth"];
   auth_header: string;
   secret: string;
   headers: string;
-  model_source: NewProvider["model_source"];
+  model_source: NewProviderV3["model_source"];
   models: string;
+  unknown_models: UnknownModelsMode;
+  proxy_url: string;
+  rpm: string;
+  concurrency: string;
 }
 
 export const EMPTY_PROVIDER_FORM: ProviderForm = {
@@ -22,6 +26,10 @@ export const EMPTY_PROVIDER_FORM: ProviderForm = {
   headers: "",
   model_source: "fetch",
   models: "",
+  unknown_models: "passthrough",
+  proxy_url: "",
+  rpm: "",
+  concurrency: "",
 };
 
 export type ProviderField = keyof ProviderForm;
@@ -46,9 +54,9 @@ export function parseHeaderLines(text: string): { headers: Record<string, string
 
 export function validateProviderForm(f: ProviderForm): ProviderErrors {
   const errors: ProviderErrors = {};
-  if (!f.id.trim()) errors.id = "Give the instance an id, e.g. nexa.";
-  else if (!/^[a-z0-9][a-z0-9-]*$/.test(f.id.trim()))
-    errors.id = "Use lowercase letters, digits and dashes only.";
+  const id = f.id.trim().replace(/\/+$/, "");
+  if (!id) errors.id = "Give the instance an id, e.g. nexa.";
+  else if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) errors.id = "Use lowercase letters, digits and dashes only.";
 
   let url: URL | null = null;
   try {
@@ -68,6 +76,15 @@ export function validateProviderForm(f: ProviderForm): ProviderErrors {
   if (parseHeaderLines(f.headers).errors.length > 0) errors.headers = "Use one Name: value per line.";
   if (f.model_source === "static" && modelList(f.models).length === 0)
     errors.models = "List at least one model id, one per line.";
+
+  if (f.rpm.trim() !== "") {
+    const n = Number(f.rpm);
+    if (!Number.isInteger(n) || n < 0) errors.rpm = "RPM must be zero or a whole number.";
+  }
+  if (f.concurrency.trim() !== "") {
+    const n = Number(f.concurrency);
+    if (!Number.isInteger(n) || n < 0) errors.concurrency = "Concurrency must be zero or a whole number.";
+  }
   return errors;
 }
 
@@ -82,10 +99,14 @@ export function modelList(text: string): string[] {
   ];
 }
 
-export function toNewProvider(f: ProviderForm): NewProvider {
+export function toNewProvider(f: ProviderForm): NewProviderV3 {
   const { headers } = parseHeaderLines(f.headers);
-  return {
-    id: f.id.trim(),
+  const gates: NewProviderV3["gates"] = {};
+  if (f.rpm.trim() !== "") gates.rpm = Number(f.rpm);
+  if (f.concurrency.trim() !== "") gates.concurrency = Number(f.concurrency);
+
+  const body: NewProviderV3 = {
+    id: f.id.trim().replace(/\/+$/, ""),
     display: f.display.trim() || undefined,
     base_url: f.base_url.trim().replace(/\/+$/, ""),
     auth: f.auth,
@@ -94,5 +115,9 @@ export function toNewProvider(f: ProviderForm): NewProvider {
     headers: Object.keys(headers).length > 0 ? headers : undefined,
     model_source: f.model_source,
     models: f.model_source === "static" ? modelList(f.models) : undefined,
+    unknown_models: f.unknown_models,
   };
+  if (f.proxy_url.trim()) body.proxy_url = f.proxy_url.trim();
+  if (Object.keys(gates).length > 0) body.gates = gates;
+  return body;
 }

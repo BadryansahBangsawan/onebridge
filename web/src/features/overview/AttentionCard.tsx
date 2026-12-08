@@ -1,19 +1,27 @@
 import { Link } from "@tanstack/react-router";
-import { CheckCircle2 } from "lucide-react";
+import { Check, CheckCircle2, Loader2 } from "lucide-react";
 import type { Attention } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
+import { formatClock } from "../../lib/observe";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 import { attentionTone } from "./derive";
 
-function actionLabel(kind: string): string {
-  if (kind === "account_expired") return "Log in";
-  if (kind === "quota_low") return "Probe";
-  if (kind === "provider_down") return "Check";
-  return "View";
-}
-
-export function AttentionCard({ attention }: { attention: Attention[] }) {
+export function AttentionCard({
+  attention,
+  onRelogin,
+  onProbe,
+  probingAccountId,
+  probedAccountIds,
+  probeError,
+}: {
+  attention: Attention[];
+  onRelogin?: (item: Attention) => void;
+  onProbe?: (item: Attention) => void;
+  probingAccountId?: string | null;
+  probedAccountIds?: Set<string>;
+  probeError?: string | null;
+}) {
   return (
     <section
       className="panel flex h-full min-w-0 flex-col p-[18px] sm:p-[22px]"
@@ -24,11 +32,17 @@ export function AttentionCard({ attention }: { attention: Attention[] }) {
           Needs attention
         </h2>
         {attention.length > 0 && (
-          <span className="grid h-6 min-w-6 place-items-center rounded-full bg-bad/14 px-1.5 text-xs font-semibold text-bad num">
+          <span className="grid h-6 min-w-6 place-items-center rounded-full bg-bad/14 px-2 text-xs font-semibold text-bad num">
             {attention.length}
           </span>
         )}
       </div>
+
+      {probeError && (
+        <p role="alert" className="mt-2.5 rounded-xl bg-bad/10 px-3 py-2 text-xs text-bad">
+          {probeError}
+        </p>
+      )}
 
       {attention.length === 0 ? (
         <div className="mt-3.5 flex flex-1 flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-line-2 px-4 py-7 text-center text-[12.5px] text-fg-3">
@@ -37,43 +51,90 @@ export function AttentionCard({ attention }: { attention: Attention[] }) {
         </div>
       ) : (
         <ul className="mt-3.5 flex flex-col gap-2.5">
-          {attention.slice(0, 5).map((a) => {
+          {attention.slice(0, 4).map((a) => {
             const tone = attentionTone(a.kind);
-            const to = a.kind === "provider_down" ? "/providers" : "/accounts";
+            const isExpired = a.kind === "account_expired";
+            const isQuotaLow = a.kind === "quota_low";
+            const isProviderDown = a.kind === "provider_down";
+            const isBackup = a.kind === "backup_failed";
+            const isProbing = Boolean(a.account_id && probingAccountId === a.account_id);
+            const isProbed = Boolean(a.account_id && probedAccountIds?.has(a.account_id));
             const provider = a.provider ?? "gemini";
             const subtitle = [
               a.provider ? kindLabel(a.provider) : undefined,
               a.account_name && !a.message.includes(a.account_name) ? a.account_name : undefined,
-              formatAgo(a.ts_ms),
+              isExpired ? formatClock(a.ts_ms) : formatAgo(a.ts_ms),
             ]
               .filter(Boolean)
               .join(" · ");
 
+            const cardClass = isExpired
+              ? "border-bad/35 bg-bad/[0.06]"
+              : "border-line bg-panel-2 hover:border-line-2";
+
             return (
-              <li key={`${a.ts_ms}-${a.kind}-${a.message}`}>
-                <Link
-                  to={to}
-                  className="group flex items-center gap-3 rounded-2xl border border-line bg-panel-2 p-3 transition-colors hover:border-line-2 hover:bg-raise/70"
-                >
-                  <ProviderLogo
-                    kind={provider}
-                    name={a.provider ?? a.account_name ?? "OneBridge"}
-                    size={36}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <p className="flex items-center gap-2 text-[13px] leading-snug font-semibold text-fg">
-                      <span
-                        aria-hidden
-                        className={`size-1.5 shrink-0 rounded-full ${tone === "bad" ? "bg-bad" : "bg-warn"}`}
-                      />
-                      <span className="truncate">{a.message}</span>
-                    </p>
-                    <p className="mt-0.5 truncate text-xs text-fg-3">{subtitle}</p>
-                  </div>
-                  <span className="inline-flex h-8 shrink-0 items-center rounded-[10px] border border-line-2 bg-line-2/80 px-2.5 text-xs font-medium text-fg transition-colors group-hover:bg-line-3">
-                    {actionLabel(a.kind)}
-                  </span>
-                </Link>
+              <li
+                key={`${a.ts_ms}-${a.kind}-${a.account_id ?? ""}-${a.message}`}
+                className={`flex items-center gap-3 rounded-2xl border p-3 transition-colors ${cardClass}`}
+              >
+                <ProviderLogo kind={provider} name={a.provider ?? a.account_name ?? "OneBridge"} size={34} />
+                <div className="min-w-0 flex-1">
+                  <p className="flex items-center gap-1.5 text-[13px] leading-snug font-semibold text-fg">
+                    <span
+                      aria-hidden
+                      className={`size-1.5 shrink-0 rounded-full ${
+                        isExpired || tone === "bad" ? "bg-bad" : "bg-warn"
+                      }`}
+                    />
+                    <span className="truncate">{a.message}</span>
+                  </p>
+                  <p className="mt-0.5 truncate text-xs text-fg-3">{subtitle}</p>
+                </div>
+
+                {isExpired && onRelogin && a.account_id ? (
+                  <button
+                    type="button"
+                    onClick={() => onRelogin(a)}
+                    className="inline-flex h-8 shrink-0 items-center rounded-[10px] bg-lime px-3 text-xs font-semibold text-ink transition-colors hover:bg-lime-hover"
+                  >
+                    Re-login
+                  </button>
+                ) : isExpired ? (
+                  <Link
+                    to="/accounts"
+                    className="inline-flex h-8 shrink-0 items-center rounded-[10px] bg-lime px-3 text-xs font-semibold text-ink transition-colors hover:bg-lime-hover"
+                  >
+                    Re-login
+                  </Link>
+                ) : isQuotaLow && onProbe && a.account_id ? (
+                  <button
+                    type="button"
+                    disabled={isProbing}
+                    onClick={() => onProbe(a)}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[10px] border border-line-2 bg-line-2/80 px-3 text-xs font-medium text-fg transition-colors hover:bg-line-3 disabled:opacity-60"
+                  >
+                    {isProbing ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : isProbed ? (
+                      <Check size={12} className="text-ok" />
+                    ) : null}
+                    {isProbing ? "Probing…" : isProbed ? "Probed" : "Probe"}
+                  </button>
+                ) : isProviderDown ? (
+                  <Link
+                    to="/providers"
+                    className="inline-flex h-8 shrink-0 items-center rounded-[10px] border border-line-2 bg-line-2/80 px-3 text-xs font-medium text-fg transition-colors hover:bg-line-3"
+                  >
+                    Manage
+                  </Link>
+                ) : (
+                  <Link
+                    to={isBackup ? "/settings" : "/accounts"}
+                    className="inline-flex h-8 shrink-0 items-center rounded-[10px] border border-line-2 bg-line-2/80 px-3 text-xs font-medium text-fg transition-colors hover:bg-line-3"
+                  >
+                    View
+                  </Link>
+                )}
               </li>
             );
           })}

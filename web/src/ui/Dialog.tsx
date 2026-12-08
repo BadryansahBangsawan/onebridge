@@ -9,15 +9,17 @@ export function Dialog({
   open,
   onClose,
   title,
+  headerExtra,
   subtitle,
   children,
   footer,
   footerLeft,
-  width = 600,
+  width = 620,
 }: {
   open: boolean;
   onClose: () => void;
   title: string;
+  headerExtra?: ReactNode;
   subtitle?: ReactNode;
   children: ReactNode;
   footer?: ReactNode;
@@ -53,28 +55,31 @@ export function Dialog({
       style={{ maxWidth: `min(${width}px, calc(100vw - 24px))` }}
       className="panel m-auto w-full rounded-[26px] border-[#2a2a2f] p-0 text-fg shadow-[0_24px_64px_rgba(0,0,0,0.68)] open:animate-[pop_180ms_var(--ease-out-expo)]"
     >
-      <div className="flex items-start justify-between gap-4 px-[26px] pt-6 pb-[18px]">
+      <div className="flex items-start justify-between gap-4 border-b border-line/80 px-[26px] pt-5 pb-4">
         <div className="min-w-0">
-          <h2
-            ref={titleRef}
-            id={titleId}
-            tabIndex={-1}
-            className="text-[20px] font-semibold tracking-[-0.015em] outline-none"
-          >
-            {title}
-          </h2>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2
+              ref={titleRef}
+              id={titleId}
+              tabIndex={-1}
+              className="text-[20px] font-semibold tracking-[-0.015em] outline-none"
+            >
+              {title}
+            </h2>
+            {headerExtra}
+          </div>
           {subtitle && <p className="mt-1 text-[13px] text-fg-3">{subtitle}</p>}
         </div>
         <button
           type="button"
           onClick={onClose}
           aria-label="Close"
-          className="grid size-[34px] shrink-0 place-items-center rounded-[11px] bg-panel-2 text-fg-3 transition-colors hover:bg-raise hover:text-fg"
+          className="grid size-[34px] shrink-0 place-items-center rounded-[11px] border border-line-2 bg-panel-2 text-fg-3 transition-colors hover:bg-raise hover:text-fg"
         >
           <X size={16} />
         </button>
       </div>
-      <div className="max-h-[calc(100dvh-176px)] overflow-y-auto px-[26px] pt-0.5 pb-5">{children}</div>
+      <div className="max-h-[calc(100dvh-176px)] overflow-y-auto px-[26px] py-5">{children}</div>
       {footer && (
         <div
           className={`flex flex-wrap items-center gap-2.5 border-t border-line-2 px-[26px] py-[18px] ${
