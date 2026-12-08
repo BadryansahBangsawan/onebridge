@@ -1749,3 +1749,98 @@ async fn relogin_with_empty_access_token_does_not_reuse_previous_account_token()
         "new login with empty access_token must refresh ref-b, not reuse tok-a1"
     );
 }
+
+#[tokio::test]
+async fn linked_to_agy_meta_is_refused_even_without_external_lease() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![stream_fixture()])
+        .await
+        .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut account = make_account(&credential("tok-linked", 3_600_000));
+    account.meta["linked_to_agy"] = json!(true);
+
+    let chat_err = provider
+        .chat(&account, chat_request("m"))
+        .await
+        .err()
+        .expect("linked_to_agy account must be refused for chat");
+    assert_eq!(chat_err.kind, Kind::Capacity);
+    assert_eq!(chat_err.code.as_deref(), Some("account_leased"));
+
+    let models_err = provider
+        .models(&account)
+        .await
+        .expect_err("linked_to_agy account must be refused for models");
+    assert_eq!(models_err.code.as_deref(), Some("account_leased"));
+
+    let quota_err = provider
+        .quota(&account)
+        .await
+        .expect_err("linked_to_agy account must be refused for quota");
+    assert_eq!(quota_err.code.as_deref(), Some("account_leased"));
+
+    let rotate_err = provider
+        .rotate_credential(&account)
+        .await
+        .expect_err("linked_to_agy account must be refused for rotate");
+    assert_eq!(rotate_err.code.as_deref(), Some("account_leased"));
+    assert!(upstream.requests().is_empty());
+}
+
+struct DynamicLease(Arc<std::sync::atomic::AtomicBool>);
+impl AccountLease for DynamicLease {
+    fn is_leased(&self, _account: &AccountId) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn dynamic_lease_acquired_while_waiting_for_refresh_lock_blocks_refresh() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 503)
+            .header_delay(60)
+            .chunk("busy", 0),
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"should-not-happen","refresh_token":"rot","expires_in":3600}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let leased = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = make_provider(&upstream)
+        .await
+        .with_lease(Arc::new(DynamicLease(Arc::clone(&leased))));
+    let account = make_account(&credential("old", -60_000));
+
+    let flip = {
+        let leased = Arc::clone(&leased);
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            leased.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    let (r1, r2, _) = tokio::join!(
+        provider.chat(&account, chat_request("m")),
+        provider.chat(&account, chat_request("m")),
+        flip,
+    );
+    let codes: Vec<_> = [r1.err(), r2.err()]
+        .into_iter()
+        .flatten()
+        .map(|e| e.code)
+        .collect();
+    assert!(
+        codes.iter().any(|c| c.as_deref() == Some("account_leased")),
+        "waiter must abort with account_leased once lease activates, got: {codes:?}"
+    );
+    let token_posts = upstream
+        .requests()
+        .iter()
+        .filter(|r| r.path == "/token")
+        .count();
+    assert_eq!(
+        token_posts, 1,
+        "must not issue a second /token POST after lease became active"
+    );
+}

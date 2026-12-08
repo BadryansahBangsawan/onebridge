@@ -146,9 +146,11 @@ impl AntigravityProvider {
     }
 
     fn is_leased(&self, account: &Account) -> bool {
-        self.lease
-            .as_ref()
-            .is_some_and(|lease| lease.is_leased(&account.id))
+        account.meta.get("linked_to_agy").and_then(Value::as_bool) == Some(true)
+            || self
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.is_leased(&account.id))
     }
 
     pub(crate) fn client_for(
@@ -259,6 +261,9 @@ impl AntigravityProvider {
     ) -> Result<Credential, ChatError> {
         let lock = self.account_lock(&account.id);
         let _guard = lock.lock().await;
+        if self.is_leased(account) {
+            return Err(leased_error());
+        }
         let now = credential::now_ms();
         let is_pending = account.id.0 == "pending";
 
@@ -520,6 +525,9 @@ impl AntigravityProvider {
         if !is_pending && let Some(hit) = self.cached_project(&account.id) {
             return hit;
         }
+        if self.is_leased(account) {
+            return Err(leased_error());
+        }
         let outcome = onboarding::fetch_project(
             client,
             &self.config,
@@ -643,6 +651,9 @@ impl AntigravityProvider {
         let mut folded = false;
         let mut signature_retried = false;
         loop {
+            if self.is_leased(account) {
+                return Err(leased_error());
+            }
             let request = self
                 .request_headers(
                     client.post(self.chat_url(stream)).json(&current),
