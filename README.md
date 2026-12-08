@@ -121,4 +121,23 @@ Cells that did not answer after the deploy, and why:
 | Gemini | Not served | Off on bbserver while gemini-stealth-bridge uses the cookies; no account on the Mac. |
 | Antigravity (Mac) | Not served | No account imported on the Mac. |
 
+## Live latency (round 6, 2026-12-08)
+
+Same method as round 5 (`scripts/latency.py`, "Reply with OK.", streaming, n = 20 per cell, bbserver loopback, columns as above). Before = v0.1.13 (12:46–12:56 UTC), after = v0.1.14 (14:04–14:26 UTC). Stage marks on each `request.commit` (`docs/behavior/gemini.md`) show where the time goes.
+
+| Cell | OK before → after | b p50/p95 ms | a p50/p95 ms | Overhead p50/p95 ms | Failures after |
+|---|---|---|---|---|---|
+| Gemini `gemini-4-carbon`, b | 7/20 → 20/20 | 19193/43504 → 11020/23071 | 13670/28020 → 9618/21933 | 2/30863 → 2/2 | none (before: 13× 404 `model_not_found` while the accounts with carbon were cooling) |
+| Gemini `gemini-4-carbon`, c via 9router `gsb` | 0/20 → not run | – | – | – | 9router stopped by the owner during the run (before: 404, then 9router's breaker 503) |
+| Gemini `gemini-4-hydrogen`, b | 19/20 → 13/20 | 13839/36346 → 7759/25916 | 12791/24449 → 7757/25914 | 2/30567 → 2/3 | 7× 502 `upstream_error_reply`, all at the end of the run |
+| Gemini `gemini-4-hydrogen`, b, `reasoning_effort: low` | – → 0/20 | – | – | – | 20× 502 `upstream_error_reply` (same streak) |
+
+- Failure rate for carbon went from 65% to 0%. The p95 overhead of about 30 s before came from 30 s first-byte timeouts that failed over to another account. After the fix the overhead is 2–3 ms.
+- OneBridge's own share per request after the fix:
+  - `prepared_ms` is 0 ms warm and up to 1.2 s cold;
+  - headers arrive at 0.4–3.2 s;
+  - the gates add 0 ms.
+  - The rest is Google's time from headers to the first frame (3–18 s). The one first-byte timeout seen after the fix had no frame at all, so it was a real upstream stall.
+- After about 60 Gemini requests in 14 minutes, Google answered every model on every account with a stock apology ("I encountered an error doing what you asked"), and it was still doing so at 14:27 for carbon too. That is the hydrogen failures and the whole `low` cell, so the thinking-default A/B is inconclusive. Treat 3 accounts at about 4 requests a minute as the ceiling for measuring Gemini web.
+
 Private repository. All rights reserved.
