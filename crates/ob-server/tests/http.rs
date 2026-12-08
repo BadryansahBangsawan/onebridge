@@ -6310,3 +6310,45 @@ async fn antigravity_polls_only_recently_used_accounts_and_one_catalog_account()
     harness.surface.sync_quotas().await;
     assert_eq!(provider.polled("quota"), vec!["a1".to_string()]);
 }
+
+#[tokio::test]
+async fn antigravity_models_are_never_probed_and_pass_on_real_traffic() {
+    let provider = Arc::new(TestProvider::with_model("antigravity", "model"));
+    let harness = health_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("antigravity", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    sweep(&harness).await;
+    assert!(
+        provider.chats().is_empty(),
+        "no probe: {:?}",
+        provider.chats()
+    );
+    assert!(
+        !listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"antigravity/model".to_string())
+    );
+    assert_eq!(
+        admin_model(&harness, "antigravity/model").await["health"],
+        "unknown"
+    );
+
+    // A hidden model still routes by id; that real request is what lists it.
+    let (status, body) = chat(&harness, chat_body("antigravity/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_for_request(&harness).await;
+    let dialled = provider.chats().len();
+    sweep(&harness).await;
+    assert_eq!(provider.chats().len(), dialled, "{:?}", provider.chats());
+    assert!(
+        listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"antigravity/model".to_string())
+    );
+}

@@ -4,9 +4,10 @@
 //!
 //! - **Proof by traffic.** A successful client request in the last [`HEALTH_WINDOW`] on an
 //!   account that is usable now is a pass; that model is not probed.
-//! - **Probe.** Every other model gets one tiny streamed request through the router (the bench
-//!   path, [`crate::bench::route_once`]), so every gate, quota rule and reserve applies and
-//!   banned, paused or leased accounts are never dialled. Probes are tagged with
+//! - **Probe.** Every other model, except on the traffic-only lanes ([`TRAFFIC_ONLY`]), gets
+//!   one tiny streamed request through the router (the bench path,
+//!   [`crate::bench::route_once`]), so every gate, quota rule and reserve applies and banned,
+//!   paused or leased accounts are never dialled. Probes are tagged with
 //!   [`ob_router::PROBE_EXTRA`] and never reach the request log, so usage, `auto/*` stats and
 //!   provider-health alerts do not see them.
 //! - **Verdicts.** Success passes; `model_not_found`/404 hides at once; any other failure counts
@@ -36,6 +37,11 @@ pub const HEALTH_WINDOW: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// The first sweep waits this long after start, so startup and the first sync settle first.
 pub const STARTUP_DELAY: Duration = Duration::from_secs(60);
+
+/// Providers whose models are never probed. An unattended prompt every 2 h per model is the
+/// automated pattern that risks an Antigravity ban, so these get verdicts only from real
+/// traffic and the catalog (`gone`); a model with no recent traffic keeps its state.
+const TRAFFIC_ONLY: &[&str] = &["antigravity"];
 
 /// One probe may take this long to start and to finish its answer.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -85,6 +91,10 @@ pub async fn sweep(surface: &Surface, provider: Option<&str>) -> Result<Value, A
                 .store()
                 .record_model_health(&row.provider, &row.id, ModelHealth::Pass, now)?;
             passed += 1;
+            continue;
+        }
+        // Ban risk: no prompt probes on this lane; no traffic means no verdict this round.
+        if TRAFFIC_ONLY.contains(&row.provider.as_str()) {
             continue;
         }
         // No usable account: nothing to probe with, so the model is not checked this round.
