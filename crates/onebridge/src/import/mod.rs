@@ -173,11 +173,14 @@ pub fn survey(options: &Options) -> Vec<SourceSurvey> {
 pub struct HttpImporter {
     store: Store,
     home: PathBuf,
+    env: BTreeMap<String, String>,
 }
 
 impl HttpImporter {
-    pub fn new(store: Store, home: PathBuf) -> Self {
-        Self { store, home }
+    /// Reads the old bridges' state from the user's home, as `onebridge import` does.
+    pub fn for_user(store: Store, env: BTreeMap<String, String>) -> Self {
+        let home = user_home(&env);
+        Self { store, home, env }
     }
 
     fn options(&self) -> Options {
@@ -187,7 +190,7 @@ impl HttpImporter {
             activate: false,
             path: None,
             home: self.home.clone(),
-            env: std::env::vars().collect(),
+            env: self.env.clone(),
         }
     }
 }
@@ -411,6 +414,14 @@ fn identity_matches(row: &AccountRow, identity: Option<&str>) -> bool {
         .any(|key| row.meta.get(*key).and_then(|value| value.as_str()) == Some(identity))
 }
 
+/// The user's home, where the old bridges kept their state. Never `ONEBRIDGE_HOME`: that is
+/// OneBridge's own folder. Shared by the CLI and the dashboard so the two cannot drift.
+fn user_home(env: &BTreeMap<String, String>) -> PathBuf {
+    env.get("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// The CLI entry point: resolves config, opens the store, prints the report.
 pub fn run_cli(
     cli: &Cli,
@@ -425,16 +436,14 @@ pub fn run_cli(
         Some(from.parse::<Source>().map_err(anyhow::Error::msg)?)
     };
     let config = Config::load(cli, None).context("import: config")?;
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let env = std::env::vars().collect::<BTreeMap<_, _>>();
     let options = Options {
         only,
         dry_run,
         activate,
         path,
-        home,
-        env: std::env::vars().collect::<BTreeMap<_, _>>(),
+        home: user_home(&env),
+        env,
     };
 
     // A dry run in a home that has no database yet must not create one.
@@ -1111,6 +1120,46 @@ mod http_tests {
         assert!(!gsb.found);
     }
 
+    fn user_env(home: &std::path::Path) -> BTreeMap<String, String> {
+        BTreeMap::from([("HOME".to_string(), home.display().to_string())])
+    }
+
+    #[tokio::test]
+    async fn dashboard_sources_read_the_user_home_not_the_onebridge_home() {
+        use ob_server::surface::ImportRunner as _;
+        let user = tempfile::tempdir().expect("user home");
+        let onebridge = tempfile::tempdir().expect("onebridge home");
+        std::fs::create_dir_all(user.path().join(".commandcode")).expect("dir");
+        std::fs::write(
+            user.path().join(".commandcode/auth.json"),
+            r#"{"api_key":"user_test","models":["cmd-model"]}"#,
+        )
+        .expect("auth");
+        let mut env = user_env(user.path());
+        env.insert(
+            "ONEBRIDGE_HOME".to_string(),
+            onebridge.path().display().to_string(),
+        );
+
+        let response = HttpImporter::for_user(store(onebridge.path()), env)
+            .sources()
+            .await
+            .expect("sources");
+        let commandcode = response["sources"]
+            .as_array()
+            .and_then(|list| list.iter().find(|source| source["id"] == "commandcode"))
+            .unwrap_or_else(|| panic!("no commandcode in {response}"));
+        assert_eq!(
+            commandcode["path"],
+            user.path()
+                .join(".commandcode/auth.json")
+                .display()
+                .to_string(),
+            "{response}"
+        );
+        assert_eq!(commandcode["found"], true, "{response}");
+    }
+
     #[tokio::test]
     async fn http_import_reuses_the_cli_path_and_updates_instead_of_duplicating() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1121,7 +1170,7 @@ mod http_tests {
             r#"{"api_key":"user_test","models":["cmd-model"]}"#,
         )
         .expect("auth");
-        let importer = HttpImporter::new(store(dir.path()), home.path().to_path_buf());
+        let importer = HttpImporter::for_user(store(dir.path()), user_env(home.path()));
 
         let first = importer
             .run(Some(vec!["commandcode".to_string()]), false)

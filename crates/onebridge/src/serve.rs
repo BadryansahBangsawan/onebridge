@@ -222,9 +222,9 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         lease: Some(lease),
         utc_offset_minutes,
         server: server_info,
-        importer: Some(Arc::new(crate::import::HttpImporter::new(
+        importer: Some(Arc::new(crate::import::HttpImporter::for_user(
             store.clone(),
-            config.home.value.clone(),
+            std::env::vars().collect(),
         ))),
     })
     .await
