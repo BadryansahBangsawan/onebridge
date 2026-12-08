@@ -11,8 +11,9 @@
 //!   [`ob_router::PROBE_EXTRA`] and never reach the request log, so usage, `auto/*` stats and
 //!   provider-health alerts do not see them.
 //! - **Verdicts.** Success passes; `model_not_found`/404 hides at once; any other failure counts
-//!   toward [`ob_store::HIDE_AFTER_FAILS`]; a rate limit or quota answer is "not checked" and
-//!   ends the provider's probes for this sweep; a provider without a usable account is not
+//!   toward [`ob_store::HIDE_AFTER_FAILS`]; a rate limit or quota answer is "not checked" for
+//!   that model and ends the provider's probes only once no usable account is left (a local
+//!   gate refusal ends them at once); a provider without a usable account is not
 //!   checked at all.
 
 use std::{
@@ -43,6 +44,9 @@ pub const STARTUP_DELAY: Duration = Duration::from_secs(60);
 /// traffic and the catalog (`gone`); a model with no recent traffic keeps its state.
 const TRAFFIC_ONLY: &[&str] = &["antigravity"];
 
+/// Router gate rejections that say nothing about the upstream (docs/behavior/router.md).
+const LOCAL_GATE_CODES: &[&str] = &["rpm_limit", "account_busy"];
+
 /// One probe may take this long to start and to finish its answer.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE_PROMPT: &str = "Reply with OK.";
@@ -54,8 +58,14 @@ static SWEEP: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::M
 /// What one probe found.
 enum Outcome {
     Verdict(ModelHealth),
-    /// Rate limit or quota: nothing is recorded and the provider's sweep ends.
+    /// A local gate refused (`rpm_limit`, `account_busy`): nothing is recorded and the
+    /// provider's sweep ends, since every later probe would meet the same gate.
     StopProvider,
+    /// An upstream rate limit or quota answer: no verdict for this model. The sweep goes on
+    /// unless the answer left the provider without a usable account (an account-wide cooldown
+    /// such as FreePi `hourly_ceiling`). Live bbserver 2026-12-09: a model-scoped 429
+    /// (`model_requires_credits`, `model_substitution`) used to end the whole provider's sweep.
+    Limited,
     /// Not a statement about the model (no usable account, an account-level refusal).
     NotChecked,
 }
@@ -120,7 +130,8 @@ pub async fn sweep(surface: &Surface, provider: Option<&str>) -> Result<Value, A
     Ok(json!({"passed": passed, "failed": failed, "probed": probed}))
 }
 
-/// Probes one provider's models in order until it rate-limits. Returns
+/// Probes one provider's models in order until a local gate refuses or no usable account is
+/// left. Returns
 /// `(passed, failed, probes sent)`.
 async fn probe_provider(
     surface: &Surface,
@@ -130,9 +141,10 @@ async fn probe_provider(
 ) -> Result<(usize, usize, usize), ApiError> {
     // Only the usable accounts are in scope, so a leased account (which the router does not
     // know about) is never dialled; the router still applies every gate to the rest.
+    let mut accounts: Vec<AccountId> = accounts.into_iter().map(AccountId).collect();
     let filter = AccountFilter::Scopes {
         groups: Vec::new(),
-        accounts: accounts.into_iter().map(AccountId).collect(),
+        accounts: accounts.clone(),
     };
     // The bench holds the same lock: a provider never runs both at once.
     let _guard = bench::provider_lock(&provider).await;
@@ -169,6 +181,14 @@ async fn probe_provider(
                     .record_model_health(&provider, &model, verdict, now_ms())?;
             }
             Outcome::StopProvider => break,
+            Outcome::Limited => {
+                // Same rule as `usable_accounts`: the router knows account-wide cooldowns.
+                let router = surface.router();
+                accounts.retain(|id| !router.account_blocked(id));
+                if accounts.is_empty() {
+                    break;
+                }
+            }
             Outcome::NotChecked => {}
         }
     }
@@ -181,7 +201,10 @@ fn classify(error: &ChatError) -> Outcome {
         return Outcome::Verdict(ModelHealth::Hard("model_not_found".to_string()));
     }
     match error.kind {
-        Kind::RateLimit | Kind::Quota => Outcome::StopProvider,
+        Kind::RateLimit | Kind::Quota if LOCAL_GATE_CODES.contains(&code.as_str()) => {
+            Outcome::StopProvider
+        }
+        Kind::RateLimit | Kind::Quota => Outcome::Limited,
         // Busy for everyone, or an account-level answer: says nothing about the model.
         Kind::Capacity | Kind::Auth | Kind::Banned | Kind::Conversation => Outcome::NotChecked,
         Kind::Upstream | Kind::BadRequest | Kind::Unsupported => {

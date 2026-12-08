@@ -6078,18 +6078,20 @@ async fn a_model_not_found_answer_hides_a_model_at_once_and_one_pass_shows_it_ag
 }
 
 #[tokio::test]
-async fn a_rate_limit_changes_nothing_and_stops_the_provider_for_the_sweep() {
-    let provider = Arc::new(TestProvider::with_models("fake", &["a-model", "b-model"]));
+async fn an_account_wide_limit_changes_nothing_and_stops_the_provider_for_the_sweep() {
+    // FreePi `hourly_ceiling` cools the whole account (runtime.rs HOURLY_ACCOUNT_CODES): with
+    // no usable account left, the rest of the provider's sweep is not checked.
+    let provider = Arc::new(TestProvider::with_models("freepi", &["a-model", "b-model"]));
     let harness = health_harness(
         Arc::clone(&provider),
         HarnessOptions {
-            accounts: vec![account("fake", "a", 0, None)],
+            accounts: vec![account("freepi", "a", 0, None)],
             ..HarnessOptions::default()
         },
     )
     .await;
     sweep(&harness).await;
-    let before = admin_model(&harness, "fake/b-model").await;
+    let before = admin_model(&harness, "freepi/b-model").await;
     assert_eq!(before["health"], "healthy", "{before}");
     let b_calls = |provider: &TestProvider| {
         provider
@@ -6103,26 +6105,69 @@ async fn a_rate_limit_changes_nothing_and_stops_the_provider_for_the_sweep() {
     provider.behave_model(
         "a-model",
         Behaviour::Error(
-            ChatError::new(Kind::RateLimit, "slow down")
-                .with_code("rate_limited")
-                .with_status(429),
+            ChatError::new(Kind::RateLimit, "hourly ceiling reached")
+                .with_code("hourly_ceiling")
+                .with_status(429)
+                .with_retry_after(Duration::from_secs(600)),
         ),
     );
-    sweep(&harness).await;
-    sweep(&harness).await;
+    // The sweep ends at a-model: once the account is blocked, b-model is not attempted.
+    let report = ob_server::health::sweep(&harness.surface, None)
+        .await
+        .unwrap();
+    assert_eq!(report["probed"], 1, "{report}");
+    // The next sweep finds no usable account and checks nothing.
+    let report = ob_server::health::sweep(&harness.surface, None)
+        .await
+        .unwrap();
+    assert_eq!(report["probed"], 0, "{report}");
 
-    let row = admin_model(&harness, "fake/a-model").await;
+    let row = admin_model(&harness, "freepi/a-model").await;
     assert_eq!(row["health"], "healthy", "{row}");
     assert_eq!(row["listed"], true, "{row}");
     assert!(
         listed_ids(&harness, "/v1/models")
             .await
-            .contains(&"fake/a-model".to_string())
+            .contains(&"freepi/a-model".to_string())
     );
-    // Each sweep stopped at the 429: b-model was not probed again.
+    // Each sweep stopped once the account was blocked: b-model was not probed again.
     assert_eq!(b_calls(&provider), b_before, "{:?}", provider.chats());
-    let after = admin_model(&harness, "fake/b-model").await;
+    let after = admin_model(&harness, "freepi/b-model").await;
     assert_eq!(after["health_checked_ms"], before["health_checked_ms"]);
+}
+
+#[tokio::test]
+async fn a_model_scoped_limit_skips_only_that_model() {
+    // Live bbserver: FreePi `model_requires_credits` and Gemini `model_substitution` cool one
+    // account+model only; the sweep must go on to the next model.
+    let provider = Arc::new(TestProvider::with_models("fake", &["a-model", "b-model"]));
+    provider.behave_model(
+        "a-model",
+        Behaviour::Error(
+            ChatError::new(Kind::RateLimit, "substituted")
+                .with_code("model_substitution")
+                .with_status(429)
+                .with_retry_after(Duration::from_secs(600)),
+        ),
+    );
+    let harness = health_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    sweep(&harness).await;
+
+    let a = admin_model(&harness, "fake/a-model").await;
+    assert_eq!(a["health"], "unknown", "not checked: {a}");
+    assert_eq!(a["listed"], false, "{a}");
+    let b = admin_model(&harness, "fake/b-model").await;
+    assert_eq!(b["health"], "healthy", "{b}");
+    let listed = listed_ids(&harness, "/v1/models").await;
+    assert!(listed.contains(&"fake/b-model".to_string()), "{listed:?}");
 }
 
 #[tokio::test]
