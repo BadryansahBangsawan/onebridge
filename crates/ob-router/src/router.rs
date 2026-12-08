@@ -22,7 +22,7 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use crate::{
-    REQUEST_ID_EXTRA,
+    PROBE_EXTRA, REQUEST_ID_EXTRA,
     admission::{self, Admission, AdmitError},
     alias::{Alias, AliasKind, Aliases},
     auto::{
@@ -109,6 +109,8 @@ pub struct Router {
     failover: ArcSwap<FailoverPolicy>,
     /// `(provider, model)` pairs the catalog marks `gone`; combo steps naming them are skipped.
     gone: ArcSwap<HashSet<(String, String)>>,
+    /// `(provider, model)` pairs the health sweep hides from the published lists and `auto/*`.
+    hidden: ArcSwap<HashSet<(String, String)>>,
     rotations: Rotations,
     /// `provider + group_name` → active account.
     sticky: Mutex<HashMap<String, StickyState>>,
@@ -176,6 +178,7 @@ impl Router {
                 ErrorClass::ALL.to_vec(),
             )),
             gone: ArcSwap::from_pointee(HashSet::new()),
+            hidden: ArcSwap::from_pointee(HashSet::new()),
             rotations: Rotations::default(),
             sticky: Mutex::new(HashMap::new()),
             provider_pauses: Mutex::new(HashMap::new()),
@@ -299,6 +302,23 @@ impl Router {
             }
         }
         self.combos.store(Arc::new(next));
+    }
+
+    /// Catalog models that failed the health sweep or have not passed it yet (PRD §5.6.2).
+    /// They stay routable; only the published lists and `auto/*` candidates leave them out.
+    pub fn set_hidden_models(&self, models: Vec<(String, String)>) {
+        self.hidden.store(Arc::new(models.into_iter().collect()));
+        // A hidden model must leave the `auto/*` chains now, not at the next minute tick.
+        self.refresh_auto_candidates();
+    }
+
+    /// [`Router::catalog`] without the hidden models: what `/v1/models` publishes.
+    pub fn listed_catalog(&self) -> Vec<CatalogEntry> {
+        let hidden = self.hidden.load();
+        self.catalog()
+            .into_iter()
+            .filter(|entry| !hidden.contains(&(entry.provider.clone(), entry.model.id.clone())))
+            .collect()
     }
 
     /// Models the catalog marks `gone` (PRD §5.6.2): combo steps naming them are skipped and
@@ -629,12 +649,14 @@ impl Router {
         let snapshot = self.accounts.load_full();
         let catalog = self.catalog.load();
         let gone = self.gone.load();
+        let hidden = self.hidden.load();
         let stats = self.model_stats.load();
         let mut chains = HashMap::with_capacity(profiles.len());
         for profile in profiles {
             let mut candidates: Vec<(String, f64, Option<f64>)> = Vec::new();
             for entry in catalog.entries() {
-                if gone.contains(&(entry.provider.clone(), entry.model.id.clone())) {
+                let key = (entry.provider.clone(), entry.model.id.clone());
+                if gone.contains(&key) || hidden.contains(&key) {
                     continue;
                 }
                 if !provider_allowed(&profile.providers, &entry.provider)
@@ -900,6 +922,7 @@ impl Router {
             .with_code("model_not_found"));
         }
         request.model = target.model.clone();
+        let probe = request.extra.remove(PROBE_EXTRA).is_some();
         // The prompt is chosen for this attempt's model, after model resolution (PRD §5.16).
         let prompt = self
             .prompt_hook
@@ -950,7 +973,7 @@ impl Router {
                     if error.kind != Kind::Conversation {
                         *budget = budget.saturating_sub(1);
                     }
-                    self.record_failure(&admission, &target.model, &error, &mut recorded);
+                    self.record_failure(&admission, &target.model, &error, probe, &mut recorded);
                     let provider_paused =
                         self.record_scope_pause(&target.provider, &account, &error);
                     if provider_paused || !failover.allows(&error) {
@@ -980,9 +1003,13 @@ impl Router {
                     *budget = budget.saturating_sub(1);
                     let now = Instant::now();
                     let upstream = now.duration_since(started);
-                    admission.runtime.record_ttft(upstream, now);
-                    if admission.runtime.mark_served(&target.model, now) {
-                        self.emit_failing(&admission.runtime, false, None);
+                    // A probe proves the model, not the account's traffic: no TTFT sample,
+                    // no last-use time, no change to the failing streak.
+                    if !probe {
+                        admission.runtime.record_ttft(upstream, now);
+                        if admission.runtime.mark_served(&target.model, now) {
+                            self.emit_failing(&admission.runtime, false, None);
+                        }
                     }
                     self.remember_affinity(
                         policy.conversation_affinity,
@@ -1005,7 +1032,7 @@ impl Router {
                     if error.kind != Kind::Conversation {
                         *budget = budget.saturating_sub(1);
                     }
-                    self.record_failure(&admission, &target.model, &error, &mut recorded);
+                    self.record_failure(&admission, &target.model, &error, probe, &mut recorded);
                     let provider_paused =
                         self.record_scope_pause(&target.provider, &account, &error);
                     if provider_paused || !failover.allows(&error) {
@@ -1657,6 +1684,7 @@ impl Router {
         admission: &Admission,
         model: &str,
         error: &ChatError,
+        probe: bool,
         recorded: &mut Vec<RecordedCooldown>,
     ) {
         // An empty stream means the upstream accepted the request and then sent no answer.
@@ -1682,7 +1710,7 @@ impl Router {
         if let Some(change) = change {
             self.emit_status(&admission.runtime, change, error);
         }
-        if admission.runtime.note_failure(error.kind, Instant::now()) {
+        if !probe && admission.runtime.note_failure(error.kind, Instant::now()) {
             self.emit_failing(&admission.runtime, true, Some(error));
         }
     }
