@@ -5614,25 +5614,27 @@ fn request_timeline(
     start_ms: i64,
     accounts: &HashMap<String, String>,
 ) -> Value {
-    let mut items: Vec<(i64, Value)> = Vec::with_capacity(events.len() + 3);
-    items.push((
-        start_ms,
-        json!({
-            "ts_ms": start_ms,
-            "offset_ms": 0,
-            "kind": "received",
-            "provider": row.provider,
-            "account_id": row.account_id.as_ref().map(|id| id.0.clone()),
-            "account_name": row
-                .account_id
-                .as_ref()
-                .and_then(|id| accounts.get(&id.0))
-                .cloned(),
-            "model": row.model,
-            "message": "request received",
-            "code": Value::Null,
-        }),
-    ));
+    // `received` is always the first entry: the row's start is estimated from `duration_ms`,
+    // and under load the estimate can land a millisecond after the first attempt's event.
+    let received = json!({
+        "ts_ms": start_ms,
+        "offset_ms": 0,
+        "kind": "received",
+        "provider": row.provider,
+        "account_id": row.account_id.as_ref().map(|id| id.0.clone()),
+        "account_name": row
+            .account_id
+            .as_ref()
+            .and_then(|id| accounts.get(&id.0))
+            .cloned(),
+        "model": row.model,
+        "message": "request received",
+        "code": Value::Null,
+    });
+    // Entries sort by timestamp, then by their recorded order, so two events that share a
+    // millisecond keep the order they were written in.
+    let mut items: Vec<(i64, usize, Value)> = Vec::with_capacity(events.len() + 2);
+    let mut seq = 0_usize;
     for event in events {
         let kind = match event.kind.as_str() {
             "request.attempt" => "attempt",
@@ -5654,6 +5656,7 @@ fn request_timeline(
         };
         items.push((
             event.ts_ms,
+            seq,
             json!({
                 "ts_ms": event.ts_ms,
                 "offset_ms": (event.ts_ms - start_ms).max(0),
@@ -5666,11 +5669,13 @@ fn request_timeline(
                 "code": event.data.get("code").cloned(),
             }),
         ));
+        seq += 1;
         // `routed` names the same moment as `commit` for the v3 timeline; older clients keep
         // reading `commit` unchanged.
         if event.kind == "request.commit" {
             items.push((
                 event.ts_ms,
+                seq,
                 json!({
                     "ts_ms": event.ts_ms,
                     "offset_ms": (event.ts_ms - start_ms).max(0),
@@ -5683,12 +5688,14 @@ fn request_timeline(
                     "code": Value::Null,
                 }),
             ));
+            seq += 1;
         }
     }
     if let Some(ttft) = row.ttft_ms {
         let ts = start_ms + i64::from(ttft);
         items.push((
             ts,
+            seq,
             json!({
                 "ts_ms": ts,
                 "offset_ms": i64::from(ttft),
@@ -5706,8 +5713,71 @@ fn request_timeline(
             }),
         ));
     }
-    items.sort_by_key(|(ts, _)| *ts);
-    Value::Array(items.into_iter().map(|(_, value)| value).collect())
+    items.sort_by_key(|(ts, seq, _)| (*ts, *seq));
+    let mut timeline = Vec::with_capacity(items.len() + 1);
+    timeline.push(received);
+    timeline.extend(items.into_iter().map(|(_, _, value)| value));
+    Value::Array(timeline)
+}
+
+#[cfg(test)]
+mod timeline_order_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn row() -> ob_store::RequestLog {
+        ob_store::RequestLog {
+            id: "r1".to_string(),
+            ts_ms: 10_050,
+            duration_ms: 50,
+            model: "combo:x".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn event(ts_ms: i64, kind: &str) -> Event {
+        Event {
+            ts_ms,
+            level: Level::Info,
+            kind: kind.to_string(),
+            provider: None,
+            account_id: None,
+            request_id: Some("r1".to_string()),
+            message: kind.to_string(),
+            data: json!({}),
+        }
+    }
+
+    fn kinds(timeline: &Value) -> Vec<&str> {
+        timeline
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["kind"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn received_is_first_even_when_an_attempt_event_predates_the_start_estimate() {
+        // The row's start is `ts_ms - duration_ms`; timer rounding under load can put the
+        // first attempt one millisecond before that estimate.
+        let events = vec![event(9_999, "request.attempt")];
+        let timeline = request_timeline(&row(), &events, 10_000, &HashMap::new());
+        assert_eq!(kinds(&timeline), vec!["received", "attempt"]);
+        assert_eq!(timeline[0]["offset_ms"], 0);
+        assert_eq!(timeline[1]["offset_ms"], 0, "a negative offset is clamped");
+    }
+
+    #[test]
+    fn equal_millisecond_events_keep_their_recorded_order() {
+        let events = vec![
+            event(10_010, "request.attempt"),
+            event(10_010, "request.failover"),
+        ];
+        let timeline = request_timeline(&row(), &events, 10_000, &HashMap::new());
+        assert_eq!(kinds(&timeline), vec!["received", "attempt", "failover"]);
+    }
 }
 
 /// The routing-path chips (dashboard v3 A4): every account attempt in order, the failed ones
