@@ -117,6 +117,10 @@ struct AccountState {
     push_id: RwLock<Option<String>>,
     pctx: RwLock<Option<String>>,
     catalog: RwLock<Option<(Instant, Vec<ModelInfo>)>>,
+    /// Single-flight gates for the two cold-start round trips: concurrent callers wait for
+    /// the first fetch instead of each paying `/app` and `otAQ7b` (gsb `bootMu`).
+    tokens_lock: tokio::sync::Mutex<()>,
+    catalog_lock: tokio::sync::Mutex<()>,
     next_rotate_due: Mutex<Option<Instant>>,
     req_id: AtomicI64,
 }
@@ -144,6 +148,8 @@ impl AccountState {
             push_id: RwLock::new(None),
             pctx: RwLock::new(None),
             catalog: RwLock::new(None),
+            tokens_lock: tokio::sync::Mutex::new(()),
+            catalog_lock: tokio::sync::Mutex::new(()),
             next_rotate_due: Mutex::new(None),
             req_id: AtomicI64::new(seed),
         })
@@ -245,14 +251,14 @@ impl GeminiProvider {
         account_id: &AccountId,
         state: &AccountState,
     ) -> Result<Tokens, ChatError> {
-        {
-            let cached = state.tokens.read().unwrap_or_else(|e| e.into_inner());
-            let fetched = *state.tokens_at.lock().unwrap_or_else(|e| e.into_inner());
-            if let (Some(tokens), Some(fetched)) = (cached.as_ref(), fetched)
-                && fetched.elapsed() < self.inner.config.bootstrap_ttl
-            {
-                return Ok(tokens.clone());
-            }
+        if let Some(tokens) = self.fresh_tokens(state) {
+            return Ok(tokens);
+        }
+        // One `/app` handshake per account at a time: a second cold caller waits for the first
+        // instead of repeating the round trip (and a rotation behind the 60 s sentinel gate).
+        let _refreshing = state.tokens_lock.lock().await;
+        if let Some(tokens) = self.fresh_tokens(state) {
+            return Ok(tokens);
         }
         let (mut jar, auth_user, bl_override) = {
             let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
@@ -297,6 +303,18 @@ impl GeminiProvider {
         Ok(result.tokens)
     }
 
+    /// The cached `/app` tokens when they are younger than `bootstrap_ttl`.
+    fn fresh_tokens(&self, state: &AccountState) -> Option<Tokens> {
+        let cached = state.tokens.read().unwrap_or_else(|e| e.into_inner());
+        let fetched = *state.tokens_at.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(tokens), Some(fetched)) = (cached.as_ref(), fetched)
+            && fetched.elapsed() < self.inner.config.bootstrap_ttl
+        {
+            return Some(tokens.clone());
+        }
+        None
+    }
+
     fn invalidate_tokens(&self, state: &AccountState) {
         *state.tokens.write().unwrap_or_else(|e| e.into_inner()) = None;
         *state.tokens_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -320,7 +338,9 @@ impl GeminiProvider {
         {
             return Ok(models.clone());
         }
-        let catalog = self.fetch_catalog(client, account, state, tokens).await?;
+        let catalog = self
+            .fetch_catalog(client, account, state, tokens, true)
+            .await?;
         Ok(catalog)
     }
 
@@ -330,7 +350,24 @@ impl GeminiProvider {
         account: &Account,
         state: &AccountState,
         tokens: &Tokens,
+        // Reuse a cached catalog filled while this caller waited for the gate. A forced
+        // refresh (`models()`, the dashboard sync) always goes to the upstream.
+        reuse: bool,
     ) -> Result<Vec<ModelInfo>, ChatError> {
+        // One catalog RPC per account at a time; a caller that waited re-reads the cache the
+        // winner just filled instead of sending a second `otAQ7b`.
+        let _fetching = state.catalog_lock.lock().await;
+        if reuse
+            && let Some((fetched, models)) = state
+                .catalog
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            && fetched.elapsed() < self.inner.config.catalog_ttl
+            && !models.is_empty()
+        {
+            return Ok(models.clone());
+        }
         let (mut jar, auth_user) = {
             let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
             (credential.jar.clone(), credential.auth_user)
@@ -1028,7 +1065,7 @@ impl Provider for GeminiProvider {
         let client = self.client(account)?;
         let tokens = self.tokens(&client, &account.id, &state).await?;
         let catalog = self
-            .fetch_catalog(&client, account, &state, &tokens)
+            .fetch_catalog(&client, account, &state, &tokens, false)
             .await?;
         Ok(catalog.iter().map(ModelInfo::to_model).collect())
     }
@@ -1114,14 +1151,16 @@ impl Provider for GeminiProvider {
     }
 
     fn jobs(&self) -> Vec<JobSpec> {
-        vec![JobSpec {
-            name: "gemini_cookie_rotate",
-            every: rotate::DEFAULT_ROTATE_INTERVAL,
-            timeout: Duration::from_secs(120),
-            job: Arc::new(RotateJob {
-                inner: Arc::clone(&self.inner),
-            }),
-        }]
+        vec![
+            JobSpec {
+                name: "gemini_cookie_rotate",
+                every: rotate::DEFAULT_ROTATE_INTERVAL,
+                timeout: Duration::from_secs(120),
+                job: Arc::new(RotateJob {
+                    inner: Arc::clone(&self.inner),
+                }),
+            },
+        ]
     }
 }
 

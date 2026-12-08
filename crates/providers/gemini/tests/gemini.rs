@@ -149,6 +149,106 @@ async fn collect(mut stream: ob_core::EventStream) -> Vec<Result<ChatEvent, ob_c
     out
 }
 
+fn count_requests(upstream: &FakeUpstream, needle: &str) -> usize {
+    upstream
+        .requests()
+        .iter()
+        .filter(|request| request.path.contains(needle))
+        .count()
+}
+
+/// Latency: a cold provider spends one round trip on `/app`, one on the catalog and one on the
+/// turn; a warm provider (both caches hot) spends exactly one on the turn. 40 ms is the
+/// per-round-trip budget from the piece brief, so a regression to two calls is visible.
+#[tokio::test]
+async fn a_cold_chat_pays_three_round_trips_and_a_warm_one_pays_one() {
+    let answer: Value =
+        serde_json::from_str(include_str!("fixtures/stream_answer_inner.json")).unwrap();
+    let upstream = FakeUpstream::start(vec![
+        app_fixture().header_delay(40),
+        models_fixture().header_delay(40),
+        stream_fixture(300_000, &answer).header_delay(40),
+        stream_fixture(400_000, &answer).header_delay(40),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+
+    let cold = std::time::Instant::now();
+    let stream = provider
+        .chat(&account, normal_request("gemini-4-hydrogen"))
+        .await
+        .unwrap();
+    let cold_ms = cold.elapsed().as_millis();
+    collect(stream).await;
+    assert_eq!(upstream.requests().len(), 3, "cold chat round trips");
+
+    let before = upstream.requests().len();
+    let warm = std::time::Instant::now();
+    let stream = provider
+        .chat(&account, normal_request("gemini-4-hydrogen"))
+        .await
+        .unwrap();
+    let warm_ms = warm.elapsed().as_millis();
+    collect(stream).await;
+    assert_eq!(
+        upstream.requests().len() - before,
+        1,
+        "warm chat round trips"
+    );
+    eprintln!("cold chat rtt=3 {cold_ms}ms; warm chat rtt=1 {warm_ms}ms (40ms per round trip)");
+}
+
+/// Two cold callers at once must not each pay the `/app` handshake and the catalog RPC: that is
+/// two extra round trips and two cookie-rotation attempts through the same 60 s gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_cold_chats_share_one_bootstrap_and_catalog_fetch() {
+    let answer: Value =
+        serde_json::from_str(include_str!("fixtures/stream_answer_inner.json")).unwrap();
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        // Both request-id orders, so the old (buggy) code reaches the assertion below instead
+        // of a fixture 404.
+        models_fixture_at(200_000),
+        models_fixture_at(300_000),
+        stream_fixture(300_000, &answer),
+        stream_fixture(400_000, &answer),
+        stream_fixture(500_000, &answer),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    let request = || normal_request("gemini-4-hydrogen");
+    let (left, right) = tokio::join!(
+        provider.chat(&account, request()),
+        provider.chat(&account, request())
+    );
+    collect(left.unwrap()).await;
+    collect(right.unwrap()).await;
+    assert_eq!(
+        count_requests(&upstream, "/app"),
+        1,
+        "two cold callers each bootstrapped: {:?}",
+        upstream
+            .requests()
+            .iter()
+            .map(|request| request.path.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        count_requests(&upstream, "rpcids=otAQ7b"),
+        1,
+        "two cold callers each fetched the catalog"
+    );
+    assert_eq!(
+        count_requests(&upstream, "StreamGenerate"),
+        2,
+        "each chat still gets its own turn"
+    );
+}
+
 #[tokio::test]
 async fn provider_contract_passes() {
     let answer: Value =
@@ -420,8 +520,19 @@ async fn rotation_job_saves_rotated_cookies_through_the_sink() {
     let account = account(cookie());
     provider.models(&account).await.unwrap();
     let jobs = provider.jobs();
-    assert_eq!(jobs.len(), 1);
-    jobs[0].job.run().await.unwrap();
+    assert_eq!(
+        jobs.iter()
+            .filter(|spec| spec.name == "gemini_cookie_rotate")
+            .count(),
+        1
+    );
+    jobs.iter()
+        .find(|spec| spec.name == "gemini_cookie_rotate")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
     let saves = sink.saves.lock().await;
     assert_eq!(saves.len(), 1);
     let saved = String::from_utf8(saves[0].1.clone()).unwrap();
@@ -454,13 +565,29 @@ async fn the_rotation_job_skips_an_account_the_server_dropped() {
     let account = account(cookie());
     provider.models(&account).await.unwrap();
     provider.retain_accounts(&[]);
-    provider.jobs()[0].job.run().await.unwrap();
+    provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_cookie_rotate")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
     assert_eq!(rotations(&upstream), 0, "a dropped account was rotated");
 
     // Back in the live set, it rotates again.
     provider.retain_accounts(std::slice::from_ref(&account));
     provider.models(&account).await.unwrap();
-    provider.jobs()[0].job.run().await.unwrap();
+    provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_cookie_rotate")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
     assert_eq!(rotations(&upstream), 1);
 }
 
