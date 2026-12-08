@@ -47,3 +47,8 @@ Against the real Mac state: freecode, FreePi and Command Code each one account, 
 - The credential `type` is trimmed and lower-cased like `auth.go:normalizeCredential`, so any spelling of `commandcode-bridge` is accepted.
 - A legacy `priority` (1-10) with no `plan` and no `priority_override` is kept as the override, like `auth.go:134-142`.
 - Tests `import::tests::commandcode_import_keeps_the_old_bridge_credential_format`, `::commandcode_import_keeps_legacy_priority_without_plan_or_override`.
+
+## Dashboard import reads the user's home (2026-12-08, v0.1.13)
+
+- `GET /api/admin/import/sources` and `POST /api/admin/import` read the old bridges' state from the user's home (`$HOME`), the folder `onebridge import` reads, never from `ONEBRIDGE_HOME` (OneBridge's own folder). Before v0.1.13 the dashboard looked under `~/.onebridge/` and found nothing on either host. `HttpImporter::for_user` takes the environment and shares `user_home` with the CLI, so the two cannot drift. Test `import::http_tests::dashboard_sources_read_the_user_home_not_the_onebridge_home`.
+- Live run on the Mac (2026-12-08, CLI with `--activate`): 10 added (freecode, FreePi, Command Code, seven agy profiles); gsb (no state on the Mac) and the old `~/.freepi-bridge/config.env` (no `FREEPI_TOKEN`) skipped. Command Code's `auth.json` holds no model selection, so that account starts with an empty allowlist; models are enabled in the dashboard.
