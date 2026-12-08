@@ -1059,16 +1059,28 @@ impl Router {
                 .iter()
                 .position(|(runtime, _)| runtime.account().id == preferred)
         {
-            let (runtime, _) = ready.remove(index);
+            let (runtime, view) = ready.remove(index);
             match admission::try_admit(&runtime, policy) {
                 Ok(admission) => return Ok(admission),
                 Err(AdmitError::Busy { .. }) => {
-                    return admission::queue_admit(&runtime, policy, deadline)
-                        .await
-                        .map_err(admit_error);
+                    // A pin that is out of RPM tokens as well is not worth a wait: the bucket
+                    // refills on its own schedule, so use a sibling that can serve now.
+                    let out_of_rpm = policy
+                        .rpm
+                        .is_some_and(|rpm| runtime.rpm_retry_after(rpm, now).is_some());
+                    if !out_of_rpm {
+                        match admission::queue_admit(&runtime, policy, deadline).await {
+                            Ok(admission) => return Ok(admission),
+                            Err(AdmitError::Rpm { .. }) => {}
+                            Err(error) => return Err(admit_error(error)),
+                        }
+                    }
                 }
                 Err(AdmitError::Rpm { .. }) => {}
             }
+            // RPM exhaustion is not a wait: put the pin back into the normal selection, so a
+            // sole account still reports `rpm_limit` with its Retry-After and siblings are used.
+            ready.insert(index, (runtime, view));
         }
 
         if ready.is_empty() {
