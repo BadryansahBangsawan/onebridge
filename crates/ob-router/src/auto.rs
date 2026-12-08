@@ -100,7 +100,8 @@ pub struct ModelStats {
     /// Median time to first token, milliseconds.
     pub ttft_p50_ms: Option<f64>,
     /// 95th percentile time to first token, milliseconds. Drives the adaptive first-byte
-    /// timeout (PRD §5.9): `2 × p95`, clamped to 10–60 s.
+    /// timeout (PRD §5.9): `2 × p95`, clamped to 10–60 s. `None` until the 24 h window holds
+    /// 20 TTFT samples, so the default budget applies.
     pub ttft_p95_ms: Option<f64>,
     /// Benchmark total, 0–100.
     pub bench_score: Option<f64>,
