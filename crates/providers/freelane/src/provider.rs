@@ -272,7 +272,7 @@ impl Inner {
                 .map(str::to_string)
         };
         let (opencode, kilo) = tokio::join!(
-            catalog::fetch_opencode(&client, &opencode_url, header_timeout),
+            catalog::fetch_opencode(&client, &opencode_url, &self.cfg.user_agent, header_timeout),
             catalog::fetch_kilo(&client, &kilo_url, header_timeout, kilo_etag.as_deref()),
         );
 

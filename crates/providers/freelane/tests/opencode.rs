@@ -267,3 +267,116 @@ async fn paid_opencode_models_are_not_listed_and_fail_fast_without_upstream_call
         "paid OpenCode models must not hit upstream"
     );
 }
+
+#[tokio::test]
+async fn every_listed_model_and_bare_alias_routes_to_its_exact_upstream_wire_id() {
+    let oc_listing = common::json_fixture(
+        "GET",
+        "/oc/models",
+        200,
+        json!({
+            "data": [
+                {"id": "opencode/big-pickle"},
+                {"id": "nemotron-3.5-lightning-free"},
+                {"id": "mimo-v2.6-flash-free"},
+                {"id": "special-anon", "isFree": true}
+            ]
+        }),
+    );
+    let kilo_listing = common::json_fixture(
+        "GET",
+        "/models",
+        200,
+        json!({
+            "data": [
+                {"id": "kilo-auto/free", "isFree": true},
+                {"id": "stealth/tinsel-alpha", "isFree": true},
+                {"id": "opencode/iceman:free", "isFree": true}
+            ]
+        }),
+    );
+    let upstream = FakeUpstream::start(vec![
+        oc_listing,
+        kilo_listing,
+        common::sse_fixture("POST", "/oc/chat/completions", "big-pickle"),
+        common::sse_fixture(
+            "POST",
+            "/oc/chat/completions",
+            "nemotron-3.5-lightning-free",
+        ),
+        common::sse_fixture("POST", "/oc/chat/completions", "mimo-v2.6-flash-free"),
+        common::sse_fixture("POST", "/oc/chat/completions", "special-anon"),
+        common::sse_fixture("POST", "/chat/completions", "kilo-auto/free"),
+        common::sse_fixture("POST", "/chat/completions", "stealth/tinsel-alpha"),
+        common::sse_fixture("POST", "/chat/completions", "opencode/iceman:free"),
+    ])
+    .await
+    .unwrap();
+    let provider = common::provider(upstream.base_url());
+    let account = common::account(&provider);
+
+    let models = provider.models(&account).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "opencode/big-pickle",
+            "opencode/nemotron-3.5-lightning-free",
+            "opencode/mimo-v2.6-flash-free",
+            "opencode/special-anon",
+            "kilo-auto/free",
+            "stealth/tinsel-alpha",
+            "opencode/iceman:free",
+        ]
+    );
+
+    // The OpenCode listing GET carries anonymous auth + OpenCode user-agent.
+    let listing_req = upstream
+        .requests()
+        .into_iter()
+        .find(|r| r.path == "/oc/models")
+        .expect("opencode /models request");
+    assert_eq!(header(&listing_req, "authorization"), Some("Bearer public"));
+    assert!(
+        header(&listing_req, "user-agent").is_some_and(|ua| ua.starts_with("opencode/")),
+        "expected opencode user-agent on /models: {:?}",
+        listing_req.headers
+    );
+
+    // Every listed id must round-trip cleanly without 404.
+    for id in &ids {
+        let events = common::collect(
+            provider
+                .chat(&account, common::request(id))
+                .await
+                .unwrap_or_else(|e| panic!("listed id `{id}` failed: {e}")),
+        )
+        .await;
+        assert!(
+            events.iter().all(Result::is_ok),
+            "listed id `{id}`: {events:?}"
+        );
+    }
+
+    // Bare OpenCode ids and legacy ofm/free-prefixed ids route to their exact wire ids too.
+    for alias in [
+        "nemotron-3.5-lightning-free",
+        "mimo-v2.6-flash-free",
+        "special-anon",
+        "ofm/nemotron-3.5-lightning-free",
+        "free/kilo-auto/free",
+        "free/opencode/big-pickle",
+    ] {
+        let events = common::collect(
+            provider
+                .chat(&account, common::request(alias))
+                .await
+                .unwrap_or_else(|e| panic!("alias `{alias}` failed: {e}")),
+        )
+        .await;
+        assert!(
+            events.iter().all(Result::is_ok),
+            "alias `{alias}`: {events:?}"
+        );
+    }
+}

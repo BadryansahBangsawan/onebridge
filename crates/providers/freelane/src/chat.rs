@@ -31,14 +31,18 @@ pub(crate) enum Target {
 impl Target {
     pub(crate) fn for_model(model: &str) -> Option<(Self, &str)> {
         let (base, _) = split_effort_suffix(model);
+        let base = base
+            .strip_prefix("free/")
+            .or_else(|| base.strip_prefix("ofm/"))
+            .unwrap_or(base);
+        if is_kilo_free_id(base) {
+            return Some((Target::Kilo, base));
+        }
         if let Some(upstream) = base.strip_prefix("opencode/") {
             return is_opencode_free_id(upstream).then_some((Target::OpenCode, upstream));
         }
         if is_opencode_free_id(base) {
             return Some((Target::OpenCode, base));
-        }
-        if is_kilo_free_id(base) {
-            return Some((Target::Kilo, base));
         }
         None
     }
@@ -58,11 +62,32 @@ impl super::provider::Inner {
         &self,
         model: &'a str,
     ) -> Result<(Target, &'a str, Option<&'a str>), ChatError> {
-        let (base, effort) = split_effort_suffix(model);
+        let (trimmed, effort) = split_effort_suffix(model);
+        if trimmed.is_empty() {
+            return Err(ChatError::new(Kind::BadRequest, "model id is required")
+                .with_code("model_required")
+                .with_status(400));
+        }
+        if self.is_cached_kilo(trimmed) {
+            return Ok((Target::Kilo, trimmed, effort));
+        }
+        let base = trimmed
+            .strip_prefix("free/")
+            .or_else(|| trimmed.strip_prefix("ofm/"))
+            .unwrap_or(trimmed);
         if base.is_empty() {
             return Err(ChatError::new(Kind::BadRequest, "model id is required")
                 .with_code("model_required")
                 .with_status(400));
+        }
+        if self.is_cached_kilo(base) {
+            return Ok((Target::Kilo, base, effort));
+        }
+        if is_kilo_free_id(base) {
+            if self.has_kilo_catalog() {
+                return Err(paid_model_error(base));
+            }
+            return Ok((Target::Kilo, base, effort));
         }
         if let Some(upstream) = base.strip_prefix("opencode/") {
             if self.has_opencode_catalog() {
@@ -75,9 +100,6 @@ impl super::provider::Inner {
             return Target::for_model(base)
                 .map(|(target, id)| (target, id, effort))
                 .ok_or_else(|| paid_model_error(base));
-        }
-        if self.is_cached_kilo(base) {
-            return Ok((Target::Kilo, base, effort));
         }
         if !base.contains('/') {
             if self.has_opencode_catalog() {

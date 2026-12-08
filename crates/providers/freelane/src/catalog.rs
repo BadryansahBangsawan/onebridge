@@ -9,7 +9,10 @@ use std::time::Duration;
 use ob_core::{Cap, ChatError, Kind, Model, http::send_with_header_timeout};
 use serde_json::Value;
 
-use crate::chat::read_limited;
+use crate::{
+    chat::read_limited,
+    opencode::{ANONYMOUS_KEY, sanitized_user_agent},
+};
 
 const MAX_LISTING_BODY: usize = 8 * 1024 * 1024;
 
@@ -294,9 +297,18 @@ pub(crate) enum KiloFetch {
 pub(crate) async fn fetch_opencode(
     client: &reqwest::Client,
     url: &str,
+    user_agent: &str,
     header_timeout: Duration,
 ) -> Result<Vec<Model>, ChatError> {
-    let entries = fetch_listing(client, url, header_timeout, &[]).await?;
+    let auth = format!("Bearer {ANONYMOUS_KEY}");
+    let ua = sanitized_user_agent(user_agent);
+    let entries = fetch_listing(
+        client,
+        url,
+        header_timeout,
+        &[("authorization", &auth), ("user-agent", &ua)],
+    )
+    .await?;
     let mut models = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in entries {
@@ -307,6 +319,7 @@ pub(crate) async fn fetch_opencode(
             continue;
         };
         let (base, _) = split_effort_suffix(raw_id);
+        let base = base.strip_prefix("opencode/").unwrap_or(base);
         if base.is_empty() || base.contains('/') {
             continue;
         }
