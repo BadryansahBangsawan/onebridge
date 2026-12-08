@@ -120,3 +120,39 @@ describe("KeysPanel rotation", () => {
     expect((await within(dialog).findByRole("alert")).textContent).toContain("Key store locked");
   });
 });
+
+describe("KeysPanel revoked keys", () => {
+  function serve(keys: ApiKey[]) {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(JSON.stringify(keys), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+  }
+
+  it("hides revoked keys until the owner asks to see them", async () => {
+    serve([ACTIVE_KEY, REVOKED_KEY, { ...REVOKED_KEY, id: "key_tmp_1", name: "temp-1" }]);
+    renderKeys();
+    expect(await screen.findByText("omp-mac")).toBeTruthy();
+    expect(screen.queryByText("old-laptop")).toBeNull();
+
+    const toggle = screen.getByRole("button", { name: "Show 2 revoked" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(screen.getByText("old-laptop")).toBeTruthy();
+    expect(screen.getByText("temp-1")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide revoked" }));
+    expect(screen.queryByText("old-laptop")).toBeNull();
+  });
+
+  it("says no key is active when every key was revoked", async () => {
+    serve([REVOKED_KEY]);
+    renderKeys();
+    expect(await screen.findByText("No active API keys")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: /Create/ })).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Show 1 revoked" })).toBeTruthy();
+  });
+});

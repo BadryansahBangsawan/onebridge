@@ -2452,7 +2452,9 @@ impl Store {
                      SELECT day, requests, tokens_in, tokens_out, tokens_cached,
                             tokens_reasoning
                      FROM usage_daily
-                     WHERE day < date('now', ?2) AND (?4 IS NULL OR provider = ?4)
+                     -- Unsealed days still hold every row in `requests`, counted above.
+                     WHERE sealed = 1 AND day < date('now', ?2)
+                       AND (?4 IS NULL OR provider = ?4)
                  )
                  SELECT days.d, COALESCE(SUM(live.requests), 0),
                         COALESCE(SUM(live.tokens_in), 0), COALESCE(SUM(live.tokens_out), 0),

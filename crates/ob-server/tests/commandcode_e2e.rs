@@ -105,6 +105,7 @@ async fn harness(provider: Arc<CommandcodeProvider>) -> Harness {
             admin_key_origin: "config".to_string(),
             master_key_source: "file".to_string(),
             master_key_file: Some(dir.path().join("master.key").display().to_string()),
+            egress_env: Vec::new(),
         },
     })
     .await

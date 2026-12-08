@@ -20,6 +20,9 @@ import type { ProviderV3 } from "./api";
 import { CustomProviderRow, ProviderCard } from "./ProviderCard";
 import { ProviderSettingsDialog } from "./ProviderSettingsDialog";
 
+/** Results an older server sends without `skipped`: the provider was not tested at all. */
+const SKIPPED_CODES = new Set(["disabled", "no_active_account", "not_found"]);
+
 export function ProvidersPage() {
   const { host } = useShell();
   const hostKey = host?.peerId ?? "";
@@ -36,7 +39,9 @@ export function ProvidersPage() {
   const [resumeErrors, setResumeErrors] = useState<Record<string, string>>({});
   const [testAllRun, setTestAllRun] = useState(0);
   const [testResults, setTestResults] = useState<Record<string, TestAllItem>>({});
-  const [testSummary, setTestSummary] = useState<{ passed: number; total: number } | null>(null);
+  const [testSummary, setTestSummary] = useState<{ passed: number; total: number; skipped: number } | null>(
+    null,
+  );
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset per-host test state and dialogs when switching hosts
   useEffect(() => {
@@ -89,13 +94,15 @@ export function ProvidersPage() {
     onSuccess: (res) => {
       const next: Record<string, TestAllItem> = {};
       let passed = 0;
+      let skipped = 0;
       for (const item of res.results) {
         next[item.provider] = item;
         if (item.ok) passed += 1;
+        else if (item.skipped ?? SKIPPED_CODES.has(item.error ?? "")) skipped += 1;
       }
       setTestResults(next);
       setTestAllRun((n) => n + 1);
-      setTestSummary({ passed, total: res.results.length });
+      setTestSummary({ passed, total: res.results.length - skipped, skipped });
       void qc.invalidateQueries({ queryKey: ["providers"] });
     },
   });
@@ -266,7 +273,8 @@ export function ProvidersPage() {
           }`}
         >
           <span className="font-medium num">
-            Test all finished: {testSummary.passed} of {testSummary.total} passed.
+            Test all finished: {testSummary.passed} of {testSummary.total} passed
+            {testSummary.skipped > 0 ? ` · ${testSummary.skipped} skipped` : ""}.
           </span>
           <button
             type="button"

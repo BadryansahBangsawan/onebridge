@@ -28,7 +28,7 @@ pub use config::{ProviderPolicy, RouterConfig, Strategy};
 pub use forecast::{Sample, eta_exhausted};
 pub use policy::{ErrorClass, FailoverPolicy, class_of};
 pub use resolve::{Entry, Target};
-pub use router::{AccountFilter, PromptHook, Router};
+pub use router::{AccountCooldown, AccountFilter, PromptHook, Router};
 pub use stream::Routed;
 
 /// The request id `ob-server` stashes in `ChatRequest.extra` so router events join the

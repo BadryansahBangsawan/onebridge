@@ -130,6 +130,8 @@ export interface Account {
   status_reason: string;
   cooldown_until_ms?: number;
   cooldown_reason?: string;
+  /** The model a per-model cooldown holds back; absent for an account-wide one. */
+  cooldown_model?: string;
   quota: QuotaBucket[];
   details: Record<string, unknown>;
   proxy_url_set: boolean;
@@ -210,6 +212,8 @@ export interface TestResult {
 export interface TestAllItem {
   provider: string;
   ok: boolean;
+  /** Not tested (off, no usable account, unknown); absent on servers before 0.1.16. */
+  skipped?: boolean;
   model: string | null;
   latency_ms: number | null;
   error: string | null;
@@ -219,7 +223,7 @@ export interface TestAllResponse {
   results: TestAllItem[];
 }
 
-export type LoginFlow = "device_code" | "connect_url" | "popup";
+export type LoginFlow = "device_code" | "connect_url" | "popup" | "redirect";
 export type LoginState = "pending" | "done" | "failed" | "expired" | "cancelled";
 
 export interface LoginStart {
@@ -236,6 +240,8 @@ export interface LoginStart {
   verification_url?: string | null;
   confirm_code?: string | null;
   connect_url?: string | null;
+  /** Redirect only: the Google consent link to open in any browser. */
+  auth_url?: string | null;
   expires_at_ms: number;
   interval_ms: number;
 }
@@ -552,7 +558,9 @@ export interface RetentionSettings {
 
 export interface EgressEntry {
   proxy_url_set: boolean;
-  proxy_url_hint?: string;
+  proxy_url_hint?: string | null;
+  /** `env`: set by `ONEBRIDGE_EGRESS_<PROVIDER>`, which wins and cannot be edited here. */
+  source?: "env" | "settings";
 }
 
 export type EgressSettings = Record<string, EgressEntry>;
@@ -803,6 +811,9 @@ export const api = {
     }) => request<LoginStart>("POST", "/api/admin/login/start", body),
     poll: (id: string) => request<LoginPoll>("GET", `/api/admin/login/${enc(id)}`),
     cancel: (id: string) => request<void>("DELETE", `/api/admin/login/${enc(id)}`),
+    /** Finishes a `redirect` sign-in with the address the browser landed on. */
+    complete: (id: string, redirectUrl: string) =>
+      request<void>("POST", `/api/admin/login/${enc(id)}/complete`, { redirect_url: redirectUrl }),
   },
   models: {
     list: (provider?: string) => request<Model[]>("GET", `/api/admin/models${query({ provider })}`),

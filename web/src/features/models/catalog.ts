@@ -1,5 +1,6 @@
 import type { Model } from "../../lib/api";
 import { formatAgo } from "../../lib/format";
+import type { Tone } from "../../ui/Pill";
 
 export type Capability = "tools" | "vision" | "reasoning";
 
@@ -54,4 +55,23 @@ export function healthText(m: Model, now = Date.now()): string {
   parts.push(m.health_reason ? `${HEALTH_LABEL[health]} (${m.health_reason})` : HEALTH_LABEL[health]);
   if (m.health_checked_ms != null) parts.push(`checked ${formatAgo(m.health_checked_ms, now)}`);
   return parts.join(" · ");
+}
+
+const STATE: Record<Model["status"], { label: string; tone: Tone }> = {
+  ok: { label: "Ready", tone: "ok" },
+  limited: { label: "Rate-limited", tone: "warn" },
+  down: { label: "Not answering", tone: "bad" },
+  unknown: { label: "Unknown", tone: "neutral" },
+};
+
+/**
+ * The status column. The router's live state comes first; a model it would route but that the
+ * health sweep keeps out of `/v1/models` is not "Ready": it reads by its last check.
+ */
+export function modelState(m: Model): { label: string; tone: Tone } {
+  if (m.gone) return { label: "Gone", tone: "bad" };
+  if (m.status !== "ok" || m.listed !== false) return STATE[m.status];
+  return m.health === "unhealthy"
+    ? { label: "Failed check", tone: "bad" }
+    : { label: "Not checked", tone: "neutral" };
 }

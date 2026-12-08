@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Boxes, FilterX, Gauge, Play, RefreshCw, Search } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import type { ModelWithOverride } from "../../lib/adminExtras";
-import { api, type Model, type SystemPrompt } from "../../lib/api";
+import { api, type SystemPrompt } from "../../lib/api";
 import { CAP_LABEL, capLabels, formatContext, formatMs, kindLabel } from "../../lib/entities";
 import {
   accountsQuery,
@@ -33,31 +33,18 @@ import {
   filterModels,
   healthText,
   type ModelView,
+  modelState,
   providerTabs,
   syncSummary,
 } from "./catalog";
 import { type InspectorMode, ModelInspector } from "./ModelInspector";
 import { RunBenchDialog } from "./RunBenchDialog";
 
-const STATUS_TONE: Record<Model["status"], Tone> = {
-  ok: "ok",
-  limited: "warn",
-  down: "bad",
-  unknown: "neutral",
-};
-
-const STATUS_DOT: Record<Model["status"], string> = {
+const TONE_DOT: Record<Tone, string> = {
   ok: "bg-ok",
-  limited: "bg-warn",
-  down: "bg-bad",
-  unknown: "bg-fg-3",
-};
-
-const STATUS_LABEL: Record<Model["status"], string> = {
-  ok: "Ready",
-  limited: "Rate-limited",
-  down: "Not answering",
-  unknown: "Unknown",
+  warn: "bg-warn",
+  bad: "bg-bad",
+  neutral: "bg-fg-3",
 };
 
 const MODELS_PAGE_SIZE = 10;
@@ -446,8 +433,7 @@ export function ModelsPage() {
                   const benchScore = benchByModel.get(m.id);
                   const modelPrompt = promptByModel.get(m.id);
                   const isTesting = testingModel === m.id;
-                  const statusTone: Tone = m.gone ? "bad" : STATUS_TONE[m.status];
-                  const statusLabel = m.gone ? "Gone" : STATUS_LABEL[m.status];
+                  const { label: statusLabel, tone: statusTone } = modelState(m);
 
                   return (
                     <motion.li
@@ -503,7 +489,7 @@ export function ModelsPage() {
                             <p className="mt-0.5 flex items-center gap-1.5 text-xs text-fg-3 md:hidden">
                               <span
                                 aria-hidden
-                                className={`size-1.5 shrink-0 rounded-full ${m.gone ? "bg-bad" : STATUS_DOT[m.status]}`}
+                                className={`size-1.5 shrink-0 rounded-full ${TONE_DOT[statusTone]}`}
                               />
                               <span>{statusLabel}</span>
                               {modelUsage?.ttft_p50_ms != null && (

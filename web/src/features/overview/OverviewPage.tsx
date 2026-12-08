@@ -458,7 +458,8 @@ export function OverviewPage() {
                   const color = kindColor(kind);
                   const ttft = meta?.stats_24h?.ttft_p50_ms ?? providerTtft.get(p.id);
                   const reqs = meta?.stats_24h?.requests ?? providerUsage.get(p.id)?.requests ?? 0;
-                  const agy = meta?.antigravity;
+                  // Switches and the weekly quota mean something only once the pool has accounts.
+                  const agy = p.accounts_total > 0 ? meta?.antigravity : undefined;
 
                   return (
                     <li key={p.id}>
@@ -507,14 +508,14 @@ export function OverviewPage() {
                           {agy ? (
                             <>
                               <div className="hidden w-[72px] text-right lg:block">
-                                <p className="text-[14px] font-semibold num">{agy.switches_24h} sw</p>
+                                <p className="text-[14px] font-semibold num">{agy.switches_24h}</p>
                                 <p className="text-[11px] text-fg-3">switches</p>
                               </div>
                               <div className="hidden w-[60px] text-right lg:block">
                                 <p className="text-[14px] font-semibold num">
                                   {agy.weekly_left_pct != null ? `${Math.round(agy.weekly_left_pct)}%` : "—"}
                                 </p>
-                                <p className="text-[11px] text-fg-3">left</p>
+                                <p className="text-[11px] text-fg-3">week left</p>
                               </div>
                             </>
                           ) : (

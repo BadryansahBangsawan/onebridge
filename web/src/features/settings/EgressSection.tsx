@@ -18,7 +18,7 @@ export function EgressSection() {
     <Section
       id="egress"
       title="Per-provider egress"
-      description="Route IP-restricted providers through a dedicated proxy or residential tunnel. Leave blank for direct egress."
+      description="Route IP-restricted providers through a dedicated proxy or residential tunnel. Leave blank for direct egress. Saved changes apply after OneBridge restarts."
     >
       {egress.isPending ? (
         <Skeleton className="h-24" />
@@ -69,16 +69,19 @@ function EgressForm({ initial, providers }: { initial: EgressSettings; providers
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         {providers.map((p) => {
           const stored = initial[p];
+          const fromEnv = stored?.source === "env";
           const e = edits[p];
           const value = e?.value ?? "";
           const clearing = e?.clear ?? false;
           const error = e && !clearing ? proxyUrlError(value) : null;
           const hasProxy = !clearing && (Boolean(value.trim()) || Boolean(stored?.proxy_url_set));
-          const state = clearing
-            ? "will be removed"
-            : stored?.proxy_url_set
-              ? `Proxy •••${stored.proxy_url_hint ?? ""}`
-              : "Direct";
+          const state = fromEnv
+            ? `Set by ONEBRIDGE_EGRESS_${p.toUpperCase()}`
+            : clearing
+              ? "will be removed"
+              : stored?.proxy_url_set
+                ? `Proxy •••${stored.proxy_url_hint ?? ""}`
+                : "Direct";
           return (
             <div
               key={p}
@@ -105,15 +108,19 @@ function EgressForm({ initial, providers }: { initial: EgressSettings; providers
                   value={clearing ? "" : value}
                   onChange={(e2) => edit(p, { value: e2.target.value, clear: false })}
                   placeholder={
-                    stored?.proxy_url_set ? "New proxy URL (blank keeps)" : "Direct (or socks5://…)"
+                    fromEnv
+                      ? "Set in the environment"
+                      : stored?.proxy_url_set
+                        ? "New proxy URL (blank keeps)"
+                        : "Direct (or socks5://…)"
                   }
                   spellCheck={false}
                   autoComplete="off"
-                  disabled={clearing}
+                  disabled={clearing || fromEnv}
                   invalid={!!error}
                   className="h-8 min-w-0 flex-1 bg-panel text-xs"
                 />
-                {stored?.proxy_url_set && (
+                {stored?.proxy_url_set && !fromEnv && (
                   <Button
                     size="sm"
                     variant="ghost"

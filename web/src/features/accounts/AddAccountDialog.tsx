@@ -109,9 +109,15 @@ const BUILTIN_CHOICES: ProviderChoice[] = [
 // Built-in providers enabled by default on the server (used only while /api/admin/providers loads).
 const DEFAULT_ENABLED_BUILTINS = new Set(["gemini", "freepi", "freecode", "commandcode"]);
 
+/** Antigravity finishes Google sign-in from any browser (the dashboard takes the pasted
+ * redirect address); Gemini needs the Chrome window on the OneBridge host. */
+function browserLoginFor(kind: string, browserLogin: boolean): boolean {
+  return browserLogin || kind === "antigravity";
+}
+
 function defaultMethodFor(providerId: string, browserLogin: boolean): Method {
   if (providerId === "gemini" || providerId === "antigravity") {
-    return browserLogin ? "browser" : "paste";
+    return browserLoginFor(providerId, browserLogin) ? "browser" : "paste";
   }
   if (providerId === "freepi" || providerId === "freecode") {
     return "login";
@@ -294,7 +300,7 @@ export function AddAccountDialog({
     if (!open || session) return;
     const isGoogleKind = selectedKind === "gemini" || selectedKind === "antigravity";
     const isFlowKind = selectedKind === "freepi" || selectedKind === "freecode";
-    if (isGoogleKind && method === "browser" && !caps.browser_login) {
+    if (isGoogleKind && method === "browser" && !browserLoginFor(selectedKind, caps.browser_login)) {
       setMethod("paste");
     } else if (!isGoogleKind && !isFlowKind && method !== "apikey") {
       setMethod("apikey");
@@ -312,7 +318,7 @@ export function AddAccountDialog({
   }
 
   function selectMethod(next: Method) {
-    if (next === "browser" && !caps.browser_login) return;
+    if (next === "browser" && !browserLoginFor(selectedKind, caps.browser_login)) return;
     setMethod(next);
     setTouched(false);
     setKeyBlurred(false);
@@ -337,6 +343,9 @@ export function AddAccountDialog({
   const isGoogle = selectedKind === "gemini" || selectedKind === "antigravity";
   const isFlow = selectedKind === "freepi" || selectedKind === "freecode";
   const isKey = !isGoogle && !isFlow;
+  const canBrowser = browserLoginFor(selectedKind, caps.browser_login);
+  /** No Chrome on this host: Google opens in a new tab here and the address comes back by paste. */
+  const remoteGoogle = canBrowser && !caps.browser_login;
   const reloginIsLoginFlow = reloginAccount ? isLoginFlowKind(resolveKind(reloginAccount.provider)) : false;
 
   const pasteError =
@@ -362,7 +371,7 @@ export function AddAccountDialog({
     e.preventDefault();
     setLoginNotice(null);
     if (method === "browser" || method === "login") {
-      if (method === "browser" && !caps.browser_login) return;
+      if (method === "browser" && !canBrowser) return;
       void launchFlow();
       return;
     }
@@ -461,14 +470,14 @@ export function AddAccountDialog({
         variant="primary"
         type="submit"
         form="add-account-form"
-        disabled={busy || (method === "browser" && !caps.browser_login)}
+        disabled={busy || (method === "browser" && !canBrowser)}
         busy={busy}
         className="h-10 rounded-[12px] px-4 text-sm"
       >
         {method === "browser" ? (
           <>
             <ExternalLink size={15} />
-            {startLogin.isPending ? "Opening…" : "Launch browser"}
+            {startLogin.isPending ? "Opening…" : remoteGoogle ? "Continue with Google" : "Launch browser"}
           </>
         ) : method === "login" ? (
           <>
@@ -634,22 +643,24 @@ export function AddAccountDialog({
             <fieldset className="m-0 flex flex-col gap-2.5 border-0 p-0" aria-label="Sign-in method">
               <MethodCard
                 selected={method === "browser"}
-                disabled={!caps.browser_login}
+                disabled={!canBrowser}
                 onSelect={() => selectMethod("browser")}
                 accentBorder={choice.accentBorder}
                 accentBg={choice.accentBg}
                 accentIcon={choice.accentIcon}
                 accentRadio={choice.accentRadio}
                 icon={<AppWindow size={18} />}
-                title="Login with Google (Isolated Chrome)"
-                badge={caps.browser_login ? "Recommended" : "Host only"}
-                badgeTone={caps.browser_login ? "ok" : "muted"}
+                title={remoteGoogle ? "Login with Google" : "Login with Google (Isolated Chrome)"}
+                badge={canBrowser ? "Recommended" : "Host only"}
+                badgeTone={canBrowser ? "ok" : "muted"}
                 description={
-                  caps.browser_login
-                    ? selectedPeer
-                      ? `Opens clean Chrome on ${localHostName}, captures credentials, forwards sealed to ${selectedPeer.name}.`
-                      : "Opens a clean browser window and saves the session once you sign in."
-                    : `Available locally on a host with browser login, or run "onebridge login ${provider} --peer ${caps.host_name || "host"}" from your Mac.`
+                  remoteGoogle
+                    ? "Sign in on Google's page in a new tab, then paste the address it ends on. Works from any browser."
+                    : caps.browser_login
+                      ? selectedPeer
+                        ? `Opens clean Chrome on ${localHostName}, captures credentials, forwards sealed to ${selectedPeer.name}.`
+                        : "Opens a clean browser window and saves the session once you sign in."
+                      : `Available locally on a host with browser login, or run "onebridge login ${provider} --peer ${caps.host_name || "host"}" from your Mac.`
                 }
               />
               <MethodCard
@@ -661,7 +672,7 @@ export function AddAccountDialog({
                 accentRadio={choice.accentRadio}
                 icon={<Cookie size={18} />}
                 title={provider === "gemini" ? "Paste cookies manually" : "Paste refresh-token JSON"}
-                badge={!caps.browser_login ? "Recommended" : undefined}
+                badge={!canBrowser ? "Recommended" : undefined}
                 description={
                   provider === "gemini"
                     ? "Fallback from an Incognito window. Close the tab without signing out."
@@ -1096,7 +1107,9 @@ function SessionStep({
       ? "Sign in with GitHub · Waiting"
       : start.flow === "popup"
         ? "Isolated browser · Waiting"
-        : "Device code sign-in · Waiting";
+        : start.flow === "redirect"
+          ? "Login with Google · Waiting"
+          : "Device code sign-in · Waiting";
   const primaryCode = start.flow === "device_code" ? start.user_code : start.confirm_code;
   const primaryUrl = start.flow === "device_code" ? start.verification_url : start.connect_url;
 
@@ -1120,7 +1133,9 @@ function SessionStep({
           </span>
         </div>
 
-        {start.flow === "popup" ? (
+        {start.flow === "redirect" ? (
+          <RedirectStep loginId={start.id} authUrl={start.auth_url ?? ""} />
+        ) : start.flow === "popup" ? (
           <div className="flex flex-col gap-1.5 rounded-xl border border-line-2 bg-well px-4 py-3">
             <p className="text-[13px] leading-relaxed text-fg-2">
               {start.message ??
@@ -1230,6 +1245,93 @@ function SessionStep({
           {cancelling ? "Cancelling…" : "Cancel sign-in"}
         </Button>
       </div>
+    </div>
+  );
+}
+
+/** Google sign-in on a host without its own browser: open the consent link anywhere, then
+ * paste back the loopback address Google redirects to. The poll above finishes the dialog. */
+function RedirectStep({ loginId, authUrl }: { loginId: string; authUrl: string }) {
+  const [pasted, setPasted] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [sent, setSent] = useState(false);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const complete = useMutation({
+    mutationFn: (address: string) => api.loginFlows.complete(loginId, address),
+    onSuccess: () => {
+      setError(null);
+      setSent(true);
+    },
+    onError: (err) => setError(errorText(err)),
+  });
+  const send = useOnce(async () => {
+    const address = pasted.trim();
+    if (!/^https?:\/\/(127\.0\.0\.1|localhost)[:/]/i.test(address) || !/[?&](code|error)=/.test(address)) {
+      setError(
+        "Paste the whole address from the browser bar. It starts with http://127.0.0.1 and contains code=.",
+      );
+      inputRef.current?.focus();
+      return;
+    }
+    setError(null);
+    await complete.mutateAsync(address).catch(() => {});
+  });
+
+  return (
+    <div className="flex flex-col gap-3">
+      <ol className="flex flex-col gap-1.5 pl-5 text-[13px] leading-relaxed text-fg-2 list-decimal">
+        <li>Open Google sign-in and choose the account. Use a private window for a second account.</li>
+        <li>
+          After you allow access, the tab shows a page that cannot be reached. That is expected: copy the
+          whole address from its address bar.
+        </li>
+        <li>Paste it below and finish.</li>
+      </ol>
+      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <a
+          href={authUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-lime px-4 text-[13px] font-semibold text-ink transition-colors hover:bg-lime-hover"
+        >
+          <ExternalLink size={14} />
+          Open Google sign-in
+        </a>
+        <CopyButton
+          text={authUrl}
+          label="Copy sign-in link"
+          buttonText="Copy link for a private window"
+          className="h-10 w-full justify-center rounded-xl bg-panel-2 text-[13px]"
+        />
+      </div>
+      <Field label="Address after sign-in" error={error ?? undefined}>
+        {(ids) => (
+          <TextArea
+            ref={inputRef}
+            {...ids}
+            value={pasted}
+            onChange={(e) => {
+              setPasted(e.target.value);
+              if (error) setError(null);
+            }}
+            rows={3}
+            spellCheck={false}
+            autoComplete="off"
+            className="font-mono text-xs"
+            placeholder="http://127.0.0.1:…/callback?state=…&code=…"
+            disabled={sent}
+          />
+        )}
+      </Field>
+      <Button
+        variant="primary"
+        onClick={() => void send()}
+        disabled={complete.isPending || sent || !pasted.trim()}
+        busy={complete.isPending}
+        className="h-10 rounded-[12px] px-4 text-sm"
+      >
+        {sent ? "Checking the account…" : complete.isPending ? "Finishing…" : "Finish sign-in"}
+      </Button>
     </div>
   );
 }

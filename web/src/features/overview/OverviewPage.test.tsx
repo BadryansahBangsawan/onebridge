@@ -141,6 +141,72 @@ describe("OverviewPage", () => {
     expect(await screen.findByRole("heading", { name: "Connect a client" })).toBeTruthy();
   });
 
+  it("shows Antigravity switches and weekly quota only once it has accounts", async () => {
+    const agyRow = (accounts: number) => ({
+      id: "antigravity",
+      display: "Antigravity",
+      health: accounts ? "healthy" : "idle",
+      accounts_ready: accounts,
+      accounts_total: accounts,
+    });
+    const render_ = (accounts: number, weekly: number | null) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: string) => {
+          if (input === "/api/admin/overview")
+            return jsonReply({
+              today: { requests: 0, tokens: 0, error_rate: 0, ttft_p50_ms: null },
+              per_minute: [],
+              providers: [agyRow(accounts)],
+              attention: [],
+              activity: [],
+            });
+          if (input === "/api/admin/providers")
+            return jsonReply([
+              {
+                id: "antigravity",
+                kind: "antigravity",
+                display: "Antigravity",
+                enabled: true,
+                health: accounts ? "healthy" : "idle",
+                accounts_ready: accounts,
+                accounts_total: accounts,
+                models: 0,
+                endpoint: "/p/antigravity/v1",
+                strategy: "rotate",
+                gates: { rpm: 60, concurrency: 4, queue_wait_ms: 30_000, min_interval_ms: 0 },
+                settings: {},
+                removable: false,
+                antigravity: { switches_24h: 3, weekly_left_pct: weekly, reserve: 5 },
+              },
+            ]);
+          return jsonReply([]);
+        }),
+      );
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      return render(
+        <QueryClientProvider client={qc}>
+          <ShellContext.Provider
+            value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+          >
+            <OverviewPage />
+          </ShellContext.Provider>
+        </QueryClientProvider>,
+      );
+    };
+
+    const empty = render_(0, null);
+    expect(await empty.findByText("Antigravity")).toBeTruthy();
+    await waitFor(() => expect(empty.getByText("requests")).toBeTruthy());
+    expect(empty.queryByText("switches")).toBeNull();
+    empty.unmount();
+
+    const pooled = render_(2, 74);
+    expect(await pooled.findByText("week left")).toBeTruthy();
+    expect(pooled.getByText("74%")).toBeTruthy();
+    expect(pooled.getByText("switches").previousElementSibling?.textContent).toBe("3");
+  });
+
   it("hides Failovers and delta pill cleanly when overview.kpis is absent (older peer)", async () => {
     vi.stubGlobal(
       "fetch",

@@ -113,6 +113,8 @@ pub struct ServerInfo {
     /// `keychain` or `file`.
     pub master_key_source: String,
     pub master_key_file: Option<String>,
+    /// Providers whose egress comes from `ONEBRIDGE_EGRESS_<PROVIDER>`; it outranks Settings.
+    pub egress_env: Vec<String>,
 }
 
 /// The fields of one `provider_instances` row that the provider factory needs.
@@ -639,8 +641,50 @@ impl Surface {
         }
         self.push_router_data(&router)?;
         self.inner.router.store(Arc::new(router));
+        self.record_provider_health(&live);
         *lock(&self.inner.live) = live;
         Ok(())
+    }
+
+    /// Records a `provider.health` event for each live built-in whose health differs from the
+    /// last one recorded. The router records the changes it makes (an account's status or
+    /// failing flag); a sign-in, a new or deleted account and a provider switched on change
+    /// the health too, and without this the uptime kept counting the provider as down.
+    fn record_provider_health(&self, live: &HashSet<String>) {
+        let now = now_ms();
+        for builtin in &self.inner.builtin {
+            let id = builtin.provider.id();
+            // A provider switched off is down on purpose: no event, so no alert.
+            if !live.contains(id) {
+                continue;
+            }
+            let Some(health) = self.inner.provider_health(id) else {
+                continue;
+            };
+            let last = self
+                .inner
+                .store
+                .provider_health_events(id, now + 1, now + 1)
+                .ok()
+                .and_then(|events| events.last().map(|(_, health)| health.clone()));
+            if last.as_deref() == Some(health) {
+                continue;
+            }
+            self.inner.events.emit(Event {
+                ts_ms: now,
+                level: if health == "down" {
+                    Level::Warn
+                } else {
+                    Level::Info
+                },
+                kind: "provider.health".to_string(),
+                provider: Some(id.to_string()),
+                account_id: None,
+                request_id: None,
+                message: format!("provider {id} is {health}"),
+                data: json!({"id": id, "health": health}),
+            });
+        }
     }
 
     /// Aliases, combos and `gone` models live in the store; the router gets the whole
@@ -952,14 +996,17 @@ impl Surface {
                 return json!({
                     "provider": candidate.id,
                     "ok": value["ok"].as_bool().unwrap_or(false),
+                    "skipped": false,
                     "model": value["model"].clone(),
                     "latency_ms": value["latency_ms"].clone(),
                     "error": value["error"]["code"].as_str(),
                 });
             };
+            // Not tested at all (off, no usable account, unknown id): not a failure.
             json!({
                 "provider": candidate.id,
                 "ok": false,
+                "skipped": true,
                 "model": Value::Null,
                 "latency_ms": Value::Null,
                 "error": reason,
@@ -2110,7 +2157,11 @@ impl Surface {
         // A browser window belongs to the machine running OneBridge, so a remote dashboard
         // (or a Linux host without a display) must not start that flow: capability and
         // behaviour have to agree (PRD §5.6.3).
-        if loginer.opens_browser() && !allow_browser {
+        // A host without a display still offers the flow when the provider can finish it
+        // from a browser elsewhere: it hands back the consent link and waits for the pasted
+        // redirect address (`complete_login`).
+        let remote = loginer.opens_browser() && !allow_browser && loginer.signs_in_remotely();
+        if loginer.opens_browser() && !allow_browser && !remote {
             return Err(ApiError::new(
                 409,
                 "browser_login_unavailable",
@@ -2161,13 +2212,20 @@ impl Surface {
                 Err(error) => return Err(error.into()),
             }
         }
-        let attempt = loginer
-            .start(ob_core::login::LoginStart {
-                label: body.label.clone(),
-                group: body.group.clone(),
-                proxy_url: body.proxy_url.clone(),
-            })
-            .await?;
+        let request = ob_core::login::LoginStart {
+            label: body.label.clone(),
+            group: body.group.clone(),
+            proxy_url: body.proxy_url.clone(),
+        };
+        let attempt = if remote {
+            loginer.start_remote(request).await?
+        } else {
+            loginer.start(request).await?
+        };
+        let auth_url = match &attempt.flow {
+            ob_core::login::LoginFlow::Redirect { auth_url } => Some(auth_url.clone()),
+            _ => None,
+        };
         let (flow, user_code, verification_url, confirm_code, connect_url) = match &attempt.flow {
             ob_core::login::LoginFlow::DeviceCode {
                 verification_uri,
@@ -2189,6 +2247,7 @@ impl Surface {
             // The provider opens the local Chrome window itself. The dashboard decides
             // whether it can offer this: `capabilities.browser_login` is false remotely.
             ob_core::login::LoginFlow::Popup => ("popup", None, None, None, None),
+            ob_core::login::LoginFlow::Redirect { .. } => ("redirect", None, None, None, None),
         };
         let message = (flow == "popup").then_some(
             "A Chrome window opened on the machine running OneBridge; finish signing in there.",
@@ -2234,11 +2293,50 @@ impl Surface {
             "verification_url": verification_url,
             "confirm_code": confirm_code,
             "connect_url": connect_url,
+            "auth_url": auth_url,
             "expires_at_ms": attempt.expires_at_ms,
             "interval_ms": LOGIN_INTERVAL_MS,
             "target_peer": target_peer,
             "account_id": target_account,
         }))
+    }
+
+    /// Finishes a paste-back login (`flow: redirect`) with the address the browser landed on.
+    /// The attempt then completes through the usual poll, so verify and save stay one path.
+    pub async fn complete_login(&self, id: &str, body: Value) -> Result<(), ApiError> {
+        let pasted = body
+            .get("redirect_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| ApiError::invalid("paste the address the browser landed on"))?
+            .to_string();
+        let provider_id = {
+            let logins = lock(&self.inner.logins);
+            let entry = logins.get(id).ok_or_else(|| {
+                ApiError::new(
+                    404,
+                    "not_found",
+                    "this sign-in is no longer running; start again",
+                )
+            })?;
+            if entry.state != "pending" {
+                return Err(ApiError::new(
+                    409,
+                    "login_finished",
+                    format!("this sign-in already ended ({})", entry.state),
+                ));
+            }
+            entry.provider.clone()
+        };
+        let provider = self
+            .provider(&provider_id)
+            .ok_or_else(|| ApiError::invalid(format!("unknown provider `{provider_id}`")))?;
+        let loginer = provider
+            .login()
+            .ok_or_else(|| ApiError::unsupported("this provider has no login flow"))?;
+        loginer.complete(id, &pasted).await?;
+        Ok(())
     }
 
     async fn poll_login(&self, provider: Arc<dyn Provider>, id: String, provider_id: String) {
@@ -3326,18 +3424,51 @@ impl Surface {
                     .collect()
             })
             .unwrap_or_default();
-        let accounts = self.account_names();
+        // Attention lists what still needs the owner: an event is shown only while the state it
+        // reported still holds (the account still exists and is still expired, the provider is
+        // still down), and once per item, with its newest event.
+        let accounts: HashMap<String, (String, AccountStatus)> = self
+            .inner
+            .store
+            .list_accounts()?
+            .into_iter()
+            .map(|row| (row.id.0, (row.name, row.status)))
+            .collect();
+        let provider_down: HashSet<&str> = providers
+            .iter()
+            .filter(|provider| provider["health"] == "down")
+            .filter_map(|provider| provider["id"].as_str())
+            .collect();
         let events = self.inner.store.recent_events(200)?;
         let mut attention = Vec::new();
+        let mut shown = HashSet::new();
         for event in &events {
+            let account_id = event.account_id.as_ref().map(|id| id.0.clone());
+            let account = account_id.as_ref().and_then(|id| accounts.get(id));
+            if account_id.is_some() && account.is_none() {
+                continue;
+            }
             let kind = match event.kind.as_str() {
                 "account.status" => match event.data.get("to").and_then(Value::as_str) {
-                    Some("expired") | Some("quarantined") => "account_expired",
+                    Some("expired") | Some("quarantined") => match account {
+                        Some((_, AccountStatus::Expired | AccountStatus::Quarantined)) => {
+                            "account_expired"
+                        }
+                        _ => continue,
+                    },
                     _ => continue,
                 },
                 "quota.low" => "quota_low",
                 "provider.health" => {
                     if event.data.get("health").and_then(Value::as_str) != Some("down") {
+                        continue;
+                    }
+                    let provider = event
+                        .data
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .or(event.provider.as_deref());
+                    if !provider.is_some_and(|id| provider_down.contains(id)) {
                         continue;
                     }
                     "provider_down"
@@ -3346,12 +3477,14 @@ impl Surface {
                 "cookie.rotate_failed" => "cookie_rotate_failed",
                 _ => continue,
             };
-            let account_id = event.account_id.as_ref().map(|id| id.0.clone());
+            if !shown.insert((kind, event.provider.clone(), account_id.clone())) {
+                continue;
+            }
             attention.push(json!({
                 "kind": kind,
                 "provider": event.provider,
                 "account_id": account_id,
-                "account_name": account_id.as_ref().and_then(|id| accounts.get(id)).cloned(),
+                "account_name": account.map(|(name, _)| name.clone()),
                 "message": event.message,
                 "ts_ms": event.ts_ms,
             }));
@@ -3883,9 +4016,22 @@ impl Surface {
                             json!({
                                 "proxy_url_set": secret.is_some(),
                                 "proxy_url_hint": secret.as_ref().and_then(secret_hint),
+                                "source": "settings",
                             }),
                         );
                     }
+                }
+                // The daemon read these at start and they win over Settings; the URL stays in
+                // the daemon's environment.
+                for provider in &self.inner.server.egress_env {
+                    out.insert(
+                        provider.clone(),
+                        json!({
+                            "proxy_url_set": true,
+                            "proxy_url_hint": null,
+                            "source": "env",
+                        }),
+                    );
                 }
                 Ok(Value::Object(out))
             }
@@ -4396,13 +4542,13 @@ impl Surface {
                 {
                     "check": "database",
                     "ok": size > 0,
-                    "detail": format!("{} bytes at {}", size, path.display()),
+                    "detail": format!("{} at {}", crate::doctor::format_size(size), path.display()),
                 },
                 {
                     "check": "backups",
                     "ok": backup_ok,
                     "detail": match last_backup {
-                        Some(ms) => format!("last backup {ms}"),
+                        Some(ms) => format!("last backup {}", crate::doctor::format_age(now_ms() - ms)),
                         None => "no backup yet".to_string(),
                     },
                 },
@@ -4487,9 +4633,9 @@ impl Surface {
                 .trim()
                 .trim_start_matches(&format!("{id}/"))
                 .to_string(),
-            _ => match self.inner.store.router_models(id) {
-                Ok(models) if !models.is_empty() => models[0].id.clone(),
-                _ => {
+            _ => match self.model_to_test(id) {
+                Some(model) => model,
+                None => {
                     return json!({
                         "ok": false,
                         "model": Value::Null,
@@ -4505,6 +4651,30 @@ impl Surface {
         };
         self.test_target(&model, target, AccountFilter::Any, "ping")
             .await
+    }
+
+    /// The model a provider test asks for: a listed model the health sweep passed, else one it
+    /// has not failed, else any. Catalog order alone picked hidden and paid-only models, and a
+    /// failed test then cooled the account down for real traffic.
+    fn model_to_test(&self, provider: &str) -> Option<String> {
+        let models: Vec<ob_store::ModelRow> = self
+            .inner
+            .store
+            .list_models(Some(provider))
+            .ok()?
+            .into_iter()
+            .filter(|row| row.state != "gone")
+            .collect();
+        let pick = |test: &dyn Fn(&ob_store::ModelRow) -> bool| {
+            models
+                .iter()
+                .find(|row| test(row))
+                .map(|row| row.id.clone())
+        };
+        pick(&|row| row.listed && row.health == "healthy")
+            .or_else(|| pick(&|row| row.listed && row.health != "unhealthy"))
+            .or_else(|| pick(&|row| row.health != "unhealthy"))
+            .or_else(|| pick(&|_| true))
     }
 
     async fn test_target(
@@ -5185,7 +5355,7 @@ fn account_json_full(
     quota: Option<&Quota>,
     forecasts: &HashMap<String, i64>,
     linked_to_agy: bool,
-    cooldown: Option<(i64, Option<String>)>,
+    cooldown: Option<ob_router::AccountCooldown>,
 ) -> Value {
     let details = public_details(&row.meta);
     let buckets: Vec<Value> = quota
@@ -5230,10 +5400,13 @@ fn account_json_full(
     if linked_to_agy {
         value["linked_to_agy"] = json!(true);
     }
-    if let Some((until_ms, reason)) = cooldown {
-        value["cooldown_until_ms"] = json!(until_ms);
-        if let Some(reason) = reason {
+    if let Some(cooldown) = cooldown {
+        value["cooldown_until_ms"] = json!(cooldown.until_ms);
+        if let Some(reason) = cooldown.reason {
             value["cooldown_reason"] = json!(reason);
+        }
+        if let Some(model) = cooldown.model {
+            value["cooldown_model"] = json!(model);
         }
     }
     value

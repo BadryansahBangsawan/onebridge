@@ -232,4 +232,41 @@ describe("UsagePage", () => {
       expect(usageUrls.some((u) => u.includes("days=90") && u.includes("key=k1"))).toBe(true);
     });
   });
+
+  it("draws only providers with a share in the provider bar, largest first", async () => {
+    const usage: UsageReport = {
+      ...USAGE_LEGACY,
+      by_provider: [
+        { provider: "bb", requests: 1, tokens: 40 },
+        { provider: "commandcode", requests: 3, tokens: 0 },
+        { provider: "freepi", requests: 9, tokens: 9_000 },
+      ],
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      const body = url.includes("/api/admin/providers")
+        ? PROVIDERS
+        : url.includes("/api/admin/keys")
+          ? KEYS
+          : usage;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    renderUsage();
+
+    const bar = await screen.findByRole("img", { name: "Provider share" });
+    const segments = [...bar.children].map((segment) => segment.getAttribute("title") ?? "");
+    expect(segments).toEqual(["FreePi: 100%", "bb: <1%"]);
+    // The list keeps every provider, in the same order, and a small share is not shown as 0%.
+    const share = screen.getByRole("list", { name: "Provider share by provider" });
+    const rows = within(share)
+      .getAllByRole("listitem")
+      .map((row) => row.textContent ?? "");
+    expect(rows[0]).toMatch(/FreePi9K100%$/);
+    expect(rows[1]).toMatch(/bb40<1%$/);
+    expect(rows[2]).toMatch(/Command Code00%$/);
+  });
 });

@@ -143,6 +143,27 @@ pub trait Loginer: Send + Sync {
         false
     }
     async fn start(&self, req: LoginStart) -> Result<LoginAttempt, ChatError>;
+    /// True when a browser flow can also finish from a browser on another machine: the
+    /// dashboard shows the consent link and the operator pastes back where it landed.
+    fn signs_in_remotely(&self) -> bool {
+        false
+    }
+    /// Starts the paste-back variant of a browser flow ([`LoginFlow::Redirect`]).
+    async fn start_remote(&self, _req: LoginStart) -> Result<LoginAttempt, ChatError> {
+        Err(ChatError::new(
+            crate::error::Kind::Unsupported,
+            "this provider cannot sign in from another browser",
+        )
+        .with_code("unsupported"))
+    }
+    /// Finishes a [`LoginFlow::Redirect`] attempt with the address the browser landed on.
+    async fn complete(&self, _attempt_id: &str, _pasted: &str) -> Result<(), ChatError> {
+        Err(ChatError::new(
+            crate::error::Kind::Unsupported,
+            "this login does not take a pasted address",
+        )
+        .with_code("unsupported"))
+    }
     async fn poll(&self, attempt_id: &str) -> LoginState;
     async fn cancel(&self, attempt_id: &str);
     /// Verify a credential from this machine's egress before it is saved (bbserver import).

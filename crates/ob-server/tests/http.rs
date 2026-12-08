@@ -78,6 +78,10 @@ struct TestProvider {
     last_media: Mutex<Option<(MediaKind, String, Value)>>,
     login_flow: Mutex<LoginFlow>,
     browser_login: AtomicBool,
+    /// The browser flow can also finish from a pasted redirect address.
+    remote_login: AtomicBool,
+    /// Every `(attempt id, pasted text)` passed to `complete`.
+    pastes: Mutex<Vec<(String, String)>>,
     fail_poll_after_cancel: AtomicBool,
     catalog_result: Mutex<Option<Result<Vec<Model>, ChatError>>>,
     check_result: Mutex<Option<Result<(), ChatError>>>,
@@ -112,6 +116,8 @@ impl TestProvider {
                 user_code: "ABCD-EFGH".to_string(),
             }),
             browser_login: AtomicBool::new(false),
+            remote_login: AtomicBool::new(false),
+            pastes: Mutex::new(Vec::new()),
             fail_poll_after_cancel: AtomicBool::new(false),
             catalog_result: Mutex::new(None),
             check_result: Mutex::new(None),
@@ -152,6 +158,10 @@ impl TestProvider {
 
     fn set_opens_browser(&self, yes: bool) {
         self.browser_login.store(yes, Ordering::SeqCst);
+    }
+
+    fn set_remote_login(&self, yes: bool) {
+        self.remote_login.store(yes, Ordering::SeqCst);
     }
 
     fn set_catalog(&self, result: Result<Vec<Model>, ChatError>) {
@@ -411,6 +421,34 @@ impl Loginer for TestProvider {
         })
     }
 
+    fn signs_in_remotely(&self) -> bool {
+        self.remote_login.load(Ordering::SeqCst)
+    }
+
+    async fn start_remote(&self, _req: LoginStart) -> Result<LoginAttempt, ChatError> {
+        Ok(LoginAttempt {
+            id: "remote-login".to_string(),
+            flow: LoginFlow::Redirect {
+                auth_url: "https://accounts.example.test/auth?state=s1".to_string(),
+            },
+            expires_at_ms: now_ms() + 60_000,
+        })
+    }
+
+    async fn complete(&self, attempt_id: &str, pasted: &str) -> Result<(), ChatError> {
+        if !pasted.contains("state=s1") {
+            return Err(ChatError::new(Kind::BadRequest, "wrong sign-in")
+                .with_code("login_state_mismatch")
+                .with_status(400));
+        }
+        self.pastes
+            .lock()
+            .unwrap()
+            .push((attempt_id.to_string(), pasted.to_string()));
+        self.login_steps.lock().unwrap().push_back(LoginStep::Done);
+        Ok(())
+    }
+
     async fn poll(&self, _attempt_id: &str) -> LoginState {
         if self.cancelled.load(Ordering::SeqCst) {
             if self.fail_poll_after_cancel.load(Ordering::SeqCst) {
@@ -609,6 +647,8 @@ struct HarnessOptions {
     /// Overrides the in-memory factory, to drive a real provider crate.
     instance_factory: Option<Arc<dyn InstanceFactory>>,
     router_config: RouterConfig,
+    /// Providers whose egress the daemon took from `ONEBRIDGE_EGRESS_<PROVIDER>`.
+    egress_env: Vec<String>,
 }
 
 impl Default for HarnessOptions {
@@ -627,6 +667,7 @@ impl Default for HarnessOptions {
             host_name: "test-host".to_string(),
             instance_factory: None,
             router_config: RouterConfig::default(),
+            egress_env: Vec::new(),
         }
     }
 }
@@ -682,6 +723,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
             admin_key_origin: "config".to_string(),
             master_key_source: "file".to_string(),
             master_key_file: Some(dir.path().join("master.key").display().to_string()),
+            egress_env: options.egress_env.clone(),
         },
     })
     .await
@@ -1522,6 +1564,71 @@ async fn test_all_checks_every_eligible_provider_and_names_the_rest() {
 }
 
 #[tokio::test]
+async fn test_all_tries_a_listed_healthy_model_and_marks_what_it_skipped() {
+    let provider = Arc::new(TestProvider::with_models(
+        "fake",
+        &["aaa-paid", "mmm-new", "zzz-good"],
+    ));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "zzz-good".to_string(),
+            },
+            ChatEvent::Delta("pong".to_string()),
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            extra_providers: vec![("idle".to_string(), Vec::new())],
+            settings: vec![("provider.idle.enabled", json!(true))],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    // The first model in catalog order needs credits and was hidden; the last one passed.
+    let now = now_ms();
+    harness
+        .store
+        .record_model_health(
+            "fake",
+            "aaa-paid",
+            ob_store::ModelHealth::Hard("model_requires_credits".to_string()),
+            now,
+        )
+        .unwrap();
+    harness
+        .store
+        .record_model_health("fake", "zzz-good", ob_store::ModelHealth::Pass, now)
+        .unwrap();
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/test-all",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let results = value["results"].as_array().unwrap();
+    let by_id = |id: &str| {
+        results
+            .iter()
+            .find(|entry| entry["provider"] == id)
+            .unwrap_or_else(|| panic!("missing {id} in {value}"))
+    };
+    let fake = by_id("fake");
+    assert_eq!(fake["model"], "zzz-good", "{fake}");
+    assert_eq!(fake["skipped"], false, "{fake}");
+    let idle = by_id("idle");
+    assert_eq!(idle["skipped"], true, "{idle}");
+    assert_eq!(idle["error"], "no_active_account", "{idle}");
+}
+
+#[tokio::test]
 async fn account_json_exposes_the_router_cooldown() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     provider.behave(
@@ -1548,6 +1655,7 @@ async fn account_json_exposes_the_router_cooldown() {
         .unwrap_or_else(|| panic!("no cooldown in {row}"));
     assert!(until > now_ms(), "{row}");
     assert_eq!(row["cooldown_reason"], "rate_limited", "{row}");
+    assert_eq!(row["cooldown_model"], "model", "{row}");
 }
 
 #[tokio::test]
@@ -5286,6 +5394,127 @@ async fn overview_kpis_cover_today_and_the_same_slice_yesterday() {
 }
 
 #[tokio::test]
+async fn overview_attention_lists_only_what_still_needs_the_owner() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None), account("fake", "b", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let rows = harness.store.list_accounts().unwrap();
+    let id_of = |name: &str| rows.iter().find(|row| row.name == name).unwrap().id.clone();
+    let (a, b) = (id_of("a"), id_of("b"));
+    let expire = |id: &AccountId| {
+        harness
+            .store
+            .update_account(
+                id,
+                AccountPatch {
+                    status: Some((AccountStatus::Expired, None)),
+                    ..AccountPatch::default()
+                },
+            )
+            .unwrap();
+    };
+    expire(&b);
+    let now = now_ms();
+    let event = |offset: i64, kind: &str, account: Option<&AccountId>, data: Value| Event {
+        ts_ms: now - 10_000 + offset,
+        level: Level::Warn,
+        kind: kind.to_string(),
+        provider: Some(
+            data.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("fake")
+                .to_string(),
+        ),
+        account_id: account.cloned(),
+        request_id: None,
+        message: format!("{kind} {offset}"),
+        data,
+    };
+    let gone = AccountId("deleted-account".to_string());
+    for item in [
+        // The account was deleted since.
+        event(1, "account.status", Some(&gone), json!({"to": "expired"})),
+        // The account signed in again since.
+        event(2, "account.status", Some(&a), json!({"to": "expired"})),
+        // Still expired: one item, however many events.
+        event(3, "account.status", Some(&b), json!({"to": "expired"})),
+        event(4, "account.status", Some(&b), json!({"to": "expired"})),
+        // The provider serves again (one account is ready).
+        event(
+            5,
+            "provider.health",
+            None,
+            json!({"id": "fake", "health": "down"}),
+        ),
+        // The provider is no longer configured.
+        event(
+            6,
+            "provider.health",
+            None,
+            json!({"id": "retired", "health": "down"}),
+        ),
+        event(7, "backup.failed", None, json!({})),
+        event(8, "backup.failed", None, json!({})),
+    ] {
+        harness.store.append_event(item);
+    }
+    harness
+        .store
+        .set_setting("test.flush", &json!(true))
+        .unwrap();
+
+    let (status, overview) = admin_call(&harness, Method::GET, "/api/admin/overview", None).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    let attention = overview["attention"].as_array().unwrap();
+    let items: Vec<(String, Option<String>)> = attention
+        .iter()
+        .map(|item| {
+            (
+                item["kind"].as_str().unwrap().to_string(),
+                item["account_name"].as_str().map(str::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        items,
+        vec![
+            ("backup_failed".to_string(), None),
+            ("account_expired".to_string(), Some("b".to_string())),
+        ],
+        "{overview}"
+    );
+    // The newest event of each item is the one shown.
+    assert_eq!(attention[0]["message"], "backup.failed 8");
+    assert_eq!(attention[1]["message"], "account.status 4");
+
+    // Once no account can serve, the provider is down and its item shows.
+    expire(&a);
+    let (_, overview) = admin_call(&harness, Method::GET, "/api/admin/overview", None).await;
+    let kinds: Vec<&str> = overview["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "backup_failed",
+            "provider_down",
+            "account_expired",
+            "account_expired"
+        ],
+        "{overview}"
+    );
+}
+
+#[tokio::test]
 async fn overview_kpis_have_no_delta_without_yesterday() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     let harness = build_harness(provider, HarnessOptions::default()).await;
@@ -5669,6 +5898,143 @@ async fn a_strict_instance_refuses_unknown_models_without_an_upstream_call() {
         !upstream.requests().is_empty(),
         "passthrough did not reach the upstream (status {status})"
     );
+}
+
+#[tokio::test]
+async fn egress_settings_say_which_providers_the_environment_sets() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            egress_env: vec!["antigravity".to_string()],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/egress",
+        Some(&json!({"freepi": {"proxy_url": "socks5h://127.0.0.1:1080"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, egress) =
+        admin_call(&harness, Method::GET, "/api/admin/settings/egress", None).await;
+    assert_eq!(status, StatusCode::OK, "{egress}");
+    assert_eq!(egress["antigravity"]["source"], "env", "{egress}");
+    assert_eq!(egress["antigravity"]["proxy_url_set"], true, "{egress}");
+    assert_eq!(egress["freepi"]["source"], "settings", "{egress}");
+    assert_eq!(egress["freepi"]["proxy_url_hint"], "1080", "{egress}");
+    // The environment's URL itself never leaves the daemon.
+    assert!(
+        egress["antigravity"]["proxy_url_hint"].is_null(),
+        "{egress}"
+    );
+}
+
+#[tokio::test]
+async fn an_account_change_records_the_provider_health_it_brings() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let flush = || {
+        harness
+            .store
+            .set_setting("test.flush", &json!(true))
+            .unwrap();
+    };
+    // The last recorded health says down, as after an account expired; the owner then signs
+    // in again, which the router does not report.
+    let seeded = now_ms() + 1;
+    harness.store.append_event(Event {
+        ts_ms: seeded,
+        level: Level::Warn,
+        kind: "provider.health".to_string(),
+        provider: Some("fake".to_string()),
+        account_id: None,
+        request_id: None,
+        message: "provider fake is down".to_string(),
+        data: json!({"id": "fake", "health": "down"}),
+    });
+    flush();
+    // The seed sits a millisecond ahead so it follows the health recorded at start; a change
+    // inside that millisecond would be recorded before it, so wait for the clock to pass it.
+    while now_ms() <= seeded {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let id = harness.store.list_accounts().unwrap()[0].id.0.clone();
+    let rename = |label: &'static str| {
+        let harness = &harness;
+        let id = id.clone();
+        async move {
+            let (status, body) = admin_call(
+                harness,
+                Method::PATCH,
+                &format!("/api/admin/accounts/{id}"),
+                Some(&json!({"label": label})),
+            )
+            .await;
+            assert!(status.is_success(), "{status}: {body}");
+        }
+    };
+    rename("first").await;
+    flush();
+    let since_seed = || -> Vec<String> {
+        harness
+            .store
+            .provider_health_events("fake", seeded, now_ms() + 1_000)
+            .unwrap()
+            .into_iter()
+            .filter(|(ts, _)| *ts >= seeded)
+            .map(|(_, health)| health)
+            .collect()
+    };
+    assert_eq!(since_seed(), vec!["down", "healthy"]);
+
+    // A change that leaves the health as it is records nothing.
+    rename("second").await;
+    flush();
+    assert_eq!(since_seed(), vec!["down", "healthy"]);
+}
+
+#[tokio::test]
+async fn system_doctor_details_read_as_sizes_and_ages() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let home = harness.store.db_path().parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(home.join("backups")).unwrap();
+    std::fs::write(home.join("backups").join("onebridge-test.db"), b"snapshot").unwrap();
+
+    let (status, system) = admin_call(&harness, Method::GET, "/api/admin/system", None).await;
+    assert_eq!(status, StatusCode::OK, "{system}");
+    let detail = |check: &str| {
+        system["doctor"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["check"] == check)
+            .and_then(|item| item["detail"].as_str())
+            .unwrap()
+            .to_string()
+    };
+    let database = detail("database");
+    let size = database.split(" at ").next().unwrap();
+    assert!(
+        ["B", "KB", "MB", "GB"]
+            .iter()
+            .any(|unit| size.ends_with(&format!(" {unit}"))),
+        "{database}"
+    );
+    assert!(!database.contains("bytes"), "{database}");
+    assert_eq!(detail("backups"), "last backup 0 min ago");
 }
 
 #[tokio::test]
@@ -6461,4 +6827,99 @@ async fn antigravity_models_are_never_probed_and_pass_on_real_traffic() {
             .await
             .contains(&"antigravity/model".to_string())
     );
+}
+
+#[tokio::test]
+async fn a_headless_host_signs_in_from_any_browser_with_a_pasted_address() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.set_opens_browser(true);
+    provider.set_remote_login(true);
+    let harness = build_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            browser_login: false,
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let req = json_request(
+        Method::POST,
+        "/api/admin/login/start",
+        &json!({"provider": "fake", "label": "remote"}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let start: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(start["flow"], "redirect", "{start}");
+    assert_eq!(
+        start["auth_url"],
+        "https://accounts.example.test/auth?state=s1"
+    );
+    assert_eq!(
+        provider.attempts.load(Ordering::SeqCst),
+        0,
+        "the host must not open its own browser"
+    );
+    let id = start["id"].as_str().unwrap().to_string();
+
+    // An empty paste and an unknown attempt are refused before the provider sees them.
+    let req = json_request(
+        Method::POST,
+        &format!("/api/admin/login/{id}/complete"),
+        &json!({"redirect_url": "  "}),
+    );
+    let (status, _, _) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let req = json_request(
+        Method::POST,
+        "/api/admin/login/nope/complete",
+        &json!({"redirect_url": "http://127.0.0.1:1/callback?state=s1&code=c"}),
+    );
+    let (status, _, _) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // The provider's own refusal comes back with its code.
+    let req = json_request(
+        Method::POST,
+        &format!("/api/admin/login/{id}/complete"),
+        &json!({"redirect_url": "http://127.0.0.1:1/callback?state=other&code=c"}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["error"]["code"], "login_state_mismatch", "{value}");
+    assert!(provider.pastes.lock().unwrap().is_empty());
+
+    let req = json_request(
+        Method::POST,
+        &format!("/api/admin/login/{id}/complete"),
+        &json!({"redirect_url": "http://127.0.0.1:1/callback?state=s1&code=c"}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(provider.pastes.lock().unwrap().len(), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let req = request(Method::GET, &format!("/api/admin/login/{id}"));
+        let (_, _, body) = call(&harness.router, req).await;
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        if value["state"] == "done" {
+            assert!(value["account_id"].is_string());
+            break;
+        }
+        assert_eq!(value["state"], "pending", "{value}");
+        assert!(Instant::now() < deadline, "login never finished");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let req = request(Method::GET, "/api/admin/accounts");
+    let (_, _, body) = call(&harness.router, req).await;
+    let accounts: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(accounts.as_array().unwrap().len(), 1);
+    assert_eq!(accounts[0]["name"], "remote");
 }

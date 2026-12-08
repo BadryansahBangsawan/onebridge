@@ -281,6 +281,13 @@ export function UsagePage() {
   const shareTotal = u.by_provider.reduce((s, p) => s + p.tokens, 0);
   const shareByTokens = shareTotal > 0;
   const shareSum = shareByTokens ? shareTotal : u.by_provider.reduce((s, p) => s + p.requests, 0);
+  const shareValue = (p: { tokens: number; requests: number }) => (shareByTokens ? p.tokens : p.requests);
+  // Largest first, so the bar opens with its main segment and the list reads the same way.
+  const shareRows = [...u.by_provider].sort((a, b) => shareValue(b) - shareValue(a));
+  const shareLabel = (value: number) => {
+    const rate = shareSum > 0 ? value / shareSum : 0;
+    return value > 0 && rate < 0.01 ? "<1%" : formatPercent(rate);
+  };
 
   const heatmapDays = padHeatmapDays(
     (heatmap.data?.daily ?? u.daily).map((d) => ({ day: d.day, value: dayTotal(d) })),
@@ -451,28 +458,32 @@ export function UsagePage() {
                 role="img"
                 aria-label="Provider share"
               >
-                {u.by_provider.map((p) => {
-                  const pct = safeShare(shareByTokens ? p.tokens : p.requests, shareSum);
-                  return (
-                    <motion.div
-                      key={p.provider}
-                      initial={reduceMotion ? false : { scaleX: 0 }}
-                      animate={{ scaleX: 1 }}
-                      transition={{ duration: 0.55, ease: easeOutExpo }}
-                      className="h-full origin-left rounded-[5px]"
-                      style={{
-                        width: `${pct}%`,
-                        background: kindColor(providerKind(p.provider)),
-                      }}
-                      title={`${providerName(p.provider)}: ${formatPercent(
-                        shareSum > 0 ? (shareByTokens ? p.tokens : p.requests) / shareSum : 0,
-                      )}`}
-                    />
-                  );
-                })}
+                {shareRows
+                  .filter((p) => shareValue(p) > 0)
+                  .map((p) => {
+                    const pct = safeShare(shareValue(p), shareSum);
+                    return (
+                      <motion.div
+                        key={p.provider}
+                        initial={reduceMotion ? false : { scaleX: 0 }}
+                        animate={{ scaleX: 1 }}
+                        transition={{ duration: 0.55, ease: easeOutExpo }}
+                        className="h-full origin-left rounded-[5px]"
+                        style={{
+                          width: `${pct}%`,
+                          minWidth: 6,
+                          background: kindColor(providerKind(p.provider)),
+                        }}
+                        title={`${providerName(p.provider)}: ${shareLabel(shareValue(p))}`}
+                      />
+                    );
+                  })}
               </div>
-              <ul className="mt-3.5 flex flex-col gap-1.5 sm:mt-4 sm:gap-2">
-                {u.by_provider.map((p) => (
+              <ul
+                className="mt-3.5 flex flex-col gap-1.5 sm:mt-4 sm:gap-2"
+                aria-label="Provider share by provider"
+              >
+                {shareRows.map((p) => (
                   <li key={p.provider} className="flex items-center gap-2.5 py-0.5 text-[13px]">
                     <ProviderLogo kind={providerKind(p.provider)} name={providerName(p.provider)} size={24} />
                     <span className="min-w-0 flex-1 truncate font-medium text-fg">
@@ -482,7 +493,7 @@ export function UsagePage() {
                       {shareByTokens ? compact(p.tokens) : `${compact(p.requests)} req`}
                     </span>
                     <span className="w-11 text-right text-xs font-semibold text-fg num">
-                      {formatPercent(shareSum > 0 ? (shareByTokens ? p.tokens : p.requests) / shareSum : 0)}
+                      {shareLabel(shareValue(p))}
                     </span>
                   </li>
                 ))}
@@ -539,7 +550,7 @@ export function UsagePage() {
             </div>
             <div className="flex flex-1 flex-col">
               <div
-                className="flex h-[220px] items-end gap-[4px]"
+                className="flex min-h-[220px] flex-1 items-end gap-[4px]"
                 role="img"
                 aria-label={providerStack ? "Daily tokens stacked by provider" : "Daily token trend"}
               >

@@ -55,9 +55,24 @@ Open: the raw appeal link has no owner-only channel yet (`ChatError` has no fiel
 
 ## Linux host (checked 2026-12-08)
 
-- The provider itself reads no Keychain, agy profile or local file; the agy vault lease is macOS-only (`serve.rs` passes no vault off the Mac) and browser login is refused on a Linux host without `browser_login` (paste is the path). The default identity is `linux`/`amd64` (platform 3).
+- The provider itself reads no Keychain, agy profile or local file; the agy vault lease is macOS-only (`serve.rs` passes no vault off the Mac) and on a Linux host without `browser_login` Login with Google runs as the paste-back flow below (before 2026-12-09 it was refused there). The default identity is `linux`/`amd64` (platform 3).
 - To run it on bbserver it needs, in the same restart: `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`, a residential `ONEBRIDGE_EGRESS_ANTIGRAVITY` (without egress the daemon refuses to start, `egress_required`), and `antigravity` in `ONEBRIDGE_PROVIDERS`; accounts come by paste or peer, never `onebridge import --from agy` (that reads the Mac's profiles).
 - Owner decision 2026-12-08: Antigravity runs on the Mac (home egress, local agy profiles); the Mac LaunchAgent carries `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`.
+- Owner decision 2026-12-09: Antigravity also runs on bbserver, for 2 accounts added from the dashboard at onebridge.badry.engineer, with the home IP as egress (setup in the next section).
+
+## Sign in from another browser (2026-12-09)
+
+- A host without a display (no `browser_login`, such as bbserver) no longer refuses Login with Google for Antigravity. `Loginer::signs_in_remotely` is true for this provider, so `POST /api/admin/login/start` calls `start_remote` and answers `flow: "redirect"` with `auth_url`: the same consent URL, with `redirect_uri` `http://127.0.0.1:<random port 49152-65535>/callback` and a fresh `state`. The attempt lives 5 min (`LOGIN_TTL`).
+- The operator opens the link in any browser and signs in. Google then sends that browser to the loopback address, which does not load. The operator copies that address from the address bar and pastes it into the dashboard, which sends it to `POST /api/admin/login/{id}/complete` `{redirect_url}`. The bare query string (`code=…&state=…`) is accepted too.
+- `complete` checks that the attempt is still pending and that `state` matches, then exchanges the code through the provider egress (or the `proxy_url` given at start). The attempt finishes through the usual poll, so verify and save stay on one path. Errors: `login_paste_invalid` (not a callback address or no code), `login_state_mismatch`, `login_in_progress` (a paste is already being exchanged; the same code is never spent twice), `login_finished`, `login_not_found` / `404 not_found` (unknown or expired attempt), `login_timeout`; a Google `error=` parameter fails the attempt. Server-side, an empty `redirect_url` is `400 invalid_request` and a finished attempt is `409 login_finished`.
+- CLI: `onebridge login antigravity` on such a host prints the link and reads the pasted address from stdin.
+- Tests: `antigravity.rs::remote_login_completes_from_the_pasted_redirect_address`, `http.rs::a_headless_host_signs_in_from_any_browser_with_a_pasted_address`, web `AddAccountDialog.test.tsx`.
+
+**bbserver setup (2026-12-09, outside git).**
+- Egress through the home IP: the Mac LaunchAgent `engineer.badry.agy-egress-tunnel` keeps `ssh -N -R 127.0.0.1:20181 bbserver` open. That is a SOCKS proxy on bbserver's loopback whose traffic leaves through the Mac. The exit IP was checked to be the Mac's IP. Log: `~/.onebridge/logs/agy-egress-tunnel.log` on the Mac.
+- `~/apps/onebridge/onebridge.env` on bbserver: `antigravity` added to `ONEBRIDGE_PROVIDERS`, `ONEBRIDGE_EGRESS_ANTIGRAVITY=socks5h://127.0.0.1:20181`, and `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET` copied from the Mac LaunchAgent. Backup `onebridge.env.bak-20261209-agy`.
+- When the Mac sleeps or the tunnel drops, Antigravity requests on bbserver fail on egress; they never go out directly.
+- Do not use the same Google account in the agy CLI and in OneBridge at once.
 
 ## Latency and stability pass (round 5, 2026-12-08, v0.1.10)
 

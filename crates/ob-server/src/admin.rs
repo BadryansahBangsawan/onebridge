@@ -199,6 +199,17 @@ pub(crate) async fn login_cancel(State(ctx): State<Ctx>, Path(id): Path<String>)
     }
 }
 
+pub(crate) async fn login_complete(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    match ctx.surface.complete_login(&id, body).await {
+        Ok(()) => no_content(),
+        Err(error) => failure(error),
+    }
+}
+
 // --- models -------------------------------------------------------------------------------
 
 #[derive(Default, serde::Deserialize)]

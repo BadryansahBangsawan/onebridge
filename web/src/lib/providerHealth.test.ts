@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Account, Provider } from "./api";
 import {
+  cooldownReasonText,
   groupAccountsByProvider,
   hasActiveModelCooldown,
   isLoginFlowKind,
@@ -135,5 +136,18 @@ describe("hasActiveModelCooldown & summarizeProviderAccounts", () => {
     expect(grouped?.get("freecode")).toEqual([a1]);
     expect(grouped?.get("gemini")).toEqual([a2]);
     expect(groupAccountsByProvider(undefined)).toBeNull();
+  });
+});
+
+describe("cooldownReasonText", () => {
+  it("reads upstream cooldown codes as words", () => {
+    expect(cooldownReasonText("model_requires_credits")).toBe("needs credits");
+    expect(cooldownReasonText("rate_limited")).toBe("rate limited");
+    expect(cooldownReasonText("api_error")).toBe("upstream error");
+    expect(cooldownReasonText("daily_cap")).toBe("daily cap reached");
+  });
+
+  it("falls back to the code with spaces for one it does not know", () => {
+    expect(cooldownReasonText("some_new_code")).toBe("some new code");
   });
 });

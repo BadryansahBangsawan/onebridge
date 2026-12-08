@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { SettingsPage } from "../../routes/_app/settings";
 import { ShellContext } from "../shell/ShellContext";
+import { EgressSection } from "./EgressSection";
 import { R2Section, TelegramSection } from "./NotificationsSection";
 import { PeersSection } from "./PeersSection";
 import { SystemSection } from "./SystemSection";
@@ -207,6 +208,34 @@ describe("Settings sections", () => {
     await waitFor(() => expect(doctorCalls).toHaveLength(1));
     expect(await screen.findByText("Peer Mac")).toBeTruthy();
     expect(screen.getByText("Warnings")).toBeTruthy();
+  });
+
+  it("shows an egress the environment sets as read-only", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
+      if (url.includes("/api/admin/settings/egress"))
+        return json({
+          antigravity: { proxy_url_set: true, proxy_url_hint: null, source: "env" },
+          freepi: { proxy_url_set: true, proxy_url_hint: "1080", source: "settings" },
+        });
+      if (url.includes("/api/admin/providers"))
+        return json([
+          { id: "antigravity", kind: "antigravity" },
+          { id: "freepi", kind: "freepi" },
+        ]);
+      return json([]);
+    });
+
+    wrap(<EgressSection />);
+    expect(await screen.findByText("Set by ONEBRIDGE_EGRESS_ANTIGRAVITY")).toBeTruthy();
+    const envInput = screen.getByRole("textbox", { name: /Proxy URL for Antigravity/ }) as HTMLInputElement;
+    expect(envInput.disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Clear" })).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Clear" })).toHaveLength(1);
+    expect(screen.getByText("Proxy •••1080")).toBeTruthy();
+    expect(screen.getByText(/apply after OneBridge restarts/)).toBeTruthy();
   });
 
   it("switches across all 5 Settings tabs and opens API docs & curl dialog", async () => {

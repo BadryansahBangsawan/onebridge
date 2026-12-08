@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Model } from "../../lib/api";
 import { capLabels } from "../../lib/entities";
-import { EMPTY_MODEL_VIEW, filterModels, healthText, providerTabs, syncSummary } from "./catalog";
+import { EMPTY_MODEL_VIEW, filterModels, healthText, modelState, providerTabs, syncSummary } from "./catalog";
 
 function model(partial: Partial<Model> & Pick<Model, "id">): Model {
   return {
@@ -91,5 +91,40 @@ describe("healthText", () => {
   it("says an unchecked model is not checked yet", () => {
     const m = model({ id: "fake/model", health: "unknown", health_checked_ms: null, listed: false });
     expect(healthText(m, now)).toBe("Hidden · Not checked yet");
+  });
+});
+
+describe("modelState", () => {
+  const model = (patch: Partial<Model>): Model =>
+    ({
+      id: "p/m",
+      provider: "p",
+      upstream_id: "m",
+      status: "ok",
+      listed: true,
+      health: "healthy",
+      gone: false,
+      ...patch,
+    }) as Model;
+
+  it("says a hidden model is not ready, by its last check", () => {
+    expect(modelState(model({ listed: false, health: "unknown" }))).toEqual({
+      label: "Not checked",
+      tone: "neutral",
+    });
+    expect(modelState(model({ listed: false, health: "unhealthy" }))).toEqual({
+      label: "Failed check",
+      tone: "bad",
+    });
+  });
+
+  it("keeps the live router state first", () => {
+    expect(modelState(model({ gone: true, listed: false }))).toEqual({ label: "Gone", tone: "bad" });
+    expect(modelState(model({ status: "down", listed: false }))).toEqual({
+      label: "Not answering",
+      tone: "bad",
+    });
+    expect(modelState(model({ status: "limited" }))).toEqual({ label: "Rate-limited", tone: "warn" });
+    expect(modelState(model({}))).toEqual({ label: "Ready", tone: "ok" });
   });
 });

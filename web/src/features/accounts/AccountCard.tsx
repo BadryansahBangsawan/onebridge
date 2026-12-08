@@ -9,7 +9,7 @@ import {
   STATUS_TONE,
 } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
-import { hasActiveModelCooldown, isLoginFlowKind } from "../../lib/providerHealth";
+import { cooldownReasonText, hasActiveModelCooldown, isLoginFlowKind } from "../../lib/providerHealth";
 import { formatCountdown } from "../../lib/useNow";
 import { HoverCard } from "../../ui/motion";
 import { Pill } from "../../ui/Pill";
@@ -76,7 +76,12 @@ export function AccountCard({
   const canRelogin = isLoginFlowKind(kind);
   const modelCooling = hasActiveModelCooldown(a, now);
   const hasActiveCooldown = typeof a.cooldown_until_ms === "number" && (a.cooldown_until_ms > now || cooling);
-  const cooldownReason = a.cooldown_reason || a.status_reason;
+  const cooldownReason = a.cooldown_reason ? cooldownReasonText(a.cooldown_reason) : a.status_reason;
+  const coolingLabel = !modelCooling
+    ? "Cooling"
+    : a.cooldown_model
+      ? `${a.cooldown_model} cooling`
+      : "One model cooling";
   const resets = a.quota
     .map((q) => q.reset_at_ms)
     .filter((x): x is number => typeof x === "number" && x > now)
@@ -254,17 +259,17 @@ export function AccountCard({
         )}
 
         <div className="mt-auto flex items-center gap-2 border-t border-line/60 pt-2.5 text-xs text-fg-3">
-          <span className="min-w-0 flex-1 truncate">
+          <span className="line-clamp-2 min-w-0 flex-1 break-words">
             {hasActiveCooldown && a.cooldown_until_ms ? (
               <>
-                {modelCooling ? "Cooling (model)" : "Cooling"}{" "}
+                {coolingLabel}{" "}
                 <span className="num">
                   {a.cooldown_until_ms > now ? formatCountdown(a.cooldown_until_ms, now) : "0 s"}
                 </span>
                 {cooldownReason && (
                   <>
                     {" · "}
-                    <span className="text-warn" title={cooldownReason}>
+                    <span className="text-warn" title={a.cooldown_reason || cooldownReason}>
                       {cooldownReason}
                     </span>
                   </>

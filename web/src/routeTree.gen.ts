@@ -15,6 +15,7 @@ import { Route as AppIndexRouteImport } from './routes/_app/index'
 import { Route as AppAccountsRouteImport } from './routes/_app/accounts'
 import { Route as AppLogsRouteImport } from './routes/_app/logs'
 import { Route as AppModelsRouteImport } from './routes/_app/models'
+import { Route as AppOverviewRouteImport } from './routes/_app/overview'
 import { Route as AppProvidersRouteImport } from './routes/_app/providers'
 import { Route as AppRoutingRouteImport } from './routes/_app/routing'
 import { Route as AppSettingsRouteImport } from './routes/_app/settings'
@@ -49,6 +50,11 @@ const AppModelsRoute = AppModelsRouteImport.update({
   path: '/models',
   getParentRoute: () => AppRoute,
 } as any)
+const AppOverviewRoute = AppOverviewRouteImport.update({
+  id: '/overview',
+  path: '/overview',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppProvidersRoute = AppProvidersRouteImport.update({
   id: '/providers',
   path: '/providers',
@@ -76,6 +82,7 @@ export interface FileRoutesByFullPath {
   '/accounts': typeof AppAccountsRoute
   '/logs': typeof AppLogsRoute
   '/models': typeof AppModelsRoute
+  '/overview': typeof AppOverviewRoute
   '/providers': typeof AppProvidersRoute
   '/routing': typeof AppRoutingRoute
   '/settings': typeof AppSettingsRoute
@@ -86,6 +93,7 @@ export interface FileRoutesByTo {
   '/accounts': typeof AppAccountsRoute
   '/logs': typeof AppLogsRoute
   '/models': typeof AppModelsRoute
+  '/overview': typeof AppOverviewRoute
   '/providers': typeof AppProvidersRoute
   '/routing': typeof AppRoutingRoute
   '/settings': typeof AppSettingsRoute
@@ -99,6 +107,7 @@ export interface FileRoutesById {
   '/_app/accounts': typeof AppAccountsRoute
   '/_app/logs': typeof AppLogsRoute
   '/_app/models': typeof AppModelsRoute
+  '/_app/overview': typeof AppOverviewRoute
   '/_app/providers': typeof AppProvidersRoute
   '/_app/routing': typeof AppRoutingRoute
   '/_app/settings': typeof AppSettingsRoute
@@ -113,6 +122,7 @@ export interface FileRouteTypes {
     | '/accounts'
     | '/logs'
     | '/models'
+    | '/overview'
     | '/providers'
     | '/routing'
     | '/settings'
@@ -123,6 +133,7 @@ export interface FileRouteTypes {
     | '/accounts'
     | '/logs'
     | '/models'
+    | '/overview'
     | '/providers'
     | '/routing'
     | '/settings'
@@ -135,6 +146,7 @@ export interface FileRouteTypes {
     | '/_app/accounts'
     | '/_app/logs'
     | '/_app/models'
+    | '/_app/overview'
     | '/_app/providers'
     | '/_app/routing'
     | '/_app/settings'
@@ -191,6 +203,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppModelsRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/overview': {
+      id: '/_app/overview'
+      path: '/overview'
+      fullPath: '/overview'
+      preLoaderRoute: typeof AppOverviewRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/providers': {
       id: '/_app/providers'
       path: '/providers'
@@ -226,6 +245,7 @@ interface AppRouteChildren {
   AppAccountsRoute: typeof AppAccountsRoute
   AppLogsRoute: typeof AppLogsRoute
   AppModelsRoute: typeof AppModelsRoute
+  AppOverviewRoute: typeof AppOverviewRoute
   AppProvidersRoute: typeof AppProvidersRoute
   AppRoutingRoute: typeof AppRoutingRoute
   AppSettingsRoute: typeof AppSettingsRoute
@@ -237,6 +257,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppAccountsRoute: AppAccountsRoute,
   AppLogsRoute: AppLogsRoute,
   AppModelsRoute: AppModelsRoute,
+  AppOverviewRoute: AppOverviewRoute,
   AppProvidersRoute: AppProvidersRoute,
   AppRoutingRoute: AppRoutingRoute,
   AppSettingsRoute: AppSettingsRoute,

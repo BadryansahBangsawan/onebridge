@@ -24,6 +24,11 @@ export function KeysPanel() {
   const [creating, setCreating] = useState(false);
   const [rotating, setRotating] = useState<ApiKey | null>(null);
   const [revoking, setRevoking] = useState<ApiKey | null>(null);
+  const [showRevoked, setShowRevoked] = useState(false);
+  const revokedCount = keys.data?.filter((k) => k.revoked_at_ms !== null).length ?? 0;
+  const activeCount = (keys.data?.length ?? 0) - revokedCount;
+  // Revoked keys stay listed for the record, folded away so the live keys come first.
+  const shown = keys.data ? sortKeys(keys.data).filter((k) => showRevoked || k.revoked_at_ms === null) : [];
 
   const newKey = (
     <Button
@@ -50,7 +55,7 @@ export function KeysPanel() {
             <code className="text-fg-2">/p/:provider/v1</code> and <code className="text-fg-2">/mcp</code>.
           </p>
         </div>
-        {keys.data && keys.data.length > 0 && <div className="shrink-0">{newKey}</div>}
+        {activeCount > 0 && <div className="shrink-0">{newKey}</div>}
       </div>
 
       {keys.isPending && (
@@ -77,8 +82,19 @@ export function KeysPanel() {
 
       {keys.data && keys.data.length > 0 && (
         <div className="px-3 pb-3 sm:px-[22px] sm:pb-[22px]">
-          <ul className="flex flex-col gap-2" aria-label="API keys list">
-            {sortKeys(keys.data).map((k) => {
+          {activeCount === 0 && (
+            <div className="flex flex-col items-start gap-3 rounded-[13px] border border-dashed border-line px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <p className="text-sm font-medium text-fg">No active API keys</p>
+                <p className="mt-0.5 text-xs text-fg-3">
+                  Every key was revoked. Clients need a new one to connect.
+                </p>
+              </div>
+              {newKey}
+            </div>
+          )}
+          <ul className="flex flex-col gap-2 empty:hidden" aria-label="API keys list">
+            {shown.map((k) => {
               const revoked = k.revoked_at_ms !== null;
               const lastUsed = revoked
                 ? `Revoked ${formatDate(k.revoked_at_ms as number)}`
@@ -164,6 +180,16 @@ export function KeysPanel() {
               );
             })}
           </ul>
+          {revokedCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowRevoked((value) => !value)}
+              aria-expanded={showRevoked}
+              className="mt-2 rounded-[8px] px-1.5 py-1 text-xs font-medium text-fg-3 transition-colors hover:text-fg"
+            >
+              {showRevoked ? "Hide revoked" : `Show ${revokedCount} revoked`}
+            </button>
+          )}
         </div>
       )}
 

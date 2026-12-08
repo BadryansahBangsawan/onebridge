@@ -27,6 +27,34 @@ export function hasActiveModelCooldown(account: Account, now: number): boolean {
   );
 }
 
+const COOLDOWN_REASON: Record<string, string> = {
+  model_requires_credits: "needs credits",
+  insufficient_credits: "needs credits",
+  paid_model_auth_required: "needs credits",
+  rate_limited: "rate limited",
+  rate_limit_error: "rate limited",
+  daily_cap: "daily cap reached",
+  hourly_cap: "hourly cap reached",
+  hourly_ceiling: "hourly cap reached",
+  quota_exhausted: "out of quota",
+  insufficient_quota: "out of quota",
+  api_error: "upstream error",
+  upstream_error: "upstream error",
+  upstream_error_reply: "upstream error",
+  upstream_transport_error: "upstream not answering",
+  upstream_first_byte_timeout: "upstream not answering",
+  header_timeout: "upstream not answering",
+  upstream_empty_stream: "empty reply",
+  malformed_response: "unreadable reply",
+  upstream_parse_error: "unreadable reply",
+  model_at_capacity: "model at capacity",
+};
+
+/** The upstream code that opened a cooldown, in words for the account card. */
+export function cooldownReasonText(code: string): string {
+  return COOLDOWN_REASON[code] ?? code.replace(/_/g, " ");
+}
+
 /** Groups accounts by provider id, returning `null` while accounts have not loaded yet. */
 export function groupAccountsByProvider(
   accounts: readonly Account[] | undefined,

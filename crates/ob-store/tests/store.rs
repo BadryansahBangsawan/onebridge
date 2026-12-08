@@ -908,6 +908,26 @@ fn usage_days_follow_the_configured_zone_offset() {
 }
 
 #[test]
+fn daily_usage_counts_each_request_once_after_a_rollup() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let now = now_ms();
+    // Yesterday and today in the configured zone, both still inside the retention window,
+    // so the rollup copies them into usage_daily while their rows stay in `requests`.
+    assert!(store.log_request(request("r-yesterday", now - DAY_MS, 3)));
+    assert!(store.log_request(request("r-today", now, 5)));
+    store.close().expect("close");
+
+    let (store, _) = open_store(dir.path());
+    store.rollup_and_prune_in(30, now, 540).expect("rollup");
+    let rows = store.usage_days_at(3, None, 540).expect("usage days");
+    let requests: Vec<i64> = rows.iter().map(|row| row.requests).collect();
+    assert_eq!(requests, vec![0, 1, 1], "{rows:?}");
+    let tokens_in: i64 = rows.iter().map(|row| row.tokens_in).sum();
+    assert_eq!(tokens_in, 8);
+}
+
+#[test]
 fn a_plain_egress_proxy_is_sealed_when_the_store_opens() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, _) = open_store(dir.path());

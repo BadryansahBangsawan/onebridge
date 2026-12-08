@@ -108,9 +108,35 @@ pub async fn run(cli: &Cli) -> Result<()> {
     let store = Store::open(&home.db(), key).context("start: store")?;
 
     // The store may hold dashboard-edited settings that outrank defaults.
-    let config = Config::load(cli, Some(&StoreSettings(store.clone())))
+    let mut config = Config::load(cli, Some(&StoreSettings(store.clone())))
         .context("start: config (settings)")?;
+    apply_stored_egress(&mut config, &store);
     serve_with(config, &home, store).await
+}
+
+/// Egress saved in Settings → Egress, for each provider the environment leaves unset: an
+/// `ONEBRIDGE_EGRESS_<PROVIDER>` value always wins. Read once at start, like the environment.
+fn apply_stored_egress(config: &mut Config, store: &Store) {
+    let Ok(Some(serde_json::Value::Object(stored))) = store.setting("egress") else {
+        return;
+    };
+    for provider in stored.keys() {
+        if config.egress.contains_key(provider) {
+            continue;
+        }
+        let Ok(Some(secret)) = store.secret_setting(&format!("egress.{provider}")) else {
+            continue;
+        };
+        if let Some(url) = secret.expose_str().filter(|url| !url.is_empty()) {
+            config.egress.insert(
+                provider.clone(),
+                crate::config::Value {
+                    value: url.to_string(),
+                    origin: crate::config::Origin::Settings,
+                },
+            );
+        }
+    }
 }
 
 async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
@@ -155,6 +181,12 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
             KeySource::File(path) => Some(path.display().to_string()),
             KeySource::Keychain => None,
         },
+        egress_env: config
+            .egress
+            .iter()
+            .filter(|(_, value)| value.origin != crate::config::Origin::Settings)
+            .map(|(provider, _)| provider.clone())
+            .collect(),
     };
     let ready = Arc::new(AtomicBool::new(false));
 
@@ -205,9 +237,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         Arc::new(crate::notify::HttpTelegram::new()),
         Arc::new(crate::notify::StoreNotificationState::new(store.clone())),
     ));
-    let utc_offset_minutes = jiff::tz::TimeZone::get(&config.tz.value)
-        .map(|tz| tz.to_offset(jiff::Timestamp::now()).seconds())
-        .unwrap_or(0);
+    let utc_offset_minutes = utc_offset_minutes(&config.tz.value, jiff::Timestamp::now());
     let surface = Surface::assemble(Assembly {
         store: store.clone(),
         events: Arc::new(events.clone()),
@@ -1126,10 +1156,26 @@ fn timestamp(ms: Option<i64>) -> String {
         .unwrap_or_else(|_| ms.to_string())
 }
 
+/// The zone's UTC offset at `now`, in minutes; 0 for an unknown zone.
+fn utc_offset_minutes(zone: &str, now: jiff::Timestamp) -> i32 {
+    jiff::tz::TimeZone::get(zone)
+        .map(|tz| tz.to_offset(now).seconds() / 60)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ob_core::Secret;
+
+    #[test]
+    fn the_zone_offset_is_in_minutes() {
+        let now = jiff::Timestamp::now();
+        assert_eq!(utc_offset_minutes("Asia/Jayapura", now), 540);
+        assert_eq!(utc_offset_minutes("Asia/Kolkata", now), 330);
+        assert_eq!(utc_offset_minutes("UTC", now), 0);
+        assert_eq!(utc_offset_minutes("Not/AZone", now), 0);
+    }
 
     #[test]
     fn scopes_parse_from_the_cli_spelling() {
@@ -1197,6 +1243,52 @@ mod tests {
     fn a_secret_is_never_printed() {
         let secret = Secret::new(b"super-secret".to_vec());
         assert_eq!(format!("{secret:?}"), "Secret(12 bytes)");
+    }
+
+    #[test]
+    fn dashboard_egress_applies_where_the_environment_sets_none() {
+        let mut config = Config::from_layers(
+            &crate::config::Layers {
+                cli: std::collections::BTreeMap::new(),
+                env: [(
+                    "ONEBRIDGE_EGRESS_ANTIGRAVITY".to_string(),
+                    "socks5h://127.0.0.1:20181".to_string(),
+                )]
+                .into(),
+                file: std::collections::BTreeMap::new(),
+                settings: None,
+            },
+            PathBuf::from("/tmp/home"),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        for (provider, url) in [
+            ("antigravity", "http://stored.example:1"),
+            ("freepi", "socks5h://127.0.0.1:1080"),
+        ] {
+            store
+                .set_secret_setting(
+                    &format!("egress.{provider}"),
+                    &Secret::new(url.as_bytes().to_vec()),
+                )
+                .unwrap();
+        }
+        store
+            .set_setting(
+                "egress",
+                &serde_json::json!({"antigravity": {}, "freepi": {}}),
+            )
+            .unwrap();
+
+        apply_stored_egress(&mut config, &store);
+
+        let antigravity = &config.egress["antigravity"];
+        assert_eq!(antigravity.value, "socks5h://127.0.0.1:20181");
+        assert_eq!(antigravity.origin, crate::config::Origin::Env);
+        let freepi = &config.egress["freepi"];
+        assert_eq!(freepi.value, "socks5h://127.0.0.1:1080");
+        assert_eq!(freepi.origin, crate::config::Origin::Settings);
     }
 
     fn test_store(dir: &Path) -> Store {
