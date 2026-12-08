@@ -6,26 +6,30 @@ import {
   ChevronRight,
   Pause,
   Play,
+  Repeat2,
   ScrollText,
   Search,
   SlidersHorizontal,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type RequestRow } from "../../lib/api";
+import type { RequestRow } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
 import { providersQuery, requestFacetsQuery } from "../../lib/queries";
 import { subscribeRequests } from "../../lib/stream";
 import { useMediaQuery } from "../../lib/useMediaQuery";
 import { Button } from "../../ui/Button";
+import { AnimatePresence, easeOutExpo, motion, Reveal } from "../../ui/motion";
 import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
 import { Segmented } from "../../ui/Segmented";
 import { Empty, ErrorState, Skeleton } from "../../ui/States";
 import { LiveBadge } from "../shell/LiveBadge";
 import { useShell } from "../shell/ShellContext";
+import { logsApi } from "./api";
 import {
   DEFAULT_LOG_SEARCH,
+  extraFilterCount,
   fromDateTimeLocal,
   hasFilters,
   type LogSearchState,
@@ -53,11 +57,14 @@ const SELECT_CLASS =
 export function LogsPage() {
   const { host } = useShell();
   const hostKey = host?.peerId ?? "";
-  const [state, setState] = useState<LogSearchState>(() => parseLogSearchParams(window.location.search));
-  const [searchInput, setSearchInput] = useState(() => parseLogSearchParams(window.location.search).q);
+  const initialState = useMemo(() => parseLogSearchParams(window.location.search), []);
+  const [state, setState] = useState<LogSearchState>(initialState);
+  const [searchInput, setSearchInput] = useState(initialState.q);
+  const [moreFiltersOpen, setMoreFiltersOpen] = useState(() => extraFilterCount(initialState) > 0);
   const [live, setLive] = useState(true);
   const [liveRows, setLiveRows] = useState<RequestRow[]>([]);
   const [selected, setSelected] = useState<RequestRow | null>(null);
+  const [detailDismissed, setDetailDismissed] = useState(false);
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const desktop = useMediaQuery("(min-width: 1280px)");
@@ -67,6 +74,7 @@ export function LogsPage() {
       const next = parseLogSearchParams(window.location.search);
       setState(next);
       setSearchInput(next.q);
+      if (extraFilterCount(next) > 0) setMoreFiltersOpen(true);
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -107,6 +115,7 @@ export function LogsPage() {
           account_id: state.account_id,
           key_id: state.key_id,
           error_code: state.error_code,
+          failovers_only: state.failovers_only,
         },
         {
           since_ms: timeBounds.since_ms,
@@ -138,12 +147,13 @@ export function LogsPage() {
   useEffect(() => {
     setLiveRows([]);
     setSelected(null);
+    setDetailDismissed(false);
     setMobileDetailOpen(false);
   }, [appliedKey, hostKey]);
 
   const log = useInfiniteQuery({
     queryKey: ["requests", applied],
-    queryFn: ({ pageParam }) => api.requests.list({ ...applied, cursor: pageParam, limit: 100 }),
+    queryFn: ({ pageParam }) => logsApi.list({ ...applied, cursor: pageParam, limit: 100 }),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor ?? undefined,
     staleTime: 5_000,
@@ -161,10 +171,15 @@ export function LogsPage() {
   }, [liveRows, log.data]);
 
   useEffect(() => {
-    if (desktop && rows.length > 0 && (!selected || !rows.some((r) => r.id === selected.id))) {
+    if (
+      desktop &&
+      !detailDismissed &&
+      rows.length > 0 &&
+      (!selected || !rows.some((r) => r.id === selected.id))
+    ) {
       setSelected(rows[0] ?? null);
     }
-  }, [desktop, rows, selected]);
+  }, [desktop, detailDismissed, rows, selected]);
 
   const accountOptions = useMemo(() => {
     const list = facets.data?.accounts ?? [];
@@ -196,6 +211,8 @@ export function LogsPage() {
     state.since_ms !== undefined ||
     state.until_ms !== undefined;
   const errorsOnly = state.status === "error";
+  const moreCount = extraFilterCount(state);
+  const quickRange = state.range === "all" || state.range === "custom" ? "" : state.range;
 
   function clearFilters(resetRange: TimeRange = "24h") {
     setState({ ...DEFAULT_LOG_SEARCH, range: resetRange });
@@ -217,28 +234,34 @@ export function LogsPage() {
     });
   }
 
+  const headerBadge = live ? (
+    <LiveBadge className="h-[26px] px-2.5" />
+  ) : (
+    <span className="inline-flex h-[26px] items-center gap-1.5 rounded-full border border-line bg-panel-2 px-2.5 text-xs font-medium text-fg-3">
+      <span aria-hidden className="size-1.5 rounded-full bg-fg-4" />
+      Tail paused
+    </span>
+  );
+
   const headerActions = (
     <>
-      <LiveBadge className="h-[30px] px-2.5" />
       <div className="hidden md:block">
         <Segmented
           ariaLabel="Log timeframe"
-          value={state.range}
-          onChange={changeRange}
+          value={quickRange}
+          onChange={(v) => changeRange(v as TimeRange)}
           options={[
             { value: "15m", label: "15m" },
             { value: "1h", label: "1h" },
             { value: "24h", label: "24h" },
             { value: "7d", label: "7d" },
-            { value: "all", label: "All" },
-            { value: "custom", label: "Custom" },
           ]}
         />
       </div>
       <Button
         variant={live ? "secondary" : "primary"}
         onClick={() => setLive((v) => !v)}
-        aria-pressed={live}
+        aria-pressed={!live}
         className="hidden sm:inline-flex"
       >
         {live ? <Pause size={14} /> : <Play size={14} />}
@@ -248,7 +271,7 @@ export function LogsPage() {
         variant={live ? "secondary" : "primary"}
         size="icon"
         onClick={() => setLive((v) => !v)}
-        aria-pressed={live}
+        aria-pressed={!live}
         aria-label={live ? "Pause tail" : "Resume tail"}
         className="sm:hidden"
       >
@@ -259,14 +282,14 @@ export function LogsPage() {
 
   return (
     <Page>
-      <PageHeader title="Logs" actions={headerActions} />
+      <PageHeader title="Logs" badge={headerBadge} actions={headerActions} />
 
-      <div className="mb-4 flex flex-col gap-2.5">
+      <Reveal className="mb-4 flex flex-col gap-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <div
             className={`${
               mobileSearchOpen || searchInput ? "block" : "hidden"
-            } relative w-full min-w-0 sm:block sm:w-[270px] sm:flex-none`}
+            } relative w-full min-w-0 sm:block sm:min-w-[240px] sm:flex-1`}
           >
             <Search
               size={14}
@@ -277,7 +300,7 @@ export function LogsPage() {
               type="search"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Search request ID or model"
+              placeholder="Search request ID, model, or error code..."
               aria-label="Search requests"
               className="h-[38px] w-full rounded-xl border border-line bg-panel pr-8 pl-9 text-[13px] placeholder:text-fg-3 focus:border-lime/50 focus:outline-none"
             />
@@ -297,11 +320,11 @@ export function LogsPage() {
           </div>
 
           <div className="flex w-full flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 sm:w-auto sm:flex-wrap sm:gap-2 sm:overflow-visible sm:pb-0">
-            <label className="sr-only" htmlFor="log-range">
-              Date range
+            <label className="sr-only" htmlFor="log-range-mobile">
+              Quick range
             </label>
             <select
-              id="log-range"
+              id="log-range-mobile"
               value={state.range}
               onChange={(e) => changeRange(e.target.value as TimeRange)}
               className={`${SELECT_CLASS} md:hidden`}
@@ -365,38 +388,52 @@ export function LogsPage() {
               ))}
             </select>
 
-            <label className="sr-only" htmlFor="log-status">
-              Status
-            </label>
-            <select
-              id="log-status"
-              value={state.status}
-              onChange={(e) => setState((s) => ({ ...s, status: e.target.value }))}
-              className={SELECT_CLASS}
+            <button
+              type="button"
+              aria-pressed={state.failovers_only}
+              onClick={() => setState((s) => ({ ...s, failovers_only: !s.failovers_only }))}
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[13px] font-medium transition-colors sm:h-[38px] sm:rounded-xl ${
+                state.failovers_only
+                  ? "border-warn/40 bg-warn/14 text-warn"
+                  : "border-line bg-panel text-fg-2 hover:border-line-2 hover:text-fg"
+              }`}
             >
-              {STATUS_OPTIONS.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
+              <Repeat2 size={14} />
+              Failovers
+            </button>
 
-            <label className="sr-only" htmlFor="log-error-code">
-              Error code
-            </label>
-            <select
-              id="log-error-code"
-              value={state.error_code}
-              onChange={(e) => setState((s) => ({ ...s, error_code: e.target.value }))}
-              className={SELECT_CLASS}
+            <button
+              type="button"
+              aria-pressed={errorsOnly}
+              onClick={() => setState((s) => ({ ...s, status: s.status === "error" ? "" : "error" }))}
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[13px] font-medium transition-colors sm:h-[38px] sm:rounded-xl ${
+                errorsOnly
+                  ? "border-bad/50 bg-bad/20 text-bad"
+                  : "border-bad/30 bg-bad/10 text-bad hover:bg-bad/16"
+              }`}
             >
-              <option value="">All errors</option>
-              {errorCodeOptions.map((code) => (
-                <option key={code} value={code}>
-                  {code}
-                </option>
-              ))}
-            </select>
+              <AlertCircle size={14} />
+              Errors only
+            </button>
+
+            <button
+              type="button"
+              aria-expanded={moreFiltersOpen}
+              onClick={() => setMoreFiltersOpen((v) => !v)}
+              className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-3 text-[13px] font-medium transition-colors sm:h-[38px] sm:rounded-xl ${
+                moreFiltersOpen || moreCount > 0
+                  ? "border-lime/40 bg-lime/10 text-lime"
+                  : "border-line bg-panel text-fg-2 hover:border-line-2 hover:text-fg"
+              }`}
+            >
+              <SlidersHorizontal size={13} />
+              <span>More filters</span>
+              {moreCount > 0 && (
+                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-lime px-1 text-[10.5px] font-bold text-ink num">
+                  {moreCount}
+                </span>
+              )}
+            </button>
 
             <button
               type="button"
@@ -407,54 +444,111 @@ export function LogsPage() {
             >
               <Search size={13} />
             </button>
-
-            <button
-              type="button"
-              aria-pressed={errorsOnly}
-              onClick={() => setState((s) => ({ ...s, status: s.status === "error" ? "" : "error" }))}
-              className={`hidden h-[38px] shrink-0 items-center gap-2 rounded-xl px-3 text-[13px] font-medium transition-colors sm:inline-flex ${
-                errorsOnly ? "bg-bad/18 text-bad" : "bg-bad/12 text-bad hover:bg-bad/16"
-              }`}
-            >
-              <AlertCircle size={14} />
-              Errors only
-            </button>
           </div>
 
           {filtered && (
             <Button size="sm" variant="ghost" onClick={() => clearFilters("24h")}>
-              <SlidersHorizontal size={13} />
+              <X size={13} />
               Clear
             </Button>
           )}
         </div>
 
-        {state.range === "custom" && (
-          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-line bg-panel px-3 py-2 text-xs">
-            <Calendar size={14} className="shrink-0 text-fg-3" aria-hidden />
-            <label className="flex items-center gap-1.5 text-fg-3" htmlFor="log-since">
-              <span>From</span>
-              <input
-                id="log-since"
-                type="datetime-local"
-                value={toDateTimeLocal(state.since_ms)}
-                onChange={(e) => setState((s) => ({ ...s, since_ms: fromDateTimeLocal(e.target.value) }))}
-                className="h-8 rounded-lg border border-line-2 bg-panel-2 px-2.5 text-xs text-fg num focus:border-lime/50 focus:outline-none"
-              />
-            </label>
-            <label className="flex items-center gap-1.5 text-fg-3" htmlFor="log-until">
-              <span>To</span>
-              <input
-                id="log-until"
-                type="datetime-local"
-                value={toDateTimeLocal(state.until_ms)}
-                onChange={(e) => setState((s) => ({ ...s, until_ms: fromDateTimeLocal(e.target.value) }))}
-                className="h-8 rounded-lg border border-line-2 bg-panel-2 px-2.5 text-xs text-fg num focus:border-lime/50 focus:outline-none"
-              />
-            </label>
-          </div>
+        {moreFiltersOpen && (
+          <motion.div
+            initial={{ opacity: 0, y: -6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.18, ease: easeOutExpo }}
+            className="flex flex-wrap items-center gap-2.5 rounded-2xl border border-line bg-panel px-3.5 py-3 text-xs"
+            aria-label="More filters"
+          >
+            <div className="flex items-center gap-2">
+              <label className="text-fg-3" htmlFor="log-status">
+                Status
+              </label>
+              <select
+                id="log-status"
+                aria-label="Status"
+                value={state.status}
+                onChange={(e) => setState((s) => ({ ...s, status: e.target.value }))}
+                className="h-9 rounded-xl border border-line-2 bg-panel-2 pl-3 pr-8 text-[12.5px] text-fg focus:border-lime/50 focus:outline-none"
+              >
+                {STATUS_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <label className="text-fg-3" htmlFor="log-error-code">
+                Error code
+              </label>
+              <select
+                id="log-error-code"
+                aria-label="Error code"
+                value={state.error_code}
+                onChange={(e) => setState((s) => ({ ...s, error_code: e.target.value }))}
+                className="h-9 rounded-xl border border-line-2 bg-panel-2 pl-3 pr-8 text-[12.5px] text-fg focus:border-lime/50 focus:outline-none"
+              >
+                <option value="">All errors</option>
+                {errorCodeOptions.map((code) => (
+                  <option key={code} value={code}>
+                    {code}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <label className="text-fg-3" htmlFor="log-date-range">
+                Date range
+              </label>
+              <select
+                id="log-date-range"
+                aria-label="Date range"
+                value={state.range}
+                onChange={(e) => changeRange(e.target.value as TimeRange)}
+                className="h-9 rounded-xl border border-line-2 bg-panel-2 pl-3 pr-8 text-[12.5px] text-fg focus:border-lime/50 focus:outline-none"
+              >
+                <option value="15m">Last 15m</option>
+                <option value="1h">Last 1h</option>
+                <option value="24h">Last 24h</option>
+                <option value="7d">Last 7d</option>
+                <option value="all">All time</option>
+                <option value="custom">Custom…</option>
+              </select>
+            </div>
+
+            {state.range === "custom" && (
+              <div className="flex flex-wrap items-center gap-2 border-l border-line pl-2.5">
+                <Calendar size={14} className="shrink-0 text-fg-3" aria-hidden />
+                <label className="flex items-center gap-1.5 text-fg-3" htmlFor="log-since">
+                  <span>From</span>
+                  <input
+                    id="log-since"
+                    type="datetime-local"
+                    value={toDateTimeLocal(state.since_ms)}
+                    onChange={(e) => setState((s) => ({ ...s, since_ms: fromDateTimeLocal(e.target.value) }))}
+                    className="h-8 rounded-lg border border-line-2 bg-panel-2 px-2.5 text-xs text-fg num focus:border-lime/50 focus:outline-none"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5 text-fg-3" htmlFor="log-until">
+                  <span>To</span>
+                  <input
+                    id="log-until"
+                    type="datetime-local"
+                    value={toDateTimeLocal(state.until_ms)}
+                    onChange={(e) => setState((s) => ({ ...s, until_ms: fromDateTimeLocal(e.target.value) }))}
+                    className="h-8 rounded-lg border border-line-2 bg-panel-2 px-2.5 text-xs text-fg num focus:border-lime/50 focus:outline-none"
+                  />
+                </label>
+              </div>
+            )}
+          </motion.div>
         )}
-      </div>
+      </Reveal>
 
       {log.isPending && (
         <section className="panel p-4" role="status" aria-label="Loading requests">
@@ -496,19 +590,26 @@ export function LogsPage() {
       )}
 
       {log.isSuccess && rows.length > 0 && (
-        <div className="grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
+        <div
+          className={`grid items-stretch gap-4 ${
+            selected ? "xl:grid-cols-[minmax(0,1fr)_368px]" : "grid-cols-1"
+          }`}
+        >
           <RequestTable
             rows={rows}
             selectedId={selected?.id}
             onSelect={(row) => {
               setSelected(row);
+              setDetailDismissed(false);
               if (!desktop) setMobileDetailOpen(true);
             }}
             footer={
               <div className="flex items-center justify-between gap-2 text-xs text-fg-3">
-                <span className="num">
-                  Showing 1–{rows.length.toLocaleString("en")}
-                  {log.hasNextPage ? "+" : ""}
+                <span className="flex items-center gap-2 num">
+                  {live && <span aria-hidden className="size-1.5 rounded-full bg-ok" />}
+                  {live
+                    ? `Tailing · ${liveRows.length} new · Showing 1–${rows.length.toLocaleString("en")}${log.hasNextPage ? "+" : ""} · buffer 500 max`
+                    : `Paused · Showing 1–${rows.length.toLocaleString("en")}${log.hasNextPage ? "+" : ""}`}
                 </span>
                 <div className="flex items-center gap-1.5">
                   <button
@@ -534,11 +635,27 @@ export function LogsPage() {
             }
           />
 
-          {selected && (
-            <aside className="panel hidden flex-col p-[22px] xl:flex" aria-label="Request details">
-              <RequestDetailBody row={selected} onClose={() => setSelected(null)} />
-            </aside>
-          )}
+          <AnimatePresence initial={false}>
+            {selected && (
+              <motion.aside
+                key="logs-detail-panel"
+                initial={{ opacity: 0, x: 16 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 16 }}
+                transition={{ duration: 0.22, ease: easeOutExpo }}
+                className="panel hidden flex-col p-[22px] xl:flex"
+                aria-label="Request details"
+              >
+                <RequestDetailBody
+                  row={selected}
+                  onClose={() => {
+                    setSelected(null);
+                    setDetailDismissed(true);
+                  }}
+                />
+              </motion.aside>
+            )}
+          </AnimatePresence>
         </div>
       )}
 
