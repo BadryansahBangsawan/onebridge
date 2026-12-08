@@ -3,6 +3,7 @@ import { Plus, ShieldCheck, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../lib/api";
 import { aliasesQuery, autoProfilesQuery, combosQuery, modelsQuery } from "../../lib/queries";
+import { useMediaQuery } from "../../lib/useMediaQuery";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Dialog } from "../../ui/Dialog";
@@ -68,6 +69,10 @@ export function RoutingPage() {
 
   const selectedCombo =
     editing && editing !== "new" ? (comboList.find((c) => c.name === editing) ?? null) : null;
+  // Wide screens edit in the inline column. The modal is only for narrower screens: a modal
+  // <dialog> makes the rest of the page inert even when CSS hides it.
+  const wide = useMediaQuery("(min-width: 1280px)");
+  const modalEditorOpen = !wide && mobileEditorOpen && (editing === "new" || selectedCombo !== null);
 
   function openNewCombo() {
     setTab("combos");
@@ -231,12 +236,12 @@ export function RoutingPage() {
       {/* Mobile / tablet modal for editing or creating a combo (when xl right column is hidden) */}
       <div className="xl:hidden">
         <Dialog
-          open={mobileEditorOpen && (editing === "new" || selectedCombo !== null)}
+          open={modalEditorOpen}
           onClose={() => setMobileEditorOpen(false)}
           title={editing === "new" ? "New combo" : `Edit combo:${selectedCombo?.name ?? ""}`}
           width={560}
         >
-          {mobileEditorOpen && (editing === "new" || selectedCombo !== null) && (
+          {modalEditorOpen && (
             <ComboEditorForm
               key={`modal-${editing === "new" ? "new" : selectedCombo?.name}`}
               initial={editing === "new" ? null : selectedCombo}

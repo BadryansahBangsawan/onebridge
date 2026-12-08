@@ -12,6 +12,20 @@ beforeAll(() => {
   HTMLDialogElement.prototype.close = function close() {
     this.removeAttribute("open");
   };
+  // jsdom has no matchMedia; these tests run as a wide (desktop) screen.
+  Object.defineProperty(window, "matchMedia", {
+    writable: true,
+    value: (query: string) => ({
+      matches: true,
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    }),
+  });
 });
 
 afterEach(() => {
@@ -254,5 +268,50 @@ describe("RoutingPage", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: "Global Failover Policy" }));
     await waitFor(() => expect(screen.getByText(/isn't exposed on this host version yet/i)).toBeTruthy());
+  });
+
+  it("opens the combo editor without a modal on wide screens, so the inline editor takes input", async () => {
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn((query: string) => ({
+        matches: query === "(min-width: 1280px)",
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "/api/admin/routing/policy") return jsonReply(404);
+        if (input.startsWith("/api/admin/usage")) return jsonReply(200, { rows: [] });
+        return jsonReply(200, []);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <RoutingPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getAllByRole("button", { name: "New combo" }).length).toBeGreaterThan(0),
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "New combo" })[0] as HTMLElement);
+
+    await waitFor(() => expect(screen.getAllByRole("textbox", { name: "Name" }).length).toBeGreaterThan(0));
+    // A modal <dialog> makes the rest of the page inert even when CSS hides it, so on a wide
+    // screen the hidden mobile editor must stay closed.
+    expect(container.ownerDocument.querySelector("dialog[open]")).toBeNull();
   });
 });
