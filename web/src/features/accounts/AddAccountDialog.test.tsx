@@ -207,7 +207,7 @@ describe("AddAccountDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "freecode" }));
     fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "fc-work" } });
     fireEvent.change(screen.getByLabelText(/^Group/i), { target: { value: "team" } });
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to freecode" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to FreeCode" }));
 
     await waitFor(() => expect(screen.getByText("BRAW2EDC")).toBeTruthy());
     expect(screen.getByRole("link", { name: /Open verification page/i }).getAttribute("href")).toBe(
@@ -389,7 +389,7 @@ describe("AddAccountDialog", () => {
     renderDialog();
     fireEvent.click(screen.getByRole("button", { name: "freecode" }));
     fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "fc-exp-name" } });
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to freecode" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to FreeCode" }));
 
     await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/This attempt expired/i));
     expect((screen.getByLabelText(/Account name/i) as HTMLInputElement).value).toBe("fc-exp-name");
