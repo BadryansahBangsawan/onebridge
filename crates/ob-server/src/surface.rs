@@ -2631,7 +2631,12 @@ impl Surface {
                 Err(_) => warn!(provider = id, "catalog sync timed out for an account"),
             }
         }
-        answered.then(|| (merged.into_values().collect(), ob_store::CatalogSource::Account))
+        answered.then(|| {
+            (
+                merged.into_values().collect(),
+                ob_store::CatalogSource::Account,
+            )
+        })
     }
 
     async fn sync_catalog(&self, provider: Option<&str>) -> Result<Value, ApiError> {
