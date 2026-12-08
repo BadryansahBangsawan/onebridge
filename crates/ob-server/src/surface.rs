@@ -1067,7 +1067,7 @@ impl Surface {
         models: &[ob_store::ModelRow],
         stats: &HashMap<String, Value>,
     ) -> Value {
-        self.provider_json(
+        let mut value = self.provider_json(
             &row.id,
             "openai-compat",
             row.display.as_deref().unwrap_or(&row.id),
@@ -1077,7 +1077,9 @@ impl Surface {
             models,
             None,
             stats.get(&row.id),
-        )
+        );
+        value["unknown_models"] = json!(row.mode);
+        value
     }
 
     #[expect(
@@ -1192,14 +1194,8 @@ impl Surface {
     }
 
     pub async fn add_provider(&self, body: Value) -> Result<Value, ApiError> {
-        let body: AddProvider = serde_json::from_value(body)
-            .map_err(|error| ApiError::invalid(format!("invalid provider: {error}")))?;
-        let id = body.id.trim().to_string();
-        if id.is_empty() || id.contains('/') {
-            return Err(ApiError::invalid(
-                "id must be non-empty and must not contain '/'",
-            ));
-        }
+        let input = parse_provider_input(body)?;
+        let id = input.id.clone();
         if let Some(clash) = self.reserved_id(&id) {
             return Err(ApiError::new(400, "id_reserved", clash));
         }
@@ -1208,58 +1204,16 @@ impl Surface {
                 "provider id `{id}` is already in use"
             )));
         }
-        let auth = match body.auth.as_deref().unwrap_or("none") {
-            "bearer" => "bearer",
-            "header" => "header",
-            "none" => "none",
-            other => {
-                return Err(ApiError::invalid(format!(
-                    "auth must be bearer, header or none, not `{other}`"
-                )));
-            }
-        };
-        if auth != "none" && body.secret.is_none() {
-            return Err(ApiError::invalid("secret is required for this auth kind"));
-        }
-        if auth == "header" && body.auth_header.as_deref().unwrap_or("").is_empty() {
-            return Err(ApiError::invalid("auth_header is required for header auth"));
-        }
-        let base_url = body.base_url.trim().trim_end_matches('/').to_string();
-        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
-            return Err(ApiError::invalid("base_url must be an http(s) URL"));
-        }
-        let model_source = match body.model_source.as_deref().unwrap_or("fetch") {
-            "fetch" => "fetch",
-            "static" => "static",
-            other => {
-                return Err(ApiError::invalid(format!(
-                    "model_source must be fetch or static, not `{other}`"
-                )));
-            }
-        };
-        if model_source == "static" && body.models.as_deref().unwrap_or(&[]).is_empty() {
-            return Err(ApiError::invalid(
-                "models are required for model_source static",
-            ));
-        }
-        let models: Vec<String> = body
-            .models
-            .unwrap_or_default()
-            .into_iter()
-            .map(|model| model.trim().to_string())
-            .filter(|model| !model.is_empty())
-            .collect();
-        let secret = body.secret.map(Secret::new);
         let spec = InstanceSpec {
             id: id.clone(),
-            base_url: base_url.clone(),
-            auth_kind: auth.to_string(),
-            auth_header: body.auth_header.clone(),
-            secret: secret.clone(),
-            headers: body.headers.clone().unwrap_or_default(),
-            model_source: model_source.to_string(),
-            models: models.clone(),
-            mode: "passthrough".to_string(),
+            base_url: input.base_url.clone(),
+            auth_kind: input.auth.clone(),
+            auth_header: input.auth_header.clone(),
+            secret: input.secret.clone(),
+            headers: input.headers.clone(),
+            model_source: input.model_source.clone(),
+            models: input.models.clone(),
+            mode: input.mode.clone(),
             egress: None,
         };
         let factory =
@@ -1270,19 +1224,19 @@ impl Surface {
         let row = NewProviderInstance {
             id: id.clone(),
             kind: "openai-compat".to_string(),
-            base_url,
-            auth_kind: auth.to_string(),
-            auth_header: spec.auth_header.clone(),
-            secret,
-            headers: spec.headers.clone(),
-            model_source: model_source.to_string(),
-            models: models.clone(),
-            mode: "passthrough".to_string(),
+            base_url: input.base_url.clone(),
+            auth_kind: input.auth.clone(),
+            auth_header: input.auth_header.clone(),
+            secret: input.secret.clone(),
+            headers: input.headers.clone(),
+            model_source: input.model_source.clone(),
+            models: input.models.clone(),
+            mode: input.mode.clone(),
             egress: None,
             rpm: None,
             concurrency: None,
             disabled: false,
-            display: body.display.clone(),
+            display: input.display.clone(),
         };
         self.inner.store.upsert_provider_instance(row)?;
         let stored = self
@@ -1292,8 +1246,9 @@ impl Surface {
             .into_iter()
             .find(|stored| stored.id == id)
             .ok_or_else(|| ApiError::internal("instance vanished after save"))?;
-        if model_source == "static" {
-            let models: Vec<Model> = models
+        if input.model_source == "static" {
+            let models: Vec<Model> = input
+                .models
                 .iter()
                 .map(|model| Model {
                     id: model.clone(),
@@ -1316,9 +1271,101 @@ impl Surface {
         Ok(self.instance_provider_json(&stored, &accounts, &models, &stats))
     }
 
+    /// `POST /api/admin/providers/test-connection`: builds the upstream from the same body
+    /// `add_provider` takes, fetches its catalog and saves nothing. The secret is never echoed,
+    /// including when an upstream error happens to contain it.
+    pub async fn test_connection(&self, body: Value) -> Result<Value, ApiError> {
+        let input = parse_provider_input(body)?;
+        let spec = InstanceSpec {
+            id: input.id.clone(),
+            base_url: input.base_url.clone(),
+            auth_kind: input.auth.clone(),
+            auth_header: input.auth_header.clone(),
+            secret: input.secret.clone(),
+            headers: input.headers.clone(),
+            model_source: input.model_source.clone(),
+            models: input.models.clone(),
+            mode: input.mode.clone(),
+            egress: None,
+        };
+        let factory =
+            self.inner.factory.as_ref().ok_or_else(|| {
+                ApiError::invalid("openai-compat providers are not available here")
+            })?;
+        let account = Account {
+            id: AccountId("test-connection".to_string()),
+            provider: input.id.clone(),
+            name: "test-connection".to_string(),
+            label: None,
+            group: None,
+            plan: None,
+            priority: 0,
+            status: AccountStatus::Active,
+            proxy_url: None,
+            secret: input
+                .secret
+                .clone()
+                .unwrap_or_else(|| Secret::new(Vec::new())),
+            meta: Value::Null,
+        };
+        let started = Instant::now();
+        let checked = async {
+            let provider = factory.build(&spec)?;
+            tokio::time::timeout(PROBE_TIMEOUT, provider.models(&account))
+                .await
+                .map_err(|_| {
+                    ChatError::new(Kind::Upstream, "the upstream did not answer in time")
+                        .with_code("upstream_timeout")
+                })?
+        }
+        .await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        match checked {
+            Ok(models) => {
+                let sample: Vec<&str> = models
+                    .iter()
+                    .take(10)
+                    .map(|model| model.id.as_str())
+                    .collect();
+                Ok(json!({
+                    "ok": true,
+                    "latency_ms": latency_ms,
+                    "models_found": models.len(),
+                    "sample_models": sample,
+                    "error": Value::Null,
+                }))
+            }
+            Err(error) => {
+                let mut message = error.to_string();
+                if let Some(secret) = input.secret.as_ref().and_then(Secret::expose_str)
+                    && !secret.is_empty()
+                {
+                    message = message.replace(secret, "***");
+                }
+                Ok(json!({
+                    "ok": false,
+                    "latency_ms": latency_ms,
+                    "models_found": 0,
+                    "sample_models": [],
+                    "error": message,
+                }))
+            }
+        }
+    }
+
     pub async fn patch_provider(&self, id: &str, body: Value) -> Result<Value, ApiError> {
         let body: PatchProvider = serde_json::from_value(body)
             .map_err(|error| ApiError::invalid(format!("invalid patch: {error}")))?;
+        let mode = match body.unknown_models.as_deref() {
+            None => None,
+            Some("passthrough") => Some("passthrough".to_string()),
+            Some("strict") => Some("strict".to_string()),
+            Some(other) => {
+                return Err(ApiError::invalid(format!(
+                    "unknown_models must be passthrough or strict, not `{other}`"
+                )));
+            }
+        };
         if let Some(enabled) = body.enabled {
             self.inner
                 .store
@@ -1367,6 +1414,9 @@ impl Surface {
         let mut instances = lock(&self.inner.instances);
         if let Some(index) = instances.iter().position(|entry| entry.provider.id() == id) {
             let mut row = instances[index].row.clone();
+            if let Some(mode) = &mode {
+                row.mode = mode.clone();
+            }
             if let Some(enabled) = body.enabled {
                 row.disabled = !enabled;
             }
@@ -1429,6 +1479,10 @@ impl Surface {
             }
         } else if !self.provider_known(id) {
             return Err(ApiError::not_found(id));
+        } else if mode.is_some() {
+            return Err(ApiError::invalid(
+                "unknown_models is only available for openai-compat providers",
+            ));
         }
         drop(instances);
         self.rebuild()?;
@@ -4572,6 +4626,96 @@ fn spec_from_row(row: &ProviderInstanceRow, secret: Option<Secret>) -> InstanceS
     }
 }
 
+/// One validated provider registration, shared by add and test-connection.
+struct ProviderInput {
+    id: String,
+    display: Option<String>,
+    base_url: String,
+    /// `bearer`, `header` or `none`.
+    auth: String,
+    auth_header: Option<String>,
+    secret: Option<Secret>,
+    headers: BTreeMap<String, String>,
+    /// `fetch` or `static`.
+    model_source: String,
+    models: Vec<String>,
+    /// `passthrough` or `strict`.
+    mode: String,
+}
+
+fn parse_provider_input(body: Value) -> Result<ProviderInput, ApiError> {
+    let body: AddProvider = serde_json::from_value(body)
+        .map_err(|error| ApiError::invalid(format!("invalid provider: {error}")))?;
+    let id = body.id.trim().to_string();
+    if id.is_empty() || id.contains('/') {
+        return Err(ApiError::invalid(
+            "id must be non-empty and must not contain '/'",
+        ));
+    }
+    let auth = match body.auth.as_deref().unwrap_or("none") {
+        "bearer" => "bearer",
+        "header" => "header",
+        "none" => "none",
+        other => {
+            return Err(ApiError::invalid(format!(
+                "auth must be bearer, header or none, not `{other}`"
+            )));
+        }
+    };
+    if auth != "none" && body.secret.is_none() {
+        return Err(ApiError::invalid("secret is required for this auth kind"));
+    }
+    if auth == "header" && body.auth_header.as_deref().unwrap_or("").is_empty() {
+        return Err(ApiError::invalid("auth_header is required for header auth"));
+    }
+    let base_url = body.base_url.trim().trim_end_matches('/').to_string();
+    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        return Err(ApiError::invalid("base_url must be an http(s) URL"));
+    }
+    let model_source = match body.model_source.as_deref().unwrap_or("fetch") {
+        "fetch" => "fetch",
+        "static" => "static",
+        other => {
+            return Err(ApiError::invalid(format!(
+                "model_source must be fetch or static, not `{other}`"
+            )));
+        }
+    };
+    if model_source == "static" && body.models.as_deref().unwrap_or(&[]).is_empty() {
+        return Err(ApiError::invalid(
+            "models are required for model_source static",
+        ));
+    }
+    let models: Vec<String> = body
+        .models
+        .unwrap_or_default()
+        .into_iter()
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty())
+        .collect();
+    let mode = match body.unknown_models.as_deref().unwrap_or("passthrough") {
+        "passthrough" => "passthrough".to_string(),
+        "strict" => "strict".to_string(),
+        other => {
+            return Err(ApiError::invalid(format!(
+                "unknown_models must be passthrough or strict, not `{other}`"
+            )));
+        }
+    };
+    Ok(ProviderInput {
+        id,
+        display: body.display,
+        base_url,
+        auth: auth.to_string(),
+        auth_header: body.auth_header,
+        secret: body.secret.map(Secret::new),
+        headers: body.headers.unwrap_or_default(),
+        model_source: model_source.to_string(),
+        models,
+        mode,
+    })
+}
+
 #[derive(Default, Deserialize)]
 struct AddProvider {
     id: String,
@@ -4590,6 +4734,9 @@ struct AddProvider {
     model_source: Option<String>,
     #[serde(default)]
     models: Option<Vec<String>>,
+    /// `passthrough` (default) or `strict`.
+    #[serde(default)]
+    unknown_models: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -4604,6 +4751,9 @@ struct PatchProvider {
     settings: Option<Value>,
     #[serde(default)]
     display: Option<String>,
+    /// `passthrough` or `strict`; openai-compat instances only.
+    #[serde(default)]
+    unknown_models: Option<String>,
 }
 
 #[derive(Default, Deserialize)]

@@ -302,6 +302,10 @@ fn build(ctx: Ctx) -> Router {
             "/api/admin/providers/{id}",
             axum::routing::patch(admin::patch_provider).delete(admin::delete_provider),
         )
+        .route(
+            "/api/admin/providers/test-connection",
+            post(admin::test_connection),
+        )
         .route("/api/admin/providers/{id}/test", post(admin::test_provider))
         .route("/api/admin/test-all", post(admin::test_all))
         .route(

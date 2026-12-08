@@ -28,6 +28,7 @@ use ob_core::{
     EventStream, FinishReason, Kind, Model, Provider, Quota, QuotaBucket, Secret, Usage,
     login::{LoginAttempt, LoginFlow, LoginStart, LoginState, NewCredential},
     provider::{Loginer, MediaKind, MediaMaker, MediaOutput},
+    testkit::{FakeUpstream, Fixture},
 };
 use ob_router::RouterConfig;
 use ob_server::{
@@ -433,6 +434,52 @@ impl InstanceFactory for TestFactory {
     }
 }
 
+/// Builds the real OpenAI-compatible provider, so a mock upstream sees real HTTP requests.
+struct RealFactory;
+
+impl InstanceFactory for RealFactory {
+    fn build(&self, spec: &InstanceSpec) -> Result<Arc<dyn Provider>, ChatError> {
+        let model_source = if spec.model_source == "static" {
+            ob_openai_compat::ModelSource::Static(
+                spec.models
+                    .iter()
+                    .map(|id| Model {
+                        id: id.clone(),
+                        display: None,
+                        context: None,
+                        caps: Default::default(),
+                    })
+                    .collect(),
+            )
+        } else {
+            ob_openai_compat::ModelSource::Fetch
+        };
+        let config = ob_openai_compat::InstanceConfig {
+            id: spec.id.clone(),
+            base_url: spec.base_url.clone(),
+            auth: match spec.auth_kind.as_str() {
+                "bearer" => ob_openai_compat::AuthKind::Bearer,
+                "header" => ob_openai_compat::AuthKind::Header,
+                _ => ob_openai_compat::AuthKind::None,
+            },
+            auth_header: spec.auth_header.clone(),
+            secret: spec.secret.clone(),
+            headers: spec.headers.clone(),
+            model_source,
+            mode: if spec.mode == "strict" {
+                ob_openai_compat::Mode::Strict
+            } else {
+                ob_openai_compat::Mode::Passthrough
+            },
+            egress: spec.egress.clone(),
+            user_agent: None,
+        };
+        Ok(Arc::new(ob_openai_compat::OpenaiCompatProvider::new(
+            config,
+        )?))
+    }
+}
+
 struct OkReset;
 
 impl SessionReset for OkReset {
@@ -513,6 +560,8 @@ struct HarnessOptions {
     importer: Option<Arc<dyn ImportRunner>>,
     browser_login: bool,
     host_name: String,
+    /// Overrides the in-memory factory, to drive a real provider crate.
+    instance_factory: Option<Arc<dyn InstanceFactory>>,
 }
 
 impl Default for HarnessOptions {
@@ -529,6 +578,7 @@ impl Default for HarnessOptions {
             importer: None,
             browser_login: true,
             host_name: "test-host".to_string(),
+            instance_factory: None,
         }
     }
 }
@@ -564,7 +614,12 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         router_config: RouterConfig::default(),
         providers: builtins,
         enabled: vec![id.clone()],
-        instance_factory: Some(Arc::new(TestFactory)),
+        instance_factory: Some(
+            options
+                .instance_factory
+                .clone()
+                .unwrap_or_else(|| Arc::new(TestFactory)),
+        ),
         importers: options.importers.into_iter().collect(),
         session_reset: Some(Arc::new(OkReset)),
         notifier: options.notifier,
@@ -4845,5 +4900,178 @@ async fn provider_stats_include_uptime_and_the_antigravity_block() {
     assert!(
         provider_row(&providers, "idle")["antigravity"].is_null(),
         "{providers}"
+    );
+}
+
+#[tokio::test]
+async fn test_connection_fetches_models_without_saving_or_echoing_the_secret() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", "/v1/models", 200)
+            .header("content-type", "application/json")
+            .chunk(
+                r#"{"object":"list","data":[{"id":"alpha"},{"id":"beta"}]}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let harness = build_harness(
+        Arc::new(TestProvider::with_model("fake", "model")),
+        HarnessOptions {
+            instance_factory: Some(Arc::new(RealFactory)),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let secret = "sk-secret-probe";
+    let body = json!({
+        "id": "probe",
+        "display": "Probe",
+        "base_url": upstream.base_url(),
+        "auth": "bearer",
+        "secret": secret,
+        "model_source": "fetch",
+    });
+    let (status, _, bytes) = call(
+        &harness.router,
+        json_request(Method::POST, "/api/admin/providers/test-connection", &body),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["ok"], true, "{value}");
+    assert!(value["latency_ms"].is_u64(), "{value}");
+    assert_eq!(value["models_found"], 2, "{value}");
+    assert_eq!(value["sample_models"], json!(["alpha", "beta"]), "{value}");
+    assert!(value["error"].is_null(), "{value}");
+    assert!(
+        !text.contains(secret),
+        "the response echoed the secret: {text}"
+    );
+    assert_eq!(upstream.requests().len(), 1);
+
+    // Nothing was saved.
+    let (status, providers) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        providers
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|provider| provider["id"] != "probe"),
+        "{providers}"
+    );
+
+    // A dead upstream reports the error, still without the secret.
+    let body = json!({
+        "id": "probe",
+        "base_url": "http://127.0.0.1:1",
+        "auth": "bearer",
+        "secret": secret,
+        "model_source": "fetch",
+    });
+    let (status, _, bytes) = call(
+        &harness.router,
+        json_request(Method::POST, "/api/admin/providers/test-connection", &body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["ok"], false, "{value}");
+    assert!(value["error"].is_string(), "{value}");
+    assert!(
+        !text.contains(secret),
+        "the response echoed the secret: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_strict_instance_refuses_unknown_models_without_an_upstream_call() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", "/v1/models", 200)
+            .header("content-type", "application/json")
+            .chunk(r#"{"data":[{"id":"inst-model"}]}"#, 0),
+        Fixture::new("POST", "/v1/chat/completions", 200)
+            .header("content-type", "application/json")
+            .chunk(
+                r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let harness = build_harness(
+        Arc::new(TestProvider::with_model("fake", "model")),
+        HarnessOptions {
+            instance_factory: Some(Arc::new(RealFactory)),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let create = json!({
+        "id": "nexa",
+        "base_url": upstream.base_url(),
+        "auth": "none",
+        "model_source": "static",
+        "models": ["inst-model"],
+        "unknown_models": "strict",
+    });
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers",
+        Some(&create),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(value["unknown_models"], "strict", "{value}");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "nexa", "name": "nexa-account", "secret": ""})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+
+    let call_model = |model: &str| {
+        authorized(
+            json_request(
+                Method::POST,
+                "/p/nexa/v1/chat/completions",
+                &chat_body(model, false, false),
+            ),
+            &harness.token,
+        )
+    };
+    let (status, _, body) = call(&harness.router, call_model("not-listed")).await;
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("model_not_found"), "{body}");
+    assert!(
+        upstream.requests().is_empty(),
+        "strict mode called the upstream: {:?}",
+        upstream.requests()
+    );
+
+    // PATCH flips the mode and the next request reaches the upstream.
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/providers/nexa",
+        Some(&json!({"unknown_models": "passthrough"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["unknown_models"], "passthrough", "{value}");
+    let (status, _, body) = call(&harness.router, call_model("not-listed")).await;
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert!(!body.contains("model_not_found"), "{body}");
+    assert!(
+        !upstream.requests().is_empty(),
+        "passthrough did not reach the upstream (status {status})"
     );
 }

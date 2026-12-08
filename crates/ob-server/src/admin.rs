@@ -82,6 +82,13 @@ pub(crate) async fn delete_provider(State(ctx): State<Ctx>, Path(id): Path<Strin
     empty(ctx.surface.delete_provider(&id))
 }
 
+pub(crate) async fn test_connection(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    result(ctx.surface.test_connection(body).await, false)
+}
+
 #[derive(Default, serde::Deserialize)]
 pub(crate) struct ProviderTestBody {
     #[serde(default)]
