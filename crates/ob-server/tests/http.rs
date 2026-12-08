@@ -5324,6 +5324,127 @@ async fn overview_kpis_cover_today_and_the_same_slice_yesterday() {
 }
 
 #[tokio::test]
+async fn overview_attention_lists_only_what_still_needs_the_owner() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None), account("fake", "b", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let rows = harness.store.list_accounts().unwrap();
+    let id_of = |name: &str| rows.iter().find(|row| row.name == name).unwrap().id.clone();
+    let (a, b) = (id_of("a"), id_of("b"));
+    let expire = |id: &AccountId| {
+        harness
+            .store
+            .update_account(
+                id,
+                AccountPatch {
+                    status: Some((AccountStatus::Expired, None)),
+                    ..AccountPatch::default()
+                },
+            )
+            .unwrap();
+    };
+    expire(&b);
+    let now = now_ms();
+    let event = |offset: i64, kind: &str, account: Option<&AccountId>, data: Value| Event {
+        ts_ms: now - 10_000 + offset,
+        level: Level::Warn,
+        kind: kind.to_string(),
+        provider: Some(
+            data.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("fake")
+                .to_string(),
+        ),
+        account_id: account.cloned(),
+        request_id: None,
+        message: format!("{kind} {offset}"),
+        data,
+    };
+    let gone = AccountId("deleted-account".to_string());
+    for item in [
+        // The account was deleted since.
+        event(1, "account.status", Some(&gone), json!({"to": "expired"})),
+        // The account signed in again since.
+        event(2, "account.status", Some(&a), json!({"to": "expired"})),
+        // Still expired: one item, however many events.
+        event(3, "account.status", Some(&b), json!({"to": "expired"})),
+        event(4, "account.status", Some(&b), json!({"to": "expired"})),
+        // The provider serves again (one account is ready).
+        event(
+            5,
+            "provider.health",
+            None,
+            json!({"id": "fake", "health": "down"}),
+        ),
+        // The provider is no longer configured.
+        event(
+            6,
+            "provider.health",
+            None,
+            json!({"id": "retired", "health": "down"}),
+        ),
+        event(7, "backup.failed", None, json!({})),
+        event(8, "backup.failed", None, json!({})),
+    ] {
+        harness.store.append_event(item);
+    }
+    harness
+        .store
+        .set_setting("test.flush", &json!(true))
+        .unwrap();
+
+    let (status, overview) = admin_call(&harness, Method::GET, "/api/admin/overview", None).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    let attention = overview["attention"].as_array().unwrap();
+    let items: Vec<(String, Option<String>)> = attention
+        .iter()
+        .map(|item| {
+            (
+                item["kind"].as_str().unwrap().to_string(),
+                item["account_name"].as_str().map(str::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        items,
+        vec![
+            ("backup_failed".to_string(), None),
+            ("account_expired".to_string(), Some("b".to_string())),
+        ],
+        "{overview}"
+    );
+    // The newest event of each item is the one shown.
+    assert_eq!(attention[0]["message"], "backup.failed 8");
+    assert_eq!(attention[1]["message"], "account.status 4");
+
+    // Once no account can serve, the provider is down and its item shows.
+    expire(&a);
+    let (_, overview) = admin_call(&harness, Method::GET, "/api/admin/overview", None).await;
+    let kinds: Vec<&str> = overview["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "backup_failed",
+            "provider_down",
+            "account_expired",
+            "account_expired"
+        ],
+        "{overview}"
+    );
+}
+
+#[tokio::test]
 async fn overview_kpis_have_no_delta_without_yesterday() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     let harness = build_harness(provider, HarnessOptions::default()).await;

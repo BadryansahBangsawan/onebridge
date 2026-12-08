@@ -3377,18 +3377,51 @@ impl Surface {
                     .collect()
             })
             .unwrap_or_default();
-        let accounts = self.account_names();
+        // Attention lists what still needs the owner: an event is shown only while the state it
+        // reported still holds (the account still exists and is still expired, the provider is
+        // still down), and once per item, with its newest event.
+        let accounts: HashMap<String, (String, AccountStatus)> = self
+            .inner
+            .store
+            .list_accounts()?
+            .into_iter()
+            .map(|row| (row.id.0, (row.name, row.status)))
+            .collect();
+        let provider_down: HashSet<&str> = providers
+            .iter()
+            .filter(|provider| provider["health"] == "down")
+            .filter_map(|provider| provider["id"].as_str())
+            .collect();
         let events = self.inner.store.recent_events(200)?;
         let mut attention = Vec::new();
+        let mut shown = HashSet::new();
         for event in &events {
+            let account_id = event.account_id.as_ref().map(|id| id.0.clone());
+            let account = account_id.as_ref().and_then(|id| accounts.get(id));
+            if account_id.is_some() && account.is_none() {
+                continue;
+            }
             let kind = match event.kind.as_str() {
                 "account.status" => match event.data.get("to").and_then(Value::as_str) {
-                    Some("expired") | Some("quarantined") => "account_expired",
+                    Some("expired") | Some("quarantined") => match account {
+                        Some((_, AccountStatus::Expired | AccountStatus::Quarantined)) => {
+                            "account_expired"
+                        }
+                        _ => continue,
+                    },
                     _ => continue,
                 },
                 "quota.low" => "quota_low",
                 "provider.health" => {
                     if event.data.get("health").and_then(Value::as_str) != Some("down") {
+                        continue;
+                    }
+                    let provider = event
+                        .data
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .or(event.provider.as_deref());
+                    if !provider.is_some_and(|id| provider_down.contains(id)) {
                         continue;
                     }
                     "provider_down"
@@ -3397,12 +3430,14 @@ impl Surface {
                 "cookie.rotate_failed" => "cookie_rotate_failed",
                 _ => continue,
             };
-            let account_id = event.account_id.as_ref().map(|id| id.0.clone());
+            if !shown.insert((kind, event.provider.clone(), account_id.clone())) {
+                continue;
+            }
             attention.push(json!({
                 "kind": kind,
                 "provider": event.provider,
                 "account_id": account_id,
-                "account_name": account_id.as_ref().and_then(|id| accounts.get(id)).cloned(),
+                "account_name": account.map(|(name, _)| name.clone()),
                 "message": event.message,
                 "ts_ms": event.ts_ms,
             }));
