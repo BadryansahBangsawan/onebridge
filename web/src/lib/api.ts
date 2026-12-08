@@ -190,6 +190,11 @@ export interface Model {
   new: boolean;
   gone: boolean;
   last_seen_ms: number;
+  /** Health sweep state; only `listed` models reach `/v1/models` and `auto/*`. */
+  health?: "unknown" | "healthy" | "unhealthy";
+  health_reason?: string | null;
+  health_checked_ms?: number | null;
+  listed?: boolean;
 }
 
 export interface TestResult {

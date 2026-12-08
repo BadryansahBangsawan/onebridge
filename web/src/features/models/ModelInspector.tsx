@@ -22,6 +22,7 @@ import { Segmented } from "../../ui/Segmented";
 import { errorText } from "../../ui/States";
 import { useCopy } from "../shell/clipboard";
 import type { ModelTestResult } from "./api";
+import { healthText } from "./catalog";
 import { ModelOverride } from "./ModelOverride";
 import { ModelPrompt } from "./ModelPrompt";
 import { PROMPT_MODE_LABEL } from "./prompt";
@@ -297,6 +298,12 @@ export function ModelInspector({
             )}
 
             <dl className="mt-auto flex flex-col gap-2 border-t border-line pt-3 text-xs">
+              <div className="flex items-center justify-between gap-3">
+                <dt className="shrink-0 text-fg-3">Health</dt>
+                <dd className="min-w-0 truncate text-right text-fg-2" title={healthText(model)}>
+                  {healthText(model)}
+                </dd>
+              </div>
               <div className="flex items-center justify-between gap-3">
                 <dt className="shrink-0 text-fg-3">Active system prompt</dt>
                 <dd className="min-w-0 truncate text-right">

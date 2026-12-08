@@ -64,6 +64,10 @@ const MODELS: Model[] = [
     new: false,
     gone: false,
     last_seen_ms: 1_700_000_000_000,
+    health: "unhealthy",
+    health_reason: "api_error",
+    health_checked_ms: 1_700_000_000_000,
+    listed: false,
   },
 ];
 
@@ -202,6 +206,9 @@ describe("ModelsPage", () => {
     expect(within(catalog).getByText("PROMPT")).toBeTruthy();
     expect(within(catalog).getByText("NEW")).toBeTruthy();
     expect(within(catalog).getByText("GONE")).toBeTruthy();
+    // A model the health sweep hides from clients is still listed here, with its reason.
+    const hidden = within(catalog).getByText("HIDDEN").parentElement as HTMLElement;
+    expect(hidden.getAttribute("title")).toMatch(/^Hidden · Unhealthy \(api_error\) · checked /);
   });
 
   it("opens the Run bench dialog from the header button and queues a run", async () => {
