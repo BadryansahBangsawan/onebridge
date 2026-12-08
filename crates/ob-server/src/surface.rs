@@ -4482,13 +4482,13 @@ impl Surface {
                 {
                     "check": "database",
                     "ok": size > 0,
-                    "detail": format!("{} bytes at {}", size, path.display()),
+                    "detail": format!("{} at {}", crate::doctor::format_size(size), path.display()),
                 },
                 {
                     "check": "backups",
                     "ok": backup_ok,
                     "detail": match last_backup {
-                        Some(ms) => format!("last backup {ms}"),
+                        Some(ms) => format!("last backup {}", crate::doctor::format_age(now_ms() - ms)),
                         None => "no backup yet".to_string(),
                     },
                 },

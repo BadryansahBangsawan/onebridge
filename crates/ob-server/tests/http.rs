@@ -5831,6 +5831,38 @@ async fn a_strict_instance_refuses_unknown_models_without_an_upstream_call() {
 }
 
 #[tokio::test]
+async fn system_doctor_details_read_as_sizes_and_ages() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let home = harness.store.db_path().parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(home.join("backups")).unwrap();
+    std::fs::write(home.join("backups").join("onebridge-test.db"), b"snapshot").unwrap();
+
+    let (status, system) = admin_call(&harness, Method::GET, "/api/admin/system", None).await;
+    assert_eq!(status, StatusCode::OK, "{system}");
+    let detail = |check: &str| {
+        system["doctor"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["check"] == check)
+            .and_then(|item| item["detail"].as_str())
+            .unwrap()
+            .to_string()
+    };
+    let database = detail("database");
+    let size = database.split(" at ").next().unwrap();
+    assert!(
+        ["B", "KB", "MB", "GB"]
+            .iter()
+            .any(|unit| size.ends_with(&format!(" {unit}"))),
+        "{database}"
+    );
+    assert!(!database.contains("bytes"), "{database}");
+    assert_eq!(detail("backups"), "last backup 0 min ago");
+}
+
+#[tokio::test]
 async fn doctor_serves_the_cli_checks_read_only() {
     let harness = build_harness(
         Arc::new(TestProvider::with_model("fake", "model")),
