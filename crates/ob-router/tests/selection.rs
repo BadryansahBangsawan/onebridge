@@ -513,15 +513,7 @@ async fn catalog_publishes_canonical_ids_and_passthrough_routes_unknown_models()
 async fn a_conversation_sticks_to_the_account_that_served_it() {
     let provider = Arc::new(Counting::new("fake"));
     script_ok(provider.fake());
-    let config = RouterConfig::default().with_policy(
-        "fake",
-        ProviderPolicy {
-            conversation_affinity: true,
-            ..ProviderPolicy::default()
-        },
-    );
-    let (router, _) = support::router_with(
-        config,
+    let (router, _) = support::router(
         vec![provider],
         vec![support::account("a", "fake"), support::account("b", "fake")],
     );
