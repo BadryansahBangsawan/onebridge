@@ -234,6 +234,8 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     crate::mcp_hooks::install(surface.clone(), Arc::clone(&media), gemini);
     // Score the auto profiles before the first request, not a minute later (PRD §5.16).
     surface.push_auto_stats();
+    // The first model health sweep, a minute after start; later ones follow each catalog sync.
+    surface.spawn_startup_health_sweep();
 
     let state = AppState {
         store: store.clone(),

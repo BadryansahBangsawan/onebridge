@@ -7,7 +7,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Router,
@@ -37,6 +41,25 @@ struct Harness {
     _dir: TempDir,
     router: Router,
     token: String,
+    store: Store,
+    surface: ob_server::surface::Surface,
+}
+
+impl Harness {
+    /// Marks every catalog model as having passed the health sweep, the way a sweep would
+    /// after a successful probe (PRD §5.6.2), so the client lists can be compared.
+    fn pass_health_sweep(&self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        for row in self.store.list_models(None).unwrap() {
+            self.store
+                .record_model_health(&row.provider, &row.id, ob_store::ModelHealth::Pass, now)
+                .unwrap();
+        }
+        self.surface.refresh_router_data().unwrap();
+    }
 }
 
 fn provider(upstream: &FakeUpstream) -> Arc<CommandcodeProvider> {
@@ -98,16 +121,18 @@ async fn harness(provider: Arc<CommandcodeProvider>) -> Harness {
     };
     let app_events = EventBus::new(store.clone(), 64);
     let router = ob_server::app(AppState {
-        store,
+        store: store.clone(),
         events: app_events,
         config: Arc::new(config),
         ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        surface,
+        surface: surface.clone(),
     });
     Harness {
         _dir: dir,
         router,
         token,
+        store,
+        surface,
     }
 }
 
@@ -208,7 +233,9 @@ async fn a_pasted_key_is_verified_seeds_models_and_serves_chat_with_the_old_brid
     assert!(!ids.contains(&"claude-opus-5"), "{models}");
     assert!(!ids.contains(&"claude-sonnet-5"), "{models}");
 
-    // The provider endpoint the clients use lists the exact same account catalog.
+    // The provider endpoint the clients use lists the exact same account catalog once the
+    // models passed a health check.
+    harness.pass_health_sweep();
     let (status, listed) = send(
         &harness.router,
         authorized(
@@ -286,7 +313,7 @@ async fn a_pasted_key_is_verified_seeds_models_and_serves_chat_with_the_old_brid
 }
 
 #[tokio::test]
-async fn the_catalog_is_visible_before_any_account_exists() {
+async fn the_catalog_is_on_the_dashboard_before_any_account_exists() {
     // No fixtures: the provider must not call upstream without an account.
     let upstream = FakeUpstream::start(Vec::new()).await.unwrap();
     let harness = harness(provider(&upstream)).await;
@@ -323,8 +350,9 @@ async fn the_catalog_is_visible_before_any_account_exists() {
         .iter()
         .filter_map(|row| row["id"].as_str())
         .collect();
-    assert!(ids.contains(&"deepseek/deepseek-v4-flash"), "{listed}");
-    assert!(ids.contains(&"claude-sonnet-5"), "{listed}");
+    // No account can serve them yet, so no model has passed a health check: the client list
+    // stays empty while the dashboard card above already counts the catalog (PRD §5.6.2).
+    assert!(ids.is_empty(), "{listed}");
     assert!(
         upstream.requests().is_empty(),
         "a public catalog must not query an account endpoint: {:?}",

@@ -87,6 +87,8 @@ struct TestProvider {
     rotations: AtomicUsize,
     /// The account ids of the last `retain_accounts` call.
     retained: Mutex<Option<Vec<String>>>,
+    /// Every `(account name, model)` the router dialled, in order.
+    chats: Mutex<Vec<(String, String)>>,
 }
 
 impl TestProvider {
@@ -115,7 +117,12 @@ impl TestProvider {
             quota: Mutex::new(Quota::default()),
             rotations: AtomicUsize::new(0),
             retained: Mutex::new(None),
+            chats: Mutex::new(Vec::new()),
         }
+    }
+
+    fn chats(&self) -> Vec<(String, String)> {
+        self.chats.lock().unwrap().clone()
     }
 
     fn rotations(&self) -> usize {
@@ -281,6 +288,10 @@ impl Provider for TestProvider {
         request: ChatRequest,
     ) -> Result<EventStream, ChatError> {
         *self.last_request.lock().unwrap() = Some(request.clone());
+        self.chats
+            .lock()
+            .unwrap()
+            .push((account.name.clone(), request.model.clone()));
         let behaviour = self
             .model_behaviours
             .lock()
@@ -509,6 +520,7 @@ struct Harness {
     /// The bus the router and the surface emit on (not the app's SSE bus).
     events: Arc<EventBus>,
     token: String,
+    surface: Surface,
 }
 
 #[derive(Default)]
@@ -666,7 +678,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         events: EventBus::new(store.clone(), 64),
         config: Arc::new(config),
         ready: Arc::new(AtomicBool::new(true)),
-        surface,
+        surface: surface.clone(),
     });
     Harness {
         _dir: dir,
@@ -675,6 +687,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         provider,
         events,
         token,
+        surface,
     }
 }
 
@@ -1155,6 +1168,8 @@ async fn provider_route_keeps_bare_ids_and_models_are_canonical() {
         },
     )
     .await;
+    // Models are listed once they pass the health sweep (PRD §5.6.2).
+    sweep(&harness).await;
 
     let req = authorized(request(Method::GET, "/v1/models"), &harness.token);
     let (status, _, body) = call(&harness.router, req).await;
@@ -1299,6 +1314,7 @@ async fn admin_provider_crud_serves_an_instance_without_restart() {
     );
     let (status, _, body) = call(&harness.router, req).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    sweep(&harness).await;
     let req = authorized(request(Method::GET, "/v1/models"), &harness.token);
     let (_, _, body) = call(&harness.router, req).await;
     let value: Value = serde_json::from_slice(&body).unwrap();
@@ -3876,6 +3892,8 @@ async fn auto_profiles_round_trip_and_label_the_served_model() {
         },
     )
     .await;
+    // Models are listed once they pass the health sweep (PRD §5.6.2).
+    sweep(&harness).await;
 
     // Seeds exist and cannot be deleted.
     let (status, profiles) =
@@ -5749,4 +5767,452 @@ async fn model_test_honours_account_and_prompt_and_reports_throughput() {
             .content,
         json!("ping")
     );
+}
+
+// --- model health sweep (PRD §5.6.2, round 6) ----------------------------------------------
+
+async fn listed_ids(harness: &Harness, path: &str) -> Vec<String> {
+    let req = authorized(request(Method::GET, path), &harness.token);
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    value["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn mcp_model_ids(harness: &Harness) -> Vec<String> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "models", "arguments": {}}
+    });
+    let mut req = authorized(json_request(Method::POST, "/mcp", &body), &harness.token);
+    req.headers_mut().insert(
+        "accept",
+        "application/json, text/event-stream".parse().unwrap(),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status, StatusCode::OK, "{value}");
+    value["result"]["structuredContent"]["models"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{value}"))
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The dashboard row of one model; the dashboard lists every model, hidden ones included.
+async fn admin_model(harness: &Harness, id: &str) -> Value {
+    let (status, value) = admin_call(harness, Method::GET, "/api/admin/models", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap_or_else(|| panic!("the dashboard lists {id}: {value}"))
+        .clone()
+}
+
+async fn sweep(harness: &Harness) {
+    ob_server::health::sweep(&harness.surface, None)
+        .await
+        .unwrap();
+}
+
+async fn health_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> Harness {
+    build_harness(
+        provider,
+        HarnessOptions {
+            scopes: vec![Scope::Pool, Scope::Mcp],
+            router_config: short_cooldowns(),
+            ..options
+        },
+    )
+    .await
+}
+
+fn upstream_failure() -> Behaviour {
+    Behaviour::Error(
+        ChatError::new(Kind::Upstream, "upstream exploded")
+            .with_code("api_error")
+            .with_status(500),
+    )
+}
+
+#[tokio::test]
+async fn a_new_model_is_hidden_until_its_first_pass() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = health_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    assert!(
+        !listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/model".to_string())
+    );
+    assert!(
+        !listed_ids(&harness, "/p/fake/v1/models")
+            .await
+            .contains(&"model".to_string())
+    );
+    assert!(
+        !mcp_model_ids(&harness)
+            .await
+            .contains(&"fake/model".to_string())
+    );
+    let row = admin_model(&harness, "fake/model").await;
+    assert_eq!(row["health"], "unknown", "{row}");
+    assert_eq!(row["listed"], false, "{row}");
+
+    sweep(&harness).await;
+
+    assert!(
+        listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/model".to_string())
+    );
+    assert!(
+        listed_ids(&harness, "/p/fake/v1/models")
+            .await
+            .contains(&"model".to_string())
+    );
+    assert!(
+        mcp_model_ids(&harness)
+            .await
+            .contains(&"fake/model".to_string())
+    );
+    let row = admin_model(&harness, "fake/model").await;
+    assert_eq!(row["health"], "healthy", "{row}");
+    assert_eq!(row["listed"], true, "{row}");
+    assert!(row["health_checked_ms"].as_i64().is_some(), "{row}");
+}
+
+#[tokio::test]
+async fn two_failed_sweeps_in_a_row_hide_a_listed_model() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = health_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    sweep(&harness).await;
+    assert!(
+        listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/model".to_string())
+    );
+
+    provider.behave_model("model", upstream_failure());
+    sweep(&harness).await;
+    let row = admin_model(&harness, "fake/model").await;
+    assert_eq!(row["health"], "unhealthy", "{row}");
+    assert_eq!(row["health_reason"], "api_error", "{row}");
+    assert!(
+        listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/model".to_string()),
+        "one failed sweep is not enough"
+    );
+
+    // Let the account's cooldown for the model run out so the second sweep reaches it.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sweep(&harness).await;
+    assert!(
+        !listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/model".to_string())
+    );
+    assert_eq!(admin_model(&harness, "fake/model").await["listed"], false);
+}
+
+#[tokio::test]
+async fn a_model_not_found_answer_hides_a_model_at_once_and_one_pass_shows_it_again() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = health_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    sweep(&harness).await;
+    assert!(
+        listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/model".to_string())
+    );
+
+    provider.behave_model(
+        "model",
+        Behaviour::Error(
+            ChatError::new(Kind::Upstream, "no such model")
+                .with_code("model_not_found")
+                .with_status(404),
+        ),
+    );
+    sweep(&harness).await;
+    assert!(
+        !listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/model".to_string())
+    );
+    let row = admin_model(&harness, "fake/model").await;
+    assert_eq!(row["health"], "unhealthy", "{row}");
+    assert_eq!(row["health_reason"], "model_not_found", "{row}");
+
+    provider.model_behaviours.lock().unwrap().clear();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sweep(&harness).await;
+    assert!(
+        listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/model".to_string())
+    );
+    assert_eq!(
+        admin_model(&harness, "fake/model").await["health"],
+        "healthy"
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limit_changes_nothing_and_stops_the_provider_for_the_sweep() {
+    let provider = Arc::new(TestProvider::with_models("fake", &["a-model", "b-model"]));
+    let harness = health_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    sweep(&harness).await;
+    let before = admin_model(&harness, "fake/b-model").await;
+    assert_eq!(before["health"], "healthy", "{before}");
+    let b_calls = |provider: &TestProvider| {
+        provider
+            .chats()
+            .iter()
+            .filter(|(_, model)| model == "b-model")
+            .count()
+    };
+    let b_before = b_calls(&provider);
+
+    provider.behave_model(
+        "a-model",
+        Behaviour::Error(
+            ChatError::new(Kind::RateLimit, "slow down")
+                .with_code("rate_limited")
+                .with_status(429),
+        ),
+    );
+    sweep(&harness).await;
+    sweep(&harness).await;
+
+    let row = admin_model(&harness, "fake/a-model").await;
+    assert_eq!(row["health"], "healthy", "{row}");
+    assert_eq!(row["listed"], true, "{row}");
+    assert!(
+        listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/a-model".to_string())
+    );
+    // Each sweep stopped at the 429: b-model was not probed again.
+    assert_eq!(b_calls(&provider), b_before, "{:?}", provider.chats());
+    let after = admin_model(&harness, "fake/b-model").await;
+    assert_eq!(after["health_checked_ms"], before["health_checked_ms"]);
+}
+
+#[tokio::test]
+async fn real_traffic_counts_as_a_pass_and_skips_the_probe() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = health_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_for_request(&harness).await;
+    let dialled = provider.chats().len();
+
+    sweep(&harness).await;
+
+    assert_eq!(
+        provider.chats().len(),
+        dialled,
+        "no probe: {:?}",
+        provider.chats()
+    );
+    assert!(
+        listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/model".to_string())
+    );
+    assert_eq!(
+        admin_model(&harness, "fake/model").await["health"],
+        "healthy"
+    );
+}
+
+#[tokio::test]
+async fn probes_skip_banned_paused_and_leased_accounts() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let lease = Arc::new(FakeLease::default());
+    let harness = health_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![
+                account("fake", "banned", 0, None),
+                account("fake", "paused", 0, None),
+                account("fake", "leased", 0, None),
+            ],
+            lease: Some(lease.clone() as Arc<dyn AccountLease>),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let rows = harness.store.list_accounts().unwrap();
+    let id = |name: &str| rows.iter().find(|row| row.name == name).unwrap().id.clone();
+    harness
+        .store
+        .update_account(
+            &id("banned"),
+            AccountPatch {
+                status: Some((AccountStatus::Quarantined, None)),
+                ..AccountPatch::default()
+            },
+        )
+        .unwrap();
+    // Pausing through the admin API reloads the router's accounts, the ban included.
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{}", id("paused").0),
+        Some(&json!({"status": "paused"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    *lease.leased.lock().unwrap() = Some(id("leased"));
+
+    sweep(&harness).await;
+
+    assert!(provider.chats().is_empty(), "{:?}", provider.chats());
+    let row = admin_model(&harness, "fake/model").await;
+    assert_eq!(row["health"], "unknown", "not checked: {row}");
+    assert!(
+        !listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"fake/model".to_string())
+    );
+}
+
+#[tokio::test]
+async fn probes_go_through_the_provider_gates() {
+    // One request per minute: the second probe of the sweep is refused locally (rpm_limit),
+    // which is "not checked", never a failure and never an upstream call.
+    let provider = Arc::new(TestProvider::with_models("fake", &["a-model", "b-model"]));
+    let harness = health_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            settings: vec![("provider.fake.gates", json!({"rpm": 1}))],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    sweep(&harness).await;
+
+    assert_eq!(provider.chats().len(), 1, "{:?}", provider.chats());
+    assert_eq!(
+        admin_model(&harness, "fake/a-model").await["health"],
+        "healthy"
+    );
+    let row = admin_model(&harness, "fake/b-model").await;
+    assert_eq!(row["health"], "unknown", "{row}");
+    assert_eq!(row["listed"], false, "{row}");
+}
+
+#[tokio::test]
+async fn probe_calls_stay_out_of_usage_auto_stats_and_provider_health() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = health_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    sweep(&harness).await;
+    provider.behave_model("model", upstream_failure());
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sweep(&harness).await;
+    }
+    assert_eq!(provider.chats().len(), 4, "{:?}", provider.chats());
+    // Give the batched request writer time to flush anything it was handed.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let (status, value) = admin_call(&harness, Method::GET, "/api/admin/requests", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        value["items"],
+        json!([]),
+        "probes are not requests: {value}"
+    );
+    assert!(harness.store.request_stats_since(0).unwrap().is_empty());
+    // Three failed probes in a row do not make the account failing (no provider.health alert).
+    assert_eq!(provider_health(&harness, "fake").await["health"], "healthy");
+}
+
+#[tokio::test]
+async fn the_dashboard_still_lists_hidden_models_with_their_health() {
+    let provider = Arc::new(TestProvider::with_models("fake", &["good", "broken"]));
+    provider.behave_model(
+        "broken",
+        Behaviour::Error(
+            ChatError::new(Kind::Upstream, "no such model")
+                .with_code("model_not_found")
+                .with_status(404),
+        ),
+    );
+    let harness = health_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    sweep(&harness).await;
+
+    let listed = listed_ids(&harness, "/v1/models").await;
+    assert!(listed.contains(&"fake/good".to_string()), "{listed:?}");
+    assert!(!listed.contains(&"fake/broken".to_string()), "{listed:?}");
+    let row = admin_model(&harness, "fake/broken").await;
+    assert_eq!(row["listed"], false, "{row}");
+    assert_eq!(row["health"], "unhealthy", "{row}");
+    assert_eq!(row["health_reason"], "model_not_found", "{row}");
+    assert!(row["health_checked_ms"].as_i64().is_some(), "{row}");
 }

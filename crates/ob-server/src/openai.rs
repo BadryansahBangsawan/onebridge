@@ -116,7 +116,7 @@ pub(crate) async fn list_models(State(ctx): State<Ctx>, headers: HeaderMap, uri:
     if let Err(response) = authorize(&ctx, &headers, &uri) {
         return response;
     }
-    models_response(ctx.surface.router().catalog(), None)
+    models_response(ctx.surface.router().listed_catalog(), None)
 }
 
 pub(crate) async fn provider_models(
@@ -136,7 +136,7 @@ pub(crate) async fn provider_models(
             "provider_not_available",
         );
     }
-    models_response(ctx.surface.router().catalog(), Some(&provider))
+    models_response(ctx.surface.router().listed_catalog(), Some(&provider))
 }
 
 fn models_response(catalog: Vec<ob_router::CatalogEntry>, provider: Option<&str>) -> Response {

@@ -243,7 +243,18 @@ pub(crate) async fn sync_models(
     AdminJson(body): AdminJson<SyncBody>,
 ) -> Response {
     match ctx.surface.sync_models(body.provider.as_deref()).await {
-        Ok(value) => ok(value),
+        Ok(value) => {
+            // New models stay hidden until they pass a check; a manual sync checks them now
+            // instead of at the next 2-hourly sweep (PRD §5.6.2).
+            let surface = ctx.surface.clone();
+            let provider = body.provider.clone();
+            tokio::spawn(async move {
+                if let Err(error) = crate::health::sweep(&surface, provider.as_deref()).await {
+                    tracing::warn!(error = %error.message, "model health sweep after a sync failed");
+                }
+            });
+            ok(value)
+        }
         Err(error) => failure(error),
     }
 }
