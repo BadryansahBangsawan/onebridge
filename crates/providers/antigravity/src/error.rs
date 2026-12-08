@@ -121,17 +121,6 @@ fn has_quota_marker(text: &str) -> bool {
         || text.to_ascii_lowercase().contains("quota will reset after")
 }
 
-/// A bare `RESOURCE_EXHAUSTED` with no quota marker means the backend objected to the request
-/// shape (the systemInstruction), not the account's quota; one retry with the instruction folded
-/// into `contents` is the upstream fix.
-pub fn is_bare_resource_exhausted(status: u16, body: &[u8]) -> bool {
-    if status != 429 {
-        return false;
-    }
-    let text = String::from_utf8_lossy(body);
-    text.contains("RESOURCE_EXHAUSTED") && !has_quota_marker(&text)
-}
-
 /// Whether an error body names the thought signature, whatever its status.
 pub fn mentions_thought_signature(body: &[u8]) -> bool {
     let lower = String::from_utf8_lossy(body).to_ascii_lowercase();

@@ -89,6 +89,8 @@ struct TestProvider {
     retained: Mutex<Option<Vec<String>>>,
     /// Every `(account name, model)` the router dialled, in order.
     chats: Mutex<Vec<(String, String)>>,
+    /// `(call, account name)` for every `models()` and `quota()` call.
+    polls: Mutex<Vec<(&'static str, String)>>,
 }
 
 impl TestProvider {
@@ -118,11 +120,22 @@ impl TestProvider {
             rotations: AtomicUsize::new(0),
             retained: Mutex::new(None),
             chats: Mutex::new(Vec::new()),
+            polls: Mutex::new(Vec::new()),
         }
     }
 
     fn chats(&self) -> Vec<(String, String)> {
         self.chats.lock().unwrap().clone()
+    }
+
+    fn polled(&self, call: &str) -> Vec<String> {
+        self.polls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(kind, _)| *kind == call)
+            .map(|(_, account)| account.clone())
+            .collect()
     }
 
     fn rotations(&self) -> usize {
@@ -251,7 +264,11 @@ impl Provider for TestProvider {
         Ok(())
     }
 
-    async fn models(&self, _account: &Account) -> Result<Vec<Model>, ChatError> {
+    async fn models(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
+        self.polls
+            .lock()
+            .unwrap()
+            .push(("models", account.name.clone()));
         if self.model_failures.load(Ordering::SeqCst) > 0 {
             self.model_failures.fetch_sub(1, Ordering::SeqCst);
             return Err(ChatError::new(Kind::Auth, "the credential was rejected")
@@ -335,7 +352,11 @@ impl Provider for TestProvider {
         }
     }
 
-    async fn quota(&self, _account: &Account) -> Result<Quota, ChatError> {
+    async fn quota(&self, account: &Account) -> Result<Quota, ChatError> {
+        self.polls
+            .lock()
+            .unwrap()
+            .push(("quota", account.name.clone()));
         Ok(self.quota.lock().unwrap().clone())
     }
 
@@ -6257,4 +6278,35 @@ async fn a_model_the_catalog_dropped_stays_hidden_until_it_passes_again() {
             .await
             .contains(&"fake/model".to_string())
     );
+}
+
+/// Round 6 ban-risk pass: OneBridge polls Antigravity as little as it can. The start-up and
+/// scheduled quota sync skip accounts the router has not used recently (so an idle account is
+/// never refreshed or polled on a timer), and the catalog sync asks one account, not each.
+#[tokio::test]
+async fn antigravity_polls_only_recently_used_accounts_and_one_catalog_account() {
+    let provider = Arc::new(TestProvider::with_model("antigravity", "model"));
+    provider.behave("a1", answer());
+    provider.behave("a2", answer());
+    let harness = build_harness(
+        provider.clone(),
+        HarnessOptions {
+            accounts: vec![
+                account("antigravity", "a1", 0, None),
+                account("antigravity", "a2", 0, None),
+            ],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(provider.polled("models").len(), 1, "one catalog account");
+    assert!(
+        provider.polled("quota").is_empty(),
+        "idle accounts are not polled"
+    );
+
+    let (status, body) = chat(&harness, chat_body("antigravity/model", false, false)).await;
+    assert!(status.is_success(), "{body}");
+    harness.surface.sync_quotas().await;
+    assert_eq!(provider.polled("quota"), vec!["a1".to_string()]);
 }

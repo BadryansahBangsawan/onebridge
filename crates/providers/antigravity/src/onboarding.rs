@@ -14,12 +14,15 @@ pub struct ProjectOutcome {
     pub missing: bool,
 }
 
+/// `gate` runs right before every RPC, so a lease or a lane pause that starts during the
+/// `loadCodeAssist` answer or the onboarding delay stops the next call.
 pub async fn fetch_project(
     client: &reqwest::Client,
     config: &AntigravityConfig,
     token: &str,
     known: Option<&str>,
     onboard_delay_ms: u64,
+    gate: &(dyn Fn() -> Result<(), ChatError> + Sync),
 ) -> Result<ProjectOutcome, ChatError> {
     if let Some(project) = known.map(str::trim).filter(|project| !project.is_empty()) {
         return Ok(ProjectOutcome {
@@ -27,6 +30,7 @@ pub async fn fetch_project(
             missing: false,
         });
     }
+    gate()?;
     let url = format!("{}/v1internal:loadCodeAssist", config.prod_base);
     let body = json!({"metadata": config.lca_metadata()});
     let (status, raw, value) = post_json(
@@ -64,6 +68,7 @@ pub async fn fetch_project(
         if attempt > 0 && onboard_delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(onboard_delay_ms)).await;
         }
+        gate()?;
         let url = format!("{}/v1internal:onboardUser", config.prod_base);
         let body = json!({"tierId": tier, "metadata": config.lca_metadata()});
         let (status, raw, value) = post_json(

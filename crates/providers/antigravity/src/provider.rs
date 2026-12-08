@@ -16,6 +16,7 @@ use ob_core::{
 use serde_json::Value;
 
 use crate::{
+    breaker::LaneBreaker,
     config::AntigravityConfig,
     credential::{self, Credential},
     error, login, oauth, onboarding, stream, translate,
@@ -94,6 +95,8 @@ pub struct AntigravityProvider {
     clients: Mutex<HashMap<String, reqwest::Client>>,
     sink: Option<Arc<dyn CredentialSink>>,
     lease: Option<Arc<dyn AccountLease>>,
+    /// Lane-wide pause after a ban signal (round 6); refuses every call until resumed.
+    pub(crate) breaker: Arc<LaneBreaker>,
     refresh_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     project_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Last credential obtained by a refresh, keyed by account and tagged with the access token
@@ -117,6 +120,7 @@ impl AntigravityProvider {
             clients: Mutex::new(HashMap::new()),
             sink: None,
             lease: None,
+            breaker: Arc::new(LaneBreaker::default()),
             refresh_locks: Mutex::new(HashMap::new()),
             project_locks: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashMap::new()),
@@ -141,8 +145,44 @@ impl AntigravityProvider {
         self
     }
 
+    /// The lane breaker shared with the binary, which persists and announces a pause.
+    pub fn with_breaker(mut self, breaker: Arc<LaneBreaker>) -> Self {
+        self.breaker = breaker;
+        self
+    }
+
     pub fn config(&self) -> &AntigravityConfig {
         &self.config
+    }
+
+    /// Checked immediately before every upstream call: the lane is open and the account is
+    /// not leased to the agy CLI. A lease or a pause that starts while a call is waiting for a
+    /// lock, a refresh or onboarding stops it before the next RPC.
+    fn gate(&self, account: &Account) -> Result<(), ChatError> {
+        self.breaker.check()?;
+        if self.is_leased(account) {
+            return Err(leased_error());
+        }
+        Ok(())
+    }
+
+    /// Trips the lane breaker when a call ends in a ban signal.
+    fn watch<T>(&self, account: &Account, result: Result<T, ChatError>) -> Result<T, ChatError> {
+        if let Err(error) = &result {
+            self.breaker.observe(&account.id, error);
+        }
+        result
+    }
+
+    /// Trips the lane breaker on a ban signal that arrives as an in-stream error frame.
+    fn watch_stream(&self, account: &Account, stream: EventStream) -> EventStream {
+        let breaker = Arc::clone(&self.breaker);
+        let id = account.id.clone();
+        Box::pin(stream.inspect(move |item| {
+            if let Err(error) = item {
+                breaker.observe(&id, error);
+            }
+        }))
     }
 
     fn is_leased(&self, account: &Account) -> bool {
@@ -261,9 +301,7 @@ impl AntigravityProvider {
     ) -> Result<Credential, ChatError> {
         let lock = self.account_lock(&account.id);
         let _guard = lock.lock().await;
-        if self.is_leased(account) {
-            return Err(leased_error());
-        }
+        self.gate(account)?;
         let now = credential::now_ms();
         let is_pending = account.id.0 == "pending";
 
@@ -472,6 +510,7 @@ impl AntigravityProvider {
         project: &str,
         include_weekly_fallback: bool,
     ) -> Result<crate::catalog::Available, ChatError> {
+        self.gate(account)?;
         match crate::catalog::fetch_available(
             client,
             &self.config,
@@ -487,6 +526,7 @@ impl AntigravityProvider {
                 *credential = self
                     .refresh(account, credential, client, Some(&rejected))
                     .await?;
+                self.gate(account)?;
                 crate::catalog::fetch_available(
                     client,
                     &self.config,
@@ -528,15 +568,14 @@ impl AntigravityProvider {
         if !is_pending && let Some(hit) = self.cached_project(&account.id) {
             return hit;
         }
-        if self.is_leased(account) {
-            return Err(leased_error());
-        }
+        self.gate(account)?;
         let outcome = onboarding::fetch_project(
             client,
             &self.config,
             &credential.access_token,
             None,
             self.config.onboard_delay_ms,
+            &|| self.gate(account),
         )
         .await?;
         let now = Instant::now();
@@ -637,9 +676,9 @@ impl AntigravityProvider {
             )
     }
 
-    /// Sends one chat body and returns the 200 response, applying the three upstream retries:
-    /// bare 429 (fold the system instruction), thought signature (replace then strip), and a
-    /// reactive token refresh on 401.
+    /// Sends one chat body and returns the 200 response, applying the two upstream retries:
+    /// thought signature (replace then strip) and a reactive token refresh on 401. A 429 of
+    /// any shape is never resent: the router honours its reset (round 6 ban-risk pass).
     async fn send_chat(
         &self,
         account: &Account,
@@ -651,12 +690,9 @@ impl AntigravityProvider {
         let mut token = self.access_token(account, credential, client, None).await?;
         let mut current = body.clone();
         let mut refreshed = false;
-        let mut folded = false;
         let mut signature_retried = false;
         loop {
-            if self.is_leased(account) {
-                return Err(leased_error());
-            }
+            self.gate(account)?;
             let request = self
                 .request_headers(
                     client.post(self.chat_url(stream)).json(&current),
@@ -692,17 +728,10 @@ impl AntigravityProvider {
                     .await?;
                 continue;
             }
-            if error::is_bare_resource_exhausted(status, &bytes)
-                && !folded
-                && let Some(folded_body) = translate::fold_system_instruction(&current)
-            {
-                folded = true;
-                current = folded_body;
-                continue;
-            }
             if error::is_thought_signature_error(status, &bytes) && !signature_retried {
                 signature_retried = true;
                 let replaced = translate::replace_thought_signatures(&current);
+                self.gate(account)?;
                 let request = self
                     .request_headers(
                         client.post(self.chat_url(stream)).json(&replaced),
@@ -760,174 +789,182 @@ impl Provider for AntigravityProvider {
     }
 
     async fn models(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
-        if self.is_leased(account) {
-            return Err(leased_error());
+        let result = async {
+            self.gate(account)?;
+            let client = self.client_for(account.proxy_url.as_deref())?;
+            let mut credential = self.fresh_credential(account, &client).await?;
+            let project = self
+                .project_with_refresh(account, &mut credential, &client)
+                .await?;
+            let available = self
+                .fetch_available_with_refresh(account, &mut credential, &client, &project, false)
+                .await?;
+            if account.id.0 != "pending"
+                && !self.config.quota_cache_ttl.is_zero()
+                && !available.quota.is_empty()
+            {
+                self.quota_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(
+                        account.id.clone(),
+                        (
+                            Quota {
+                                buckets: available.quota,
+                            },
+                            Instant::now(),
+                        ),
+                    );
+            }
+            Ok(available
+                .models
+                .into_iter()
+                .filter(|model| !self.blocked(account, &model.id))
+                .collect())
         }
-        let client = self.client_for(account.proxy_url.as_deref())?;
-        let mut credential = self.fresh_credential(account, &client).await?;
-        let project = self
-            .project_with_refresh(account, &mut credential, &client)
-            .await?;
-        let available = self
-            .fetch_available_with_refresh(account, &mut credential, &client, &project, false)
-            .await?;
-        if account.id.0 != "pending"
-            && !self.config.quota_cache_ttl.is_zero()
-            && !available.quota.is_empty()
-        {
-            self.quota_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(
-                    account.id.clone(),
-                    (
-                        Quota {
-                            buckets: available.quota,
-                        },
-                        Instant::now(),
-                    ),
-                );
-        }
-        Ok(available
-            .models
-            .into_iter()
-            .filter(|model| !self.blocked(account, &model.id))
-            .collect())
+        .await;
+        self.watch(account, result)
     }
 
     async fn chat(&self, account: &Account, req: ChatRequest) -> Result<EventStream, ChatError> {
-        if self.is_leased(account) {
-            return Err(leased_error());
-        }
-        let client = self.client_for(account.proxy_url.as_deref())?;
-        let mut credential = self.fresh_credential(account, &client).await?;
-        let project = self
-            .project_with_refresh(account, &mut credential, &client)
-            .await?;
-        let upstream_model = translate::upstream_model(&req.model, req.reasoning_effort.as_deref());
-        if self.blocked(account, &upstream_model) {
-            return Err(ChatError::new(
-                Kind::BadRequest,
-                format!("Antigravity does not serve {upstream_model} for this account"),
-            )
-            .with_code("model_not_found")
-            .with_status(404));
-        }
-        let built = translate::build(&req, &upstream_model, &project, credential::now_ms());
-        let wants_stream = req
-            .extra
-            .get("stream")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let response = match self
-            .send_chat(account, &credential, &client, &built.body, wants_stream)
-            .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                if error.kind == Kind::BadRequest
-                    && error.code.as_deref() == Some("model_not_found")
-                {
-                    self.block_model(account, &upstream_model);
-                }
-                return Err(error);
+        let result: Result<EventStream, ChatError> = async {
+            self.gate(account)?;
+            let client = self.client_for(account.proxy_url.as_deref())?;
+            let mut credential = self.fresh_credential(account, &client).await?;
+            let project = self
+                .project_with_refresh(account, &mut credential, &client)
+                .await?;
+            let upstream_model =
+                translate::upstream_model(&req.model, req.reasoning_effort.as_deref());
+            if self.blocked(account, &upstream_model) {
+                return Err(ChatError::new(
+                    Kind::BadRequest,
+                    format!("Antigravity does not serve {upstream_model} for this account"),
+                )
+                .with_code("model_not_found")
+                .with_status(404));
             }
-        };
+            let built = translate::build(&req, &upstream_model, &project, credential::now_ms());
+            let wants_stream = req
+                .extra
+                .get("stream")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let response = match self
+                .send_chat(account, &credential, &client, &built.body, wants_stream)
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    if error.kind == Kind::BadRequest
+                        && error.code.as_deref() == Some("model_not_found")
+                    {
+                        self.block_model(account, &upstream_model);
+                    }
+                    return Err(error);
+                }
+            };
 
-        if wants_stream {
-            let raw = Box::pin(
-                response
-                    .bytes_stream()
-                    .map(|chunk| chunk.map_err(http::from_reqwest_error)),
-            );
-            let bytes = http::with_idle_timeout(raw, self.config.http.idle_timeout);
-            return Ok(Box::pin(stream::pump(
-                bytes,
-                upstream_model,
-                built.tool_names,
-            )));
-        }
+            if wants_stream {
+                let raw = Box::pin(
+                    response
+                        .bytes_stream()
+                        .map(|chunk| chunk.map_err(http::from_reqwest_error)),
+                );
+                let bytes = http::with_idle_timeout(raw, self.config.http.idle_timeout);
+                let pumped: EventStream =
+                    Box::pin(stream::pump(bytes, upstream_model, built.tool_names));
+                return Ok(pumped);
+            }
 
-        let text = tokio::time::timeout(self.config.http.idle_timeout, response.text())
-            .await
-            .map_err(|_| ChatError::new(Kind::Upstream, "Antigravity answer body timed out"))?
-            .map_err(http::from_reqwest_error)?;
-        let mut value: Value = serde_json::from_str(&text)
-            .map_err(|_| ChatError::new(Kind::Upstream, "Antigravity answer is not JSON"))?;
-        if let Some(inner) = value.get("response").cloned() {
-            value = inner;
+            let text = tokio::time::timeout(self.config.http.idle_timeout, response.text())
+                .await
+                .map_err(|_| ChatError::new(Kind::Upstream, "Antigravity answer body timed out"))?
+                .map_err(http::from_reqwest_error)?;
+            let mut value: Value = serde_json::from_str(&text)
+                .map_err(|_| ChatError::new(Kind::Upstream, "Antigravity answer is not JSON"))?;
+            if let Some(inner) = value.get("response").cloned() {
+                value = inner;
+            }
+            if value.get("error").is_some() {
+                let status = value
+                    .pointer("/error/code")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(500) as u16;
+                let error_json = value.to_string();
+                return Err(error::from_upstream(status, error_json.as_bytes()));
+            }
+            let mut events = vec![ChatEvent::Start {
+                served_model: upstream_model,
+            }];
+            events.extend(stream::events_from_response(&value, &built.tool_names));
+            if !events
+                .iter()
+                .any(|event| matches!(event, ChatEvent::Done(_)))
+            {
+                return Err(ChatError::new(
+                    Kind::Upstream,
+                    "Antigravity answered without a candidate",
+                ));
+            }
+            Ok(stream::from_events(events))
         }
-        if value.get("error").is_some() {
-            let status = value
-                .pointer("/error/code")
-                .and_then(Value::as_u64)
-                .unwrap_or(500) as u16;
-            let error_json = value.to_string();
-            return Err(error::from_upstream(status, error_json.as_bytes()));
-        }
-        let mut events = vec![ChatEvent::Start {
-            served_model: upstream_model,
-        }];
-        events.extend(stream::events_from_response(&value, &built.tool_names));
-        if !events
-            .iter()
-            .any(|event| matches!(event, ChatEvent::Done(_)))
-        {
-            return Err(ChatError::new(
-                Kind::Upstream,
-                "Antigravity answered without a candidate",
-            ));
-        }
-        Ok(stream::from_events(events))
+        .await;
+        self.watch(account, result)
+            .map(|stream| self.watch_stream(account, stream))
     }
 
     async fn quota(&self, account: &Account) -> Result<Quota, ChatError> {
-        if self.is_leased(account) {
-            return Err(leased_error());
-        }
-        let is_pending = account.id.0 == "pending";
-        if !is_pending && !self.config.quota_cache_ttl.is_zero() {
-            let cached = self
-                .quota_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(&account.id)
-                .cloned();
-            if let Some((quota, fetched_at)) = cached
-                && fetched_at.elapsed() < self.config.quota_cache_ttl
-                && !quota_reset_passed(&quota, credential::now_ms())
-            {
-                return Ok(quota);
+        let result = async {
+            self.gate(account)?;
+            let is_pending = account.id.0 == "pending";
+            if !is_pending && !self.config.quota_cache_ttl.is_zero() {
+                let cached = self
+                    .quota_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&account.id)
+                    .cloned();
+                if let Some((quota, fetched_at)) = cached
+                    && fetched_at.elapsed() < self.config.quota_cache_ttl
+                    && !quota_reset_passed(&quota, credential::now_ms())
+                {
+                    return Ok(quota);
+                }
             }
+            let client = self.client_for(account.proxy_url.as_deref())?;
+            let mut credential = self.fresh_credential(account, &client).await?;
+            let project = self
+                .project_with_refresh(account, &mut credential, &client)
+                .await?;
+            let available = self
+                .fetch_available_with_refresh(account, &mut credential, &client, &project, true)
+                .await?;
+            let quota = crate::catalog::quota_from(available);
+            if !is_pending && !self.config.quota_cache_ttl.is_zero() {
+                self.quota_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(account.id.clone(), (quota.clone(), Instant::now()));
+            }
+            Ok(quota)
         }
-        let client = self.client_for(account.proxy_url.as_deref())?;
-        let mut credential = self.fresh_credential(account, &client).await?;
-        let project = self
-            .project_with_refresh(account, &mut credential, &client)
-            .await?;
-        let available = self
-            .fetch_available_with_refresh(account, &mut credential, &client, &project, true)
-            .await?;
-        let quota = crate::catalog::quota_from(available);
-        if !is_pending && !self.config.quota_cache_ttl.is_zero() {
-            self.quota_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(account.id.clone(), (quota.clone(), Instant::now()));
-        }
-        Ok(quota)
+        .await;
+        self.watch(account, result)
     }
 
     async fn rotate_credential(&self, account: &Account) -> Result<(), ChatError> {
-        if self.is_leased(account) {
-            return Err(leased_error());
+        let result = async {
+            self.gate(account)?;
+            let client = self.client_for(account.proxy_url.as_deref())?;
+            let current = self.fresh_credential(account, &client).await?;
+            let rejected = current.access_token.clone();
+            self.refresh(account, &current, &client, Some(&rejected))
+                .await
+                .map(|_| ())
         }
-        let client = self.client_for(account.proxy_url.as_deref())?;
-        let current = self.fresh_credential(account, &client).await?;
-        let rejected = current.access_token.clone();
-        self.refresh(account, &current, &client, Some(&rejected))
-            .await
-            .map(|_| ())
+        .await;
+        self.watch(account, result)
     }
 
     fn retain_accounts(&self, live: &[Account]) {

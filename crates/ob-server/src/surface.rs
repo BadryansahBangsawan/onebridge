@@ -46,6 +46,9 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The catalog sync and the model health sweep that follows it (PRD §5.6.2).
 const CATALOG_SYNC_EVERY: Duration = crate::health::HEALTH_WINDOW;
 const QUOTA_SYNC_EVERY: Duration = Duration::from_secs(60);
+const ANTIGRAVITY: &str = "antigravity";
+/// An Antigravity account's quota is polled only if the router used it this recently.
+const ANTIGRAVITY_QUOTA_WINDOW: Duration = Duration::from_secs(30 * 60);
 /// How often the pool exhaustion forecast is checked (PRD §5.16, one-hour horizon).
 const POOL_ETA_EVERY: Duration = Duration::from_secs(60);
 const POOL_ETA_HORIZON_MS: i64 = 3_600_000;
@@ -2817,6 +2820,11 @@ impl Surface {
                     for model in models {
                         merged.entry(model.id.clone()).or_insert(model);
                     }
+                    // Round 6: one Antigravity account answers for the catalog; asking every
+                    // pooled account only multiplies calls Google can link.
+                    if id == ANTIGRAVITY {
+                        break;
+                    }
                 }
                 Ok(Err(error)) => {
                     warn!(provider = id, error = %error, "catalog sync failed for an account");
@@ -2843,6 +2851,15 @@ impl Surface {
         let live = self.live_providers();
         for account in accounts {
             if !live.contains(&account.provider) {
+                continue;
+            }
+            // Round 6 ban-risk pass: an Antigravity account is polled only while the router
+            // uses it, so an idle account is never refreshed or polled on a timer.
+            if account.provider == ANTIGRAVITY
+                && !self
+                    .router()
+                    .used_within(&account.id, ANTIGRAVITY_QUOTA_WINDOW)
+            {
                 continue;
             }
             let Some(provider) = self.provider(&account.provider) else {
