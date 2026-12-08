@@ -598,6 +598,9 @@ impl Surface {
             self.inner.events.clone() as Arc<dyn EventSink>,
             None,
         );
+        if let Some(policy) = self.stored_failover_policy()? {
+            router.set_failover_policy(policy);
+        }
         router.set_prompt_hook(Arc::new(StorePromptHook {
             store: self.inner.store.clone(),
         }));
@@ -674,6 +677,11 @@ impl Surface {
                 },
                 stickiness: row.stickiness.max(1),
                 steps: row.steps,
+                step_over: row
+                    .step_over
+                    .iter()
+                    .filter_map(|class| ob_router::ErrorClass::parse(class))
+                    .collect(),
             })
             .collect();
         router.set_combos(combos);
@@ -2771,34 +2779,11 @@ impl Surface {
         let accounts = self.account_names();
         let keys = self.key_names();
         let mut value = request_row_json(&row, &keys, &accounts);
-        let timeline: Vec<Value> = self
-            .inner
-            .store
-            .events_for_request(id)?
-            .into_iter()
-            .filter_map(|event| {
-                let kind = match event.kind.as_str() {
-                    "request.attempt" => "attempt",
-                    "request.failover" => "failover",
-                    "request.commit" => "commit",
-                    "request.error" => "error",
-                    "request.done" => "done",
-                    _ => return None,
-                };
-                let account = event.account_id.as_ref().map(|id| id.0.clone());
-                json!({
-                    "ts_ms": event.ts_ms,
-                    "kind": kind,
-                    "provider": event.provider,
-                    "account_id": account,
-                    "account_name": account.as_ref().and_then(|id| accounts.get(id)).cloned(),
-                    "message": event.message,
-                    "code": event.data.get("code").cloned(),
-                })
-                .into()
-            })
-            .collect();
-        value["timeline"] = Value::Array(timeline);
+        let events = self.inner.store.events_for_request(id)?;
+        // The row is written when the request ends, so the log's `duration_ms` gives its start.
+        let start_ms = row.ts_ms.saturating_sub(i64::from(row.duration_ms));
+        value["timeline"] = request_timeline(&row, &events, start_ms, &accounts);
+        value["path"] = request_path(&events, &accounts);
         Ok(value)
     }
 
@@ -3037,14 +3022,42 @@ impl Surface {
 
     pub fn combos_json(&self) -> Result<Value, ApiError> {
         let gone: HashSet<(String, String)> = self.gone_models()?.into_iter().collect();
-        let out: Vec<Value> = self
-            .inner
-            .store
-            .combos()?
+        let rows = self.inner.store.combos()?;
+        let stats = self.combo_stats(rows.iter().map(|row| row.name.as_str()))?;
+        let out: Vec<Value> = rows
             .into_iter()
-            .map(|row| combo_json(&row, &gone, self.router().as_ref()))
+            .map(|row| {
+                let (stats, used_by) = stats
+                    .get(&row.name)
+                    .cloned()
+                    .unwrap_or_else(|| (Value::Null, json!([])));
+                combo_json(&row, &gone, self.router().as_ref(), stats, used_by)
+            })
             .collect();
         Ok(Value::Array(out))
+    }
+
+    /// 24h stats for the given combos (dashboard v3 A2), from the request log and the
+    /// `combo.step_over` events. One pass of each query for the whole list.
+    fn combo_stats<'a>(
+        &self,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Result<HashMap<String, (Value, Value)>, ApiError> {
+        let since = now_ms() - 86_400_000;
+        let usage = self.inner.store.combo_usage(since)?;
+        let keys = self.key_names();
+        let step_overs = self
+            .inner
+            .store
+            .events_of_kind_since("combo.step_over", since, 200)?;
+        Ok(names
+            .map(|name| {
+                (
+                    name.to_string(),
+                    combo_stats_json(name, &usage, &keys, &step_overs),
+                )
+            })
+            .collect())
     }
 
     pub fn put_combo(&self, name: &str, body: Value) -> Result<Value, ApiError> {
@@ -3108,9 +3121,35 @@ impl Surface {
             .map(|step| step.trim().to_string())
             .filter(|step| !step.is_empty())
             .collect();
-        self.inner
-            .store
-            .upsert_combo(name, mode, body.stickiness.unwrap_or(1), &steps)?;
+        let stored = self.inner.store.combos()?;
+        let step_over: Vec<String> = match body.step_over {
+            Some(list) => {
+                let mut classes = Vec::with_capacity(list.len());
+                for value in list {
+                    let class =
+                        ob_router::ErrorClass::parse(&value).filter(|class| class.is_step_over());
+                    let Some(class) = class else {
+                        return Err(ApiError::invalid(format!(
+                            "step_over must be one of quota, rate_limit, capacity, server_error, not `{value}`"
+                        )));
+                    };
+                    classes.push(class.as_str().to_string());
+                }
+                classes
+            }
+            None => stored
+                .iter()
+                .find(|row| row.name == name)
+                .map(|row| row.step_over.clone())
+                .unwrap_or_else(ob_store::default_step_over),
+        };
+        self.inner.store.upsert_combo_with_step_over(
+            name,
+            mode,
+            body.stickiness.unwrap_or(1),
+            &steps,
+            Some(&step_over),
+        )?;
         self.refresh_router_data()?;
         let row = self
             .inner
@@ -3120,7 +3159,17 @@ impl Surface {
             .find(|row| row.name == name)
             .ok_or_else(|| ApiError::internal("combo vanished after save"))?;
         let gone: HashSet<(String, String)> = self.gone_models()?.into_iter().collect();
-        Ok(combo_json(&row, &gone, self.router().as_ref()))
+        let (stats, used_by) = self
+            .combo_stats(std::iter::once(name))?
+            .remove(name)
+            .unwrap_or_else(|| (Value::Null, json!([])));
+        Ok(combo_json(
+            &row,
+            &gone,
+            self.router().as_ref(),
+            stats,
+            used_by,
+        ))
     }
 
     pub fn delete_combo(&self, name: &str) -> Result<(), ApiError> {
@@ -3129,6 +3178,89 @@ impl Surface {
         }
         self.refresh_router_data()?;
         Ok(())
+    }
+
+    /// Global account-failover policy (dashboard v3 contract A3). Read from the live router:
+    /// a PUT is visible to the next request without a restart.
+    pub fn routing_policy_json(&self) -> Value {
+        failover_policy_json(&self.router().failover_policy())
+    }
+
+    pub fn put_routing_policy(&self, body: Value) -> Result<Value, ApiError> {
+        #[derive(Deserialize)]
+        struct PolicyBody {
+            #[serde(default)]
+            max_attempts: Option<u32>,
+            #[serde(default)]
+            failover_on: Option<Vec<String>>,
+        }
+        let body: PolicyBody = serde_json::from_value(body)
+            .map_err(|error| ApiError::invalid(format!("invalid routing policy: {error}")))?;
+        let current = self.router().failover_policy();
+        let max_attempts = body
+            .max_attempts
+            .map_or(current.max_attempts, |value| value as usize);
+        if !(1..=10).contains(&max_attempts) {
+            return Err(ApiError::invalid("max_attempts must be 1-10"));
+        }
+        let failover_on = match body.failover_on {
+            Some(list) => {
+                let mut classes = Vec::with_capacity(list.len());
+                for value in list {
+                    let Some(class) = ob_router::ErrorClass::parse(&value) else {
+                        return Err(ApiError::invalid(format!(
+                            "failover_on must be quota, rate_limit, capacity, server_error or auth, not `{value}`"
+                        )));
+                    };
+                    classes.push(class);
+                }
+                classes
+            }
+            None => current.failover_on,
+        };
+        let policy = ob_router::FailoverPolicy::new(max_attempts, failover_on);
+        self.inner.store.set_setting(
+            FAILOVER_POLICY_KEY,
+            &json!({
+                "max_attempts": policy.max_attempts,
+                "failover_on": policy
+                    .failover_on
+                    .iter()
+                    .map(|class| class.as_str())
+                    .collect::<Vec<_>>(),
+            }),
+        )?;
+        self.router().set_failover_policy(policy.clone());
+        Ok(failover_policy_json(&policy))
+    }
+
+    /// The persisted policy, parsed leniently (an unknown class or an out-of-range budget
+    /// falls back to today's default rather than refusing to start).
+    fn stored_failover_policy(&self) -> Result<Option<ob_router::FailoverPolicy>, ApiError> {
+        let Some(value) = self.inner.store.setting(FAILOVER_POLICY_KEY)? else {
+            return Ok(None);
+        };
+        let Some(max_attempts) = value.get("max_attempts").and_then(Value::as_u64) else {
+            return Ok(None);
+        };
+        let max_attempts = usize::try_from(max_attempts).unwrap_or(4);
+        if !(1..=10).contains(&max_attempts) {
+            return Ok(None);
+        }
+        let failover_on: Vec<ob_router::ErrorClass> = value
+            .get("failover_on")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(ob_router::ErrorClass::parse)
+                    .collect()
+            })
+            .unwrap_or_else(|| ob_router::ErrorClass::ALL.to_vec());
+        Ok(Some(ob_router::FailoverPolicy::new(
+            max_attempts,
+            failover_on,
+        )))
     }
 
     pub fn aliases_json(&self) -> Result<Value, ApiError> {
@@ -4791,7 +4923,7 @@ fn apply_gates(policy: &mut ob_router::ProviderPolicy, gates: &serde_json::Map<S
 }
 
 /// The request id the server stashes in `ChatRequest.extra` for the tracking wrapper.
-pub const REQUEST_ID_EXTRA: &str = "_onebridge_request_id";
+pub const REQUEST_ID_EXTRA: &str = ob_router::REQUEST_ID_EXTRA;
 
 /// Wraps every router provider so each account attempt and pre-commit failure becomes an
 /// `events` row with the request id, which the Logs timeline reads (PRD §5.9, observe
@@ -4848,7 +4980,11 @@ impl Provider for TrackingProvider {
                         account_id: Some(account.id.clone()),
                         request_id: Some(id.clone()),
                         message: format!("attempt on {} failed: {}", account.name, error.message),
-                        data: json!({"code": error.envelope_code(), "model": model}),
+                        data: json!({
+                            "code": error.envelope_code(),
+                            "class": ob_router::class_of(&error).map(|class| class.as_str()),
+                            "model": model,
+                        }),
                     });
                 }
                 Err(error)
@@ -4944,6 +5080,9 @@ struct ComboBody {
     #[serde(default)]
     stickiness: Option<u32>,
     steps: Vec<String>,
+    /// Contract A1: absent keeps the stored list; a new combo gets every pre-commit class.
+    #[serde(default)]
+    step_over: Option<Vec<String>>,
     #[serde(default)]
     force: Option<bool>,
 }
@@ -4979,6 +5118,219 @@ struct PeerBody {
 }
 
 /// One `requests` row as the dashboard sees it (observe contract).
+/// The Logs side panel's per-attempt timeline (dashboard v3 A4): the stored request events
+/// plus `received`, `routed` (from the commit) and `first_token` (from TTFT), each with its
+/// offset from the request start and the model the attempt used where known.
+fn request_timeline(
+    row: &ob_store::RequestLog,
+    events: &[Event],
+    start_ms: i64,
+    accounts: &HashMap<String, String>,
+) -> Value {
+    let mut items: Vec<(i64, Value)> = Vec::with_capacity(events.len() + 3);
+    items.push((
+        start_ms,
+        json!({
+            "ts_ms": start_ms,
+            "offset_ms": 0,
+            "kind": "received",
+            "provider": row.provider,
+            "account_id": row.account_id.as_ref().map(|id| id.0.clone()),
+            "account_name": row
+                .account_id
+                .as_ref()
+                .and_then(|id| accounts.get(&id.0))
+                .cloned(),
+            "model": row.model,
+            "message": "request received",
+            "code": Value::Null,
+        }),
+    ));
+    for event in events {
+        let kind = match event.kind.as_str() {
+            "request.attempt" => "attempt",
+            "request.failover" => "failover",
+            "request.commit" => "commit",
+            "request.error" => "error",
+            "request.done" => "done",
+            _ => continue,
+        };
+        let account = event.account_id.as_ref().map(|id| id.0.clone());
+        let model = if event.kind == "request.commit" {
+            row.routed_model.clone()
+        } else {
+            event
+                .data
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        items.push((
+            event.ts_ms,
+            json!({
+                "ts_ms": event.ts_ms,
+                "offset_ms": (event.ts_ms - start_ms).max(0),
+                "kind": kind,
+                "provider": event.provider,
+                "account_id": account,
+                "account_name": account.as_ref().and_then(|id| accounts.get(id)).cloned(),
+                "model": model,
+                "message": event.message,
+                "code": event.data.get("code").cloned(),
+            }),
+        ));
+        // `routed` names the same moment as `commit` for the v3 timeline; older clients keep
+        // reading `commit` unchanged.
+        if event.kind == "request.commit" {
+            items.push((
+                event.ts_ms,
+                json!({
+                    "ts_ms": event.ts_ms,
+                    "offset_ms": (event.ts_ms - start_ms).max(0),
+                    "kind": "routed",
+                    "provider": event.provider,
+                    "account_id": account,
+                    "account_name": account.as_ref().and_then(|id| accounts.get(id)).cloned(),
+                    "model": row.routed_model,
+                    "message": event.message,
+                    "code": Value::Null,
+                }),
+            ));
+        }
+    }
+    if let Some(ttft) = row.ttft_ms {
+        let ts = start_ms + i64::from(ttft);
+        items.push((
+            ts,
+            json!({
+                "ts_ms": ts,
+                "offset_ms": i64::from(ttft),
+                "kind": "first_token",
+                "provider": row.provider,
+                "account_id": row.account_id.as_ref().map(|id| id.0.clone()),
+                "account_name": row
+                    .account_id
+                    .as_ref()
+                    .and_then(|id| accounts.get(&id.0))
+                    .cloned(),
+                "model": row.served_model.clone().or(row.routed_model.clone()),
+                "message": "first token",
+                "code": Value::Null,
+            }),
+        ));
+    }
+    items.sort_by_key(|(ts, _)| *ts);
+    Value::Array(items.into_iter().map(|(_, value)| value).collect())
+}
+
+/// The routing-path chips (dashboard v3 A4): every account attempt in order, the failed ones
+/// with their class, the served one, and chain steps that were skipped before an attempt.
+fn request_path(events: &[Event], accounts: &HashMap<String, String>) -> Value {
+    struct Attempt {
+        provider: Option<String>,
+        account_id: Option<String>,
+        model: Option<String>,
+        outcome: &'static str,
+        code: Option<String>,
+        started_ms: i64,
+        duration_ms: i64,
+    }
+    let mut path: Vec<Attempt> = Vec::new();
+    let mut open: Option<usize> = None;
+    for event in events {
+        match event.kind.as_str() {
+            "request.attempt" => {
+                path.push(Attempt {
+                    provider: event.provider.clone(),
+                    account_id: event.account_id.as_ref().map(|id| id.0.clone()),
+                    model: event
+                        .data
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    outcome: "failed",
+                    code: None,
+                    started_ms: event.ts_ms,
+                    duration_ms: 0,
+                });
+                open = Some(path.len() - 1);
+            }
+            "request.failover" => {
+                if let Some(index) = open.take() {
+                    let attempt = &mut path[index];
+                    attempt.code = failover_code(event);
+                    attempt.duration_ms = (event.ts_ms - attempt.started_ms).max(0);
+                }
+            }
+            "request.commit" => {
+                if let Some(index) = open.take() {
+                    let attempt = &mut path[index];
+                    attempt.outcome = "served";
+                    attempt.code = None;
+                    attempt.duration_ms = (event.ts_ms - attempt.started_ms).max(0);
+                }
+            }
+            "combo.step_skipped" | "auto.step_skipped" => {
+                path.push(Attempt {
+                    provider: None,
+                    account_id: None,
+                    model: event
+                        .data
+                        .get("step")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    outcome: "skipped",
+                    code: event
+                        .data
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    started_ms: event.ts_ms,
+                    duration_ms: 0,
+                });
+            }
+            _ => {}
+        }
+    }
+    Value::Array(
+        path.into_iter()
+            .map(|attempt| {
+                json!({
+                    "provider": attempt.provider,
+                    "account_id": attempt.account_id,
+                    "account_name": attempt
+                        .account_id
+                        .as_ref()
+                        .and_then(|id| accounts.get(id))
+                        .cloned(),
+                    "model": attempt.model,
+                    "outcome": attempt.outcome,
+                    "code": attempt.code,
+                    "duration_ms": attempt.duration_ms,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The contract class of a failed attempt. New events carry `class`; events written before
+/// dashboard v3 are mapped from their envelope code.
+fn failover_code(event: &Event) -> Option<String> {
+    if let Some(class) = event.data.get("class").and_then(Value::as_str) {
+        return Some(class.to_string());
+    }
+    let code = event.data.get("code").and_then(Value::as_str)?;
+    let class = match code {
+        "quota_exhausted" => "quota",
+        "rate_limited" => "rate_limit",
+        "model_at_capacity" => "capacity",
+        "upstream_auth" | "upstream_account_banned" => "auth",
+        other if other.starts_with("upstream") => "server_error",
+        _ => return None,
+    };
+    Some(class.to_string())
+}
+
 pub(crate) fn request_row_json(
     row: &ob_store::RequestLog,
     keys: &HashMap<String, String>,
@@ -5149,10 +5501,28 @@ fn valid_combo_name(name: &str) -> bool {
             .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
+/// Where the dashboard's failover policy is persisted (contract A3).
+const FAILOVER_POLICY_KEY: &str = "routing.failover_policy";
+
+fn failover_policy_json(policy: &ob_router::FailoverPolicy) -> Value {
+    json!({
+        "max_attempts": policy.max_attempts,
+        "failover_on": policy
+            .failover_on
+            .iter()
+            .map(|class| class.as_str())
+            .collect::<Vec<_>>(),
+        // Read-only: the router only ever fails over before the first token (contract A3).
+        "first_token_only": true,
+    })
+}
+
 fn combo_json(
     row: &ob_store::ComboRow,
     gone_models: &HashSet<(String, String)>,
     router: &Router,
+    stats: Value,
+    used_by: Value,
 ) -> Value {
     let steps: Vec<Value> = row
         .steps
@@ -5170,8 +5540,55 @@ fn combo_json(
         "mode": row.mode,
         "stickiness": row.stickiness,
         "steps": steps,
+        "step_over": row.step_over,
+        "stats": stats,
+        "used_by": used_by,
         "updated_at_ms": row.updated_at_ms,
     })
+}
+
+/// The v3 combo card's numbers (contract A2). `success_rate` is null until a request lands,
+/// and `last_step_over` is the newest `combo.step_over` event for this combo in the window.
+fn combo_stats_json(
+    name: &str,
+    usage: &[ob_store::ComboUsageRow],
+    keys: &HashMap<String, String>,
+    step_overs: &[Event],
+) -> (Value, Value) {
+    let mut requests = 0_i64;
+    let mut failures = 0_i64;
+    let mut used_by: Vec<&str> = Vec::new();
+    for row in usage.iter().filter(|row| row.model == name) {
+        requests += row.requests;
+        failures += row.failures;
+        if let Some(key) = row.key_id.as_deref() {
+            used_by.push(keys.get(key).map_or(key, String::as_str));
+        }
+    }
+    used_by.sort_unstable();
+    used_by.dedup();
+    let chain = format!("combo:{name}");
+    let last_step_over = step_overs
+        .iter()
+        .find(|event| event.data.get("chain").and_then(Value::as_str) == Some(chain.as_str()))
+        .map(|event| {
+            json!({
+                "ts_ms": event.ts_ms,
+                "from": event.data.get("from"),
+                "to": event.data.get("to"),
+                "code": event.data.get("code"),
+            })
+        });
+    (
+        json!({
+            "requests_24h": requests,
+            "success_rate": (requests > 0)
+                .then(|| (requests - failures) as f64 / requests as f64),
+            "clients": used_by.len(),
+            "last_step_over": last_step_over,
+        }),
+        json!(used_by),
+    )
 }
 
 fn alias_json(row: ob_store::AliasRow) -> Value {

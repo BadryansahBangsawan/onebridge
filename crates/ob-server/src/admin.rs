@@ -337,6 +337,17 @@ pub(crate) async fn delete_combo(State(ctx): State<Ctx>, Path(name): Path<String
     empty(ctx.surface.delete_combo(&name))
 }
 
+pub(crate) async fn routing_policy(State(ctx): State<Ctx>) -> Response {
+    ok(ctx.surface.routing_policy_json())
+}
+
+pub(crate) async fn put_routing_policy(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    result(ctx.surface.put_routing_policy(body), false)
+}
+
 pub(crate) async fn list_aliases(State(ctx): State<Ctx>) -> Response {
     result(ctx.surface.aliases_json(), false)
 }

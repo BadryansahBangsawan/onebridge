@@ -349,6 +349,10 @@ fn build(ctx: Ctx) -> Router {
             put(admin::put_combo).delete(admin::delete_combo),
         )
         .route(
+            "/api/admin/routing/policy",
+            get(admin::routing_policy).put(admin::put_routing_policy),
+        )
+        .route(
             "/api/admin/aliases",
             get(admin::list_aliases).post(admin::create_alias),
         )

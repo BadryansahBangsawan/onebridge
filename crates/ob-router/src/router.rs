@@ -22,6 +22,7 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use crate::{
+    REQUEST_ID_EXTRA,
     admission::{self, Admission, AdmitError},
     alias::{Alias, AliasKind, Aliases},
     auto::{
@@ -31,6 +32,7 @@ use crate::{
     catalog::{Catalog, CatalogEntry},
     combo::{Combo, ComboChain, ComboSet, Rotations},
     config::{ProviderPolicy, RouterConfig, Strategy},
+    policy::{ErrorClass, FailoverPolicy, class_of},
     resolve::{self, COMBO_PROVIDER, Entry, ProviderIds, Target},
     runtime::{FailureSnapshot, Runtime, StatusChange, View, lock, now_ms},
     stream::{self, Routed},
@@ -103,6 +105,8 @@ pub struct Router {
     /// Legacy prefixes plus every prefix alias; one snapshot per request.
     aliases: ArcSwap<Aliases>,
     combos: ArcSwap<ComboSet>,
+    /// Global account-failover policy (dashboard v3 A3); the dashboard changes it live.
+    failover: ArcSwap<FailoverPolicy>,
     /// `(provider, model)` pairs the catalog marks `gone`; combo steps naming them are skipped.
     gone: ArcSwap<HashSet<(String, String)>>,
     rotations: Rotations,
@@ -141,6 +145,7 @@ impl Router {
         events: Arc<dyn EventSink>,
         lease: Option<Arc<dyn AccountLease>>,
     ) -> Self {
+        let max_attempts = config.max_attempts;
         let mut provider_ids = ProviderIds::new();
         let mut entries = Vec::with_capacity(providers.len());
         for (index, provider) in providers.into_iter().enumerate() {
@@ -162,6 +167,10 @@ impl Router {
             catalog: ArcSwap::from_pointee(Catalog::default()),
             aliases: ArcSwap::from_pointee(aliases),
             combos: ArcSwap::from_pointee(ComboSet::default()),
+            failover: ArcSwap::from_pointee(FailoverPolicy::new(
+                max_attempts,
+                ErrorClass::ALL.to_vec(),
+            )),
             gone: ArcSwap::from_pointee(HashSet::new()),
             rotations: Rotations::default(),
             sticky: Mutex::new(HashMap::new()),
@@ -259,6 +268,16 @@ impl Router {
             }
         }
         self.aliases.store(Arc::new(next));
+    }
+
+    /// Replace the global failover policy; the next request reads it without a rebuild
+    /// (dashboard v3 A3).
+    pub fn set_failover_policy(&self, policy: FailoverPolicy) {
+        self.failover.store(Arc::new(policy));
+    }
+
+    pub fn failover_policy(&self) -> FailoverPolicy {
+        self.failover.load_full().as_ref().clone()
     }
 
     /// Replace the combo chains (PRD §5.9 combo row). Combos without steps are dropped: a
@@ -461,7 +480,7 @@ impl Router {
         filter: &AccountFilter,
         request: ChatRequest,
     ) -> Result<Routed, ChatError> {
-        let mut budget = self.config.max_attempts.max(1);
+        let mut budget = self.failover_policy().max_attempts.max(1);
         let requested = target.clone();
         if target.provider == COMBO_PROVIDER {
             return self
@@ -507,6 +526,7 @@ impl Router {
         self.chat_chain(
             &format!("combo:{name}"),
             "combo.step_skipped",
+            Some(&combo.step_over),
             order,
             filter,
             request,
@@ -549,6 +569,7 @@ impl Router {
         self.chat_chain(
             &format!("auto/{name}"),
             "auto.step_skipped",
+            None,
             chain.steps.clone(),
             filter,
             request,
@@ -676,6 +697,7 @@ impl Router {
         &self,
         label: &str,
         event_kind: &str,
+        step_over: Option<&[ErrorClass]>,
         ordered: Vec<String>,
         filter: &AccountFilter,
         mut request: ChatRequest,
@@ -685,6 +707,11 @@ impl Router {
         let combos = self.combos.load_full();
         let gone = self.gone.load();
         let aliases = self.aliases.load();
+        let request_id = request
+            .extra
+            .get(REQUEST_ID_EXTRA)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
         let mut last_error: Option<ChatError> = None;
         let mut attempts = 0usize;
         let total = ordered.len();
@@ -700,12 +727,20 @@ impl Router {
                             step,
                             "unresolved",
                             &error.envelope_code(),
+                            request_id.as_deref(),
                         );
                         continue;
                     }
                 };
             if gone.contains(&(step_target.provider.clone(), step_target.model.clone())) {
-                self.emit_step_skipped(event_kind, label, step, "gone", "model_gone");
+                self.emit_step_skipped(
+                    event_kind,
+                    label,
+                    step,
+                    "gone",
+                    "model_gone",
+                    request_id.as_deref(),
+                );
                 continue;
             }
             // The last step may let the provider pick its own fallback model; every step with
@@ -722,10 +757,27 @@ impl Router {
                     return Ok(routed);
                 }
                 Err(error) => {
-                    let stop = !error.fails_over_step() || *budget == 0;
+                    let moves = match step_over {
+                        Some(classes) => match class_of(&error) {
+                            Some(class) if class.is_step_over() => classes.contains(&class),
+                            // `auth` and errors outside the routing classes keep today's rule.
+                            _ => error.fails_over_step(),
+                        },
+                        None => error.fails_over_step(),
+                    };
+                    let stop = !moves || *budget == 0;
                     last_error = Some(error.clone());
                     if stop {
                         return Err(error);
+                    }
+                    if step_over.is_some() {
+                        self.emit_step_over(
+                            label,
+                            step,
+                            ordered.get(index + 1).map(String::as_str),
+                            &error,
+                            request_id.as_deref(),
+                        );
                     }
                 }
             }
@@ -736,14 +788,22 @@ impl Router {
         }))
     }
 
-    fn emit_step_skipped(&self, kind: &str, chain: &str, step: &str, reason: &str, detail: &str) {
+    fn emit_step_skipped(
+        &self,
+        kind: &str,
+        chain: &str,
+        step: &str,
+        reason: &str,
+        detail: &str,
+        request_id: Option<&str>,
+    ) {
         self.events.emit(Event {
             ts_ms: now_ms(),
             level: Level::Warn,
             kind: kind.to_string(),
             provider: None,
             account_id: None,
-            request_id: None,
+            request_id: request_id.map(str::to_string),
             message: format!("chain `{chain}` skips step `{step}` ({reason})"),
             data: json!({
                 "chain": chain,
@@ -752,6 +812,36 @@ impl Router {
                 "step": step,
                 "reason": reason,
                 "detail": detail,
+            }),
+        });
+    }
+
+    /// One combo step failed before the commit point and the walk continues (dashboard v3 A1,
+    /// A2, A4): the Logs path and the combo's `last_step_over` read this row.
+    fn emit_step_over(
+        &self,
+        chain: &str,
+        from: &str,
+        to: Option<&str>,
+        error: &ChatError,
+        request_id: Option<&str>,
+    ) {
+        let class = class_of(error);
+        self.events.emit(Event {
+            ts_ms: now_ms(),
+            level: Level::Warn,
+            kind: "combo.step_over".to_string(),
+            provider: None,
+            account_id: None,
+            request_id: request_id.map(str::to_string),
+            message: format!("combo `{chain}` steps over `{from}` ({})", error.message),
+            data: json!({
+                "chain": chain,
+                "combo": chain,
+                "from": from,
+                "to": to,
+                "code": class.map_or_else(|| error.envelope_code(), |class| class.as_str().to_string()),
+                "detail": error.envelope_code(),
             }),
         });
     }
@@ -788,6 +878,7 @@ impl Router {
             .as_ref()
             .and_then(|hook| hook.prepare(&mut request, requested, target));
         let deadline = Instant::now() + policy.queue_wait;
+        let failover = self.failover.load_full();
         let mut tried: Vec<AccountId> = Vec::new();
         let mut last_error: Option<ChatError> = None;
         let mut recorded: Vec<RecordedCooldown> = Vec::new();
@@ -828,7 +919,7 @@ impl Router {
                     self.record_failure(&admission, &target.model, &error, &mut recorded);
                     let provider_paused =
                         self.record_scope_pause(&target.provider, &account, &error);
-                    if provider_paused || !error.fails_over_account() {
+                    if provider_paused || !failover.allows(&error) {
                         return Err(error);
                     }
                     if stall.record(&account_id, &error) {
@@ -871,7 +962,7 @@ impl Router {
                     self.record_failure(&admission, &target.model, &error, &mut recorded);
                     let provider_paused =
                         self.record_scope_pause(&target.provider, &account, &error);
-                    if provider_paused || !error.fails_over_account() {
+                    if provider_paused || !failover.allows(&error) {
                         return Err(error);
                     }
                     if stall.record(&account_id, &error) {

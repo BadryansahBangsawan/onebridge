@@ -129,6 +129,11 @@ impl ComboStore for TableComboStore {
                         },
                         stickiness: row.stickiness.max(1),
                         steps: row.steps,
+                        step_over: row
+                            .step_over
+                            .iter()
+                            .filter_map(|class| ob_router::ErrorClass::parse(class))
+                            .collect(),
                     })
                     .collect()
             })
@@ -1860,6 +1865,7 @@ impl McpServer {
             },
             steps,
             stickiness,
+            step_over: ob_router::ErrorClass::STEPS.to_vec(),
         };
         storage.upsert(combo.clone())?;
         let all = storage.list()?;
