@@ -1319,3 +1319,14 @@ fn a_ttft_p95_needs_twenty_samples() {
     log_ttfts(&store, "many", &many);
     assert_eq!(p95_of(&store, "many"), Some(19_000.0));
 }
+
+#[tokio::test]
+async fn the_catalog_sync_and_health_sweep_run_every_two_hours() {
+    let (_dir, ctx) = default_ctx();
+    let jobs = ctx.surface.jobs();
+    let catalog = jobs
+        .iter()
+        .find(|job| job.name == "catalog_sync")
+        .expect("catalog_sync job");
+    assert_eq!(catalog.every, Duration::from_secs(2 * 60 * 60));
+}

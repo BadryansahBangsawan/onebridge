@@ -38,6 +38,10 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
         "0008_combo_step_over",
         include_str!("../migrations/0008_combo_step_over.sql"),
     ),
+    (
+        "0009_model_health",
+        include_str!("../migrations/0009_model_health.sql"),
+    ),
 ];
 
 pub(crate) fn now_ms() -> i64 {

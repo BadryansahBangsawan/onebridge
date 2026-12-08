@@ -41,6 +41,7 @@ pub mod auto;
 pub mod bench;
 pub mod doctor;
 mod handlers;
+pub mod health;
 mod http_error;
 mod jwt;
 pub mod mcp;

@@ -1,4 +1,5 @@
 import type { Model } from "../../lib/api";
+import { formatAgo } from "../../lib/format";
 
 export type Capability = "tools" | "vision" | "reasoning";
 
@@ -38,4 +39,19 @@ export function filterModels(models: Model[], view: ModelView): Model[] {
 /** Sync response line, e.g. "12 added · 2 removed · 76 total". */
 export function syncSummary(r: { added: number; removed: number; total: number }): string {
   return `${r.added} added · ${r.removed} removed · ${r.total} total`;
+}
+
+const HEALTH_LABEL: Record<NonNullable<Model["health"]>, string> = {
+  unknown: "Not checked yet",
+  healthy: "Healthy",
+  unhealthy: "Unhealthy",
+};
+
+/** "Hidden · Unhealthy (api_error) · checked 5 minutes ago": the health sweep verdict. */
+export function healthText(m: Model, now = Date.now()): string {
+  const parts = [m.listed === false ? "Hidden" : "Listed"];
+  const health = m.health ?? "unknown";
+  parts.push(m.health_reason ? `${HEALTH_LABEL[health]} (${m.health_reason})` : HEALTH_LABEL[health]);
+  if (m.health_checked_ms != null) parts.push(`checked ${formatAgo(m.health_checked_ms, now)}`);
+  return parts.join(" · ");
 }

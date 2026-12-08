@@ -31,6 +31,7 @@ import {
   type Capability,
   EMPTY_MODEL_VIEW,
   filterModels,
+  healthText,
   type ModelView,
   providerTabs,
   syncSummary,
@@ -484,6 +485,11 @@ export function ModelsPage() {
                               {modelPrompt?.enabled && <Badge tone="info">PROMPT</Badge>}
                               {m.new && <Badge tone="ok">NEW</Badge>}
                               {m.gone && <Badge tone="bad">GONE</Badge>}
+                              {m.listed === false && !m.gone && (
+                                <span title={healthText(m)}>
+                                  <Badge tone="neutral">HIDDEN</Badge>
+                                </span>
+                              )}
                               {(m as ModelWithOverride).overridden && (
                                 <Badge tone="neutral">Overridden</Badge>
                               )}

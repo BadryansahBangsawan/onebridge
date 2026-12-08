@@ -310,7 +310,7 @@ fn provider_locks() -> &'static tokio::sync::Mutex<HashMap<String, Arc<tokio::sy
     &LOCKS
 }
 
-async fn provider_lock(provider: &str) -> tokio::sync::OwnedMutexGuard<()> {
+pub(crate) async fn provider_lock(provider: &str) -> tokio::sync::OwnedMutexGuard<()> {
     let lock = {
         let mut locks = provider_locks().lock().await;
         Arc::clone(locks.entry(provider.to_string()).or_default())
@@ -404,16 +404,52 @@ async fn run_case(
     case: &Case,
 ) -> Result<(u64, u64, u64, u64, u64), String> {
     let request = case.request(&target.model);
+    let answer = route_once(surface, target, &AccountFilter::Any, request, RUN_TIMEOUT)
+        .await
+        .map_err(|error| error.message)?;
+    let score = if (case.check)(&answer.content) {
+        100
+    } else {
+        0
+    };
+    Ok((
+        score,
+        answer.used,
+        answer.output,
+        answer.ttft_ms,
+        answer.duration_ms,
+    ))
+}
+
+/// One collected answer from [`route_once`].
+pub(crate) struct RoutedAnswer {
+    pub(crate) content: String,
+    pub(crate) used: u64,
+    pub(crate) output: u64,
+    pub(crate) ttft_ms: u64,
+    pub(crate) duration_ms: u64,
+}
+
+/// Sends one request through the router like a client would (every gate, quota rule and
+/// reserve applies) and reads the whole answer. Nothing is written to the request log, so
+/// usage and `auto/*` stats never see it. Shared by the bench and the health sweep.
+pub(crate) async fn route_once(
+    surface: &Surface,
+    target: &Target,
+    filter: &AccountFilter,
+    request: ChatRequest,
+    timeout: Duration,
+) -> Result<RoutedAnswer, ob_core::ChatError> {
+    let timed_out = |what: &str| {
+        ob_core::ChatError::new(ob_core::Kind::Upstream, format!("timed out {what}"))
+            .with_code("timeout")
+    };
     let router = surface.router();
     let started = Instant::now();
-    let routed = tokio::time::timeout(
-        RUN_TIMEOUT,
-        router.chat(target, &AccountFilter::Any, request),
-    )
-    .await
-    .map_err(|_| "timed out".to_string())?
-    .map_err(|error| error.message.clone())?;
-    let ttft = started.elapsed().as_millis() as u64;
+    let routed = tokio::time::timeout(timeout, router.chat(target, filter, request))
+        .await
+        .map_err(|_| timed_out("before the first token"))??;
+    let ttft_ms = started.elapsed().as_millis() as u64;
     let mut stream = routed.stream;
     let mut content = String::new();
     let mut used = 0u64;
@@ -433,17 +469,21 @@ async fn run_case(
                 }
                 Ok(ChatEvent::Done(_)) => break,
                 Ok(_) => {}
-                Err(error) => return Err(error.message),
+                Err(error) => return Err(error),
             }
         }
         Ok(())
     };
-    tokio::time::timeout(RUN_TIMEOUT, collect)
+    tokio::time::timeout(timeout, collect)
         .await
-        .map_err(|_| "timed out while reading the answer".to_string())??;
-    let duration = started.elapsed().as_millis() as u64;
-    let score = if (case.check)(&content) { 100 } else { 0 };
-    Ok((score, used, output, ttft, duration))
+        .map_err(|_| timed_out("while reading the answer"))??;
+    Ok(RoutedAnswer {
+        content,
+        used,
+        output,
+        ttft_ms,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
 }
 
 struct Case {

@@ -866,6 +866,10 @@ impl McpServer {
         let mut out = Vec::new();
         let mut lines = Vec::new();
         for row in rows {
+            // Only models that passed the health sweep, like `/v1/models` (PRD §5.6.2).
+            if row["listed"] != Value::Bool(true) {
+                continue;
+            }
             let id = row["id"].as_str().unwrap_or_default();
             let upstream = row["upstream_id"].as_str().unwrap_or_default();
             let model_state = if row["gone"].as_bool().unwrap_or(false) {
@@ -1298,6 +1302,10 @@ impl McpServer {
             peer
         )];
         for row in rows.as_array().cloned().unwrap_or_default() {
+            // A peer on a build with the health sweep marks hidden models; older peers do not.
+            if row["listed"] == Value::Bool(false) {
+                continue;
+            }
             let id = row["id"].as_str().unwrap_or_default();
             let upstream = row["upstream_id"].as_str().unwrap_or_default();
             let model_state = if row["gone"].as_bool().unwrap_or(false) {

@@ -352,3 +352,61 @@ fn a_measured_healthy_model_outranks_an_unmeasured_one() {
     let best = stat("free", "m3", 1.0, 0.0, 100.0);
     assert!((ob_router::auto_score(Some(&best), &weights) - 2.5).abs() < 1e-9);
 }
+
+#[tokio::test]
+async fn a_hidden_model_is_neither_listed_nor_an_auto_candidate_but_still_routes() {
+    let free = Arc::new(Scripted::new("free"));
+    free.ok("f1");
+    let gemini = Arc::new(Scripted::new("gemini"));
+    gemini.ok("g1");
+    let (router, _) = build(
+        vec![free.clone(), gemini.clone()],
+        vec![
+            support::account("f1", "free"),
+            support::account("g1", "gemini"),
+        ],
+    );
+    router.set_catalog("free", vec![model("m1", Cap::Yes, Cap::No, None)]);
+    router.set_catalog("gemini", vec![model("m2", Cap::Yes, Cap::No, None)]);
+    router.set_auto_profiles(vec![profile("fast")]);
+    // m1 would win on every score; it failed the health sweep.
+    router.set_model_stats(vec![
+        stat("free", "m1", 0.99, 100.0, 95.0),
+        stat("gemini", "m2", 0.80, 400.0, 50.0),
+    ]);
+    router.set_hidden_models(vec![("free".to_string(), "m1".to_string())]);
+
+    let listed: Vec<String> = router
+        .listed_catalog()
+        .into_iter()
+        .map(|entry| entry.public_id)
+        .collect();
+    assert!(!listed.contains(&"free/m1".to_string()), "{listed:?}");
+    assert!(listed.contains(&"gemini/m2".to_string()), "{listed:?}");
+    assert!(listed.contains(&"auto/fast".to_string()), "{listed:?}");
+    // The full catalog (combo validation, routing) still has it.
+    assert!(
+        router
+            .catalog()
+            .iter()
+            .any(|entry| entry.public_id == "free/m1")
+    );
+
+    let target = router.resolve(Entry::V1, "auto/fast").unwrap();
+    let routed = router
+        .chat(&target, &AccountFilter::Any, request("auto/fast"))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "gemini");
+    support::collect(routed.stream).await;
+    assert!(free.called_accounts().is_empty());
+
+    // A direct request for the hidden model routes as before.
+    let target = router.resolve(Entry::V1, "free/m1").unwrap();
+    let routed = router
+        .chat(&target, &AccountFilter::Any, request("free/m1"))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "free");
+    support::collect(routed.stream).await;
+}

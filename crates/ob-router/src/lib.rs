@@ -34,3 +34,9 @@ pub use stream::Routed;
 /// The request id `ob-server` stashes in `ChatRequest.extra` so router events join the
 /// request log's timeline (`ob-server` re-exports this name; the value is part of the seam).
 pub const REQUEST_ID_EXTRA: &str = "_onebridge_request_id";
+
+/// Marks a health-sweep probe in `ChatRequest.extra` (any value). The router removes it before
+/// the provider sees the request; a probe passes every gate like a client request but leaves
+/// the account's failing streak and last-use time alone, so it never moves provider health,
+/// its alerts or the FreePi ad schedule.
+pub const PROBE_EXTRA: &str = "_onebridge_probe";
