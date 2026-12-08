@@ -450,10 +450,21 @@ fn build_providers(
             antigravity_config.egress = Some("direct".to_string());
         }
         antigravity_config.allow_direct = cfg!(target_os = "macos");
+        // Round 6: a ban signal on one account pauses the lane; the switch persists it,
+        // alerts the owner and reads the owner's resume from Settings.
+        let switch: Arc<dyn ob_antigravity::LaneSwitch> = Arc::new(StoreLaneSwitch {
+            store: store.clone(),
+            events: Arc::clone(&events),
+        });
+        let breaker = Arc::new(ob_antigravity::LaneBreaker::new(
+            Some(switch),
+            persisted_lane_trip(store),
+        ));
         let antigravity = ob_antigravity::AntigravityProvider::new(antigravity_config)
             .map_err(|error| anyhow::anyhow!("antigravity provider: {error}"))?
             .with_credential_sink(Arc::clone(&sink))
-            .with_lease(Arc::new(build_agy_lease(store)));
+            .with_lease(Arc::new(build_agy_lease(store)))
+            .with_breaker(breaker);
         builtins.push(BuiltinProvider {
             provider: Arc::new(antigravity),
             kind: "antigravity".to_string(),
@@ -645,6 +656,92 @@ impl ob_gemini::media::MediaStore for GeminiMediaStore {
             ChatError::new(Kind::Upstream, error.to_string()).with_code("media_not_saved")
         })
     }
+}
+
+/// Settings key of the lane on/off switch the dashboard already shows.
+const ANTIGRAVITY_ENABLED_KEY: &str = "provider.antigravity.enabled";
+/// Settings key of the persisted lane pause: `{account_id, code, at_ms}`, `null` once resumed.
+const ANTIGRAVITY_PAUSE_KEY: &str = "antigravity.lane_pause";
+
+/// Persists an Antigravity lane pause and alerts the owner (round 6). The pause turns the
+/// lane off in Settings, so the dashboard shows it off and a restart keeps it off; turning the
+/// lane back on there is the owner's explicit resume.
+struct StoreLaneSwitch {
+    store: Store,
+    events: Arc<dyn EventSink>,
+}
+
+impl ob_antigravity::LaneSwitch for StoreLaneSwitch {
+    fn paused(&self, trip: &ob_antigravity::LaneTrip) {
+        if let Err(error) = self
+            .store
+            .set_setting(ANTIGRAVITY_ENABLED_KEY, &serde_json::json!(false))
+        {
+            tracing::error!(%error, "could not turn the paused antigravity lane off");
+        }
+        let record = serde_json::json!({
+            "account_id": trip.account.0,
+            "code": trip.code,
+            "at_ms": trip.at_ms,
+        });
+        if let Err(error) = self.store.set_setting(ANTIGRAVITY_PAUSE_KEY, &record) {
+            tracing::error!(%error, "could not persist the antigravity lane pause");
+        }
+        tracing::error!(code = %trip.code, account = %trip.account.0, "antigravity lane paused");
+        self.events.emit(ob_core::Event {
+            ts_ms: trip.at_ms,
+            level: ob_core::Level::Error,
+            kind: "provider.lane_paused".to_string(),
+            provider: Some("antigravity".to_string()),
+            account_id: Some(trip.account.clone()),
+            request_id: None,
+            message: format!(
+                "antigravity lane paused after {}; turn the lane back on to resume",
+                trip.code
+            ),
+            data: serde_json::json!({"provider": "antigravity", "code": trip.code}),
+        });
+    }
+
+    fn resumed(&self) -> bool {
+        let on = matches!(
+            self.store.setting(ANTIGRAVITY_ENABLED_KEY),
+            Ok(Some(serde_json::Value::Bool(true)))
+        );
+        if on {
+            let _ = self
+                .store
+                .set_setting(ANTIGRAVITY_PAUSE_KEY, &serde_json::Value::Null);
+        }
+        on
+    }
+}
+
+/// A pause recorded before this start that the owner has not resumed yet.
+fn persisted_lane_trip(store: &Store) -> Option<ob_antigravity::LaneTrip> {
+    let record = store.setting(ANTIGRAVITY_PAUSE_KEY).ok().flatten()?;
+    let code = record.get("code")?.as_str()?.to_string();
+    let resumed = matches!(
+        store.setting(ANTIGRAVITY_ENABLED_KEY),
+        Ok(Some(serde_json::Value::Bool(true)))
+    );
+    if resumed {
+        return None;
+    }
+    Some(ob_antigravity::LaneTrip {
+        account: AccountId(
+            record
+                .get("account_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ),
+        code,
+        at_ms: record
+            .get("at_ms")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_default(),
+    })
 }
 
 /// Accounts the `agy` CLI owns: flagged `linked_to_agy`, or (on the Mac) carrying the refresh
@@ -1070,6 +1167,69 @@ mod tests {
             .unwrap();
         let lease = build_agy_lease_with(&store, None);
         assert!(lease.is_leased(&id));
+        store.close().unwrap();
+    }
+
+    #[derive(Default)]
+    struct Recorded(std::sync::Mutex<Vec<ob_core::Event>>);
+    impl EventSink for Recorded {
+        fn emit(&self, event: ob_core::Event) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    /// Round 6: a lane pause turns the Antigravity lane off in Settings, announces it once on
+    /// the event bus (Telegram reads `provider.lane_paused`), survives a restart, and only the
+    /// owner turning the lane back on resumes it.
+    #[test]
+    fn an_antigravity_lane_pause_is_persisted_announced_and_resumed_only_by_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        store
+            .set_setting("provider.antigravity.enabled", &serde_json::json!(true))
+            .unwrap();
+        let events = Arc::new(Recorded::default());
+        let switch = Arc::new(StoreLaneSwitch {
+            store: store.clone(),
+            events: events.clone(),
+        });
+        let breaker = ob_antigravity::LaneBreaker::new(
+            Some(switch.clone() as Arc<dyn ob_antigravity::LaneSwitch>),
+            persisted_lane_trip(&store),
+        );
+        assert!(breaker.check().is_ok());
+        breaker.observe(
+            &AccountId("acc-1".to_string()),
+            &ChatError::new(Kind::Banned, "flagged").with_code("TOS_VIOLATION"),
+        );
+        assert_eq!(
+            store.setting("provider.antigravity.enabled").unwrap(),
+            Some(serde_json::json!(false))
+        );
+        {
+            let events = events.0.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind, "provider.lane_paused");
+            assert_eq!(events[0].data["code"], "TOS_VIOLATION");
+        }
+
+        // A restart reads the pause back: the lane stays closed.
+        let restarted = ob_antigravity::LaneBreaker::new(
+            Some(switch.clone() as Arc<dyn ob_antigravity::LaneSwitch>),
+            persisted_lane_trip(&store),
+        );
+        assert_eq!(
+            restarted.check().unwrap_err().code.as_deref(),
+            Some("lane_paused")
+        );
+
+        // The owner turns the lane back on in the dashboard: both open, the record is gone.
+        store
+            .set_setting("provider.antigravity.enabled", &serde_json::json!(true))
+            .unwrap();
+        assert!(restarted.check().is_ok());
+        assert!(breaker.check().is_ok());
+        assert!(persisted_lane_trip(&store).is_none());
         store.close().unwrap();
     }
 

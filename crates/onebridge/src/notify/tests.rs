@@ -543,3 +543,29 @@ async fn provider_down_pool_eta_and_backup_failure_use_their_own_keys() {
     notifier.handle(&rollup).await;
     assert_eq!(fixture.api.sent().len(), 3);
 }
+
+/// Round 6: an Antigravity lane pause (ToS flag or verification demand) reaches Telegram once
+/// and tells the owner that only they can turn the lane back on.
+#[tokio::test]
+async fn an_antigravity_lane_pause_alerts_once() {
+    let fixture = fixture();
+    let notifier = notifier(&fixture);
+    let paused = Event {
+        ts_ms: now_ms(),
+        level: Level::Error,
+        kind: "provider.lane_paused".to_string(),
+        provider: Some("antigravity".to_string()),
+        account_id: Some(fixture.account.clone()),
+        request_id: None,
+        message: "the antigravity lane is paused".to_string(),
+        data: json!({"provider": "antigravity", "code": "VALIDATION_REQUIRED"}),
+    };
+    notifier.handle(&paused).await;
+    notifier.handle(&paused).await;
+    let sent = fixture.api.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].1.contains("antigravity"), "{}", sent[0].1);
+    assert!(sent[0].1.contains("VALIDATION_REQUIRED"), "{}", sent[0].1);
+    assert!(sent[0].1.contains("primary"), "{}", sent[0].1);
+    assert!(fixture.state.sent_at("lane:paused:antigravity").is_some());
+}

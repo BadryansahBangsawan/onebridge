@@ -285,6 +285,7 @@ impl Notifier {
             "provider.health" => self.provider_health_message(event),
             "provider.pool_eta" => self.pool_eta_message(event),
             "job.failed" => self.job_failed_message(event),
+            "provider.lane_paused" => self.lane_paused_message(event),
             _ => None,
         }
     }
@@ -400,6 +401,36 @@ impl Notifier {
                     "pool <b>{}</b> is forecast to run dry in <b>{}</b>",
                     escape(&provider),
                     until(eta_ms)
+                ),
+                None,
+            ),
+        ))
+    }
+
+    /// A whole lane paused after a ban signal on one account (round 6, Antigravity). It stays
+    /// paused until the owner turns the lane back on, so one message per hour at most.
+    fn lane_paused_message(&self, event: &Event) -> Option<(String, String)> {
+        let provider = event
+            .data
+            .get("provider")
+            .and_then(Value::as_str)
+            .or(event.provider.as_deref())?
+            .to_string();
+        let code = event.data.get("code").and_then(Value::as_str).unwrap_or("");
+        let account = event
+            .account_id
+            .as_ref()
+            .map(|id| self.account_name(&id.0))
+            .unwrap_or_default();
+        Some((
+            format!("lane:paused:{provider}"),
+            message(
+                &format!(
+                    "lane <b>{}</b> is paused after <b>{}</b> on account <b>{}</b>; no account \
+                     of this lane is used until you turn the lane back on in the dashboard",
+                    escape(&provider),
+                    escape(code),
+                    escape(&account)
                 ),
                 None,
             ),
