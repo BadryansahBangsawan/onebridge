@@ -1349,6 +1349,19 @@ async fn login_loop(
     Ok((credential, email, cookies.user_agent))
 }
 
+/// The routed set, re-read at the moment of use. Both jobs read it again before each account:
+/// an earlier account's multi-second rotation or bootstrap lets a pause land mid-tick, and a
+/// paused account's jar may be driving gemini-stealth-bridge (`docs/behavior/gemini.md`,
+/// "Paused accounts"). `None` means the server has not published the set yet: touch nothing.
+fn live_now(inner: &Inner, id: &AccountId) -> bool {
+    inner
+        .live
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|live| live.contains(id))
+}
+
 /// The scheduler job: rotate every tracked account whose own interval is due.
 struct RotateJob {
     inner: Arc<Inner>,
@@ -1365,18 +1378,6 @@ impl Job for RotateJob {
             .values()
             .cloned()
             .collect();
-        let live = self
-            .inner
-            .live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        // Before the server publishes the routed set, an account loaded here may be paused and
-        // its jar shared with gemini-stealth-bridge: rotating it logs the other bridge out
-        // (docs/behavior/gemini.md, "Paused accounts"). Do nothing until the set is known.
-        let Some(live) = live else {
-            return Ok(());
-        };
         let now = Instant::now();
         for state in accounts {
             let id = state
@@ -1385,9 +1386,6 @@ impl Job for RotateJob {
                 .unwrap_or_else(|e| e.into_inner())
                 .id
                 .clone();
-            if !live.contains(&id) {
-                continue;
-            }
             {
                 let due = *state
                     .next_rotate_due
@@ -1425,6 +1423,12 @@ impl Job for RotateJob {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
+            // Re-read the routed set here, not once at the top of the run: the previous
+            // account's rotation can take seconds and a pause that lands in that window must
+            // leave this jar alone (`docs/behavior/gemini.md`, "Paused accounts").
+            if !live_now(&self.inner, &id) {
+                continue;
+            }
             let before = credential.jar.header();
             let rotation = self
                 .inner
@@ -1530,20 +1534,16 @@ impl Job for WarmJob {
             .values()
             .cloned()
             .collect();
-        let live = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        // Same rule as the rotate job: until the server publishes the routed set, a loaded
-        // account may be paused and its jar shared with gemini-stealth-bridge, so no request
-        // may go out with it (`docs/behavior/gemini.md`, "Paused accounts").
-        let Some(live) = live else {
-            return Ok(());
-        };
         for state in states {
             let account = state
                 .account
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            if !live.contains(&account.id) {
+            // Same rule as the rotate job, re-read per account: a pause that lands while an
+            // earlier account's `/app` or catalog call is in flight must leave this jar alone
+            // (`docs/behavior/gemini.md`, "Paused accounts").
+            if !live_now(inner, &account.id) {
                 continue;
             }
             let Ok(client) = self.provider.client(&account) else {
@@ -1552,6 +1552,9 @@ impl Job for WarmJob {
             let Ok(tokens) = self.provider.tokens(&client, &account.id, &state).await else {
                 continue;
             };
+            if !live_now(inner, &account.id) {
+                continue;
+            }
             let stale = state
                 .catalog
                 .read()
