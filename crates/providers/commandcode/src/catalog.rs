@@ -5,6 +5,9 @@ use serde::Deserialize;
 
 pub const CATALOG_PATH: &str = "/provider/v1/models";
 
+/// Bundled copy of the old bridge's `internal/modelsnapshot/snapshot.json`.
+const SNAPSHOT: &str = include_str!("snapshot.json");
+
 #[derive(Debug, Deserialize)]
 struct Envelope {
     #[serde(default)]
@@ -26,8 +29,20 @@ struct Item {
 pub fn parse_models(bytes: &[u8]) -> Result<Vec<Model>, ChatError> {
     let envelope: Envelope =
         serde_json::from_slice(bytes).map_err(|_| catalog_error("invalid model catalog"))?;
-    let mut models: Vec<Model> = Vec::with_capacity(envelope.data.len());
-    for item in envelope.data {
+    finish(envelope.data)
+}
+
+/// The old bridge's bundled snapshot (`internal/modelsnapshot/snapshot.json`): a bare array of
+/// the public catalog. It answers before any account exists, so the provider card and
+/// `/p/commandcode/v1/models` are not empty; a live catalog replaces it on the first sync.
+pub fn snapshot_models() -> Option<Vec<Model>> {
+    let items: Vec<Item> = serde_json::from_str(SNAPSHOT).ok()?;
+    finish(items).ok()
+}
+
+fn finish(items: Vec<Item>) -> Result<Vec<Model>, ChatError> {
+    let mut models: Vec<Model> = Vec::with_capacity(items.len());
+    for item in items {
         let id = item.id.trim();
         if id.is_empty() || models.iter().any(|model| model.id == id) {
             continue;
@@ -88,5 +103,22 @@ mod tests {
             let error = parse_models(raw).expect_err("must fail");
             assert_eq!(error.code.as_deref(), Some("upstream_error"));
         }
+    }
+
+    #[test]
+    fn snapshot_is_the_old_bridge_model_list() {
+        let models = snapshot_models().expect("bundled snapshot");
+        assert_eq!(models.len(), 55);
+        assert!(models.windows(2).all(|pair| pair[0].id < pair[1].id));
+        let flash = models
+            .iter()
+            .find(|model| model.id == "deepseek/deepseek-v4-flash")
+            .expect("a known model");
+        assert_eq!(flash.display.as_deref(), Some("DeepSeek V4 Flash (latest)"));
+        assert_eq!(flash.context, Some(1_000_000));
+        assert!(
+            models.iter().any(|model| model.id == "claude-sonnet-5"),
+            "the snapshot must carry the paid catalog too"
+        );
     }
 }

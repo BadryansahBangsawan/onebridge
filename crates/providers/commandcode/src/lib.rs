@@ -191,6 +191,12 @@ impl Provider for CommandcodeProvider {
         }
     }
 
+    fn static_catalog(&self) -> Option<Vec<Model>> {
+        // The catalog endpoint is public; this is the old bridge's bundled snapshot, so the
+        // provider and `/p/commandcode/v1/models` answer before the first key is added.
+        catalog::snapshot_models()
+    }
+
     async fn models(&self, account: &Account) -> Result<Vec<Model>, ChatError> {
         let credential = Credential::from_account(account)?;
         if credential.models.is_empty() {

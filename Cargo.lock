@@ -2232,6 +2232,7 @@ dependencies = [
  "base64",
  "futures",
  "jsonwebtoken",
+ "ob-commandcode",
  "ob-core",
  "ob-router",
  "ob-store",

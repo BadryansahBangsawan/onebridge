@@ -21,6 +21,12 @@ pub trait Provider: Send + Sync {
     /// `openai-compat` instance id.
     fn id(&self) -> &str;
     async fn models(&self, acc: &Account) -> Result<Vec<Model>, ChatError>;
+    /// Every model this provider can serve before any account exists, for a provider whose
+    /// catalog is public (Command Code's model list). `None` means an account is required,
+    /// which keeps a provider with no accounts from publishing an empty fake catalog.
+    fn static_catalog(&self) -> Option<Vec<Model>> {
+        None
+    }
     /// Always a stream; non-stream requests are collected by `ob-server`. Dropping the stream
     /// must cancel the upstream request.
     async fn chat(&self, acc: &Account, req: ChatRequest) -> Result<EventStream, ChatError>;

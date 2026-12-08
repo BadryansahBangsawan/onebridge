@@ -2560,8 +2560,11 @@ impl Surface {
             let Some(provider) = self.provider(&id) else {
                 continue;
             };
-            if let Some(models) = self.fetch_catalog(&id, &provider).await {
-                let outcome = self.inner.store.sync_models(&id, &models)?;
+            if let Some((models, source)) = self.fetch_catalog(&id, &provider).await {
+                let outcome = self
+                    .inner
+                    .store
+                    .sync_models_from_source(&id, &models, source)?;
                 added += outcome.added;
                 removed += outcome.removed;
                 let catalog = self.inner.store.router_models(&id)?;
@@ -2586,7 +2589,11 @@ impl Surface {
         Ok(json!({"added": added, "removed": removed, "total": total}))
     }
 
-    async fn fetch_catalog(&self, id: &str, provider: &Arc<dyn Provider>) -> Option<Vec<Model>> {
+    async fn fetch_catalog(
+        &self,
+        id: &str,
+        provider: &Arc<dyn Provider>,
+    ) -> Option<(Vec<Model>, ob_store::CatalogSource)> {
         let accounts: Vec<Account> = self
             .inner
             .store
@@ -2601,9 +2608,12 @@ impl Surface {
             accounts
         };
         if accounts.is_empty() {
-            // A static instance answers without an account only through its own provider;
-            // `models()` still needs one, so skip rather than marking the catalog gone.
-            return None;
+            // A provider with a public catalog (Command Code) answers without an account, so
+            // its card and `/p/<id>/v1/models` are populated before the first key is added.
+            // Everything else still needs an account; `models()` cannot run without one.
+            return provider
+                .static_catalog()
+                .map(|models| (models, ob_store::CatalogSource::Static));
         }
         let mut merged: BTreeMap<String, Model> = BTreeMap::new();
         let mut answered = false;
@@ -2621,7 +2631,12 @@ impl Surface {
                 Err(_) => warn!(provider = id, "catalog sync timed out for an account"),
             }
         }
-        answered.then(|| merged.into_values().collect())
+        answered.then(|| {
+            (
+                merged.into_values().collect(),
+                ob_store::CatalogSource::Account,
+            )
+        })
     }
 
     async fn sync_catalog(&self, provider: Option<&str>) -> Result<Value, ApiError> {
