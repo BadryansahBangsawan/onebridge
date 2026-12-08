@@ -631,7 +631,7 @@ describe("AccountsPage", () => {
     fireEvent.change(hostSelect, { target: { value: "peer-bb" } });
     fireEvent.click(screen.getByRole("button", { name: "Command Code" }));
     fireEvent.change(screen.getByLabelText("API key"), { target: { value: "user_valid123" } });
-    fireEvent.change(screen.getByLabelText(/^Name/i), { target: { value: "cc-bb" } });
+    fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "cc-bb" } });
     const submitBtn = screen.getAllByRole("button", { name: "Add account" }).at(-1);
     expect(submitBtn).toBeDefined();
     if (submitBtn) fireEvent.click(submitBtn);

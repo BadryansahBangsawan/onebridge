@@ -23,7 +23,7 @@ import { formatCountdown } from "../../lib/useNow";
 import { useOnce } from "../../lib/useOnce";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
-import { Field, Select, TextArea, TextInput } from "../../ui/Fields";
+import { Field, TextArea, TextInput } from "../../ui/Fields";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 import { errorText } from "../../ui/States";
 import { useCopy } from "../shell/clipboard";
@@ -419,6 +419,38 @@ export function AddAccountDialog({
 
   const busy = startLogin.isPending || createAccount.isPending;
   const gridCols = builtinChoices.length >= 5 ? "grid-cols-3 sm:grid-cols-5" : "grid-cols-2 sm:grid-cols-4";
+  const activeTargetHostName = hostNameFor(session?.target_peer ?? (targetPeer || null));
+
+  const headerHostPill = isRelogin ? undefined : peerList.length > 0 && !session ? (
+    <div className="inline-flex items-center gap-1.5 rounded-lg border border-line-2 bg-panel-2 py-1 pr-1.5 pl-2.5 text-xs">
+      <span className="text-fg-3">Add to:</span>
+      <span
+        aria-hidden
+        className={`size-1.5 shrink-0 rounded-full ${selectedPeer?.status === "down" ? "bg-bad" : "bg-ok"}`}
+      />
+      <select
+        aria-label="Add to"
+        value={targetPeer}
+        onChange={(e) => setTargetPeer(e.target.value)}
+        className="h-6 border-0 bg-transparent py-0 pr-6 pl-0 text-xs font-semibold text-fg focus:outline-none"
+      >
+        <option value="" className="bg-panel text-fg">
+          {localOptionLabel}
+        </option>
+        {peerList.map((peer) => (
+          <option key={peer.id} value={peer.id} className="bg-panel text-fg">
+            {peer.status === "down" ? `${peer.name} (offline)` : peer.name}
+          </option>
+        ))}
+      </select>
+    </div>
+  ) : (
+    <span className="inline-flex items-center gap-1.5 rounded-lg border border-line-2 bg-panel-2 px-2.5 py-1 text-xs">
+      <span className="text-fg-3">Add to:</span>
+      <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-ok" />
+      <span className="font-semibold text-fg">{activeTargetHostName}</span>
+    </span>
+  );
 
   const formFooter = session ? undefined : (
     <>
@@ -459,6 +491,7 @@ export function AddAccountDialog({
       open={open}
       onClose={close}
       title={reloginAccount ? (reloginIsLoginFlow ? "Log in again" : "Update API key") : "Add account"}
+      headerExtra={headerHostPill}
       subtitle={
         reloginAccount
           ? reloginIsLoginFlow
@@ -466,35 +499,61 @@ export function AddAccountDialog({
             : `Replace the API key for ${accountTitle(reloginAccount)}.`
           : undefined
       }
-      width={600}
+      width={620}
       footer={formFooter}
     >
       {session ? (
-        <SessionStep
-          start={session}
-          targetHostName={hostNameFor(session.target_peer ?? (targetPeer || null))}
-          isPeerTarget={Boolean(session.target_peer ?? targetPeer)}
-          reloginLabel={reloginAccount ? accountTitle(reloginAccount) : null}
-          onEnd={(notice) => {
-            setSession(null);
-            setLoginNotice(notice);
-            if (notice.openProxy) setShowAdvanced(true);
-            startLogin.reset();
-          }}
-          onDone={(resolvedPeer) => {
-            const peerId = resolvedPeer ?? session.target_peer ?? (targetPeer || null);
-            invalidate();
-            onAdded?.({
-              provider: session.provider,
-              hostName: hostNameFor(peerId),
-              targetPeer: peerId,
-              reloginName: reloginAccount ? accountTitle(reloginAccount) : undefined,
-            });
-            finishAndClose();
-          }}
-        />
+        <div className="flex flex-col gap-4">
+          {!reloginAccount && (
+            <div className={`grid gap-2 ${gridCols}`} aria-hidden>
+              {builtinChoices.map((item) => {
+                const active = item.id === session.provider;
+                return (
+                  <div
+                    key={item.id}
+                    className={`flex h-[68px] flex-col items-center justify-center gap-1.5 rounded-[14px] border px-1.5 text-center ${
+                      active
+                        ? `${item.accentBorder} ${item.accentBg}`
+                        : "border-line bg-panel-2/60 opacity-50"
+                    }`}
+                  >
+                    <ProviderLogo kind={item.kind} name={item.label} size={28} />
+                    <span
+                      className={`max-w-full truncate text-[11px] ${active ? "font-semibold text-fg" : "text-fg-3"}`}
+                    >
+                      {item.label}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          <SessionStep
+            start={session}
+            targetHostName={hostNameFor(session.target_peer ?? (targetPeer || null))}
+            isPeerTarget={Boolean(session.target_peer ?? targetPeer)}
+            reloginLabel={reloginAccount ? accountTitle(reloginAccount) : null}
+            onEnd={(notice) => {
+              setSession(null);
+              setLoginNotice(notice);
+              if (notice.openProxy) setShowAdvanced(true);
+              startLogin.reset();
+            }}
+            onDone={(resolvedPeer) => {
+              const peerId = resolvedPeer ?? session.target_peer ?? (targetPeer || null);
+              invalidate();
+              onAdded?.({
+                provider: session.provider,
+                hostName: hostNameFor(peerId),
+                targetPeer: peerId,
+                reloginName: reloginAccount ? accountTitle(reloginAccount) : undefined,
+              });
+              finishAndClose();
+            }}
+          />
+        </div>
       ) : (
-        <form id="add-account-form" onSubmit={submit} noValidate className="flex flex-col gap-5">
+        <form id="add-account-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
           {reloginAccount ? (
             <div className="flex items-center gap-3 rounded-[16px] border border-line-2 bg-panel-2 px-3.5 py-3">
               <ProviderLogo kind={reloginAccount.provider} name={accountTitle(reloginAccount)} size={32} />
@@ -563,32 +622,16 @@ export function AddAccountDialog({
             </fieldset>
           )}
 
-          {peerList.length > 0 && (
-            <Field
-              label="Add to"
-              hint={
-                selectedPeer
-                  ? selectedPeer.status === "down"
-                    ? `${selectedPeer.name} was unreachable on the last check. Sign-in still runs here and forwards credentials to ${selectedPeer.name}.`
-                    : `Sign-in runs on ${localHostName} and sends credentials straight to ${selectedPeer.name} without saving them locally.`
-                  : undefined
-              }
-            >
-              {(ids) => (
-                <Select {...ids} value={targetPeer} onChange={(e) => setTargetPeer(e.target.value)}>
-                  <option value="">{localOptionLabel}</option>
-                  {peerList.map((peer) => (
-                    <option key={peer.id} value={peer.id}>
-                      {peer.status === "down" ? `${peer.name} (offline)` : peer.name}
-                    </option>
-                  ))}
-                </Select>
-              )}
-            </Field>
+          {selectedPeer && (
+            <p className="rounded-xl border border-line-2 bg-panel-2/70 px-3.5 py-2 text-xs text-fg-2">
+              {selectedPeer.status === "down"
+                ? `${selectedPeer.name} was unreachable on the last check. Sign-in still runs here and forwards credentials to ${selectedPeer.name}.`
+                : `Sign-in runs on ${localHostName} and forwards sealed credentials straight to ${selectedPeer.name} without saving them locally.`}
+            </p>
           )}
 
           {isGoogle && (
-            <fieldset className="m-0 flex flex-col gap-2 border-0 p-0" aria-label="Sign-in method">
+            <fieldset className="m-0 flex flex-col gap-2.5 border-0 p-0" aria-label="Sign-in method">
               <MethodCard
                 selected={method === "browser"}
                 disabled={!caps.browser_login}
@@ -598,12 +641,14 @@ export function AddAccountDialog({
                 accentIcon={choice.accentIcon}
                 accentRadio={choice.accentRadio}
                 icon={<AppWindow size={18} />}
-                title="Isolated browser"
+                title="Login with Google (Isolated Chrome)"
                 badge={caps.browser_login ? "Recommended" : "Host only"}
                 badgeTone={caps.browser_login ? "ok" : "muted"}
                 description={
                   caps.browser_login
-                    ? "Opens a clean browser window and saves the session once you sign in."
+                    ? selectedPeer
+                      ? `Opens clean Chrome on ${localHostName}, captures credentials, forwards sealed to ${selectedPeer.name}.`
+                      : "Opens a clean browser window and saves the session once you sign in."
                     : `Available locally on a host with browser login, or run "onebridge login ${provider} --peer ${caps.host_name || "host"}" from your Mac.`
                 }
               />
@@ -615,11 +660,11 @@ export function AddAccountDialog({
                 accentIcon={choice.accentIcon}
                 accentRadio={choice.accentRadio}
                 icon={<Cookie size={18} />}
-                title={provider === "gemini" ? "Paste cookies" : "Paste refresh-token JSON"}
+                title={provider === "gemini" ? "Paste cookies manually" : "Paste refresh-token JSON"}
                 badge={!caps.browser_login ? "Recommended" : undefined}
                 description={
                   provider === "gemini"
-                    ? "Copy the Cookie header from gemini.google.com/app in an Incognito window, then close it without signing out."
+                    ? "Fallback from an Incognito window. Close the tab without signing out."
                     : "JSON containing refresh_token from Antigravity login."
                 }
               />
@@ -731,9 +776,9 @@ export function AddAccountDialog({
             </Field>
           )}
 
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3.5 sm:grid-cols-2">
             <Field
-              label={method === "browser" || method === "login" ? "Name (optional)" : "Name"}
+              label={method === "browser" || method === "login" ? "Account name (optional)" : "Account name"}
               error={nameError ?? undefined}
             >
               {(ids) => (
@@ -742,12 +787,12 @@ export function AddAccountDialog({
                   {...ids}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder={provider === "commandcode" ? "cc1" : "acc9"}
+                  placeholder={provider === "commandcode" ? "cc1" : "acc10"}
                   autoComplete="off"
                 />
               )}
             </Field>
-            <Field label="Group (optional)">
+            <Field label="Group">
               {(ids) => (
                 <TextInput
                   {...ids}
@@ -765,14 +810,10 @@ export function AddAccountDialog({
               type="button"
               aria-expanded={showAdvanced}
               onClick={() => setShowAdvanced((v) => !v)}
-              className="inline-flex w-fit items-center gap-1.5 text-[13px] font-medium text-fg-2 transition-colors hover:text-fg"
+              className="inline-flex w-fit items-center gap-1.5 text-[12.5px] font-medium text-fg-3 transition-colors hover:text-fg"
             >
-              {showAdvanced ? (
-                <ChevronDown size={14} className="text-fg-3" />
-              ) : (
-                <ChevronRight size={14} className="text-fg-3" />
-              )}
-              Proxy and egress
+              {showAdvanced ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              Proxy and per-account egress (optional)
             </button>
             {showAdvanced && (
               <div
@@ -842,14 +883,34 @@ export function AddAccountDialog({
   );
 }
 
-function CopyButton({ text, label }: { text: string; label: string }) {
+function CopyButton({
+  text,
+  label,
+  buttonText = "Copy",
+  className = "",
+}: {
+  text: string;
+  label: string;
+  buttonText?: string;
+  className?: string;
+}) {
   const { state, copy } = useCopy();
   return (
-    <Button size="sm" onClick={() => void copy(text)} aria-label={label}>
-      {state === "copied" ? <Check size={14} /> : <Copy size={14} />}
-      <span aria-live="polite">{state === "copied" ? "Copied" : state === "failed" ? "Failed" : "Copy"}</span>
+    <Button size="sm" onClick={() => void copy(text)} aria-label={label} className={className}>
+      {state === "copied" ? <Check size={14} className="text-ok" /> : <Copy size={14} />}
+      <span aria-live="polite">
+        {state === "copied" ? "Copied" : state === "failed" ? "Failed" : buttonText}
+      </span>
     </Button>
   );
+}
+
+function formatRemainingClock(targetMs: number, now: number): string {
+  const sec = Math.max(0, Math.floor((targetMs - now) / 1000));
+  if (sec >= 3600) return `${formatCountdown(targetMs, now)} remaining`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")} remaining`;
 }
 
 function MethodCard({
@@ -1029,122 +1090,104 @@ function SessionStep({
   });
 
   const pollGone = poll.error instanceof ApiError && poll.error.status === 404;
+  const pollSec = Math.max(1, Math.round((start.interval_ms || 2000) / 1000));
+  const waitingHeading =
+    start.provider === "freepi"
+      ? "Sign in with GitHub · Waiting"
+      : start.flow === "popup"
+        ? "Isolated browser · Waiting"
+        : "Device code sign-in · Waiting";
+  const primaryCode = start.flow === "device_code" ? start.user_code : start.confirm_code;
+  const primaryUrl = start.flow === "device_code" ? start.verification_url : start.connect_url;
 
   return (
     <div className="flex flex-col gap-4">
       {isPeerTarget && (
-        <p className="rounded-xl border border-line-2 bg-panel-2 px-3 py-2 text-xs text-fg-2">
+        <p className="rounded-xl border border-line-2 bg-panel-2 px-3.5 py-2 text-xs text-fg-2">
           Target host: <span className="font-semibold text-fg">{targetHostName}</span>. Credentials will be
           forwarded straight to {targetHostName} once sign-in finishes.
         </p>
       )}
-      {start.flow === "device_code" ? (
-        <>
-          <p className="text-[13px] text-fg-2">
-            Open the verification page in your browser, then enter this code:
-          </p>
-          {start.user_code && (
-            <div className="flex items-center gap-2 rounded-xl border border-line-2 bg-panel-2 p-2 pl-4">
-              <code className="flex-1 text-lg font-semibold tracking-[0.15em] num">{start.user_code}</code>
-              <CopyButton text={start.user_code} label="Copy code" />
-            </div>
-          )}
-          {start.verification_url && (
-            <div className="flex flex-col gap-2">
-              <a
-                href={start.verification_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex h-9 w-fit items-center gap-1.5 rounded-xl bg-lime px-3.5 text-[13px] font-semibold text-ink hover:bg-lime-hover"
-              >
-                <ExternalLink size={15} />
-                Open verification page
-              </a>
-              <div className="flex items-center gap-2 rounded-xl border border-line-2 bg-panel-2 p-1.5 pl-3">
-                <code
-                  className="min-w-0 flex-1 truncate text-xs text-fg-2 num"
-                  title={start.verification_url}
-                >
-                  {start.verification_url}
-                </code>
-                <CopyButton text={start.verification_url} label="Copy verification link" />
-              </div>
-            </div>
-          )}
-          {start.confirm_code && (
-            <div className="flex items-center gap-2 rounded-xl border border-line-2 bg-panel-2 p-2 pl-4">
-              <span className="text-xs text-fg-3">Confirm code</span>
-              <code className="flex-1 text-base font-semibold tracking-[0.14em] num">
-                {start.confirm_code}
-              </code>
-              <CopyButton text={start.confirm_code} label="Copy confirmation code" />
-            </div>
-          )}
-        </>
-      ) : start.flow === "popup" ? (
-        <div className="flex flex-col gap-2">
-          <p className="text-[13px] leading-relaxed text-fg-2">
-            {start.message ??
-              "A Chrome window opened on the machine running OneBridge; finish signing in there."}
-          </p>
-          <p className="text-xs text-fg-3">
-            The window closes by itself once OneBridge captures the session.
-          </p>
+
+      <div className="flex flex-col gap-3.5 rounded-2xl border border-[#1E544C] bg-[#101618] p-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <span className="size-2 shrink-0 animate-pulse rounded-full bg-[#2DD4BF]" aria-hidden />
+            <span className="text-[14px] font-semibold text-fg">{waitingHeading}</span>
+          </div>
+          <span className="font-mono text-xs text-[#2DD4BF] num">
+            {start.expires_at_ms > now ? formatRemainingClock(start.expires_at_ms, now) : "expiring…"}
+          </span>
         </div>
-      ) : (
-        <>
-          <p className="text-[13px] text-fg-2">
-            {start.confirm_code
-              ? "Open the sign-in page in your browser, check that the confirmation code matches, and finish signing in. This dialog updates by itself."
-              : "Open the sign-in page in your browser and finish signing in. This dialog updates by itself."}
-          </p>
-          {start.confirm_code && (
-            <div className="flex flex-col gap-1.5">
-              <span className="text-xs font-medium text-fg-3">Confirmation code</span>
-              <div className="flex items-center gap-2 rounded-xl border border-line-2 bg-panel-2 p-2 pl-4">
-                <code className="flex-1 text-lg font-semibold tracking-[0.15em] num">
+
+        {start.flow === "popup" ? (
+          <div className="flex flex-col gap-1.5 rounded-xl border border-line-2 bg-well px-4 py-3">
+            <p className="text-[13px] leading-relaxed text-fg-2">
+              {start.message ??
+                "A Chrome window opened on the machine running OneBridge; finish signing in there."}
+            </p>
+            <p className="text-xs text-fg-3">
+              The window closes by itself once OneBridge captures the session.
+            </p>
+          </div>
+        ) : (
+          <>
+            {primaryCode && (
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-line-2 bg-well px-4 py-3.5">
+                <div className="min-w-0">
+                  <p className="text-[10.5px] font-semibold tracking-[0.08em] text-fg-3 uppercase">
+                    {start.flow === "device_code" ? "Device code" : "Confirmation code"}
+                  </p>
+                  <code className="mt-0.5 block font-mono text-2xl font-bold tracking-[0.18em] text-lime num">
+                    {primaryCode}
+                  </code>
+                </div>
+                <CopyButton
+                  text={primaryCode}
+                  label={start.flow === "device_code" ? "Copy code" : "Copy confirmation code"}
+                  buttonText="Copy code"
+                  className="h-9 bg-panel-2"
+                />
+              </div>
+            )}
+
+            {start.flow === "device_code" && start.confirm_code && (
+              <div className="flex items-center gap-2 rounded-xl border border-line-2 bg-well p-2 pl-4">
+                <span className="text-xs text-fg-3">Confirm code</span>
+                <code className="flex-1 font-mono text-base font-semibold tracking-[0.14em] num">
                   {start.confirm_code}
                 </code>
                 <CopyButton text={start.confirm_code} label="Copy confirmation code" />
               </div>
-            </div>
-          )}
-          {start.connect_url && (
-            <div className="flex flex-col gap-2">
-              <a
-                href={start.connect_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex h-9 w-fit items-center gap-1.5 rounded-xl bg-lime px-3.5 text-[13px] font-semibold text-ink hover:bg-lime-hover"
-              >
-                <ExternalLink size={15} />
-                Open sign-in page
-              </a>
-              <div className="flex items-center gap-2 rounded-xl border border-line-2 bg-panel-2 p-1.5 pl-3">
-                <code className="min-w-0 flex-1 truncate text-xs text-fg-2 num" title={start.connect_url}>
-                  {start.connect_url}
-                </code>
-                <CopyButton text={start.connect_url} label="Copy sign-in link" />
-              </div>
-            </div>
-          )}
-        </>
-      )}
+            )}
 
-      <div className="flex items-center gap-2 text-[13px] text-fg-2" role="status">
-        <Loader2 size={15} className="animate-spin text-lime" />
-        <span>
-          {cancelling
-            ? "Cancelling…"
-            : start.flow === "popup"
-              ? "Waiting for the Chrome window…"
-              : "Waiting for the provider…"}
-        </span>
-        <span className="ml-auto text-xs text-fg-3 num">
-          {start.expires_at_ms > now
-            ? `expires in ${formatCountdown(start.expires_at_ms, now)}`
-            : "expiring…"}
-        </span>
+            {primaryUrl && (
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <a
+                  href={primaryUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-lime px-4 text-[13px] font-semibold text-ink transition-colors hover:bg-lime-hover"
+                >
+                  <ExternalLink size={14} />
+                  {start.flow === "device_code" ? "Open verification page" : "Open sign-in link"}
+                </a>
+                <CopyButton
+                  text={primaryUrl}
+                  label={start.flow === "device_code" ? "Copy verification link" : "Copy sign-in link"}
+                  buttonText="Copy link for Incognito"
+                  className="h-10 w-full justify-center rounded-xl bg-panel-2 text-[13px]"
+                />
+              </div>
+            )}
+
+            <p className="text-[11.5px] leading-relaxed text-fg-3">
+              {start.provider === "freepi"
+                ? "Use Incognito when signing into a second GitHub account. Auto-ad impression reporting defaults to On and can be toggled per account."
+                : "Open the verification link in your browser, approve the code, and this dialog closes automatically once complete."}
+            </p>
+          </>
+        )}
       </div>
 
       {poll.isError && (
@@ -1166,15 +1209,25 @@ function SessionStep({
         </div>
       )}
 
-      <div className="flex justify-end gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+        <div className="flex items-center gap-2 text-xs text-fg-3" role="status">
+          <Loader2 size={14} className="animate-spin text-lime" />
+          <span>
+            {cancelling
+              ? "Cancelling…"
+              : start.flow === "popup"
+                ? "Waiting for the Chrome window…"
+                : `Polling ${kindLabel(start.provider)} every ${pollSec}s · closes automatically on success`}
+          </span>
+        </div>
         <Button
-          variant="secondary"
+          variant="danger"
           disabled={cancelling}
           busy={cancelling}
           onClick={() => void cancelAttempt()}
-          className="h-10 rounded-[12px] bg-panel-2 px-4 text-sm"
+          className="h-10 rounded-[12px] px-4 text-[13px]"
         >
-          {cancelling ? "Cancelling…" : "Cancel"}
+          {cancelling ? "Cancelling…" : "Cancel sign-in"}
         </Button>
       </div>
     </div>
