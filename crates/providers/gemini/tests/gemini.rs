@@ -273,6 +273,7 @@ async fn the_warm_job_refreshes_a_stale_catalog_and_a_fresh_one_costs_nothing() 
     let account = account(cookie());
     // Creates the account state and fills both caches.
     provider.models(&account).await.unwrap();
+    provider.retain_accounts(std::slice::from_ref(&account));
     let warm = provider
         .jobs()
         .into_iter()
@@ -329,6 +330,7 @@ async fn a_stale_catalog_costs_a_round_trip_unless_the_warm_job_ran() {
         let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
         let account = account(cookie());
         provider.models(&account).await.unwrap();
+        provider.retain_accounts(std::slice::from_ref(&account));
         tokio::time::sleep(Duration::from_millis(80)).await;
         if with_warm {
             provider
@@ -358,6 +360,55 @@ async fn a_stale_catalog_costs_a_round_trip_unless_the_warm_job_ran() {
     eprintln!(
         "stale-catalog chat: {before_rtt} rtt {before_ms}ms before, {after_rtt} rtt {after_ms}ms after"
     );
+}
+
+/// The warm job must not spend a request with an account whose live set the server never
+/// published: a paused account's jar may still be driving gemini-stealth-bridge.
+#[tokio::test]
+async fn the_warm_job_touches_no_jar_before_the_live_set_is_known() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture_at(200_000),
+        models_fixture_at(300_000),
+    ])
+    .await
+    .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        catalog_ttl: Duration::from_millis(10),
+        initial_req_id: Some(100_000),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let warm = || {
+        provider
+            .jobs()
+            .into_iter()
+            .find(|spec| spec.name == "gemini_warm")
+            .unwrap()
+            .job
+    };
+    warm().run().await.unwrap();
+    assert_eq!(
+        upstream.requests().len(),
+        2,
+        "the warm job sent a request before the live set was known: {:?}",
+        upstream
+            .requests()
+            .iter()
+            .map(|request| request.path.clone())
+            .collect::<Vec<_>>()
+    );
+
+    // Once the set is known and contains the account, the stale catalog is refreshed.
+    provider.retain_accounts(std::slice::from_ref(&account));
+    warm().run().await.unwrap();
+    assert_eq!(count_requests(&upstream, "rpcids=otAQ7b"), 2);
 }
 
 #[tokio::test]

@@ -1531,16 +1531,19 @@ impl Job for WarmJob {
             .cloned()
             .collect();
         let live = inner.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Same rule as the rotate job: until the server publishes the routed set, a loaded
+        // account may be paused and its jar shared with gemini-stealth-bridge, so no request
+        // may go out with it (`docs/behavior/gemini.md`, "Paused accounts").
+        let Some(live) = live else {
+            return Ok(());
+        };
         for state in states {
             let account = state
                 .account
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            if live
-                .as_ref()
-                .is_some_and(|live| !live.contains(&account.id))
-            {
+            if !live.contains(&account.id) {
                 continue;
             }
             let Ok(client) = self.provider.client(&account) else {
