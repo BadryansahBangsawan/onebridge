@@ -644,6 +644,77 @@ async fn dpop_nonce_challenge_retries_once_on_400_and_401() {
 }
 
 #[tokio::test]
+async fn two_consecutive_dpop_nonce_rejections_return_upstream_without_expiring() {
+    // Two consecutive 401 use_dpop_nonce challenges must return Kind::Upstream
+    // (non-expiring) without wasting a token refresh.
+    let upstream_401 = FakeUpstream::start(vec![
+        ob_core::testkit::Fixture::new("POST", "/api/workspace/inference/v1/messages", 401)
+            .header("content-type", "application/json")
+            .header("dpop-nonce", "nonce-a")
+            .header("www-authenticate", r#"DPoP error="use_dpop_nonce""#)
+            .chunk(r#"{"error":"use_dpop_nonce"}"#, 0),
+        ob_core::testkit::Fixture::new("POST", "/api/workspace/inference/v1/messages", 401)
+            .header("content-type", "application/json")
+            .header("dpop-nonce", "nonce-b")
+            .header("www-authenticate", r#"DPoP error="use_dpop_nonce""#)
+            .chunk(r#"{"error":"use_dpop_nonce"}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let p401 = provider(upstream_401.base_url(), RecordingSink::new());
+    let acc = account("a1", "live-token", "refresh-1", FRESH);
+
+    let err_401 = p401
+        .chat(&acc, contract_request("contract"))
+        .await
+        .err()
+        .expect("repeated 401 use_dpop_nonce must fail");
+    assert_eq!(err_401.kind, Kind::Upstream);
+    assert_eq!(err_401.code.as_deref(), Some("use_dpop_nonce"));
+    assert_eq!(err_401.upstream_status, Some(401));
+    assert!(
+        err_401.message.contains("DPoP nonce"),
+        "{}",
+        err_401.message
+    );
+    assert_eq!(
+        upstream_401.requests().len(),
+        2,
+        "must retry once and not trigger a refresh call"
+    );
+
+    // Two consecutive 400 use_dpop_nonce challenges must likewise return Kind::Upstream.
+    let upstream_400 = FakeUpstream::start(vec![
+        ob_core::testkit::Fixture::new("POST", "/api/workspace/inference/v1/messages", 400)
+            .header("content-type", "application/json")
+            .header("dpop-nonce", "nonce-c")
+            .chunk(r#"{"error":"use_dpop_nonce"}"#, 0),
+        ob_core::testkit::Fixture::new("POST", "/api/workspace/inference/v1/messages", 400)
+            .header("content-type", "application/json")
+            .header("dpop-nonce", "nonce-d")
+            .chunk(r#"{"error":"use_dpop_nonce"}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let p400 = provider(upstream_400.base_url(), RecordingSink::new());
+
+    let err_400 = p400
+        .chat(&acc, contract_request("contract"))
+        .await
+        .err()
+        .expect("repeated 400 use_dpop_nonce must fail");
+    assert_eq!(err_400.kind, Kind::Upstream);
+    assert_eq!(err_400.code.as_deref(), Some("use_dpop_nonce"));
+    assert_eq!(err_400.upstream_status, Some(400));
+    assert!(
+        err_400.message.contains("DPoP nonce"),
+        "{}",
+        err_400.message
+    );
+    assert_eq!(upstream_400.requests().len(), 2);
+}
+
+#[tokio::test]
 async fn refresh_and_check_credential_include_machine_identity_when_meta_omits_it() {
     let upstream = FakeUpstream::start(vec![
         fixture("models.json"),

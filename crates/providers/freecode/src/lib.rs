@@ -293,7 +293,8 @@ impl FreecodeProvider {
         signed: Signed<'_>,
     ) -> Result<UpstreamResponse, ChatError> {
         let client = self.client(signed.proxy)?;
-        for attempt in 0..2 {
+        let mut last_nonce_status: Option<u16> = None;
+        for _attempt in 0..2 {
             let nonce = self.nonces.get(&spec.url);
             let proof = dpop::proof(
                 signed.jwk,
@@ -338,7 +339,7 @@ impl FreecodeProvider {
             } else {
                 false
             };
-            if attempt == 0 && has_nonce {
+            if has_nonce {
                 let status = response.status();
                 if status == reqwest::StatusCode::UNAUTHORIZED {
                     let is_nonce_challenge = response
@@ -348,6 +349,7 @@ impl FreecodeProvider {
                         .filter_map(|value| value.to_str().ok())
                         .any(|value| value.contains("use_dpop_nonce"));
                     if is_nonce_challenge {
+                        last_nonce_status = Some(status.as_u16());
                         drop(response);
                         continue;
                     }
@@ -355,6 +357,7 @@ impl FreecodeProvider {
                     let headers = response.headers().clone();
                     let body = read_body_bounded(response, MAX_ERROR_BODY_BYTES).await?;
                     if String::from_utf8_lossy(&body).contains("use_dpop_nonce") {
+                        last_nonce_status = Some(status.as_u16());
                         continue;
                     }
                     return Ok(UpstreamResponse::Buffered {
@@ -366,10 +369,12 @@ impl FreecodeProvider {
             }
             return Ok(UpstreamResponse::Stream(response));
         }
-        Err(ChatError::new(
-            Kind::Auth,
-            "upstream kept rejecting the DPoP nonce",
-        ))
+        let mut error = ChatError::new(Kind::Upstream, "upstream kept rejecting the DPoP nonce")
+            .with_code("use_dpop_nonce");
+        if let Some(status) = last_nonce_status {
+            error = error.with_status(status);
+        }
+        Err(error)
     }
 
     /// Authenticated call with the single reactive 401 refresh. The refresh is
