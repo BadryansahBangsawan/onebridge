@@ -5106,3 +5106,41 @@ async fn doctor_serves_the_cli_checks_read_only() {
     );
 }
 
+#[tokio::test]
+async fn patching_account_priority_is_accepted_and_stored() {
+    let harness = build_harness(
+        Arc::new(TestProvider::with_model("fake", "model")),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None), account("fake", "b", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let rows = harness.store.list_accounts().unwrap();
+    let id = rows
+        .iter()
+        .find(|row| row.name == "a")
+        .unwrap()
+        .id
+        .0
+        .clone();
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{id}"),
+        Some(&json!({"priority": 7})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["priority"], 7, "{value}");
+
+    let (status, accounts) = admin_call(&harness, Method::GET, "/api/admin/accounts", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let account = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap();
+    assert_eq!(account["priority"], 7, "{account}");
+}
