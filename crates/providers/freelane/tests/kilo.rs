@@ -345,3 +345,118 @@ async fn a_kilo_frame_with_message_instead_of_delta_is_not_an_empty_stream() {
         1
     );
 }
+
+#[tokio::test]
+async fn the_last_usage_frame_wins() {
+    // A gateway may stream usage more than once: an early frame with
+    // `completion_tokens: 0` and the totals in the final frame. Keeping the first frame
+    // logged `output: 0` for a real answer.
+    let mut chat = ob_core::testkit::Fixture::new("POST", "/chat/completions", 200)
+        .header("content-type", "text/event-stream")
+        .request_body(json!({ "model": "stealth/tinsel-alpha" }));
+    chat = chat.chunk(
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":0}}\n\n",
+        0,
+    );
+    chat = chat.chunk(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        0,
+    );
+    chat = chat.chunk(
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":340}}\n\n",
+        0,
+    );
+    chat = chat.chunk("data: [DONE]\n\n", 0);
+    let upstream = FakeUpstream::start(vec![chat]).await.unwrap();
+    let provider = common::provider(upstream.base_url());
+    let account = common::account(&provider);
+
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("stealth/tinsel-alpha"))
+            .await
+            .expect("stream with two usage frames"),
+    )
+    .await;
+    let usage = events
+        .iter()
+        .find_map(|event| match event {
+            Ok(ob_core::ChatEvent::Usage(usage)) => Some((usage.input, usage.output)),
+            _ => None,
+        })
+        .expect("one usage event");
+    assert_eq!(usage, (120, 340), "{events:?}");
+}
+
+#[tokio::test]
+async fn a_null_or_scalar_delta_falls_back_to_message() {
+    // A gateway serializing both fields emits `"delta": null` (or a scalar). Reading
+    // `.get("delta")` alone yields `Some(Null)`, so the `.or_else` never ran and the
+    // message was dropped: `502 upstream_empty_stream`.
+    let mut chat = ob_core::testkit::Fixture::new("POST", "/chat/completions", 200)
+        .header("content-type", "text/event-stream")
+        .request_body(json!({ "model": "stealth/tinsel-alpha" }));
+    chat = chat.chunk(
+        "data: {\"choices\":[{\"index\":0,\"delta\":null,\"message\":{\"role\":\"assistant\",\"content\":\"po\"}}]}\n\n",
+        0,
+    );
+    chat = chat.chunk(
+        "data: {\"choices\":[{\"index\":0,\"delta\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ng\"}}]}\n\n",
+        0,
+    );
+    chat = chat.chunk("data: [DONE]\n\n", 0);
+    let upstream = FakeUpstream::start(vec![chat]).await.unwrap();
+    let provider = common::provider(upstream.base_url());
+    let account = common::account(&provider);
+
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("stealth/tinsel-alpha"))
+            .await
+            .expect("a null delta is an absent delta"),
+    )
+    .await;
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            Ok(ob_core::ChatEvent::Delta(text)) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "pong", "{events:?}");
+}
+
+#[tokio::test]
+async fn a_json_completion_with_a_null_message_falls_back_to_delta() {
+    // The same gateway without streaming answers one JSON document whose `message` is
+    // explicitly null and whose `delta` carries the answer.
+    let body = json!({
+        "model": "stealth/tinsel-alpha",
+        "choices": [{
+            "index": 0,
+            "message": null,
+            "delta": {"role": "assistant", "content": "whole"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 2}
+    });
+    let chat = common::json_fixture("POST", "/chat/completions", 200, body)
+        .request_body(json!({ "model": "stealth/tinsel-alpha" }));
+    let upstream = FakeUpstream::start(vec![chat]).await.unwrap();
+    let provider = common::provider(upstream.base_url());
+    let account = common::account(&provider);
+
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("stealth/tinsel-alpha"))
+            .await
+            .expect("a null message is an absent message"),
+    )
+    .await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Ok(ob_core::ChatEvent::Delta(text)) if text == "whole")),
+        "{events:?}"
+    );
+}
