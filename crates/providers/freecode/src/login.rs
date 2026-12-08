@@ -89,7 +89,13 @@ enum AttemptState {
 
 impl Attempt {
     fn finish(&self, credential: NewCredential) {
-        *lock(&self.state) = AttemptState::Done(credential);
+        // `cancel` sets the flag before taking the state lock, so a finish that
+        // sees it while holding the lock never overwrites the cancelled state.
+        let mut state = lock(&self.state);
+        if self.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+        *state = AttemptState::Done(credential);
     }
 
     fn fail(&self, error: ChatError) {
@@ -153,7 +159,9 @@ impl Loginer for FreecodeProvider {
             )
             .await?;
         let status = response.status().as_u16();
-        let body = response.bytes_bounded(super::MAX_ERROR_BODY_BYTES).await?;
+        let body = response
+            .bytes_bounded(super::MAX_ERROR_BODY_BYTES, self.cfg.http.idle_timeout)
+            .await?;
         if !(200..300).contains(&status) {
             return Err(super::api_error(status, &body, None));
         }
@@ -194,6 +202,7 @@ impl Loginer for FreecodeProvider {
         let poller = Poller {
             client: self.client(req.proxy_url.as_deref())?,
             header_timeout: self.cfg.http.header_timeout,
+            idle_timeout: self.cfg.http.idle_timeout,
             url: format!("{}{TOKEN_PATH}", self.cfg.auth_url),
             device_code: issued.device_code,
             private_jwk,
@@ -308,7 +317,9 @@ impl FreecodeProvider {
             return Ok(());
         }
         let retry_after = super::retry_after(response.headers());
-        let body = response.bytes_bounded(super::MAX_ERROR_BODY_BYTES).await?;
+        let body = response
+            .bytes_bounded(super::MAX_ERROR_BODY_BYTES, self.cfg.http.idle_timeout)
+            .await?;
         let mut error = super::api_error(status, &body, retry_after);
         // This is the one place a bare 401/403 is about the credential itself: no
         // account exists yet, so the kind only decides how the login/probe is
@@ -326,6 +337,7 @@ impl FreecodeProvider {
 struct Poller {
     client: reqwest::Client,
     header_timeout: Duration,
+    idle_timeout: Duration,
     url: String,
     device_code: String,
     private_jwk: String,
@@ -442,7 +454,9 @@ impl Poller {
                 false
             };
             let status = response.status().as_u16();
-            let body = super::read_body_bounded(response, super::MAX_ERROR_BODY_BYTES).await?;
+            let body =
+                super::read_body_bounded(response, super::MAX_ERROR_BODY_BYTES, self.idle_timeout)
+                    .await?;
             if status == 400
                 && attempt == 0
                 && has_nonce
@@ -568,6 +582,30 @@ mod tests {
             cancel_notify: tokio::sync::Notify::new(),
             state: Mutex::new(AttemptState::Pending),
         })
+    }
+
+    #[test]
+    fn a_cancelled_attempt_is_not_overwritten_by_a_late_finish() {
+        let cancelled = attempt("cancelled", now_ms() + 60_000);
+        cancelled.cancelled.store(true, Ordering::SeqCst);
+        cancelled.fail(ChatError::new(Kind::BadRequest, "login cancelled"));
+        cancelled.finish(NewCredential {
+            identity: "user".into(),
+            secret: ob_core::Secret::new(b"{}".to_vec()),
+            meta: json!({}),
+        });
+        assert!(
+            matches!(cancelled.state(), LoginState::Failed(_)),
+            "a late token response must not resurrect a cancelled login"
+        );
+
+        let live = attempt("live", now_ms() + 60_000);
+        live.finish(NewCredential {
+            identity: "user".into(),
+            secret: ob_core::Secret::new(b"{}".to_vec()),
+            meta: json!({}),
+        });
+        assert!(matches!(live.state(), LoginState::Done(_)));
     }
 
     #[test]

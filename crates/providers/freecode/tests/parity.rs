@@ -419,6 +419,26 @@ async fn a_failed_catalogue_refresh_keeps_the_builtin_model() {
 }
 
 #[tokio::test]
+async fn a_stalled_error_body_idles_out_instead_of_hanging() {
+    let upstream = FakeUpstream::start(vec![
+        ob_core::testkit::Fixture::new("GET", "/api/workspace/funded-models", 502).stall(),
+    ])
+    .await
+    .unwrap();
+    let mut config = common::config(upstream.base_url());
+    config.http.idle_timeout = Duration::from_millis(100);
+    let provider = ob_freecode::FreecodeProvider::new(config, RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    let catalog = tokio::time::timeout(Duration::from_secs(2), provider.catalog(&acc))
+        .await
+        .expect("a stalled body must not hold the catalog lock forever");
+    let error = catalog.expect_err("a stalled body is an upstream error");
+    assert_eq!(error.kind, Kind::Upstream);
+    assert!(error.message.contains("idle"), "{error}");
+}
+
+#[tokio::test]
 async fn unsupported_input_fails_before_any_upstream_call() {
     let upstream = FakeUpstream::start(vec![]).await.unwrap();
     let provider = provider(upstream.base_url(), RecordingSink::new());
