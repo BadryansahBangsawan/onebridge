@@ -697,7 +697,10 @@ pub fn classify_stream_error(kind: &str) -> Kind {
         "overloaded_error" => Kind::Capacity,
         "rate_limit_error" => Kind::RateLimit,
         "insufficient_quota" | "credit_limit_exceeded" | "out_of_credits" => Kind::Quota,
-        "authentication_error" | "permission_error" => Kind::Auth,
+        // A mid-stream API error is never proof that the refresh grant was rejected: only
+        // `refresh` turns `invalid_grant`/`access_denied`/`device_revoked` into `Kind::Auth`.
+        // Mapping 401/403 bodies to `Kind::Auth` here would mark a healthy account `expired`.
+        "authentication_error" | "permission_error" => Kind::Upstream,
         "invalid_request_error" | "not_found_error" => Kind::BadRequest,
         _ => Kind::Upstream,
     }
@@ -979,6 +982,16 @@ mod tests {
                 .kind,
             Kind::RateLimit
         );
+        // An `error` event after a 2xx is an API failure, not a rejected refresh grant.
+        // `Kind::Auth` would make the router mark the account `expired` (v0.1.9 rule).
+        for code in ["authentication_error", "permission_error"] {
+            let mut translator = StreamTranslator::new();
+            let error = translator
+                .handle(&json!({"type": "error", "error": {"type": code, "message": "nope"}}))
+                .unwrap_err();
+            assert_eq!(error.kind, Kind::Upstream, "{code}");
+            assert_eq!(error.code.as_deref(), Some(code));
+        }
     }
 
     #[test]

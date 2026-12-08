@@ -66,6 +66,7 @@ Requests from the same machine (loopback, no proxy headers) need no admin key. E
 | `make web` | Dashboard build only (into `crates/ob-server/webui/dist`) |
 | `cd web && ONEBRIDGE_URL=http://127.0.0.1:20140 bunx vite` | Dashboard dev server against a running instance |
 | `cargo bench -p ob-server --features ob-core/testkit` | Baseline latency benchmarks (`stack`, `upstream`, `sse`) |
+| `python3 scripts/latency.py --base <url>/v1 --model <id> --key-env <VAR> [--stream] [--n 20] [--admin http://127.0.0.1:20140]` | Live TTFT and total latency for one model (at most 20 requests, at most 2 in parallel); with `--admin` on loopback it splits OneBridge's time into before and inside the provider call from the request timeline |
 | `make release` | Tags `v<workspace version>` (clean tree, new tag only) and pushes it; `.github/workflows/release.yml` builds `x86_64-unknown-linux-gnu` (in a `debian:bookworm` container, so it links against bbserver's glibc 2.36) and `aarch64-apple-darwin` on native runners and attaches the archives with `SHA256SUMS` |
 | `make deploy-bbserver [TAG=vX]` / `make deploy-mac [TAG=vX]` | `deploy/deploy.sh`: download + checksum on the Mac, DB snapshot (`sqlite3 VACUUM INTO`), keep `onebridge.prev`, atomic `mv -f`, restart, poll `/readyz` for 30 s (180 s on the Mac: each new release binary must be allowed to read the master key from the Keychain once, "Always Allow"), automatic rollback with the last 50 log lines on failure |
 

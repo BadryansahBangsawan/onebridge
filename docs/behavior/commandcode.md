@@ -47,3 +47,8 @@ Also different: model and alias ids may contain `:`. `quota()` is empty for now 
 - With no Command Code account the provider publishes the old bridge's bundled list (`CommandCode-Bridge/internal/modelsnapshot/snapshot.json`, 55 models, byte-identical copy in `crates/providers/commandcode/src/snapshot.json`) through `Provider::static_catalog()`, so the card and `/p/commandcode/v1/models` are not empty. Test `ob-server/tests/commandcode_e2e.rs::the_catalog_is_visible_before_any_account_exists`.
 - The first catalog sync from a real account replaces the snapshot on that same sync: the store remembers that the rows came from the static list (`settings['catalog.<provider>.source']`) and drops ids the account does not list. Account-to-account syncs keep the two-missed-syncs grace. Tests `ob-store/tests/store.rs::account_sync_replaces_static_snapshot_immediately_while_account_syncs_keep_grace` and `commandcode_e2e.rs::a_pasted_key_is_verified_seeds_models_and_serves_chat_with_the_old_bridge_headers` (whole API-key path: add by key, verify, seed models, chat with `Authorization: Bearer`, `X-Cli-Environment`, `X-Command-Code-Version`, `X-Session-Id`).
 - Command Code is API key only (`user_…`); the old bridge had no login flow and OneBridge has no `Loginer` for it.
+
+## Latency and stability pass (round 5, 2026-12-08, v0.1.10)
+
+- Audit only, no code change: error bodies and the catalog read were already bounded by size and idle timeout, there is no login flow to race, and the catalog is not on the chat path (the router reads its in-memory copy).
+- Live: no API key was configured at measurement time, so there is no live latency cell.

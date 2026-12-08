@@ -26,12 +26,67 @@ const MODEL_MISS_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 /// An empty onboarding answer is cached for this long (9router `projectNoCacheTTL`).
 const PROJECT_MISS_TTL_MS: i64 = 10 * 60 * 1000;
 
+/// Maximum entries kept in a rotation chain's lineage sets (index 0 stays pinned to the
+/// original stored snapshot so long-lived stale snapshots never replay revoked tokens).
+const MAX_LINEAGE_TOKENS: usize = 64;
+
 #[derive(Clone)]
 struct CachedRefresh {
-    /// The access token this refresh replaced, so concurrent callers holding the same stale
-    /// snapshot reuse the rotated credential while a newly re-logged-in token bypasses it.
-    source_access_token: String,
+    /// Non-empty access tokens this rotation chain has already superseded.
+    superseded_access_tokens: Vec<String>,
+    /// Non-empty refresh tokens this rotation chain has already superseded.
+    superseded_refresh_tokens: Vec<String>,
     credential: Credential,
+}
+
+impl CachedRefresh {
+    fn matches_snapshot(&self, cred: &Credential) -> bool {
+        let access = cred.access_token.trim();
+        if !access.is_empty()
+            && (self.credential.access_token == access
+                || self
+                    .superseded_access_tokens
+                    .iter()
+                    .any(|tok| tok == access))
+        {
+            return true;
+        }
+        if let Some(refresh) = cred
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|tok| !tok.is_empty())
+            && (self.credential.refresh_token.as_deref() == Some(refresh)
+                || self
+                    .superseded_refresh_tokens
+                    .iter()
+                    .any(|tok| tok == refresh))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn supersedes(&self, cred: &Credential, rejected_token: Option<&str>) -> bool {
+        if let Some(tok) = rejected_token.map(str::trim).filter(|tok| !tok.is_empty())
+            && self.superseded_access_tokens.iter().any(|old| old == tok)
+        {
+            return true;
+        }
+        self.matches_snapshot(cred)
+    }
+}
+
+fn push_lineage(list: &mut Vec<String>, token: &str) {
+    let token = token.trim();
+    if token.is_empty() || list.iter().any(|existing| existing == token) {
+        return;
+    }
+    if list.len() >= MAX_LINEAGE_TOKENS && list.len() > 1 {
+        // Keep index 0 (oldest snapshot token) and evict the oldest intermediate hop.
+        list.remove(1);
+    }
+    list.push(token.to_string());
 }
 
 pub struct AntigravityProvider {
@@ -40,6 +95,7 @@ pub struct AntigravityProvider {
     sink: Option<Arc<dyn CredentialSink>>,
     lease: Option<Arc<dyn AccountLease>>,
     refresh_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
+    project_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Last credential obtained by a refresh, keyed by account and tagged with the access token
     /// it superseded so concurrent stale snapshots (including concurrent 401s) share one POST.
     refreshed: Mutex<HashMap<AccountId, CachedRefresh>>,
@@ -62,6 +118,7 @@ impl AntigravityProvider {
             sink: None,
             lease: None,
             refresh_locks: Mutex::new(HashMap::new()),
+            project_locks: Mutex::new(HashMap::new()),
             refreshed: Mutex::new(HashMap::new()),
             project_cache: Mutex::new(HashMap::new()),
             quota_cache: Mutex::new(HashMap::new()),
@@ -89,9 +146,11 @@ impl AntigravityProvider {
     }
 
     fn is_leased(&self, account: &Account) -> bool {
-        self.lease
-            .as_ref()
-            .is_some_and(|lease| lease.is_leased(&account.id))
+        account.meta.get("linked_to_agy").and_then(Value::as_bool) == Some(true)
+            || self
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.is_leased(&account.id))
     }
 
     pub(crate) fn client_for(
@@ -164,6 +223,32 @@ impl AntigravityProvider {
             .clone()
     }
 
+    fn project_lock(&self, id: &AccountId) -> Arc<tokio::sync::Mutex<()>> {
+        self.project_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(id.clone())
+            .or_default()
+            .clone()
+    }
+
+    fn cached_project(&self, id: &AccountId) -> Option<Result<String, ChatError>> {
+        let (cached, at, missing) = self
+            .project_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id)
+            .cloned()?;
+        if missing {
+            let fresh = (at.elapsed().as_millis() as i64) < PROJECT_MISS_TTL_MS;
+            if fresh {
+                return Some(Err(missing_project_error()));
+            }
+            return None;
+        }
+        Some(Ok(cached))
+    }
+
     /// Single-flight refresh: one POST per account, saved through the credential sink.
     /// When `rejected_token` is `Some`, a cached credential is only reused if it already
     /// replaced that exact token; otherwise the latest known refresh token is used to rotate.
@@ -176,6 +261,9 @@ impl AntigravityProvider {
     ) -> Result<Credential, ChatError> {
         let lock = self.account_lock(&account.id);
         let _guard = lock.lock().await;
+        if self.is_leased(account) {
+            return Err(leased_error());
+        }
         let now = credential::now_ms();
         let is_pending = account.id.0 == "pending";
 
@@ -190,8 +278,7 @@ impl AntigravityProvider {
         };
 
         if let Some(entry) = &cached {
-            let supersedes_caller = entry.source_access_token == current.access_token
-                || rejected_token.is_some_and(|tok| entry.source_access_token == tok);
+            let supersedes_caller = entry.supersedes(current, rejected_token);
             let still_fresh = !entry.credential.needs_refresh(now);
             let not_rejected =
                 rejected_token.is_none_or(|tok| entry.credential.access_token != tok);
@@ -200,29 +287,74 @@ impl AntigravityProvider {
             }
         }
 
-        // If a previous refresh rotated the refresh_token and that newer access_token is now
-        // what needs refreshing, use the cached credential so we never replay an old token.
-        let source = match &cached {
-            Some(entry)
-                if rejected_token.is_some_and(|tok| entry.credential.access_token == tok)
-                    || entry.source_access_token == current.access_token
-                    || entry.credential.access_token == current.access_token =>
-            {
-                entry.credential.clone()
-            }
-            _ => current.clone(),
+        // If a previous refresh rotated the refresh_token and that newer access_token (or an
+        // earlier snapshot from the same lineage) is now what needs refreshing, use the cached
+        // credential so we never replay an already-rotated refresh token.
+        let same_lineage = cached.as_ref().is_some_and(|entry| {
+            rejected_token.is_some_and(|tok| {
+                let tok = tok.trim();
+                !tok.is_empty()
+                    && (entry.credential.access_token == tok
+                        || entry.superseded_access_tokens.iter().any(|old| old == tok))
+            }) || entry.matches_snapshot(current)
+        });
+        let source = if same_lineage {
+            cached
+                .as_ref()
+                .map(|entry| entry.credential.clone())
+                .unwrap_or_else(|| current.clone())
+        } else {
+            current.clone()
         };
 
-        let fresh = oauth::refresh(client, &self.config, &source).await?;
+        let mut fresh = oauth::refresh(client, &self.config, &source).await?;
         if !is_pending {
-            let source_tag = rejected_token.unwrap_or(&current.access_token).to_string();
+            if fresh
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+                && let Some(Ok(cached_proj)) = self.cached_project(&account.id)
+            {
+                fresh.project_id = Some(cached_proj);
+            }
+            let (mut superseded_access_tokens, mut superseded_refresh_tokens) = if same_lineage {
+                cached
+                    .map(|entry| {
+                        (
+                            entry.superseded_access_tokens,
+                            entry.superseded_refresh_tokens,
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            if source.access_token != fresh.access_token {
+                push_lineage(&mut superseded_access_tokens, &source.access_token);
+            }
+            if current.access_token != fresh.access_token {
+                push_lineage(&mut superseded_access_tokens, &current.access_token);
+            }
+            if let Some(tok) = rejected_token
+                && tok != fresh.access_token
+            {
+                push_lineage(&mut superseded_access_tokens, tok);
+            }
+            if let Some(ref_tok) = source.refresh_token.as_deref() {
+                push_lineage(&mut superseded_refresh_tokens, ref_tok);
+            }
+            if let Some(ref_tok) = current.refresh_token.as_deref() {
+                push_lineage(&mut superseded_refresh_tokens, ref_tok);
+            }
             self.refreshed
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(
                     account.id.clone(),
                     CachedRefresh {
-                        source_access_token: source_tag,
+                        superseded_access_tokens,
+                        superseded_refresh_tokens,
                         credential: fresh.clone(),
                     },
                 );
@@ -293,8 +425,7 @@ impl AntigravityProvider {
             None
         };
         if let Some(cached) = cached
-            && (cached.source_access_token == credential.access_token
-                || cached.credential.access_token == credential.access_token)
+            && cached.matches_snapshot(&credential)
         {
             if !cached.credential.needs_refresh(now) {
                 return Ok(cached.credential);
@@ -318,17 +449,19 @@ impl AntigravityProvider {
         credential: &mut Credential,
         client: &reqwest::Client,
     ) -> Result<String, ChatError> {
-        match self.project(account, credential, client).await {
-            Ok(project) => Ok(project),
+        let project = match self.project(account, credential, client).await {
+            Ok(project) => project,
             Err(error) if error.upstream_status == Some(401) && credential.can_refresh() => {
                 let rejected = credential.access_token.clone();
                 *credential = self
                     .refresh(account, credential, client, Some(&rejected))
                     .await?;
-                self.project(account, credential, client).await
+                self.project(account, credential, client).await?
             }
-            Err(error) => Err(error),
-        }
+            Err(error) => return Err(error),
+        };
+        credential.project_id = Some(project.clone());
+        Ok(project)
     }
 
     async fn fetch_available_with_refresh(
@@ -337,12 +470,14 @@ impl AntigravityProvider {
         credential: &mut Credential,
         client: &reqwest::Client,
         project: &str,
+        include_weekly_fallback: bool,
     ) -> Result<crate::catalog::Available, ChatError> {
         match crate::catalog::fetch_available(
             client,
             &self.config,
             &credential.access_token,
             project,
+            include_weekly_fallback,
         )
         .await
         {
@@ -357,6 +492,7 @@ impl AntigravityProvider {
                     &self.config,
                     &credential.access_token,
                     project,
+                    include_weekly_fallback,
                 )
                 .await
             }
@@ -364,8 +500,8 @@ impl AntigravityProvider {
         }
     }
 
-    /// Project id from meta, or `loadCodeAssist`/`onboardUser`. An empty answer is cached for
-    /// 10 minutes so retries do not hammer Google's onboarding RPCs.
+    /// Project id from meta, or `loadCodeAssist`/`onboardUser` (single-flight per account).
+    /// An empty answer is cached for 10 minutes so retries do not hammer Google's onboarding RPCs.
     async fn project(
         &self,
         account: &Account,
@@ -380,23 +516,20 @@ impl AntigravityProvider {
         {
             return Ok(project.to_string());
         }
-        let now = Instant::now();
         let is_pending = account.id.0 == "pending";
-        if !is_pending
-            && let Some((cached, at, missing)) = self
-                .project_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(&account.id)
-                .cloned()
-        {
-            let fresh = (at.elapsed().as_millis() as i64) < PROJECT_MISS_TTL_MS;
-            if missing && fresh {
-                return Err(missing_project_error());
-            }
-            if !missing {
-                return Ok(cached);
-            }
+        if !is_pending && let Some(hit) = self.cached_project(&account.id) {
+            return hit;
+        }
+        let lock = (!is_pending).then(|| self.project_lock(&account.id));
+        let _guard = match &lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        if !is_pending && let Some(hit) = self.cached_project(&account.id) {
+            return hit;
+        }
+        if self.is_leased(account) {
+            return Err(leased_error());
         }
         let outcome = onboarding::fetch_project(
             client,
@@ -406,6 +539,7 @@ impl AntigravityProvider {
             self.config.onboard_delay_ms,
         )
         .await?;
+        let now = Instant::now();
         if outcome.missing {
             if !is_pending {
                 self.project_cache
@@ -420,6 +554,14 @@ impl AntigravityProvider {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(account.id.clone(), (outcome.project_id.clone(), now, false));
+            if let Some(entry) = self
+                .refreshed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_mut(&account.id)
+            {
+                entry.credential.project_id = Some(outcome.project_id.clone());
+            }
             if let Some(sink) = &self.sink {
                 let mut updated = credential.clone();
                 updated.project_id = Some(outcome.project_id.clone());
@@ -512,6 +654,9 @@ impl AntigravityProvider {
         let mut folded = false;
         let mut signature_retried = false;
         loop {
+            if self.is_leased(account) {
+                return Err(leased_error());
+            }
             let request = self
                 .request_headers(
                     client.post(self.chat_url(stream)).json(&current),
@@ -624,8 +769,25 @@ impl Provider for AntigravityProvider {
             .project_with_refresh(account, &mut credential, &client)
             .await?;
         let available = self
-            .fetch_available_with_refresh(account, &mut credential, &client, &project)
+            .fetch_available_with_refresh(account, &mut credential, &client, &project, false)
             .await?;
+        if account.id.0 != "pending"
+            && !self.config.quota_cache_ttl.is_zero()
+            && !available.quota.is_empty()
+        {
+            self.quota_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(
+                    account.id.clone(),
+                    (
+                        Quota {
+                            buckets: available.quota,
+                        },
+                        Instant::now(),
+                    ),
+                );
+        }
         Ok(available
             .models
             .into_iter()
@@ -700,7 +862,8 @@ impl Provider for AntigravityProvider {
                 .pointer("/error/code")
                 .and_then(Value::as_u64)
                 .unwrap_or(500) as u16;
-            return Err(error::from_upstream(status, text.as_bytes()));
+            let error_json = value.to_string();
+            return Err(error::from_upstream(status, error_json.as_bytes()));
         }
         let mut events = vec![ChatEvent::Start {
             served_model: upstream_model,
@@ -732,6 +895,7 @@ impl Provider for AntigravityProvider {
                 .cloned();
             if let Some((quota, fetched_at)) = cached
                 && fetched_at.elapsed() < self.config.quota_cache_ttl
+                && !quota_reset_passed(&quota, credential::now_ms())
             {
                 return Ok(quota);
             }
@@ -742,7 +906,7 @@ impl Provider for AntigravityProvider {
             .project_with_refresh(account, &mut credential, &client)
             .await?;
         let available = self
-            .fetch_available_with_refresh(account, &mut credential, &client, &project)
+            .fetch_available_with_refresh(account, &mut credential, &client, &project, true)
             .await?;
         let quota = crate::catalog::quota_from(available);
         if !is_pending && !self.config.quota_cache_ttl.is_zero() {
@@ -772,6 +936,10 @@ impl Provider for AntigravityProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|id, _| live.contains(id));
+        self.project_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id, _| live.contains(id));
         self.refreshed
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -793,6 +961,12 @@ impl Provider for AntigravityProvider {
     fn login(&self) -> Option<&dyn ob_core::provider::Loginer> {
         Some(self)
     }
+}
+
+fn quota_reset_passed(quota: &Quota, now_ms: i64) -> bool {
+    quota.buckets.iter().any(|bucket| {
+        bucket.remaining <= 0.0 && bucket.reset_at_ms.is_some_and(|reset| reset <= now_ms)
+    })
 }
 
 fn leased_error() -> ChatError {

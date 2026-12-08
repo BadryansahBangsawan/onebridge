@@ -126,19 +126,23 @@ pub fn build(req: &ChatRequest, upstream_model: &str, project: &str, now_ms: i64
                         .and_then(|function| function.get("arguments"))
                         .and_then(Value::as_str)
                         .unwrap_or("{}");
-                    let args: Value =
-                        serde_json::from_str(original_args).unwrap_or_else(|_| json!({}));
+                    let args: Value = match serde_json::from_str::<Value>(original_args) {
+                        Ok(value) if value.is_object() => value,
+                        _ => json!({}),
+                    };
                     let raw_id = call.get("id").and_then(Value::as_str).unwrap_or("");
                     let clean = clean_tool_id(raw_id, name);
                     let emitted = unique_id(&clean, &mut used_ids);
                     id_map
-                        .entry(clean.clone())
-                        .or_default()
-                        .push_back(emitted.clone());
-                    id_map
                         .entry(raw_id.to_string())
                         .or_default()
                         .push_back(emitted.clone());
+                    if clean != raw_id {
+                        id_map
+                            .entry(clean.clone())
+                            .or_default()
+                            .push_back(emitted.clone());
+                    }
                     tool_names_by_call
                         .entry(raw_id.to_string())
                         .or_default()

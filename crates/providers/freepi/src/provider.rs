@@ -50,7 +50,9 @@ pub(crate) struct Inner {
     auto_ad: std::sync::atomic::AtomicBool,
     resets: StdMutex<HashMap<AccountId, Arc<ResetState>>>,
     sessions: StdMutex<HashMap<AccountId, String>>,
-    session_lock: tokio::sync::Mutex<()>,
+    /// One lock per account, so a cold `session_id` save for one account never queues another
+    /// account's chat behind it.
+    session_locks: StdMutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// The FreePi provider. Cloning is cheap; every clone shares the same state.
@@ -74,6 +76,7 @@ impl FreepiProvider {
             config.client_version_ttl,
             config.fallback_client_version.clone(),
             config.http.header_timeout,
+            config.http.idle_timeout,
         ));
         Ok(Self {
             inner: Arc::new(Inner {
@@ -88,7 +91,7 @@ impl FreepiProvider {
                 gates: StdMutex::new(HashMap::new()),
                 resets: StdMutex::new(HashMap::new()),
                 sessions: StdMutex::new(HashMap::new()),
-                session_lock: tokio::sync::Mutex::new(()),
+                session_locks: StdMutex::new(HashMap::new()),
             }),
         })
     }
@@ -139,7 +142,14 @@ impl Inner {
         if let Some(session) = self.cached_session(acc) {
             return Ok(session);
         }
-        let _ensure = self.session_lock.lock().await;
+        let lock = self
+            .session_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(acc.id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _ensure = lock.lock().await;
         if let Some(session) = self.cached_session(acc) {
             return Ok(session);
         }
@@ -328,12 +338,13 @@ impl Inner {
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         if !response.status().is_success() {
-            let raw = crate::chat::read_limited(response, 256 * 1024)
+            let raw = crate::chat::read_limited(response, 256 * 1024, self.cfg.http.idle_timeout)
                 .await
                 .unwrap_or_default();
             return Err(error::map_upstream(status, &headers, &raw, error::now_ms()));
         }
-        let raw = crate::chat::read_limited(response, 256 * 1024).await?;
+        let raw =
+            crate::chat::read_limited(response, 256 * 1024, self.cfg.http.idle_timeout).await?;
         let value: Value = serde_json::from_slice(&raw).map_err(|error| {
             ChatError::new(
                 Kind::Upstream,

@@ -216,6 +216,25 @@ fn restore_live(rt: &mut Runtime, raw: &str) -> bool {
     live.read_raw(rt.keyring).as_deref() == Some(raw)
 }
 
+fn restore_pending(rt: &mut Runtime, previous: Option<&str>) -> Result<()> {
+    match previous {
+        Some(prev) => {
+            if restore_live(rt, prev) {
+                rt.vault().del_secret(PENDING_ACCOUNT);
+            } else {
+                rt.warn(
+                    "could not restore the previous live credential; backup kept in `_pending`",
+                )?;
+            }
+        }
+        None => {
+            rt.live().clear(rt.keyring);
+            rt.vault().del_secret(PENDING_ACCOUNT);
+        }
+    }
+    Ok(())
+}
+
 fn recover_pending(rt: &mut Runtime) -> Result<()> {
     rt.with_lock(|rt| {
         let (switch_backup, pending) = {
@@ -465,7 +484,15 @@ fn check_profile_usage(
         rt.vault().set_secret(SWITCH_BACKUP_ACCOUNT, original)?;
     }
 
-    rt.live().write_raw(rt.keyring, &raw)?;
+    if let Err(err) = rt.live().write_raw(rt.keyring, &raw) {
+        if let Some(original) = &original
+            && (rt.live().read_raw(rt.keyring).as_deref() == Some(original.as_str())
+                || restore_live(rt, original))
+        {
+            rt.vault().del_secret(SWITCH_BACKUP_ACCOUNT);
+        }
+        return Err(err);
+    }
     let fetched = rt
         .backend
         .fetch_usage(&profile.email, rt.now_ms())
@@ -825,15 +852,19 @@ fn cmd_login(
     default_browser: bool,
     agy_args: &[String],
 ) -> Result<i32> {
-    require_idle(rt, force)?;
-    let (index, previous) = rt.with_lock(|rt| {
-        let index = sync_back(rt, rt.vault().load_index()?)?;
+    let previous = rt.with_lock(|rt| {
+        require_idle(rt, force)?;
+        let before = rt.vault().load_index()?;
+        let synced = sync_back(rt, before.clone())?;
+        if synced != before {
+            rt.vault().save_index(&synced)?;
+        }
         let previous = rt.live().read_raw(rt.keyring);
         if let Some(previous) = &previous {
             rt.vault().set_secret(PENDING_ACCOUNT, previous)?;
             rt.live().clear(rt.keyring);
         }
-        Ok((index, previous))
+        Ok(previous)
     })?;
 
     rt.info(
@@ -858,21 +889,17 @@ fn cmd_login(
 
     if let Err(err) = rt.backend.launch(agy_args, env.as_ref()) {
         if let Some(previous) = &previous {
-            rt.with_lock(|rt| {
-                restore_live(rt, previous);
-                rt.vault().del_secret(PENDING_ACCOUNT);
-                Ok(())
-            })?;
+            rt.with_lock(|rt| restore_pending(rt, Some(previous)))?;
         }
         return Err(Error::internal(err));
     }
 
     rt.with_lock(|rt| {
+        let index = rt.vault().load_index()?;
         let fresh = rt.live().read_raw(rt.keyring);
         if fresh.is_none() || fresh == previous {
             if let Some(previous) = &previous {
-                restore_live(rt, previous);
-                rt.vault().del_secret(PENDING_ACCOUNT);
+                restore_pending(rt, Some(previous))?;
                 return Err(Error::user(
                     "no new sign-in detected; your previous account is still active",
                 ));
@@ -916,18 +943,13 @@ fn cmd_login(
             );
             let was_disabled = existing.as_ref().is_some_and(ProfileMeta::is_disabled);
             if was_disabled {
-                match previous.as_deref() {
-                    Some(previous) => {
-                        restore_live(rt, previous);
-                    }
-                    None => rt.live().clear(rt.keyring),
-                }
+                restore_pending(rt, previous.as_deref())?;
                 next.active = active_email(&rt.live(), rt.keyring, &next);
             } else {
                 next.active = Some(email.clone());
+                rt.vault().del_secret(PENDING_ACCOUNT);
             }
             rt.vault().save_index(&next)?;
-            rt.vault().del_secret(PENDING_ACCOUNT);
             let word = if existing.is_some() { "re-authenticated" } else { "added" };
             let suffix = final_label
                 .map(|label| rt.options.style.dim(format!(" ({label})")))
@@ -936,13 +958,7 @@ fn cmd_login(
             Ok(())
         })();
         if outcome.is_err() {
-            match previous.as_deref() {
-                Some(previous) => {
-                    restore_live(rt, previous);
-                }
-                None => rt.live().clear(rt.keyring),
-            }
-            rt.vault().del_secret(PENDING_ACCOUNT);
+            restore_pending(rt, previous.as_deref())?;
         }
         outcome?;
         Ok(())

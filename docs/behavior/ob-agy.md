@@ -293,3 +293,8 @@ resolve cases are one parameterized Rust test; the table below maps every case.
 - Item 6: the live slot is now installed by temp file + atomic rename (0600), never truncating in place; a symlink at the token path is replaced, not followed. Test: `agy::tests::installs_the_live_credential_without_following_a_symlink`.
 - Item 9: after `agy` exits, if the live fingerprint matches no saved profile, the token goes back to the profile written before launch (rotation fallback, PRD §5.7), and its fingerprint is refreshed. Tests: the two `falls_back_…` tests above.
 - Item 8/CLI: a signal-terminated `agy` now exits `128+signal`. Test: `backend::tests::reports_a_signal_terminated_child_as_a_failure`.
+
+## Latency and stability pass (round 5, 2026-12-08, v0.1.10)
+
+- Login: the `_pending` backup is deleted only after the previous credential is restored and verified (it is kept when the restore fails), and `cmd_login` reloads `profiles.json` after agy exits, so edits made meanwhile survive. Test `cmd_login_keeps_pending_backup_when_restore_fails_and_preserves_concurrent_index_edits`.
+- Quota check: a failed live write restores the original and drops `_switch`; `_switch` is kept only when that restore itself fails. Test `check_profile_usage_cleans_up_switch_backup_when_live_write_fails`.

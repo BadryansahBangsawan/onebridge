@@ -117,9 +117,17 @@ struct AccountState {
     push_id: RwLock<Option<String>>,
     pctx: RwLock<Option<String>>,
     catalog: RwLock<Option<(Instant, Vec<ModelInfo>)>>,
+    /// Single-flight gates for the two cold-start round trips: concurrent callers wait for
+    /// the first fetch instead of each paying `/app` and `otAQ7b` (gsb `bootMu`).
+    tokens_lock: tokio::sync::Mutex<()>,
+    catalog_lock: tokio::sync::Mutex<()>,
     next_rotate_due: Mutex<Option<Instant>>,
     req_id: AtomicI64,
 }
+
+/// How often the warm job re-checks the per-account caches. It only spends a request when one
+/// is actually stale, so the interval bounds staleness rather than upstream traffic.
+const WARM_EVERY: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) fn default_initial_req_id() -> i64 {
     let nanos = SystemTime::now()
@@ -144,6 +152,8 @@ impl AccountState {
             push_id: RwLock::new(None),
             pctx: RwLock::new(None),
             catalog: RwLock::new(None),
+            tokens_lock: tokio::sync::Mutex::new(()),
+            catalog_lock: tokio::sync::Mutex::new(()),
             next_rotate_due: Mutex::new(None),
             req_id: AtomicI64::new(seed),
         })
@@ -245,14 +255,14 @@ impl GeminiProvider {
         account_id: &AccountId,
         state: &AccountState,
     ) -> Result<Tokens, ChatError> {
-        {
-            let cached = state.tokens.read().unwrap_or_else(|e| e.into_inner());
-            let fetched = *state.tokens_at.lock().unwrap_or_else(|e| e.into_inner());
-            if let (Some(tokens), Some(fetched)) = (cached.as_ref(), fetched)
-                && fetched.elapsed() < self.inner.config.bootstrap_ttl
-            {
-                return Ok(tokens.clone());
-            }
+        if let Some(tokens) = self.fresh_tokens(state) {
+            return Ok(tokens);
+        }
+        // One `/app` handshake per account at a time: a second cold caller waits for the first
+        // instead of repeating the round trip (and a rotation behind the 60 s sentinel gate).
+        let _refreshing = state.tokens_lock.lock().await;
+        if let Some(tokens) = self.fresh_tokens(state) {
+            return Ok(tokens);
         }
         let (mut jar, auth_user, bl_override) = {
             let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
@@ -297,6 +307,18 @@ impl GeminiProvider {
         Ok(result.tokens)
     }
 
+    /// The cached `/app` tokens when they are younger than `bootstrap_ttl`.
+    fn fresh_tokens(&self, state: &AccountState) -> Option<Tokens> {
+        let cached = state.tokens.read().unwrap_or_else(|e| e.into_inner());
+        let fetched = *state.tokens_at.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(tokens), Some(fetched)) = (cached.as_ref(), fetched)
+            && fetched.elapsed() < self.inner.config.bootstrap_ttl
+        {
+            return Some(tokens.clone());
+        }
+        None
+    }
+
     fn invalidate_tokens(&self, state: &AccountState) {
         *state.tokens.write().unwrap_or_else(|e| e.into_inner()) = None;
         *state.tokens_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -320,7 +342,9 @@ impl GeminiProvider {
         {
             return Ok(models.clone());
         }
-        let catalog = self.fetch_catalog(client, account, state, tokens).await?;
+        let catalog = self
+            .fetch_catalog(client, account, state, tokens, true)
+            .await?;
         Ok(catalog)
     }
 
@@ -330,7 +354,24 @@ impl GeminiProvider {
         account: &Account,
         state: &AccountState,
         tokens: &Tokens,
+        // Reuse a cached catalog filled while this caller waited for the gate. A forced
+        // refresh (`models()`, the dashboard sync) always goes to the upstream.
+        reuse: bool,
     ) -> Result<Vec<ModelInfo>, ChatError> {
+        // One catalog RPC per account at a time; a caller that waited re-reads the cache the
+        // winner just filled instead of sending a second `otAQ7b`.
+        let _fetching = state.catalog_lock.lock().await;
+        if reuse
+            && let Some((fetched, models)) = state
+                .catalog
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            && fetched.elapsed() < self.inner.config.catalog_ttl
+            && !models.is_empty()
+        {
+            return Ok(models.clone());
+        }
         let (mut jar, auth_user) = {
             let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
             (credential.jar.clone(), credential.auth_user)
@@ -1028,7 +1069,7 @@ impl Provider for GeminiProvider {
         let client = self.client(account)?;
         let tokens = self.tokens(&client, &account.id, &state).await?;
         let catalog = self
-            .fetch_catalog(&client, account, &state, &tokens)
+            .fetch_catalog(&client, account, &state, &tokens, false)
             .await?;
         Ok(catalog.iter().map(ModelInfo::to_model).collect())
     }
@@ -1114,14 +1155,24 @@ impl Provider for GeminiProvider {
     }
 
     fn jobs(&self) -> Vec<JobSpec> {
-        vec![JobSpec {
-            name: "gemini_cookie_rotate",
-            every: rotate::DEFAULT_ROTATE_INTERVAL,
-            timeout: Duration::from_secs(120),
-            job: Arc::new(RotateJob {
-                inner: Arc::clone(&self.inner),
-            }),
-        }]
+        vec![
+            JobSpec {
+                name: "gemini_cookie_rotate",
+                every: rotate::DEFAULT_ROTATE_INTERVAL,
+                timeout: Duration::from_secs(120),
+                job: Arc::new(RotateJob {
+                    inner: Arc::clone(&self.inner),
+                }),
+            },
+            JobSpec {
+                name: "gemini_warm",
+                every: WARM_EVERY,
+                timeout: Duration::from_secs(60),
+                job: Arc::new(WarmJob {
+                    provider: self.clone(),
+                }),
+            },
+        ]
     }
 }
 
@@ -1298,6 +1349,19 @@ async fn login_loop(
     Ok((credential, email, cookies.user_agent))
 }
 
+/// The routed set, re-read at the moment of use. Both jobs read it again before each account:
+/// an earlier account's multi-second rotation or bootstrap lets a pause land mid-tick, and a
+/// paused account's jar may be driving gemini-stealth-bridge (`docs/behavior/gemini.md`,
+/// "Paused accounts"). `None` means the server has not published the set yet: touch nothing.
+fn live_now(inner: &Inner, id: &AccountId) -> bool {
+    inner
+        .live
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|live| live.contains(id))
+}
+
 /// The scheduler job: rotate every tracked account whose own interval is due.
 struct RotateJob {
     inner: Arc<Inner>,
@@ -1314,12 +1378,6 @@ impl Job for RotateJob {
             .values()
             .cloned()
             .collect();
-        let live = self
-            .inner
-            .live
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let now = Instant::now();
         for state in accounts {
             let id = state
@@ -1328,9 +1386,6 @@ impl Job for RotateJob {
                 .unwrap_or_else(|e| e.into_inner())
                 .id
                 .clone();
-            if live.as_ref().is_some_and(|live| !live.contains(&id)) {
-                continue;
-            }
             {
                 let due = *state
                     .next_rotate_due
@@ -1368,6 +1423,12 @@ impl Job for RotateJob {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
+            // Re-read the routed set here, not once at the top of the run: the previous
+            // account's rotation can take seconds and a pause that lands in that window must
+            // leave this jar alone (`docs/behavior/gemini.md`, "Paused accounts").
+            if !live_now(&self.inner, &id) {
+                continue;
+            }
             let before = credential.jar.header();
             let rotation = self
                 .inner
@@ -1448,6 +1509,67 @@ impl Job for RotateJob {
                         .unwrap_or_else(|e| e.into_inner()) =
                         Some(now + Duration::from_secs(5 * 60));
                 }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The scheduler job that keeps the two cold-start round trips off the chat hot path: the
+/// `/app` token (gsb `PrewarmXSRF`) and the `otAQ7b` catalog (gsb refreshes the registry in the
+/// background). It only spends a request when the cache is actually stale, and it never fails
+/// the whole job: an expired account is the quota/chat path's verdict to report.
+struct WarmJob {
+    provider: GeminiProvider,
+}
+
+#[async_trait]
+impl Job for WarmJob {
+    async fn run(&self) -> Result<(), ChatError> {
+        let inner = &self.provider.inner;
+        let states: Vec<Arc<AccountState>> = inner
+            .accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for state in states {
+            let account = state
+                .account
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            // Same rule as the rotate job, re-read per account: a pause that lands while an
+            // earlier account's `/app` or catalog call is in flight must leave this jar alone
+            // (`docs/behavior/gemini.md`, "Paused accounts").
+            if !live_now(inner, &account.id) {
+                continue;
+            }
+            let Ok(client) = self.provider.client(&account) else {
+                continue;
+            };
+            let Ok(tokens) = self.provider.tokens(&client, &account.id, &state).await else {
+                continue;
+            };
+            if !live_now(inner, &account.id) {
+                continue;
+            }
+            let stale = state
+                .catalog
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_none_or(|(fetched, models)| {
+                    fetched.elapsed() >= inner.config.catalog_ttl || models.is_empty()
+                });
+            if stale {
+                // `reuse`: a chat that held `catalog_lock` while this job reached the gate has
+                // already filled the cache, so the job must not send a second `otAQ7b`.
+                let _ = self
+                    .provider
+                    .fetch_catalog(&client, &account, &state, &tokens, true)
+                    .await;
             }
         }
         Ok(())

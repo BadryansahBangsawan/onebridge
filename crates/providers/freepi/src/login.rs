@@ -262,6 +262,7 @@ impl FreepiProvider {
             "/me",
             Some(token),
             self.login_timeout(),
+            self.inner.cfg.http.idle_timeout,
         )
         .await?;
         if status == 401 || status == 403 {
@@ -302,6 +303,7 @@ impl FreepiProvider {
             "/auth/connect/start",
             &payload,
             self.login_timeout(),
+            self.inner.cfg.http.idle_timeout,
         )
         .await?;
         if !(200..300).contains(&status) {
@@ -358,6 +360,7 @@ impl FreepiProvider {
             "/auth/github/device",
             &json!({}),
             self.login_timeout(),
+            self.inner.cfg.http.idle_timeout,
         )
         .await?;
         if !(200..300).contains(&status) {
@@ -422,6 +425,7 @@ impl FreepiProvider {
             "/auth/connect/poll",
             &payload,
             self.login_timeout(),
+            self.inner.cfg.http.idle_timeout,
         )
         .await
         {
@@ -454,6 +458,7 @@ impl FreepiProvider {
                 "/auth/consent",
                 &payload,
                 self.login_timeout(),
+                self.inner.cfg.http.idle_timeout,
             )
             .await
             {
@@ -479,6 +484,7 @@ impl FreepiProvider {
             "/auth/token",
             &payload,
             self.login_timeout(),
+            self.inner.cfg.http.idle_timeout,
         )
         .await
         {
@@ -510,6 +516,7 @@ impl FreepiProvider {
             "/me",
             Some(token),
             self.login_timeout(),
+            self.inner.cfg.http.idle_timeout,
         )
         .await
         {
@@ -542,6 +549,7 @@ impl FreepiProvider {
             "/me/stats",
             Some(token),
             self.login_timeout(),
+            self.inner.cfg.http.idle_timeout,
         )
         .await
         {
@@ -714,6 +722,7 @@ async fn post_json(
     path: &str,
     payload: &Value,
     timeout: Duration,
+    idle: Duration,
 ) -> Result<(u16, Vec<u8>), ChatError> {
     let request = client
         .post(format!("{}{path}", base_url.trim_end_matches('/')))
@@ -728,7 +737,7 @@ async fn post_json(
         })?;
     let response = send_with_header_timeout(client, request, timeout).await?;
     let status = response.status().as_u16();
-    let raw = read_limited(response, 256 * 1024).await?;
+    let raw = read_limited(response, 256 * 1024, idle).await?;
     Ok((status, raw))
 }
 
@@ -738,6 +747,7 @@ async fn get_json(
     path: &str,
     bearer: Option<&str>,
     timeout: Duration,
+    idle: Duration,
 ) -> Result<(u16, Vec<u8>), ChatError> {
     let mut builder = client.get(format!("{}{path}", base_url.trim_end_matches('/')));
     if let Some(token) = bearer {
@@ -751,7 +761,7 @@ async fn get_json(
     })?;
     let response = send_with_header_timeout(client, request, timeout).await?;
     let status = response.status().as_u16();
-    let raw = read_limited(response, 256 * 1024).await?;
+    let raw = read_limited(response, 256 * 1024, idle).await?;
     Ok((status, raw))
 }
 
