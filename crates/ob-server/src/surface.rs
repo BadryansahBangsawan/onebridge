@@ -324,7 +324,13 @@ impl Surface {
             }),
         };
         surface.rebuild().map_err(|error| error.message)?;
-        // `provider.health` events must count a shared account the same way the admin JSON does.
+        // `provider.health` events must count readiness exactly as the admin JSON does.
+        surface
+            .inner
+            .events
+            .set_health_source(Arc::new(SurfaceHealthSource(Arc::downgrade(
+                &surface.inner,
+            ))));
         for builtin in &surface.inner.builtin {
             if builtin.provider.shared_account().is_some() {
                 surface.inner.events.mark_shared(builtin.provider.id());
@@ -363,6 +369,12 @@ impl Surface {
                 live: Mutex::new(HashSet::new()),
             }),
         };
+        surface
+            .inner
+            .events
+            .set_health_source(Arc::new(SurfaceHealthSource(Arc::downgrade(
+                &surface.inner,
+            ))));
         let _ = surface.rebuild();
         surface
     }
@@ -1018,20 +1030,12 @@ impl Surface {
         // both refresh before the token lapses), so expiry alone is not a reason to drop it.
         // Per-model cooldowns do not count either: one cooling model leaves the account usable.
         let blocked = |account: &AccountId| self.router().account_blocked(account);
-        let shared_ready = shared.is_some_and(|account| {
-            account.status == AccountStatus::Active && !blocked(&account.id)
-        });
-        let total = mine.len() + usize::from(shared.is_some());
-        let ready = mine
-            .iter()
-            .filter(|row| !row.disabled && row.status == AccountStatus::Active && !blocked(&row.id))
-            .count()
-            + usize::from(shared_ready);
+        let shared_ready =
+            shared.map(|account| account.status == AccountStatus::Active && !blocked(&account.id));
         // A disabled account is deliberately off, so it neither serves nor makes the
         // provider look limited; every other unready account does.
-        let disabled = mine.iter().filter(|row| row.disabled).count();
-        let managed = mine.len() - disabled + usize::from(shared.is_some());
-        let health = provider_health(enabled, ready, total, ready < managed);
+        let tally = provider_tally(&mine, shared_ready, blocked);
+        let health = tally.health(enabled);
         let policy = self.policy_for(id);
         let mut settings = self
             .inner
@@ -1055,10 +1059,10 @@ impl Surface {
             "display": display,
             "enabled": enabled,
             "health": health,
-            "accounts_ready": ready,
-            "accounts_blocked": managed - ready,
-            "accounts_disabled": disabled,
-            "accounts_total": total,
+            "accounts_ready": tally.ready,
+            "accounts_blocked": tally.managed - tally.ready,
+            "accounts_disabled": tally.disabled,
+            "accounts_total": tally.total,
             "models": model_count,
             "endpoint": format!("/p/{id}/v1"),
             "strategy": strategy_name(policy.strategy),
@@ -4610,17 +4614,109 @@ fn model_status(row: &ob_store::ModelRow) -> &'static str {
     if row.state == "gone" { "down" } else { "ok" }
 }
 
-fn provider_health(enabled: bool, ready: usize, total: usize, limited: bool) -> &'static str {
-    if !enabled {
-        return "down";
+/// Readiness numbers behind one provider's health. The admin JSON and `provider.health`
+/// events both build these with [`provider_tally`], so the two can never disagree.
+pub(crate) struct ProviderTally {
+    pub(crate) total: usize,
+    pub(crate) ready: usize,
+    pub(crate) managed: usize,
+    pub(crate) disabled: usize,
+}
+
+impl ProviderTally {
+    pub(crate) fn health(&self, enabled: bool) -> &'static str {
+        if !enabled {
+            return "down";
+        }
+        if self.total == 0 {
+            return "idle";
+        }
+        if self.ready == 0 {
+            return "down";
+        }
+        if self.ready < self.managed {
+            "limited"
+        } else {
+            "healthy"
+        }
     }
-    if total == 0 {
-        return "idle";
+}
+
+/// Tally one provider's accounts. `rows` are its account rows; `shared` is `Some(ready)`
+/// when the provider serves through a shared account that has no row; `blocked` is a gate
+/// the router honors for every model (status, account-wide cooldown, pause, lease).
+pub(crate) fn provider_tally(
+    rows: &[&ob_store::AccountRow],
+    shared: Option<bool>,
+    blocked: impl Fn(&AccountId) -> bool,
+) -> ProviderTally {
+    let disabled = rows.iter().filter(|row| row.disabled).count();
+    let ready = rows
+        .iter()
+        .filter(|row| !row.disabled && row.status == AccountStatus::Active && !blocked(&row.id))
+        .count()
+        + usize::from(shared == Some(true));
+    ProviderTally {
+        total: rows.len() + usize::from(shared.is_some()),
+        ready,
+        managed: rows.len() - disabled + usize::from(shared.is_some()),
+        disabled,
     }
-    if ready == 0 {
-        return "down";
+}
+
+/// Health for an `EventBus` with no surface attached (tests): the same statuses and rule,
+/// without the router gates it cannot see there.
+pub(crate) fn stored_provider_health(
+    store: &Store,
+    shared: &std::collections::HashSet<String>,
+    provider: &str,
+) -> &'static str {
+    let enabled = match store.setting(&format!("provider.{provider}.enabled")) {
+        Ok(Some(Value::Bool(value))) => value,
+        _ => true,
+    };
+    let accounts = store.list_accounts().unwrap_or_default();
+    let mine: Vec<&ob_store::AccountRow> = accounts
+        .iter()
+        .filter(|row| row.provider == provider)
+        .collect();
+    provider_tally(&mine, shared.contains(provider).then_some(true), |_| false).health(enabled)
+}
+
+impl Inner {
+    /// Health for one built-in provider, by the admin JSON's rule. `None` for a provider the
+    /// surface does not know; the bus falls back to the stored tally.
+    fn provider_health(&self, provider: &str) -> Option<&'static str> {
+        let builtin = self
+            .builtin
+            .iter()
+            .find(|builtin| builtin.provider.id() == provider)?;
+        let enabled = match self.store.setting(&format!("provider.{provider}.enabled")) {
+            Ok(Some(Value::Bool(value))) => value,
+            _ => lock(&self.enabled).contains(provider),
+        };
+        let accounts = self.store.list_accounts().ok()?;
+        let mine: Vec<&ob_store::AccountRow> = accounts
+            .iter()
+            .filter(|row| row.provider == provider)
+            .collect();
+        let router = self.router.load_full();
+        let blocked = |account: &AccountId| router.account_blocked(account);
+        let shared = builtin.provider.shared_account();
+        let shared_ready = shared
+            .as_ref()
+            .map(|account| account.status == AccountStatus::Active && !blocked(&account.id));
+        Some(provider_tally(&mine, shared_ready, blocked).health(enabled))
     }
-    if limited { "limited" } else { "healthy" }
+}
+
+/// Wires `EventBus` to the surface's router without owning it (the surface owns the bus).
+struct SurfaceHealthSource(std::sync::Weak<Inner>);
+
+impl crate::HealthSource for SurfaceHealthSource {
+    fn health(&self, provider: &str) -> Option<&'static str> {
+        self.0.upgrade()?.provider_health(provider)
+    }
 }
 
 fn status_name(status: AccountStatus) -> &'static str {

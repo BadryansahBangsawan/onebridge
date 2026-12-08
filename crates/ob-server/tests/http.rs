@@ -24,7 +24,7 @@ use axum::{
 };
 use futures::future::BoxFuture;
 use ob_core::{
-    Account, AccountId, AccountLease, AccountStatus, ChatError, ChatEvent, ChatRequest,
+    Account, AccountId, AccountLease, AccountStatus, ChatError, ChatEvent, ChatRequest, EventSink,
     EventStream, FinishReason, Kind, Model, Provider, Quota, QuotaBucket, Secret, Usage,
     login::{LoginAttempt, LoginFlow, LoginStart, LoginState, NewCredential},
     provider::{Loginer, MediaKind, MediaMaker, MediaOutput},
@@ -448,6 +448,8 @@ struct Harness {
     store: Store,
     router: Router,
     provider: Arc<TestProvider>,
+    /// The bus the router and the surface emit on (not the app's SSE bus).
+    events: Arc<EventBus>,
     token: String,
 }
 
@@ -558,7 +560,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
     }
     let surface = Surface::assemble(Assembly {
         store: store.clone(),
-        events,
+        events: Arc::clone(&events),
         router_config: RouterConfig::default(),
         providers: builtins,
         enabled: vec![id.clone()],
@@ -603,6 +605,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         store,
         router: app,
         provider,
+        events,
         token,
     }
 }
@@ -1735,6 +1738,45 @@ async fn a_shared_account_blocked_by_the_router_makes_the_provider_unready() {
     assert_eq!(free["accounts_ready"], 0, "{free}");
     assert_eq!(free["accounts_blocked"], 1, "{free}");
     assert_eq!(free["health"], "down", "{free}");
+}
+
+#[tokio::test]
+async fn an_expired_account_reports_the_provider_as_limited() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None), account("fake", "b", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let rows = harness.store.list_accounts().unwrap();
+    let a = rows.iter().find(|row| row.name == "a").unwrap();
+    let mut events = harness.events.subscribe();
+    harness.events.emit(ob_core::Event {
+        ts_ms: now_ms(),
+        level: ob_core::Level::Warn,
+        kind: "account.status".to_string(),
+        provider: Some("fake".to_string()),
+        account_id: Some(a.id.clone()),
+        request_id: None,
+        message: "account a -> Expired".to_string(),
+        data: json!({"from": "active", "to": "expired", "reason": "credential_rejected"}),
+    });
+
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("the bus stays open");
+            if event.kind == "provider.health" {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("a provider.health event");
+    assert_eq!(event.data["id"], "fake", "{:?}", event.data);
+    assert_eq!(event.data["health"], "limited", "{:?}", event.data);
 }
 
 #[tokio::test]
