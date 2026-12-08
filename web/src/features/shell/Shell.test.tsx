@@ -162,7 +162,7 @@ describe("HostSwitch in Sidebar", () => {
     expect(selectHost).toHaveBeenCalledWith("peer-bb");
   });
 
-  it("derives sidebar provider health counts from live accounts instead of stale provider.health", async () => {
+  it("uses server provider health counts directly in Sidebar without downgrading per-model cooldowns", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const path = String(input);
       if (path === "/api/admin/providers") {
@@ -172,8 +172,10 @@ describe("HostSwitch in Sidebar", () => {
             kind: "freecode",
             display: "FreeCode",
             enabled: true,
-            health: "healthy",
-            accounts_ready: 1,
+            health: "down",
+            accounts_ready: 0,
+            accounts_blocked: 1,
+            accounts_disabled: 0,
             accounts_total: 1,
             models: 12,
             endpoint: "/p/freecode/v1",
@@ -183,12 +185,31 @@ describe("HostSwitch in Sidebar", () => {
             removable: false,
           },
           {
+            id: "freepi",
+            kind: "freepi",
+            display: "FreePi",
+            enabled: true,
+            health: "healthy",
+            accounts_ready: 1,
+            accounts_blocked: 0,
+            accounts_disabled: 0,
+            accounts_total: 1,
+            models: 10,
+            endpoint: "/p/freepi/v1",
+            strategy: "fill-first",
+            gates: { rpm: 0, concurrency: 1, queue_wait_ms: 30000, min_interval_ms: 0 },
+            settings: { auto_ad: true },
+            removable: false,
+          },
+          {
             id: "free",
             kind: "free",
             display: "Free lane",
             enabled: true,
             health: "healthy",
             accounts_ready: 1,
+            accounts_blocked: 0,
+            accounts_disabled: 0,
             accounts_total: 1,
             models: 10,
             endpoint: "/p/free/v1",
@@ -215,6 +236,24 @@ describe("HostSwitch in Sidebar", () => {
             details: {},
             proxy_url_set: false,
             secret_hint: "9f2a",
+            created_at_ms: 1700000000000,
+          },
+          {
+            id: "acc-fp-1",
+            provider: "freepi",
+            name: "fp-main",
+            label: "",
+            group: "",
+            plan: "",
+            priority: 0,
+            status: "active",
+            status_reason: "",
+            cooldown_until_ms: Date.now() + 120_000,
+            cooldown_reason: "rate_limited",
+            quota: [],
+            details: {},
+            proxy_url_set: false,
+            secret_hint: "3344",
             created_at_ms: 1700000000000,
           },
         ]);
@@ -251,9 +290,10 @@ describe("HostSwitch in Sidebar", () => {
       </QueryClientProvider>,
     );
 
-    await waitFor(() => expect(screen.getByText("1 of 2 healthy")).toBeTruthy());
-    expect(screen.getByText("1/2")).toBeTruthy();
+    await waitFor(() => expect(screen.getByText("2 of 3 healthy")).toBeTruthy());
+    expect(screen.getByText("2/3")).toBeTruthy();
     expect(screen.getByTitle("FreeCode · Down")).toBeTruthy();
+    expect(screen.getByTitle("FreePi · Healthy")).toBeTruthy();
     expect(screen.getByTitle("Free lane · Healthy")).toBeTruthy();
   });
 });

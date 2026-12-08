@@ -8,7 +8,7 @@ import {
   STATUS_LABEL,
   STATUS_TONE,
 } from "../../lib/entities";
-import { effectiveAccountStatus, isLoginFlowProvider } from "../../lib/providerHealth";
+import { hasActiveModelCooldown, isLoginFlowKind } from "../../lib/providerHealth";
 import { formatCountdown } from "../../lib/useNow";
 import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
@@ -37,6 +37,7 @@ function shortQuotaLabel(bucket: string, group?: string): string {
 
 export function AccountCard({
   account,
+  providerKind,
   selected,
   onSelect,
   onManage,
@@ -49,6 +50,7 @@ export function AccountCard({
   now,
 }: {
   account: Account;
+  providerKind?: string;
   selected: boolean;
   onSelect: (next: boolean) => void;
   onManage: () => void;
@@ -61,13 +63,15 @@ export function AccountCard({
   now: number;
 }) {
   const a = account;
-  const status = effectiveAccountStatus(a, now);
+  const kind = providerKind ?? a.provider;
+  const status = a.status;
   const cooling = status === "cooling";
   const expired = status === "expired";
   const paused = status === "paused";
   const quarantined = status === "quarantined";
   const exhausted = status === "exhausted";
-  const canRelogin = isLoginFlowProvider(a.provider);
+  const canRelogin = isLoginFlowKind(kind);
+  const modelCooling = hasActiveModelCooldown(a, now);
   const hasActiveCooldown = typeof a.cooldown_until_ms === "number" && (a.cooldown_until_ms > now || cooling);
   const cooldownReason = a.cooldown_reason || a.status_reason;
   const resets = a.quota
@@ -239,7 +243,7 @@ export function AccountCard({
         <span className="min-w-0 flex-1 truncate">
           {hasActiveCooldown && a.cooldown_until_ms ? (
             <>
-              Cooling{" "}
+              {modelCooling ? "Cooling (model)" : "Cooling"}{" "}
               <span className="num">
                 {a.cooldown_until_ms > now ? formatCountdown(a.cooldown_until_ms, now) : "0 s"}
               </span>

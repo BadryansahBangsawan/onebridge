@@ -4,7 +4,7 @@ import { useState } from "react";
 import { type Account, api, type Provider, type TestAllItem, type TestResult } from "../../lib/api";
 import { HEALTH_LABEL, HEALTH_TONE, kindColor, providerTitle, STRATEGY_LABEL } from "../../lib/entities";
 import { exact } from "../../lib/observe";
-import { deriveProviderState, isLoginFlowProvider } from "../../lib/providerHealth";
+import { isLoginFlowKind, summarizeProviderAccounts } from "../../lib/providerHealth";
 import { Button } from "../../ui/Button";
 import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
@@ -85,21 +85,21 @@ export function ProviderCard({
   const [localTestRun, setLocalTestRun] = useState(0);
   const p = provider;
   const stats = p.stats_24h;
-  const derived = deriveProviderState(p, accounts, now);
   const {
-    health,
-    accountsReady,
-    accountsTotal,
     expired,
     paused,
-    cooling,
-    exhausted,
-    degraded,
     quarantined,
+    exhausted,
+    cooling,
+    degraded,
     unknown,
-  } = derived;
+    modelCooling,
+    accountBlockedCount,
+  } = summarizeProviderAccounts(accounts ?? [], now);
   const firstExpired = expired[0] ?? null;
-  const loginFlow = isLoginFlowProvider(p.kind);
+  const loginFlow = isLoginFlowKind(p.kind);
+  const accountsDisabled = p.accounts_disabled ?? 0;
+  const unexplainedBlocked = Math.max(0, (p.accounts_blocked ?? 0) - accountBlockedCount);
 
   const toggle = useMutation({
     mutationFn: (enabled: boolean) => api.providers.update(p.id, { enabled }),
@@ -117,21 +117,31 @@ export function ProviderCard({
 
   const url = new URL(p.endpoint, caps.api_base).toString();
   const color = kindColor(p.kind);
-  const segTotal = accountsTotal > 0 ? accountsTotal : p.models;
+  const segTotal = p.accounts_total > 0 ? p.accounts_total : p.models;
   const segReady =
-    accountsTotal > 0
-      ? accountsReady
-      : health === "healthy"
+    p.accounts_total > 0
+      ? p.accounts_ready
+      : p.health === "healthy"
         ? p.models
-        : health === "idle" || health === "down"
+        : p.health === "idle" || p.health === "down"
           ? 0
           : Math.floor(p.models * 0.75);
-  const otherIssues: string[] = [];
-  if (cooling.length > 0) otherIssues.push(`${cooling.length} cooling down`);
-  if (exhausted.length > 0) otherIssues.push(`${exhausted.length} exhausted`);
-  if (degraded.length > 0) otherIssues.push(`${degraded.length} degraded`);
-  if (quarantined.length > 0) otherIssues.push(`${quarantined.length} quarantined`);
-  if (unknown.length > 0) otherIssues.push(`${unknown.length} unknown`);
+  const statusNotes: string[] = [];
+  if (cooling.length > 0) statusNotes.push(`${cooling.length} cooling down`);
+  if (exhausted.length > 0) statusNotes.push(`${exhausted.length} exhausted`);
+  if (degraded.length > 0) statusNotes.push(`${degraded.length} degraded`);
+  if (unknown.length > 0) statusNotes.push(`${unknown.length} unknown`);
+  if (unexplainedBlocked > 0) statusNotes.push(`${unexplainedBlocked} blocked`);
+  if (modelCooling.length > 0) statusNotes.push(`${modelCooling.length} cooling (model)`);
+  const onlyModelCooling =
+    modelCooling.length > 0 &&
+    cooling.length === 0 &&
+    exhausted.length === 0 &&
+    degraded.length === 0 &&
+    unknown.length === 0 &&
+    unexplainedBlocked === 0;
+  const hasCallouts =
+    firstExpired !== null || paused.length > 0 || quarantined.length > 0 || statusNotes.length > 0;
   const result =
     localTestRun > (externalTest?.run ?? 0)
       ? (test.data ?? null)
@@ -155,8 +165,8 @@ export function ProviderCard({
             {providerTitle(p)}
           </h2>
           <p className="mt-0.5 truncate text-xs text-fg-3">
-            {accountsTotal > 0
-              ? `Pool · ${accountsTotal} ${accountsTotal === 1 ? "account" : "accounts"}`
+            {p.accounts_total > 0
+              ? `Pool · ${p.accounts_total} ${p.accounts_total === 1 ? "account" : "accounts"}`
               : p.kind === "openai-compat"
                 ? `Instance · ${p.id}`
                 : STRATEGY_LABEL[p.strategy]}
@@ -171,12 +181,12 @@ export function ProviderCard({
       </div>
 
       <div className="flex items-center justify-between gap-2.5">
-        <Pill tone={HEALTH_TONE[health]}>{HEALTH_LABEL[health]}</Pill>
+        <Pill tone={HEALTH_TONE[p.health]}>{HEALTH_LABEL[p.health]}</Pill>
         <span className="hidden text-xs text-fg-3 sm:inline">
           {p.enabled ? (p.removable ? "Custom" : "Built in") : "Disabled"}
         </span>
         <span className="truncate text-xs text-fg-2 num sm:hidden">
-          {stats ? `${exact(stats.requests)} req` : `${accountsReady}/${accountsTotal} ready`}
+          {stats ? `${exact(stats.requests)} req` : `${p.accounts_ready}/${p.accounts_total} ready`}
           {stats?.ttft_p50_ms != null ? ` · ${compactMs(stats.ttft_p50_ms)}` : ""}
           {stats?.success_rate != null ? ` · ${formatSuccessRate(stats.success_rate)}` : ""}
         </span>
@@ -191,56 +201,83 @@ export function ProviderCard({
       <div className="flex flex-col gap-1.5">
         <SegmentBar ready={segReady} total={segTotal} color={color} maxSlots={12} height={6} />
         <p className="text-xs text-fg-3 num">
-          {accountsTotal > 0
-            ? `${accountsReady} of ${accountsTotal} ${accountsTotal === 1 ? "account" : "accounts"} ready`
-            : `${p.models} ${p.models === 1 ? "model" : "models"}`}
+          {p.accounts_total > 0 ? (
+            <>
+              {p.accounts_ready} of {p.accounts_total} {p.accounts_total === 1 ? "account" : "accounts"} ready
+              {accountsDisabled > 0 ? ` · ${accountsDisabled} disabled` : ""}
+            </>
+          ) : (
+            `${p.models} ${p.models === 1 ? "model" : "models"}`
+          )}
         </p>
       </div>
 
-      {firstExpired ? (
-        <div className="flex items-center justify-between gap-2 rounded-xl border border-bad/25 bg-bad/10 px-3 py-2 text-xs text-bad">
-          <span className="min-w-0 leading-snug num">
-            {expired.length} expired ·{" "}
-            {loginFlow ? (expired.length === 1 ? "needs login" : "need login") : "update key"}
-            {paused.length > 0 ? ` · ${paused.length} paused` : ""}
-          </span>
-          {onReloginAccount && (
-            <button
-              type="button"
-              onClick={() => onReloginAccount(firstExpired)}
-              className="inline-flex h-7 shrink-0 items-center rounded-[9px] bg-lime px-2.5 text-[11.5px] font-semibold text-ink transition-colors hover:bg-lime-hover"
+      {hasCallouts && (
+        <div className="flex flex-col gap-1.5">
+          {firstExpired && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-bad/25 bg-bad/10 px-3 py-2 text-xs text-bad">
+              <span className="min-w-0 leading-snug num">
+                {expired.length} expired ·{" "}
+                {loginFlow ? (expired.length === 1 ? "needs login" : "need login") : "update key"}
+              </span>
+              {onReloginAccount && (
+                <button
+                  type="button"
+                  onClick={() => onReloginAccount(firstExpired)}
+                  className="inline-flex h-7 shrink-0 items-center rounded-[9px] bg-lime px-2.5 text-[11.5px] font-semibold text-ink transition-colors hover:bg-lime-hover"
+                >
+                  {loginFlow ? "Re-login" : "Update key"}
+                </button>
+              )}
+            </div>
+          )}
+          {paused.length > 0 && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-line-2 bg-panel-2 px-3 py-2 text-xs text-fg-2">
+              <span className="min-w-0 leading-snug num">
+                {paused.length} paused{p.accounts_ready === 0 && expired.length === 0 ? " · not serving" : ""}
+              </span>
+              {onResumeAccounts && (
+                <button
+                  type="button"
+                  onClick={() => onResumeAccounts(paused)}
+                  disabled={resuming}
+                  className="inline-flex h-7 shrink-0 items-center rounded-[9px] border border-line-3 bg-panel px-2.5 text-[11.5px] font-semibold text-fg transition-colors hover:border-lime/50 hover:text-lime disabled:opacity-50"
+                >
+                  {resuming ? "Resuming…" : paused.length === 1 ? "Resume" : "Resume all"}
+                </button>
+              )}
+            </div>
+          )}
+          {quarantined.length > 0 && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-bad/25 bg-bad/10 px-3 py-2 text-xs text-bad">
+              <span className="min-w-0 leading-snug num">{quarantined.length} quarantined</span>
+              {onResumeAccounts && (
+                <button
+                  type="button"
+                  onClick={() => onResumeAccounts(quarantined)}
+                  disabled={resuming}
+                  className="inline-flex h-7 shrink-0 items-center rounded-[9px] border border-bad/30 bg-panel px-2.5 text-[11.5px] font-semibold text-fg transition-colors hover:border-lime/50 hover:text-lime disabled:opacity-50"
+                >
+                  {resuming ? "Unlocking…" : quarantined.length === 1 ? "Unlock" : "Unlock all"}
+                </button>
+              )}
+            </div>
+          )}
+          {statusNotes.length > 0 && (
+            <p
+              className={`rounded-xl border px-3 py-2 text-xs num ${
+                onlyModelCooling
+                  ? "border-line-2 bg-panel-2 text-fg-2"
+                  : p.accounts_ready === 0 && (exhausted.length > 0 || unexplainedBlocked > 0)
+                    ? "border-bad/25 bg-bad/10 text-bad"
+                    : "border-warn/25 bg-warn/10 text-warn"
+              }`}
             >
-              {loginFlow ? "Re-login" : "Update key"}
-            </button>
+              {statusNotes.join(" · ")}
+            </p>
           )}
         </div>
-      ) : paused.length > 0 ? (
-        <div className="flex items-center justify-between gap-2 rounded-xl border border-line-2 bg-panel-2 px-3 py-2 text-xs text-fg-2">
-          <span className="min-w-0 leading-snug num">
-            {paused.length} paused{accountsReady === 0 ? " · not serving" : ""}
-          </span>
-          {onResumeAccounts && (
-            <button
-              type="button"
-              onClick={() => onResumeAccounts(paused)}
-              disabled={resuming}
-              className="inline-flex h-7 shrink-0 items-center rounded-[9px] border border-line-3 bg-panel px-2.5 text-[11.5px] font-semibold text-fg transition-colors hover:border-lime/50 hover:text-lime disabled:opacity-50"
-            >
-              {resuming ? "Resuming…" : paused.length === 1 ? "Resume" : "Resume all"}
-            </button>
-          )}
-        </div>
-      ) : otherIssues.length > 0 ? (
-        <p
-          className={`rounded-xl border px-3 py-2 text-xs num ${
-            accountsReady === 0 && (quarantined.length > 0 || exhausted.length > 0)
-              ? "border-bad/25 bg-bad/10 text-bad"
-              : "border-warn/25 bg-warn/10 text-warn"
-          }`}
-        >
-          {otherIssues.join(" · ")}
-        </p>
-      ) : null}
+      )}
 
       <div className="hidden h-px bg-line sm:block" />
 

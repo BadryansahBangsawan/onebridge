@@ -62,6 +62,10 @@ export interface Provider {
   enabled: boolean;
   health: Health;
   accounts_ready: number;
+  /** Non-disabled accounts currently blocked by status or account-wide router gates. */
+  accounts_blocked?: number;
+  /** Disabled account rows (excluded from readiness without making the provider limited). */
+  accounts_disabled?: number;
   accounts_total: number;
   models: number;
   endpoint: string;

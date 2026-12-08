@@ -353,7 +353,7 @@ describe("AccountCard", () => {
     expect(onToggleAutoAd).toHaveBeenCalledWith(false);
   });
 
-  it("shows Expired pill and actionable status/button for expired login-flow and expired token accounts", () => {
+  it("shows Expired pill and kind-appropriate recovery action (Log in for login-flow, Update key for Command Code and openai-compat)", () => {
     const now = 1_700_000_000_000;
     const onRelogin = vi.fn();
     const expiredFc: Account = {
@@ -364,6 +364,7 @@ describe("AccountCard", () => {
     const { rerender } = render(
       <AccountCard
         account={expiredFc}
+        providerKind="freecode"
         selected={false}
         onSelect={() => {}}
         onManage={() => {}}
@@ -377,15 +378,11 @@ describe("AccountCard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Log in" }));
     expect(onRelogin).toHaveBeenCalledTimes(1);
 
-    // Active status in DB but expired token_expires_ms must not show green Active pill.
-    const staleToken: Account = {
-      ...makeAccount("a-fp-exp", "fp-exp", "freepi"),
-      status: "active",
-      details: { token_expires_ms: now - 10_000 },
-    };
+    // Custom openai-compat whose provider id happens to be "freecode" must never get Log in.
     rerender(
       <AccountCard
-        account={staleToken}
+        account={expiredFc}
+        providerKind="openai-compat"
         selected={false}
         onSelect={() => {}}
         onManage={() => {}}
@@ -393,9 +390,9 @@ describe("AccountCard", () => {
         now={now}
       />,
     );
-    expect(screen.queryByText("Active")).toBeNull();
-    expect(screen.getAllByText("Expired").length).toBeGreaterThan(0);
-    expect(screen.getByRole("button", { name: "Log in" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Log in" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Update key" })).toBeTruthy();
+    expect(screen.getByText(/API key expired or rejected/i)).toBeTruthy();
 
     // Command Code is API-key only: expired account offers Update key, never Log in.
     const expiredCc: Account = {
@@ -406,6 +403,7 @@ describe("AccountCard", () => {
     rerender(
       <AccountCard
         account={expiredCc}
+        providerKind="commandcode"
         selected={false}
         onSelect={() => {}}
         onManage={() => {}}
@@ -418,7 +416,7 @@ describe("AccountCard", () => {
     expect(screen.getByText(/API key expired or rejected/i)).toBeTruthy();
   });
 
-  it("shows Cooling down pill for active accounts with an active cooldown and Resume button for paused accounts", () => {
+  it("keeps Active pill with informational Cooling (model) note for per-model cooldowns, and offers Resume for paused accounts", () => {
     const now = 1_700_000_000_000;
     const coolingAcc: Account = {
       ...makeAccount("a-cool-2", "Cool2", "gemini"),
@@ -429,8 +427,9 @@ describe("AccountCard", () => {
     const { rerender } = render(
       <AccountCard account={coolingAcc} selected={false} onSelect={() => {}} onManage={() => {}} now={now} />,
     );
-    expect(screen.queryByText("Active")).toBeNull();
-    expect(screen.getAllByText("Cooling down").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Active").length).toBeGreaterThan(0);
+    expect(screen.queryByText("Cooling down")).toBeNull();
+    expect(screen.getByText(/Cooling \(model\)/i)).toBeTruthy();
 
     const onResume = vi.fn();
     const pausedAcc: Account = {
@@ -673,5 +672,52 @@ describe("AccountsPage", () => {
     await waitFor(() => expect(screen.getByText("PausedFC")).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "Resume" }));
     await waitFor(() => expect(patchBody).toEqual({ status: "active" }));
+  });
+
+  it("maps account provider id to provider kind on AccountsPage so an openai-compat instance named freecode never gets Log in", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/accounts") {
+          return jsonReply(200, [{ ...makeAccount("a-cust", "CustomFC", "freecode"), status: "expired" }]);
+        }
+        if (path === "/api/admin/providers") {
+          return jsonReply(200, [
+            {
+              id: "freecode",
+              kind: "openai-compat",
+              display: "Custom Proxy",
+              enabled: true,
+              health: "down",
+              accounts_ready: 0,
+              accounts_blocked: 1,
+              accounts_disabled: 0,
+              accounts_total: 1,
+              models: 1,
+              endpoint: "/p/freecode/v1",
+              strategy: "rotate",
+              gates: { rpm: 0, concurrency: 2, queue_wait_ms: 30000, min_interval_ms: 0 },
+              settings: {},
+              removable: true,
+            },
+          ]);
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <AccountsPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Update key" })).toBeTruthy());
+    expect(screen.queryByRole("button", { name: "Log in" })).toBeNull();
   });
 });

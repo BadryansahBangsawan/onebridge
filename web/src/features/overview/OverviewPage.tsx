@@ -1,13 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ArrowUpRight, ChevronRight, KeyRound, Radio, Search, TrendingDown, TrendingUp } from "lucide-react";
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useState } from "react";
 import { formatMs, HEALTH_LABEL, HEALTH_TONE, kindColor, STRATEGY_LABEL } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
 import { compact, exact, formatClock, formatPercent, totalTokens } from "../../lib/observe";
-import { deriveProviderState, groupAccountsByProvider } from "../../lib/providerHealth";
-import { accountsQuery, overviewQuery, providersQuery, usageQuery } from "../../lib/queries";
-import { useNow } from "../../lib/useNow";
+import { overviewQuery, providersQuery, usageQuery } from "../../lib/queries";
 import { Button } from "../../ui/Button";
 import { AreaChart } from "../../ui/Chart";
 import { Page } from "../../ui/Page";
@@ -36,33 +34,11 @@ export function OverviewPage() {
   const [range, setRange] = useState<OverviewRange>("24h");
   const overview = useQuery(overviewQuery);
   const providersList = useQuery(providersQuery);
-  const accounts = useQuery(accountsQuery);
   const usage = useQuery(usageQuery(range === "30d" ? 30 : 7));
-  const now = useNow(5000);
   const o = overview.data;
 
-  const accountsByProvider = useMemo(() => groupAccountsByProvider(accounts.data), [accounts.data]);
-
-  const providerMeta = useMemo(
-    () => new Map((providersList.data ?? []).map((p) => [p.id, p])),
-    [providersList.data],
-  );
-
-  const derivedProviders = useMemo(() => {
-    if (!o) return [];
-    return o.providers.map((p) => {
-      const meta = providerMeta.get(p.id);
-      const state = deriveProviderState(
-        { ...p, enabled: meta?.enabled ?? true },
-        accountsByProvider ? (accountsByProvider.get(p.id) ?? []) : undefined,
-        now,
-      );
-      return { raw: p, meta, state };
-    });
-  }, [o, providerMeta, accountsByProvider, now]);
-
-  const healthyCount = derivedProviders.filter((entry) => entry.state.health === "healthy").length;
-  const totalProviders = derivedProviders.length;
+  const healthyCount = o?.providers.filter((p) => p.health === "healthy").length ?? 0;
+  const totalProviders = o?.providers.length ?? 0;
   const badgeLabel = totalProviders > 0 ? `Live · ${healthyCount} of ${totalProviders} healthy` : undefined;
 
   const header = (
@@ -166,6 +142,7 @@ export function OverviewPage() {
     );
   }
 
+  const providerMeta = new Map((providersList.data ?? []).map((p) => [p.id, p]));
   const providerUsage = new Map((usage.data?.by_provider ?? []).map((p) => [p.provider, p]));
   const providerTtft = new Map<string, number>();
   for (const m of usage.data?.by_model ?? []) {
@@ -334,15 +311,15 @@ export function OverviewPage() {
               <ArrowUpRight size={13} />
             </Link>
           </div>
-          {derivedProviders.length === 0 ? (
+          {o.providers.length === 0 ? (
             <PanelEmpty>No providers registered on this host yet.</PanelEmpty>
           ) : (
             <ul className="mt-3 flex flex-col gap-1">
-              {derivedProviders.map(({ raw: p, meta, state }) => {
+              {o.providers.map((p) => {
+                const meta = providerMeta.get(p.id);
                 const kind = meta?.kind ?? p.id;
                 const color = kindColor(kind);
                 const ttft = providerTtft.get(p.id);
-                const { health, accountsReady, accountsTotal } = state;
 
                 return (
                   <li key={p.id}>
@@ -354,7 +331,12 @@ export function OverviewPage() {
                       <div className="min-w-0 flex-1 sm:w-[144px] sm:flex-none">
                         <p className="truncate text-[14px] font-semibold text-fg">{p.display}</p>
                         <div className="mt-1 sm:hidden">
-                          <SegmentBar ready={accountsReady} total={accountsTotal} color={color} height={6} />
+                          <SegmentBar
+                            ready={p.accounts_ready}
+                            total={p.accounts_total}
+                            color={color}
+                            height={6}
+                          />
                         </div>
                         <p className="mt-0.5 hidden truncate text-[12px] text-fg-3 sm:block">
                           {meta ? `Pool · ${STRATEGY_LABEL[meta.strategy].toLowerCase()}` : kind}
@@ -362,21 +344,26 @@ export function OverviewPage() {
                       </div>
 
                       <div className="hidden shrink-0 sm:block">
-                        <Pill tone={HEALTH_TONE[health]}>{HEALTH_LABEL[health]}</Pill>
+                        <Pill tone={HEALTH_TONE[p.health]}>{HEALTH_LABEL[p.health]}</Pill>
                       </div>
 
                       <div className="hidden w-[144px] shrink-0 flex-col gap-1.5 md:flex">
-                        <SegmentBar ready={accountsReady} total={accountsTotal} color={color} height={8} />
+                        <SegmentBar
+                          ready={p.accounts_ready}
+                          total={p.accounts_total}
+                          color={color}
+                          height={8}
+                        />
                         <p className="text-[11px] text-fg-3 num">
-                          {accountsTotal > 0
-                            ? `${accountsReady} of ${accountsTotal} ${accountsTotal === 1 ? "account" : "accounts"} ready`
+                          {p.accounts_total > 0
+                            ? `${p.accounts_ready} of ${p.accounts_total} ${p.accounts_total === 1 ? "account" : "accounts"} ready`
                             : `${meta?.models ?? 0} ${meta?.models === 1 ? "model" : "models"}`}
                         </p>
                       </div>
 
                       <div className="ml-auto flex shrink-0 items-center gap-4">
                         <div className="sm:hidden">
-                          <Pill tone={HEALTH_TONE[health]}>{HEALTH_LABEL[health]}</Pill>
+                          <Pill tone={HEALTH_TONE[p.health]}>{HEALTH_LABEL[p.health]}</Pill>
                         </div>
                         <div className="hidden w-[72px] text-right lg:block">
                           <p className="text-[14px] font-semibold num">

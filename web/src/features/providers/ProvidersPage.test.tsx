@@ -41,6 +41,8 @@ function makeProvider(overrides: Partial<Provider> & { id: string }): Provider {
     enabled: true,
     health: "healthy",
     accounts_ready: 1,
+    accounts_blocked: 0,
+    accounts_disabled: 0,
     accounts_total: 1,
     models: 4,
     endpoint: `/p/${overrides.id}/v1`,
@@ -186,7 +188,7 @@ describe("ProvidersPage", () => {
     await waitFor(() => expect(patchBody).toEqual({ settings: { auto_ad: false } }));
   });
 
-  it("marks FreeCode down with 0 of 1 ready when its only account is expired and lets the user re-login from the card", async () => {
+  it("renders server Down 0 of 1 for expired FreeCode with Re-login and keeps shared Free lane Healthy", async () => {
     let loginStartBody: Record<string, unknown> | null = null;
     vi.stubGlobal(
       "fetch",
@@ -195,20 +197,26 @@ describe("ProvidersPage", () => {
           return jsonReply(200, [
             makeProvider({
               id: "freecode",
+              kind: "freecode",
               display: "FreeCode",
               enabled: true,
-              health: "healthy",
-              accounts_ready: 1,
+              health: "down",
+              accounts_ready: 0,
+              accounts_blocked: 1,
+              accounts_disabled: 0,
               accounts_total: 1,
               models: 12,
               stats_24h: { requests: 14, errors: 14, success_rate: 0, ttft_p50_ms: null },
             }),
             makeProvider({
               id: "free",
+              kind: "free",
               display: "Free lane",
               enabled: true,
               health: "healthy",
               accounts_ready: 1,
+              accounts_blocked: 0,
+              accounts_disabled: 0,
               accounts_total: 1,
               models: 10,
             }),
@@ -252,7 +260,6 @@ describe("ProvidersPage", () => {
     expect(screen.getByText("Down")).toBeTruthy();
     expect(screen.getByText(/1 expired/i)).toBeTruthy();
     expect(screen.getByText(/needs login/i)).toBeTruthy();
-    // Shared-account Free lane with 0 account rows still stays Healthy / 1 of 1 account ready.
     expect(screen.getByText("Healthy")).toBeTruthy();
     expect(screen.getByText("1 of 1 account ready")).toBeTruthy();
 
@@ -264,7 +271,7 @@ describe("ProvidersPage", () => {
     );
   });
 
-  it("shows paused and cooling account states on provider cards and resumes a paused account inline", async () => {
+  it("keeps a provider Healthy with a per-model cooling note, shows both Re-login and Resume when expired + paused coexist, and honors server blocked/disabled counts", async () => {
     let patchBody: Record<string, unknown> | null = null;
     vi.stubGlobal(
       "fetch",
@@ -273,23 +280,41 @@ describe("ProvidersPage", () => {
           return jsonReply(200, [
             makeProvider({
               id: "gemini",
+              kind: "gemini",
               display: "Gemini",
-              health: "healthy",
-              accounts_ready: 1,
-              accounts_total: 1,
+              health: "down",
+              accounts_ready: 0,
+              accounts_blocked: 2,
+              accounts_disabled: 0,
+              accounts_total: 2,
             }),
             makeProvider({
               id: "freepi",
+              kind: "freepi",
               display: "FreePi",
               health: "healthy",
               accounts_ready: 2,
+              accounts_blocked: 0,
+              accounts_disabled: 0,
+              accounts_total: 2,
+            }),
+            makeProvider({
+              id: "freecode",
+              kind: "openai-compat",
+              display: "Custom Proxy",
+              removable: true,
+              health: "down",
+              accounts_ready: 0,
+              accounts_blocked: 1,
+              accounts_disabled: 1,
               accounts_total: 2,
             }),
           ]);
         }
         if (path === "/api/admin/accounts") {
           return jsonReply(200, [
-            makeAccount({ id: "acc-gem-1", provider: "gemini", name: "gem-1", status: "paused" }),
+            makeAccount({ id: "acc-gem-exp", provider: "gemini", name: "gem-exp", status: "expired" }),
+            makeAccount({ id: "acc-gem-p", provider: "gemini", name: "gem-p", status: "paused" }),
             makeAccount({ id: "acc-fp-1", provider: "freepi", name: "fp-1", status: "active" }),
             makeAccount({
               id: "acc-fp-2",
@@ -299,14 +324,15 @@ describe("ProvidersPage", () => {
               cooldown_until_ms: Date.now() + 120_000,
               cooldown_reason: "rate_limited",
             }),
+            makeAccount({ id: "acc-custom-1", provider: "freecode", name: "cust-1", status: "expired" }),
           ]);
         }
         if (path === "/api/admin/combos") return jsonReply(200, []);
-        if (path === "/api/admin/accounts/acc-gem-1" && init?.method === "PATCH") {
+        if (path === "/api/admin/accounts/acc-gem-p" && init?.method === "PATCH") {
           patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
           return jsonReply(
             200,
-            makeAccount({ id: "acc-gem-1", provider: "gemini", name: "gem-1", status: "active" }),
+            makeAccount({ id: "acc-gem-p", provider: "gemini", name: "gem-p", status: "active" }),
           );
         }
         return jsonReply(404);
@@ -314,15 +340,57 @@ describe("ProvidersPage", () => {
     );
 
     renderProviders();
+    await waitFor(() => expect(screen.getByText("0 of 2 accounts ready")).toBeTruthy());
+
+    // Gemini has BOTH expired and paused accounts -> both Re-login and Resume actions are visible.
+    expect(screen.getByRole("button", { name: /^Re-login$/i })).toBeTruthy();
+    const resumeBtn = screen.getByRole("button", { name: /^Resume$/i });
+    expect(resumeBtn).toBeTruthy();
+
+    // FreePi has one per-model cooldown -> stays Healthy, 2 of 2 ready, with informational cooling (model) note.
+    expect(screen.getByText("Healthy")).toBeTruthy();
+    expect(screen.getByText("2 of 2 accounts ready")).toBeTruthy();
+    expect(screen.getByText(/1 cooling \(model\)/i)).toBeTruthy();
+
+    // Custom openai-compat whose id is "freecode" -> Update key (never Re-login), plus disabled count.
+    expect(screen.getByRole("button", { name: /^Update key$/i })).toBeTruthy();
+    expect(screen.getByText(/1 disabled/i)).toBeTruthy();
+
+    fireEvent.click(resumeBtn);
+    await waitFor(() => expect(patchBody).toEqual({ status: "active" }));
+  });
+
+  it("shows a blocked note when the server reports accounts_blocked for an active account (e.g. router ip_blocked)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/providers") {
+          return jsonReply(200, [
+            makeProvider({
+              id: "freepi",
+              kind: "freepi",
+              display: "FreePi",
+              health: "down",
+              accounts_ready: 0,
+              accounts_blocked: 1,
+              accounts_disabled: 0,
+              accounts_total: 1,
+            }),
+          ]);
+        }
+        if (path === "/api/admin/accounts") {
+          return jsonReply(200, [
+            makeAccount({ id: "acc-fp-ip", provider: "freepi", name: "fp-ip", status: "active" }),
+          ]);
+        }
+        if (path === "/api/admin/combos") return jsonReply(200, []);
+        return jsonReply(404);
+      }),
+    );
+
+    renderProviders();
     await waitFor(() => expect(screen.getByText("0 of 1 account ready")).toBeTruthy());
     expect(screen.getByText("Down")).toBeTruthy();
-    expect(screen.getByText(/1 paused/i)).toBeTruthy();
-
-    expect(screen.getByText("Limited")).toBeTruthy();
-    expect(screen.getByText("1 of 2 accounts ready")).toBeTruthy();
-    expect(screen.getByText(/1 cooling down/i)).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: /^Resume/i }));
-    await waitFor(() => expect(patchBody).toEqual({ status: "active" }));
+    expect(screen.getByText(/1 blocked/i)).toBeTruthy();
   });
 });

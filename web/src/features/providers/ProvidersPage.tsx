@@ -29,7 +29,7 @@ export function ProvidersPage() {
   const [adding, setAdding] = useState(false);
   const [configuring, setConfiguring] = useState<Provider | null>(null);
   const [deleting, setDeleting] = useState<Provider | null>(null);
-  const [reloginAccount, setReloginAccount] = useState<Account | null>(null);
+  const [reloginTarget, setReloginTarget] = useState<{ account: Account; kind: string } | null>(null);
   const [addedNotice, setAddedNotice] = useState<AddedAccountInfo | null>(null);
   const [resumingProviderId, setResumingProviderId] = useState<string | null>(null);
   const [resumeErrors, setResumeErrors] = useState<Record<string, string>>({});
@@ -41,7 +41,7 @@ export function ProvidersPage() {
   useEffect(() => {
     setConfiguring(null);
     setDeleting(null);
-    setReloginAccount(null);
+    setReloginTarget(null);
     setAddedNotice(null);
     setResumingProviderId(null);
     setResumeErrors({});
@@ -279,7 +279,7 @@ export function ProvidersPage() {
                 externalTest={ext ? { run: testAllRun, item: ext } : null}
                 onConfigure={() => setConfiguring(p)}
                 onDelete={() => setDeleting(p)}
-                onReloginAccount={(account) => setReloginAccount(account)}
+                onReloginAccount={(account) => setReloginTarget({ account, kind: p.kind })}
                 onResumeAccounts={(targets) => resumeAccounts.mutate({ providerId: p.id, targets })}
                 resuming={resumingProviderId === p.id}
                 resumeError={resumeErrors[p.id] ?? null}
@@ -348,13 +348,14 @@ export function ProvidersPage() {
       )}
 
       <AddProviderDialog open={adding} onClose={() => setAdding(false)} />
-      {reloginAccount && (
+      {reloginTarget && (
         <AddAccountDialog
           open
-          initialProvider={reloginAccount.provider}
-          reloginAccount={reloginAccount}
+          initialProvider={reloginTarget.account.provider}
+          providerKind={reloginTarget.kind}
+          reloginAccount={reloginTarget.account}
           onAdded={(info) => setAddedNotice(info)}
-          onClose={() => setReloginAccount(null)}
+          onClose={() => setReloginTarget(null)}
         />
       )}
       <ProviderSettingsDialog provider={configuring} onClose={() => setConfiguring(null)} />

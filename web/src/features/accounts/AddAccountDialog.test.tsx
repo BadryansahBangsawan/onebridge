@@ -759,4 +759,41 @@ describe("AddAccountDialog", () => {
       secret: "user_fresh_key",
     });
   });
+
+  it("uses API key only for an openai-compat instance even when its id collides with a built-in login-flow name", async () => {
+    const customProviders: Provider[] = [
+      makeProvider("gemini", "gemini", "Gemini"),
+      makeProvider("freecode", "openai-compat", "Custom Proxy"),
+    ];
+    const expiredCustom: Account = {
+      id: "acc-cust-1",
+      provider: "freecode",
+      name: "cust-main",
+      label: "Custom",
+      group: "",
+      plan: "",
+      priority: 0,
+      status: "expired",
+      status_reason: "",
+      quota: [],
+      details: {},
+      proxy_url_set: false,
+      secret_hint: "abcd",
+      created_at_ms: 1700000000000,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/providers") return jsonReply(200, customProviders);
+        if (path === "/api/admin/peers") return jsonReply(200, []);
+        return jsonReply(404);
+      }),
+    );
+
+    renderDialog({ browserLogin: true, reloginAccount: expiredCustom });
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Update API key" })).toBeTruthy());
+    expect(screen.getByLabelText("API key")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Sign in/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Launch browser/i })).toBeNull();
+  });
 });
