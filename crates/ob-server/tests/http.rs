@@ -4584,3 +4584,92 @@ async fn failovers_only_filters_request_rows() {
     let (_, value) = admin_call(&harness, Method::GET, "/api/admin/requests", None).await;
     assert_eq!(value["items"].as_array().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn usage_filters_by_key_and_reports_previous_period_and_performance() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let (key_row, _secret) = harness
+        .store
+        .create_api_key("dashboard-key", vec![Scope::Pool])
+        .unwrap();
+    let key_id = key_row.id;
+    let now = now_ms();
+    let day = 86_400_000i64;
+    let today_start = now - now.rem_euclid(day);
+    let offset = (now - today_start) / 2;
+    let today_ts = today_start + offset;
+
+    let mut rows = Vec::new();
+    for index in 0..2 {
+        let mut row = fixed_request(&format!("key-today-{index}"), today_ts, "fake/model");
+        row.key_id = Some(key_id.clone());
+        rows.push(row);
+    }
+    // A row under no key is not part of the key's aggregates.
+    rows.push(fixed_request("no-key", today_ts, "fake/other"));
+    let mut yesterday = fixed_request("key-yesterday", today_ts - day, "fake/model");
+    yesterday.key_id = Some(key_id.clone());
+    rows.push(yesterday);
+    // Falls into the seven days before this window, for `previous`.
+    let mut before = fixed_request("key-previous", now - 8 * day, "fake/model");
+    before.key_id = Some(key_id.clone());
+    rows.push(before);
+    for row in rows {
+        assert!(harness.store.log_request(row));
+    }
+    wait_rows(&harness, 5).await;
+
+    let path = format!("/api/admin/usage?days=7&key={key_id}");
+    let (status, usage) = admin_call(&harness, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["totals"]["requests"], 3, "{usage}");
+    assert_eq!(usage["detail_days"], 7, "{usage}");
+    assert_eq!(usage["previous"]["requests"], 1, "{usage}");
+    assert_eq!(usage["previous"]["tokens"], 30, "{usage}");
+    assert_eq!(usage["previous"]["success_rate"], 1.0, "{usage}");
+    assert_eq!(usage["previous"]["ttft_p50_ms"], 100, "{usage}");
+
+    let today_day = usage["daily"].as_array().unwrap().last().unwrap()["day"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let daily = usage["daily_by_provider"].as_array().unwrap();
+    assert!(
+        daily
+            .iter()
+            .any(|row| row["day"] == today_day && row["provider"] == "fake" && row["tokens"] == 60),
+        "daily_by_provider = {daily:?}"
+    );
+
+    // 60 output tokens over 3 measured seconds is 20 tok/s; fixed rows make this exact.
+    let by_model = &usage["performance"]["by_model"];
+    let model_row = by_model
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["provider"] == "fake" && row["model"] == "fake/model")
+        .unwrap_or_else(|| panic!("by_model = {by_model}"));
+    assert_eq!(model_row["requests"], 3, "{model_row}");
+    assert_eq!(model_row["tok_s"], 20.0, "{model_row}");
+    assert_eq!(model_row["ttft_p50_ms"], 100, "{model_row}");
+
+    let by_key = &usage["performance"]["by_key"];
+    let key_row = by_key
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key_id"] == key_id.as_str())
+        .unwrap_or_else(|| panic!("by_key = {by_key}"));
+    assert_eq!(key_row["key_name"], "dashboard-key", "{key_row}");
+    assert_eq!(key_row["requests"], 3, "{key_row}");
+    assert_eq!(key_row["tokens"], 90, "{key_row}");
+    assert_eq!(key_row["tok_s"], 20.0, "{key_row}");
+
+    // days=90 is accepted; per-request detail still stops at the retention window.
+    let (status, usage) = admin_call(&harness, Method::GET, "/api/admin/usage?days=90", None).await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    assert_eq!(usage["daily"].as_array().unwrap().len(), 90);
+    assert_eq!(usage["detail_days"], 14, "{usage}");
+    assert_eq!(usage["totals"]["requests"], 5, "{usage}");
+}

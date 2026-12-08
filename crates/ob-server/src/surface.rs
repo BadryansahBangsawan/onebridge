@@ -2803,13 +2803,29 @@ impl Surface {
         Ok(value)
     }
 
-    pub fn usage_json(&self, days: u32, provider: Option<&str>) -> Result<Value, ApiError> {
+    pub fn usage_json(
+        &self,
+        days: u32,
+        provider: Option<&str>,
+        key_id: Option<&str>,
+    ) -> Result<Value, ApiError> {
         let now = now_ms();
-        let since = now.saturating_sub(i64::from(days) * 86_400_000);
-        let models = self.inner.store.usage_models(since, now, provider)?;
+        let window_ms = i64::from(days) * 86_400_000;
+        let since = now.saturating_sub(window_ms);
+        let models = self
+            .inner
+            .store
+            .usage_models(since, now, provider, key_id)?;
         let mut ttft: std::collections::HashMap<(String, String), Vec<u32>> =
             std::collections::HashMap::new();
-        for (model_provider, model, value) in self.inner.store.usage_ttft(since, now, provider)? {
+        let mut ttft_by_key: std::collections::HashMap<String, Vec<u32>> =
+            std::collections::HashMap::new();
+        for (row_key, model_provider, model, value) in
+            self.inner.store.usage_ttft(since, now, provider, key_id)?
+        {
+            if let Some(key) = row_key {
+                ttft_by_key.entry(key).or_default().push(value);
+            }
             ttft.entry((model_provider, model)).or_default().push(value);
         }
         let mut totals_requests = 0i64;
@@ -2874,6 +2890,128 @@ impl Surface {
                 })
             })
             .collect();
+        let daily_by_provider: Vec<Value> = self
+            .inner
+            .store
+            .usage_days_by_provider(days, self.inner.utc_offset_minutes, provider, key_id)?
+            .into_iter()
+            .map(|(day, provider, tokens)| {
+                json!({
+                    "day": day,
+                    "provider": provider,
+                    "tokens": tokens,
+                })
+            })
+            .collect();
+
+        // The period before this one, for the dashboard's deltas.
+        let previous_since = since.saturating_sub(window_ms);
+        let previous_models =
+            self.inner
+                .store
+                .usage_models(previous_since, since - 1, provider, key_id)?;
+        let previous_requests: i64 = previous_models.iter().map(|row| row.requests).sum();
+        let previous_errors: i64 = previous_models.iter().map(|row| row.errors).sum();
+        let previous_tokens: i64 = previous_models
+            .iter()
+            .map(|row| row.tokens_in + row.tokens_out)
+            .sum();
+        let mut previous_ttft: Vec<u32> = self
+            .inner
+            .store
+            .usage_ttft(previous_since, since - 1, provider, key_id)?
+            .into_iter()
+            .map(|(_, _, _, value)| value)
+            .collect();
+        let previous = json!({
+            "requests": previous_requests,
+            "tokens": previous_tokens,
+            "success_rate": (previous_requests > 0)
+                .then(|| (previous_requests - previous_errors) as f64 / previous_requests as f64),
+            "ttft_p50_ms": percentile_50(&mut previous_ttft),
+        });
+
+        // Per model and per key performance, including tok/s from the fixed rows.
+        let perf = self
+            .inner
+            .store
+            .usage_perf_rows(since, now, provider, key_id)?;
+        let mut perf_by_model: BTreeMap<(String, String), (i64, i64, i64, i64)> = BTreeMap::new();
+        let mut perf_by_key: BTreeMap<String, (i64, i64, i64, i64, i64)> = BTreeMap::new();
+        for row in perf {
+            let model_entry = perf_by_model
+                .entry((row.provider.clone(), row.model.clone()))
+                .or_default();
+            model_entry.0 += row.requests;
+            model_entry.1 += row.errors;
+            model_entry.2 += row.tokens_out;
+            model_entry.3 += row.tok_duration_ms;
+            if let Some(key) = &row.key_id {
+                let key_entry = perf_by_key.entry(key.clone()).or_default();
+                key_entry.0 += row.requests;
+                key_entry.1 += row.errors;
+                key_entry.2 += row.tokens_in + row.tokens_out;
+                key_entry.3 += row.tokens_out;
+                key_entry.4 += row.tok_duration_ms;
+            }
+        }
+        let perf_by_model: Vec<Value> = perf_by_model
+            .into_iter()
+            .map(
+                |((provider, model), (requests, errors, tokens_out, tok_ms))| {
+                    let mut samples = ttft
+                        .get(&(provider.clone(), model.clone()))
+                        .cloned()
+                        .unwrap_or_default();
+                    json!({
+                        "provider": provider,
+                        "model": model,
+                        "requests": requests,
+                        "success_rate": (requests > 0)
+                            .then(|| (requests - errors) as f64 / requests as f64),
+                        "ttft_p50_ms": percentile_50(&mut samples),
+                        "tok_s": tokens_per_second(tokens_out, tok_ms),
+                    })
+                },
+            )
+            .collect();
+        let keys = self.key_names();
+        let perf_by_key: Vec<Value> = perf_by_key
+            .into_iter()
+            .map(|(key, (requests, errors, tokens, tokens_out, tok_ms))| {
+                let mut samples = ttft_by_key.remove(&key).unwrap_or_default();
+                json!({
+                    "key_id": key,
+                    "key_name": keys.get(&key).cloned(),
+                    "requests": requests,
+                    "tokens": tokens,
+                    "success_rate": (requests > 0)
+                        .then(|| (requests - errors) as f64 / requests as f64),
+                    "ttft_p50_ms": percentile_50(&mut samples),
+                    "tok_s": tokens_per_second(tokens_out, tok_ms),
+                })
+            })
+            .collect();
+
+        // Per-request aggregates stop at the request retention; the daily rollup does not.
+        let request_days = self
+            .inner
+            .store
+            .setting("retention")
+            .ok()
+            .flatten()
+            .and_then(|value| value.get("request_days").and_then(Value::as_u64))
+            .or_else(|| {
+                self.inner
+                    .store
+                    .setting("retention_days")
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.as_u64())
+            })
+            .unwrap_or(14);
+        let detail_days = days.min(u32::try_from(request_days).unwrap_or(u32::MAX));
+
         Ok(json!({
             "totals": {
                 "requests": totals_requests,
@@ -2885,6 +3023,7 @@ impl Surface {
                 "ttft_p50_ms": percentile_50(&mut all_ttft),
             },
             "daily": daily,
+            "daily_by_provider": daily_by_provider,
             "by_provider": by_provider
                 .into_iter()
                 .map(|(provider, (requests, tokens))| {
@@ -2892,13 +3031,22 @@ impl Surface {
                 })
                 .collect::<Vec<_>>(),
             "by_model": by_model,
+            "previous": previous,
+            "performance": {
+                "by_model": perf_by_model,
+                "by_key": perf_by_key,
+            },
+            "detail_days": detail_days,
         }))
     }
 
     pub fn overview_json(&self) -> Result<Value, ApiError> {
         let now = now_ms();
         let today_start = now - now.rem_euclid(86_400_000);
-        let today_models = self.inner.store.usage_models(today_start, now, None)?;
+        let today_models = self
+            .inner
+            .store
+            .usage_models(today_start, now, None, None)?;
         let requests: i64 = today_models.iter().map(|row| row.requests).sum();
         let errors: i64 = today_models.iter().map(|row| row.errors).sum();
         let tokens: i64 = today_models
@@ -2908,9 +3056,9 @@ impl Surface {
         let mut ttft: Vec<u32> = self
             .inner
             .store
-            .usage_ttft(today_start, now, None)?
+            .usage_ttft(today_start, now, None, None)?
             .into_iter()
-            .map(|(_, _, value)| value)
+            .map(|(_, _, _, value)| value)
             .collect();
         let error_rate = if requests > 0 {
             errors as f64 / requests as f64
@@ -5016,6 +5164,11 @@ pub(crate) fn request_row_json(
 fn parse_cursor(cursor: &str) -> Option<(i64, String)> {
     let (ts, id) = cursor.split_once(':')?;
     Some((ts.parse().ok()?, id.to_string()))
+}
+
+/// Output tokens per second over the measured generation time, `None` without data.
+fn tokens_per_second(tokens_out: i64, tok_duration_ms: i64) -> Option<f64> {
+    (tok_duration_ms > 0).then(|| tokens_out as f64 / (tok_duration_ms as f64 / 1000.0))
 }
 
 /// Lower median of the samples; `None` when nothing was measured.

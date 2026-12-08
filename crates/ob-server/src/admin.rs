@@ -302,15 +302,19 @@ pub(crate) struct UsageQuery {
     days: Option<u32>,
     #[serde(default)]
     provider: Option<String>,
+    /// Filters every aggregate to one API key.
+    #[serde(default)]
+    key: Option<String>,
 }
 
 pub(crate) async fn usage(State(ctx): State<Ctx>, Query(query): Query<UsageQuery>) -> Response {
     let days = query.days.unwrap_or(7);
-    if !matches!(days, 7 | 30 | 112) {
-        return failure(ApiError::invalid("days must be 7, 30 or 112"));
+    if !matches!(days, 7 | 30 | 90 | 112) {
+        return failure(ApiError::invalid("days must be 7, 30, 90 or 112"));
     }
     result(
-        ctx.surface.usage_json(days, query.provider.as_deref()),
+        ctx.surface
+            .usage_json(days, query.provider.as_deref(), query.key.as_deref()),
         false,
     )
 }

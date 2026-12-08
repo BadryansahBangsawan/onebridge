@@ -322,6 +322,20 @@ pub struct UsageDayRow {
     pub tokens_reasoning: i64,
 }
 
+/// Per key/model counters for the usage performance tables.
+#[derive(Clone, Debug, Default)]
+pub struct UsagePerfRow {
+    pub key_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub tokens_in: i64,
+    pub tokens_out: i64,
+    /// Sum of `duration_ms - ttft_ms` over rows with a TTFT, for tokens/s.
+    pub tok_duration_ms: i64,
+}
+
 /// One combo chain (PRD §5.9): the stored form the router and the dashboard share.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ComboRow {
@@ -2031,6 +2045,7 @@ impl Store {
         since_ms: i64,
         until_ms: i64,
         provider: Option<&str>,
+        key_id: Option<&str>,
     ) -> Result<Vec<UsageAggRow>> {
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
@@ -2041,9 +2056,10 @@ impl Store {
                         COALESCE(SUM(duration_ms), 0)
                  FROM requests
                  WHERE ts >= ?1 AND ts <= ?2 AND (?3 IS NULL OR provider = ?3)
+                   AND (?4 IS NULL OR key_id = ?4)
                  GROUP BY provider, model ORDER BY provider, model",
             )?;
-            let rows = stmt.query_map(params![since_ms, until_ms, provider], |row| {
+            let rows = stmt.query_map(params![since_ms, until_ms, provider, key_id], |row| {
                 Ok(UsageAggRow {
                     provider: row.get(0)?,
                     model: row.get(1)?,
@@ -2070,16 +2086,90 @@ impl Store {
         since_ms: i64,
         until_ms: i64,
         provider: Option<&str>,
-    ) -> Result<Vec<(String, String, u32)>> {
+        key_id: Option<&str>,
+    ) -> Result<Vec<(Option<String>, String, String, u32)>> {
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT COALESCE(provider, ''), model, ttft_ms FROM requests
+                "SELECT key_id, COALESCE(provider, ''), model, ttft_ms FROM requests
                  WHERE ts >= ?1 AND ts <= ?2 AND ttft_ms IS NOT NULL
-                   AND (?3 IS NULL OR provider = ?3)",
+                   AND (?3 IS NULL OR provider = ?3) AND (?4 IS NULL OR key_id = ?4)",
             )?;
-            let rows = stmt.query_map(params![since_ms, until_ms, provider], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            let rows = stmt.query_map(params![since_ms, until_ms, provider, key_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Per key, provider and model counters for the usage performance tables.
+    pub fn usage_perf_rows(
+        &self,
+        since_ms: i64,
+        until_ms: i64,
+        provider: Option<&str>,
+        key_id: Option<&str>,
+    ) -> Result<Vec<UsagePerfRow>> {
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT key_id, COALESCE(provider, ''), model, COUNT(*),
+                        SUM(CASE WHEN status = 200 THEN 0 ELSE 1 END),
+                        COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0),
+                        COALESCE(SUM(CASE WHEN ttft_ms IS NOT NULL
+                                          THEN MAX(duration_ms - ttft_ms, 0) ELSE 0 END), 0)
+                 FROM requests
+                 WHERE ts >= ?1 AND ts <= ?2
+                   AND (?3 IS NULL OR provider = ?3) AND (?4 IS NULL OR key_id = ?4)
+                 GROUP BY key_id, provider, model ORDER BY provider, model",
+            )?;
+            let rows = stmt.query_map(params![since_ms, until_ms, provider, key_id], |row| {
+                Ok(UsagePerfRow {
+                    key_id: row.get(0)?,
+                    provider: row.get(1)?,
+                    model: row.get(2)?,
+                    requests: row.get(3)?,
+                    errors: row.get(4)?,
+                    tokens_in: row.get(5)?,
+                    tokens_out: row.get(6)?,
+                    tok_duration_ms: row.get(7)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Tokens per day and provider, from the retained request rows (the daily rollup has no
+    /// provider dimension, so history older than the request window is not covered here).
+    pub fn usage_days_by_provider(
+        &self,
+        days: u32,
+        utc_offset_minutes: i32,
+        provider: Option<&str>,
+        key_id: Option<&str>,
+    ) -> Result<Vec<(String, String, i64)>> {
+        let offset = format!("{} minutes", utc_offset_minutes);
+        let offset_secs = i64::from(utc_offset_minutes) * 60;
+        let window = format!("-{} days", days.max(1) - 1);
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT date(ts / 1000 + ?1, 'unixepoch') AS day, provider,
+                        COALESCE(SUM(tokens_in + tokens_out), 0)
+                 FROM requests
+                 WHERE date(ts / 1000 + ?1, 'unixepoch') >= date('now', ?2, ?3)
+                   AND (?4 IS NULL OR provider = ?4) AND (?5 IS NULL OR key_id = ?5)
+                 GROUP BY day, provider ORDER BY day, provider",
+            )?;
+            let rows = stmt.query_map(
+                params![offset_secs, window, offset, provider, key_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row?);
