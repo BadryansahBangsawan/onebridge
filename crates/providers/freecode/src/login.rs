@@ -89,7 +89,13 @@ enum AttemptState {
 
 impl Attempt {
     fn finish(&self, credential: NewCredential) {
-        *lock(&self.state) = AttemptState::Done(credential);
+        // `cancel` sets the flag before taking the state lock, so a finish that
+        // sees it while holding the lock never overwrites the cancelled state.
+        let mut state = lock(&self.state);
+        if self.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+        *state = AttemptState::Done(credential);
     }
 
     fn fail(&self, error: ChatError) {
@@ -576,6 +582,30 @@ mod tests {
             cancel_notify: tokio::sync::Notify::new(),
             state: Mutex::new(AttemptState::Pending),
         })
+    }
+
+    #[test]
+    fn a_cancelled_attempt_is_not_overwritten_by_a_late_finish() {
+        let cancelled = attempt("cancelled", now_ms() + 60_000);
+        cancelled.cancelled.store(true, Ordering::SeqCst);
+        cancelled.fail(ChatError::new(Kind::BadRequest, "login cancelled"));
+        cancelled.finish(NewCredential {
+            identity: "user".into(),
+            secret: ob_core::Secret::new(b"{}".to_vec()),
+            meta: json!({}),
+        });
+        assert!(
+            matches!(cancelled.state(), LoginState::Failed(_)),
+            "a late token response must not resurrect a cancelled login"
+        );
+
+        let live = attempt("live", now_ms() + 60_000);
+        live.finish(NewCredential {
+            identity: "user".into(),
+            secret: ob_core::Secret::new(b"{}".to_vec()),
+            meta: json!({}),
+        });
+        assert!(matches!(live.state(), LoginState::Done(_)));
     }
 
     #[test]
