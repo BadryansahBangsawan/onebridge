@@ -13,6 +13,7 @@ No old bridge sent notifications; the rules come from PRD §5.10.
 | `telegram.enabled`/`chat_id` in setting `telegram`; token from sealed `telegram_bot_token` | PRD §5.10, web settings contract | `disabled_setting_sends_nothing`, `missing_token_sends_nothing` |
 | 5 s timeout, HTML, 429 `retry_after` honoured once (capped 30 s), other failures logged and not retried | PRD §5.10 | `rate_limit_is_retried_once`, `a_failure_is_not_retried_in_a_loop` |
 | Token never appears in a log/error; account names HTML-escaped; long messages truncated without a dangling tag | PRD §5.10 | `telegram_errors_never_show_the_url_or_token`, `html_special_characters_are_escaped`, `truncation_never_leaves_an_unclosed_tag` |
+| `lane:paused:<provider>` when the Antigravity lane breaker trips (`provider.lane_paused`, round 6), once per hour | PRD §5.10, `docs/behavior/antigravity.md` | `an_antigravity_lane_pause_alerts_once` |
 | Worker reads the live event bus and stops on the shutdown watch | PRD §5.10 | `worker_reads_the_event_bus` |
 
 ## Notes
