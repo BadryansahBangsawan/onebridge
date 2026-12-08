@@ -2173,3 +2173,80 @@ async fn a_persisted_pause_survives_a_restart() {
     assert_eq!(refusal.code.as_deref(), Some("lane_paused"));
     assert!(upstream.requests().is_empty());
 }
+
+fn account_without_project() -> ob_core::Account {
+    let mut secret: Value = serde_json::from_str(&credential("tok", 3_600_000)).unwrap();
+    secret.as_object_mut().unwrap().remove("project_id");
+    let mut account = make_account(&secret.to_string());
+    account.meta = json!({"email": "owner@example.com"});
+    account
+}
+
+/// Round 6: a lease taken while a quota poll or a catalog call is waiting on onboarding stops
+/// it before the next RPC; the account is never polled once agy owns it.
+#[tokio::test]
+async fn a_lease_taken_mid_poll_stops_before_the_next_rpc() {
+    // Phase 1: loadCodeAssist answers a project after the lease is taken.
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .header_delay(80)
+            .chunk(r#"{"cloudaicompanionProject":"proj-x"}"#, 0),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(r#"{"models":{}}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let leased = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = make_provider(&upstream)
+        .await
+        .with_lease(Arc::new(DynamicLease(Arc::clone(&leased))));
+    let flip = {
+        let leased = Arc::clone(&leased);
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            leased.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    let account = account_without_project();
+    let (polled, _) = tokio::join!(provider.quota(&account), flip);
+    assert_eq!(
+        polled.err().unwrap().code.as_deref(),
+        Some("account_leased")
+    );
+    let paths: Vec<String> = upstream.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, vec!["/v1internal:loadCodeAssist".to_string()]);
+
+    // Phase 2: loadCodeAssist has no project yet; onboardUser must not follow a new lease.
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .header_delay(80)
+            .chunk(
+                r#"{"allowedTiers":[{"id":"free-tier","isDefault":true}]}"#,
+                0,
+            ),
+        Fixture::new("POST", "/v1internal:onboardUser", 200).chunk(
+            r#"{"done":true,"response":{"cloudaicompanionProject":{"id":"proj-y"}}}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let leased = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = make_provider(&upstream)
+        .await
+        .with_lease(Arc::new(DynamicLease(Arc::clone(&leased))));
+    let flip = {
+        let leased = Arc::clone(&leased);
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            leased.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    let account = account_without_project();
+    let (listed, _) = tokio::join!(provider.models(&account), flip);
+    assert_eq!(
+        listed.err().unwrap().code.as_deref(),
+        Some("account_leased")
+    );
+    let paths: Vec<String> = upstream.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, vec!["/v1internal:loadCodeAssist".to_string()]);
+}

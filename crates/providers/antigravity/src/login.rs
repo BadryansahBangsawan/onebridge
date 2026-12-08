@@ -254,6 +254,7 @@ impl Loginer for AntigravityProvider {
             &credential.access_token,
             credential.project_id.as_deref(),
             0,
+            &|| self.breaker.check(),
         )
         .await?;
         crush(

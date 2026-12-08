@@ -575,6 +575,7 @@ impl AntigravityProvider {
             &credential.access_token,
             None,
             self.config.onboard_delay_ms,
+            &|| self.gate(account),
         )
         .await?;
         let now = Instant::now();
