@@ -473,8 +473,16 @@ impl Router {
                 .chat_auto(&target.model, filter, request, &mut budget, &requested)
                 .await;
         }
-        self.chat_target(target, filter, request, &mut budget, &requested)
-            .await
+        let mut attempts = 0usize;
+        self.chat_target(
+            target,
+            filter,
+            request,
+            &mut budget,
+            &requested,
+            &mut attempts,
+        )
+        .await
     }
 
     /// Walk one combo chain (PRD §5.9 combo row). Nested combos are flattened; a step whose
@@ -711,16 +719,20 @@ impl Router {
             // The last step may let the provider pick its own fallback model; every step with
             // a next one must report Capacity instead of silently changing the model.
             request.allow_model_fallback = index + 1 == total;
-            let budget_before = *budget;
+            // `attempts` counts every account try across steps. The budget cannot stand in
+            // for it: a conversation refusal fails over without spending a budget unit.
             let result = self
-                .chat_target(&step_target, filter, request.clone(), budget, requested)
+                .chat_target(
+                    &step_target,
+                    filter,
+                    request.clone(),
+                    budget,
+                    requested,
+                    &mut attempts,
+                )
                 .await;
-            attempts += budget_before - *budget;
             match result {
-                Ok(mut routed) => {
-                    routed.attempts = attempts;
-                    return Ok(routed);
-                }
+                Ok(routed) => return Ok(routed),
                 Err(error) => {
                     let stop = !error.fails_over_step() || *budget == 0;
                     last_error = Some(error.clone());
@@ -763,6 +775,7 @@ impl Router {
         mut request: ChatRequest,
         budget: &mut usize,
         requested: &Target,
+        attempts: &mut usize,
     ) -> Result<Routed, ChatError> {
         let Some(provider) = self.provider(&target.provider) else {
             return Err(ChatError::new(
@@ -792,7 +805,6 @@ impl Router {
         let mut last_error: Option<ChatError> = None;
         let mut recorded: Vec<RecordedCooldown> = Vec::new();
         let mut stall = StallTracker::default();
-        let mut attempts = 0usize;
 
         while *budget > 0 {
             if let Some(pause) = self.provider_pause(&target.provider, Instant::now()) {
@@ -818,7 +830,7 @@ impl Router {
             let account = admission.runtime.account();
             let account_id = account.id.clone();
             tried.push(account_id.clone());
-            attempts += 1;
+            *attempts += 1;
             self.advance_cursor(&target.provider, admission.runtime.order());
 
             let started = Instant::now();
