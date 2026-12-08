@@ -861,3 +861,64 @@ async fn an_upstream_that_stops_progressing_still_times_out() {
         "{waited:?}"
     );
 }
+
+/// Round 6: a first-byte timeout or another failure on the stream (after the provider call
+/// returned) left no `request.failover` event, so the request timeline showed a 30 s attempt
+/// with no reason. The router reports it, with the failed attempt's stage marks.
+#[tokio::test(start_paused = true)]
+async fn a_failure_on_the_stream_is_reported_as_a_failover_event() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start()]);
+    provider.hold("a");
+    // Two Upstream failures would trip the stall stop; a substitution is a Quota failure.
+    provider.script(
+        "b",
+        vec![
+            start(),
+            Err(ChatError::new(Kind::Quota, "served another model").with_code("model_substitution")),
+        ],
+    );
+    provider.ok("c");
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            strategy: Strategy::FillFirst,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, sink) = router_for(config, Arc::clone(&provider), &["a", "b", "c"]);
+    let mut req = request();
+    req.extra.insert(
+        ob_router::REQUEST_ID_EXTRA.to_string(),
+        serde_json::json!("req-1"),
+    );
+
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, req)
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "c");
+    let failovers: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter(|event| event.kind == "request.failover")
+        .collect();
+    let codes: Vec<_> = failovers
+        .iter()
+        .map(|event| event.data["code"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(
+        codes,
+        vec!["upstream_first_byte_timeout", "model_substitution"]
+    );
+    assert!(
+        failovers
+            .iter()
+            .all(|event| event.request_id.as_deref() == Some("req-1"))
+    );
+    assert!(
+        failovers[0].data["call_ms"].is_u64(),
+        "{:?}",
+        failovers[0].data
+    );
+}

@@ -845,6 +845,44 @@ impl Router {
         });
     }
 
+    /// An attempt whose stream failed before the commit point (first-byte timeout, an error
+    /// event, an empty stream). The server's provider wrapper reports failures of the provider
+    /// call itself; this one is the router's, so the request timeline names every failed
+    /// attempt. It carries the attempt's stage marks like `request.commit` does.
+    fn emit_stream_failover(
+        &self,
+        request: &ChatRequest,
+        account: &Account,
+        error: &ChatError,
+        stages: &Stages,
+    ) {
+        let Some(request_id) = request
+            .extra
+            .get(REQUEST_ID_EXTRA)
+            .and_then(serde_json::Value::as_str)
+        else {
+            return;
+        };
+        let mut data = json!({
+            "code": error.envelope_code(),
+            "class": class_of(error).map(|class| class.as_str()),
+            "model": request.model,
+        });
+        for (stage, ms) in stages.marks() {
+            data[stage] = json!(ms);
+        }
+        self.events.emit(Event {
+            ts_ms: now_ms(),
+            level: Level::Warn,
+            kind: "request.failover".to_string(),
+            provider: Some(account.provider.clone()),
+            account_id: Some(account.id.clone()),
+            request_id: Some(request_id.to_string()),
+            message: format!("attempt on {} failed: {}", account.name, error.message),
+            data,
+        });
+    }
+
     /// One combo step failed before the commit point and the walk continues (dashboard v3 A1,
     /// A2, A4): the Logs path and the combo's `last_step_over` read this row.
     fn emit_step_over(
@@ -1011,6 +1049,7 @@ impl Router {
                     });
                 }
                 Err(error) => {
+                    self.emit_stream_failover(&request, &account, &error, &stages);
                     if error.kind != Kind::Conversation {
                         *budget = budget.saturating_sub(1);
                     }
