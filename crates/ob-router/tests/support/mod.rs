@@ -156,6 +156,7 @@ pub struct Scripted {
     id: String,
     scripts: Arc<Mutex<std::collections::HashMap<AccountId, Script>>>,
     held: Arc<Mutex<std::collections::HashSet<AccountId>>>,
+    delays: Arc<Mutex<std::collections::HashMap<AccountId, std::time::Duration>>>,
     shared: Arc<Mutex<Option<Account>>>,
     calls: Arc<Mutex<Vec<(AccountId, String)>>>,
 }
@@ -166,9 +167,15 @@ impl Scripted {
             id: id.to_string(),
             scripts: Arc::new(Mutex::new(std::collections::HashMap::new())),
             held: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            delays: Arc::new(Mutex::new(std::collections::HashMap::new())),
             shared: Arc::new(Mutex::new(None)),
             calls: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Spend time inside the provider call itself, as a slow upstream does.
+    pub fn delay(&self, account: &str, delay: std::time::Duration) {
+        lock(&self.delays).insert(AccountId(account.to_string()), delay);
     }
 
     /// Keep the account's stream open after its scripted events, holding its slot.
@@ -247,6 +254,10 @@ impl Provider for Scripted {
         req: ChatRequest,
     ) -> Result<ob_core::EventStream, ob_core::ChatError> {
         lock(&self.calls).push((acc.id.clone(), req.model.clone()));
+        let delay = lock(&self.delays).get(&acc.id).copied();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let items = lock(&self.scripts)
             .get(&acc.id)
             .cloned()

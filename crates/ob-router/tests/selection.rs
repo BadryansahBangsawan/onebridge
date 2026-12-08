@@ -968,3 +968,23 @@ async fn router_uses_provider_plan_priority_when_the_account_priority_is_unset()
     assert_eq!(routed.account.0, "second");
     support::collect(routed.stream).await;
 }
+
+/// Finding 1: `select_ms` is admission time only. A slow upstream inflates `upstream_ms`,
+/// never `select_ms`.
+#[tokio::test(start_paused = true)]
+async fn select_ms_excludes_the_upstream_call() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.ok("a");
+    provider.delay("a", Duration::from_millis(300));
+    let (router, _) = support::router(vec![provider], vec![support::account("a", "fake")]);
+
+    let routed = router
+        .chat(&target("m"), &AccountFilter::Any, request("m"))
+        .await
+        .unwrap();
+    assert_eq!(routed.upstream_ms, 300);
+    assert_eq!(
+        routed.select_ms, 0,
+        "select_ms must not include the provider call"
+    );
+}
