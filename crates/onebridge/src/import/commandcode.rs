@@ -176,7 +176,17 @@ fn load(path: &Path, name: &str) -> Result<(String, Planned), String> {
         .get("priority_override")
         .and_then(Value::as_i64)
         .filter(|value| (1..=10).contains(value))
-        .map(|value| value as i32);
+        .map(|value| value as i32)
+        .or_else(|| {
+            // Legacy `priority` (1-10) applies only when the file has neither `plan` nor
+            // `priority_override` (`CommandCode-Bridge/auth.go:134-142`,
+            // `ob-commandcode/src/credential.rs:103-116`).
+            (!object.contains_key("plan"))
+                .then(|| object.get("priority").and_then(Value::as_i64))
+                .flatten()
+                .filter(|value| (1..=10).contains(value))
+                .map(|value| value as i32)
+        });
     let priority = override_priority.or_else(|| plan.as_deref().and_then(plan_priority));
     let models = object
         .get("models")

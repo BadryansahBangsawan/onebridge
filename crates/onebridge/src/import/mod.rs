@@ -899,6 +899,60 @@ mod tests {
     }
 
     #[test]
+    fn commandcode_import_keeps_legacy_priority_without_plan_or_override() {
+        let fixture = Fixture::new();
+        // Legacy CPA file with `priority` (1-10), no `plan`, and no `priority_override`.
+        fixture.write(
+            ".cli-proxy-api/commandcode-bridge-111111111111.json",
+            r#"{"type":"commandcode-bridge","api_key":"user_legacy_prio","priority":9}"#,
+        );
+        // When `plan` is present without `priority_override`, `priority` is only the old
+        // bridge's derived value and must NOT become an override.
+        fixture.write(
+            ".cli-proxy-api/commandcode-bridge-222222222222.json",
+            r#"{"type":"commandcode-bridge","api_key":"user_plan_derived","plan":"pro","priority":9}"#,
+        );
+        // Legacy `priority: 0` means unset, not an override.
+        fixture.write(
+            ".cli-proxy-api/commandcode-bridge-333333333333.json",
+            r#"{"type":"commandcode-bridge","api_key":"user_zero_prio","priority":0}"#,
+        );
+
+        run(
+            Some(&fixture.store),
+            &fixture.options(Some(Source::Commandcode)),
+        )
+        .unwrap();
+        let mut rows = fixture.accounts();
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(rows.len(), 3, "{rows:?}");
+
+        assert_eq!(rows[0].plan, None);
+        assert_eq!(rows[0].priority, 9, "legacy priority becomes the override");
+        let legacy_account = fixture.store.load_account(&rows[0].id).unwrap();
+        let legacy_cred =
+            ob_commandcode::Credential::parse(legacy_account.secret.expose(), None, 0, None)
+                .unwrap();
+        assert_eq!(legacy_cred.priority, 9);
+        assert_eq!(legacy_cred.priority_override, Some(9));
+
+        assert_eq!(rows[1].plan.as_deref(), Some("pro"));
+        assert_eq!(rows[1].priority, 5, "plan preset beats legacy priority");
+        let plan_account = fixture.store.load_account(&rows[1].id).unwrap();
+        let plan_cred =
+            ob_commandcode::Credential::parse(plan_account.secret.expose(), None, 0, None).unwrap();
+        assert_eq!(plan_cred.priority, 5);
+        assert_eq!(plan_cred.priority_override, None);
+
+        assert_eq!(rows[2].plan, None);
+        assert_eq!(rows[2].priority, 0);
+        let zero_account = fixture.store.load_account(&rows[2].id).unwrap();
+        let zero_cred =
+            ob_commandcode::Credential::parse(zero_account.secret.expose(), None, 0, None).unwrap();
+        assert_eq!(zero_cred.priority_override, None);
+    }
+
+    #[test]
     fn agy_profiles_become_secretless_linked_accounts() {
         let fixture = Fixture::new();
         fixture.write(
