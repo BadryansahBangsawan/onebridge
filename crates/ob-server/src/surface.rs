@@ -2110,7 +2110,11 @@ impl Surface {
         // A browser window belongs to the machine running OneBridge, so a remote dashboard
         // (or a Linux host without a display) must not start that flow: capability and
         // behaviour have to agree (PRD §5.6.3).
-        if loginer.opens_browser() && !allow_browser {
+        // A host without a display still offers the flow when the provider can finish it
+        // from a browser elsewhere: it hands back the consent link and waits for the pasted
+        // redirect address (`complete_login`).
+        let remote = loginer.opens_browser() && !allow_browser && loginer.signs_in_remotely();
+        if loginer.opens_browser() && !allow_browser && !remote {
             return Err(ApiError::new(
                 409,
                 "browser_login_unavailable",
@@ -2161,13 +2165,20 @@ impl Surface {
                 Err(error) => return Err(error.into()),
             }
         }
-        let attempt = loginer
-            .start(ob_core::login::LoginStart {
-                label: body.label.clone(),
-                group: body.group.clone(),
-                proxy_url: body.proxy_url.clone(),
-            })
-            .await?;
+        let request = ob_core::login::LoginStart {
+            label: body.label.clone(),
+            group: body.group.clone(),
+            proxy_url: body.proxy_url.clone(),
+        };
+        let attempt = if remote {
+            loginer.start_remote(request).await?
+        } else {
+            loginer.start(request).await?
+        };
+        let auth_url = match &attempt.flow {
+            ob_core::login::LoginFlow::Redirect { auth_url } => Some(auth_url.clone()),
+            _ => None,
+        };
         let (flow, user_code, verification_url, confirm_code, connect_url) = match &attempt.flow {
             ob_core::login::LoginFlow::DeviceCode {
                 verification_uri,
@@ -2189,6 +2200,7 @@ impl Surface {
             // The provider opens the local Chrome window itself. The dashboard decides
             // whether it can offer this: `capabilities.browser_login` is false remotely.
             ob_core::login::LoginFlow::Popup => ("popup", None, None, None, None),
+            ob_core::login::LoginFlow::Redirect { .. } => ("redirect", None, None, None, None),
         };
         let message = (flow == "popup").then_some(
             "A Chrome window opened on the machine running OneBridge; finish signing in there.",
@@ -2234,11 +2246,50 @@ impl Surface {
             "verification_url": verification_url,
             "confirm_code": confirm_code,
             "connect_url": connect_url,
+            "auth_url": auth_url,
             "expires_at_ms": attempt.expires_at_ms,
             "interval_ms": LOGIN_INTERVAL_MS,
             "target_peer": target_peer,
             "account_id": target_account,
         }))
+    }
+
+    /// Finishes a paste-back login (`flow: redirect`) with the address the browser landed on.
+    /// The attempt then completes through the usual poll, so verify and save stay one path.
+    pub async fn complete_login(&self, id: &str, body: Value) -> Result<(), ApiError> {
+        let pasted = body
+            .get("redirect_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| ApiError::invalid("paste the address the browser landed on"))?
+            .to_string();
+        let provider_id = {
+            let logins = lock(&self.inner.logins);
+            let entry = logins.get(id).ok_or_else(|| {
+                ApiError::new(
+                    404,
+                    "not_found",
+                    "this sign-in is no longer running; start again",
+                )
+            })?;
+            if entry.state != "pending" {
+                return Err(ApiError::new(
+                    409,
+                    "login_finished",
+                    format!("this sign-in already ended ({})", entry.state),
+                ));
+            }
+            entry.provider.clone()
+        };
+        let provider = self
+            .provider(&provider_id)
+            .ok_or_else(|| ApiError::invalid(format!("unknown provider `{provider_id}`")))?;
+        let loginer = provider
+            .login()
+            .ok_or_else(|| ApiError::unsupported("this provider has no login flow"))?;
+        loginer.complete(id, &pasted).await?;
+        Ok(())
     }
 
     async fn poll_login(&self, provider: Arc<dyn Provider>, id: String, provider_id: String) {

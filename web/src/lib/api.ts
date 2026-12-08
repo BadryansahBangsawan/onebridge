@@ -219,7 +219,7 @@ export interface TestAllResponse {
   results: TestAllItem[];
 }
 
-export type LoginFlow = "device_code" | "connect_url" | "popup";
+export type LoginFlow = "device_code" | "connect_url" | "popup" | "redirect";
 export type LoginState = "pending" | "done" | "failed" | "expired" | "cancelled";
 
 export interface LoginStart {
@@ -236,6 +236,8 @@ export interface LoginStart {
   verification_url?: string | null;
   confirm_code?: string | null;
   connect_url?: string | null;
+  /** Redirect only: the Google consent link to open in any browser. */
+  auth_url?: string | null;
   expires_at_ms: number;
   interval_ms: number;
 }
@@ -803,6 +805,9 @@ export const api = {
     }) => request<LoginStart>("POST", "/api/admin/login/start", body),
     poll: (id: string) => request<LoginPoll>("GET", `/api/admin/login/${enc(id)}`),
     cancel: (id: string) => request<void>("DELETE", `/api/admin/login/${enc(id)}`),
+    /** Finishes a `redirect` sign-in with the address the browser landed on. */
+    complete: (id: string, redirectUrl: string) =>
+      request<void>("POST", `/api/admin/login/${enc(id)}/complete`, { redirect_url: redirectUrl }),
   },
   models: {
     list: (provider?: string) => request<Model[]>("GET", `/api/admin/models${query({ provider })}`),

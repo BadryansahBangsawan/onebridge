@@ -796,4 +796,69 @@ describe("AddAccountDialog", () => {
     expect(screen.queryByRole("button", { name: /Sign in/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /Launch browser/i })).toBeNull();
   });
+
+  it("signs agy in from a host without its own browser by pasting the redirect address", async () => {
+    let pollCount = 0;
+    const completed: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") {
+          return jsonReply(200, [
+            ...DEFAULT_PROVIDERS,
+            makeProvider("antigravity", "antigravity", "Antigravity"),
+          ]);
+        }
+        if (path === "/api/admin/login/start" && init?.method === "POST") {
+          return jsonReply(200, {
+            id: "ag-1",
+            provider: "antigravity",
+            flow: "redirect",
+            auth_url: "https://accounts.google.com/o/oauth2/v2/auth?state=s1",
+            expires_at_ms: Date.now() + 300_000,
+            interval_ms: 500,
+          });
+        }
+        if (path === "/api/admin/login/ag-1/complete" && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as { redirect_url: string };
+          completed.push(body.redirect_url);
+          return jsonReply(204);
+        }
+        if (path === "/api/admin/login/ag-1") {
+          pollCount += 1;
+          const done = completed.length > 0 && pollCount > 1;
+          return jsonReply(200, {
+            id: "ag-1",
+            state: done ? "done" : "pending",
+            account_id: done ? "acc-9" : undefined,
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const onClose = vi.fn();
+    renderDialog({ browserLogin: false, hostName: "bbserver", onClose });
+    fireEvent.click(await screen.findByRole("button", { name: "agy" }));
+    const google = screen.getByRole("button", { name: /Login with Google/ });
+    expect(google.getAttribute("aria-disabled")).not.toBe("true");
+    expect((google as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Continue with Google" }));
+
+    const link = await screen.findByRole("link", { name: /Open Google sign-in/ });
+    expect(link.getAttribute("href")).toBe("https://accounts.google.com/o/oauth2/v2/auth?state=s1");
+
+    const box = screen.getByLabelText("Address after sign-in") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "not an address" } });
+    fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
+    await waitFor(() => expect(screen.getByText(/starts with http:\/\/127\.0\.0\.1/)).toBeTruthy());
+    expect(completed).toEqual([]);
+    expect(box.value).toBe("not an address");
+
+    const address = "http://127.0.0.1:51234/callback?state=s1&code=4%2Fabc&scope=email";
+    fireEvent.change(box, { target: { value: `  ${address}  ` } });
+    fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
+    await waitFor(() => expect(completed).toEqual([address]));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1), { timeout: 3000 });
+  });
 });

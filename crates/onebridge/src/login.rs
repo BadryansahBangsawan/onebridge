@@ -116,6 +116,28 @@ pub async fn perform(
                 .as_str()
                 .unwrap_or("A Chrome window opened on this machine; finish signing in there.")
         ),
+        "redirect" => {
+            println!(
+                "Open this link in any browser and sign in:\n{}\nGoogle then sends the browser to an address that does not load (http://127.0.0.1:…). Paste that whole address here and press Enter:",
+                start["auth_url"].as_str().unwrap_or("the sign-in page")
+            );
+            let pasted = tokio::task::spawn_blocking(|| {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).map(|_| line)
+            })
+            .await
+            .context("reading the pasted address")??;
+            let response = send(
+                admin_key,
+                client
+                    .post(format!("{base}/api/admin/login/{id}/complete"))
+                    .json(&json!({"redirect_url": pasted.trim()})),
+            )
+            .await?;
+            if !response.status().is_success() {
+                answer(response, "finish the sign-in").await?;
+            }
+        }
         _ => {}
     }
 

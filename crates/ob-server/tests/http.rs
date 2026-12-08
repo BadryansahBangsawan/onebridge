@@ -78,6 +78,10 @@ struct TestProvider {
     last_media: Mutex<Option<(MediaKind, String, Value)>>,
     login_flow: Mutex<LoginFlow>,
     browser_login: AtomicBool,
+    /// The browser flow can also finish from a pasted redirect address.
+    remote_login: AtomicBool,
+    /// Every `(attempt id, pasted text)` passed to `complete`.
+    pastes: Mutex<Vec<(String, String)>>,
     fail_poll_after_cancel: AtomicBool,
     catalog_result: Mutex<Option<Result<Vec<Model>, ChatError>>>,
     check_result: Mutex<Option<Result<(), ChatError>>>,
@@ -112,6 +116,8 @@ impl TestProvider {
                 user_code: "ABCD-EFGH".to_string(),
             }),
             browser_login: AtomicBool::new(false),
+            remote_login: AtomicBool::new(false),
+            pastes: Mutex::new(Vec::new()),
             fail_poll_after_cancel: AtomicBool::new(false),
             catalog_result: Mutex::new(None),
             check_result: Mutex::new(None),
@@ -152,6 +158,10 @@ impl TestProvider {
 
     fn set_opens_browser(&self, yes: bool) {
         self.browser_login.store(yes, Ordering::SeqCst);
+    }
+
+    fn set_remote_login(&self, yes: bool) {
+        self.remote_login.store(yes, Ordering::SeqCst);
     }
 
     fn set_catalog(&self, result: Result<Vec<Model>, ChatError>) {
@@ -409,6 +419,34 @@ impl Loginer for TestProvider {
             flow: self.login_flow.lock().unwrap().clone(),
             expires_at_ms: now_ms() + 60_000,
         })
+    }
+
+    fn signs_in_remotely(&self) -> bool {
+        self.remote_login.load(Ordering::SeqCst)
+    }
+
+    async fn start_remote(&self, _req: LoginStart) -> Result<LoginAttempt, ChatError> {
+        Ok(LoginAttempt {
+            id: "remote-login".to_string(),
+            flow: LoginFlow::Redirect {
+                auth_url: "https://accounts.example.test/auth?state=s1".to_string(),
+            },
+            expires_at_ms: now_ms() + 60_000,
+        })
+    }
+
+    async fn complete(&self, attempt_id: &str, pasted: &str) -> Result<(), ChatError> {
+        if !pasted.contains("state=s1") {
+            return Err(ChatError::new(Kind::BadRequest, "wrong sign-in")
+                .with_code("login_state_mismatch")
+                .with_status(400));
+        }
+        self.pastes
+            .lock()
+            .unwrap()
+            .push((attempt_id.to_string(), pasted.to_string()));
+        self.login_steps.lock().unwrap().push_back(LoginStep::Done);
+        Ok(())
     }
 
     async fn poll(&self, _attempt_id: &str) -> LoginState {
@@ -6461,4 +6499,99 @@ async fn antigravity_models_are_never_probed_and_pass_on_real_traffic() {
             .await
             .contains(&"antigravity/model".to_string())
     );
+}
+
+#[tokio::test]
+async fn a_headless_host_signs_in_from_any_browser_with_a_pasted_address() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.set_opens_browser(true);
+    provider.set_remote_login(true);
+    let harness = build_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            browser_login: false,
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let req = json_request(
+        Method::POST,
+        "/api/admin/login/start",
+        &json!({"provider": "fake", "label": "remote"}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let start: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(start["flow"], "redirect", "{start}");
+    assert_eq!(
+        start["auth_url"],
+        "https://accounts.example.test/auth?state=s1"
+    );
+    assert_eq!(
+        provider.attempts.load(Ordering::SeqCst),
+        0,
+        "the host must not open its own browser"
+    );
+    let id = start["id"].as_str().unwrap().to_string();
+
+    // An empty paste and an unknown attempt are refused before the provider sees them.
+    let req = json_request(
+        Method::POST,
+        &format!("/api/admin/login/{id}/complete"),
+        &json!({"redirect_url": "  "}),
+    );
+    let (status, _, _) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let req = json_request(
+        Method::POST,
+        "/api/admin/login/nope/complete",
+        &json!({"redirect_url": "http://127.0.0.1:1/callback?state=s1&code=c"}),
+    );
+    let (status, _, _) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // The provider's own refusal comes back with its code.
+    let req = json_request(
+        Method::POST,
+        &format!("/api/admin/login/{id}/complete"),
+        &json!({"redirect_url": "http://127.0.0.1:1/callback?state=other&code=c"}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["error"]["code"], "login_state_mismatch", "{value}");
+    assert!(provider.pastes.lock().unwrap().is_empty());
+
+    let req = json_request(
+        Method::POST,
+        &format!("/api/admin/login/{id}/complete"),
+        &json!({"redirect_url": "http://127.0.0.1:1/callback?state=s1&code=c"}),
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(provider.pastes.lock().unwrap().len(), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let req = request(Method::GET, &format!("/api/admin/login/{id}"));
+        let (_, _, body) = call(&harness.router, req).await;
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        if value["state"] == "done" {
+            assert!(value["account_id"].is_string());
+            break;
+        }
+        assert_eq!(value["state"], "pending", "{value}");
+        assert!(Instant::now() < deadline, "login never finished");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let req = request(Method::GET, "/api/admin/accounts");
+    let (_, _, body) = call(&harness.router, req).await;
+    let accounts: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(accounts.as_array().unwrap().len(), 1);
+    assert_eq!(accounts[0]["name"], "remote");
 }

@@ -65,6 +65,18 @@ pub(crate) struct Attempt {
     result: Option<NewCredential>,
     failed: Option<ChatError>,
     task: Option<JoinHandle<()>>,
+    /// Set for a paste-back login: what the pasted address must match and how to exchange it.
+    remote: Option<RemoteAttempt>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RemoteAttempt {
+    state: String,
+    redirect_uri: String,
+    client: reqwest::Client,
+    label: Option<String>,
+    /// A paste is being exchanged; a second one would spend the same code twice.
+    exchanging: bool,
 }
 
 impl Clone for Attempt {
@@ -75,8 +87,98 @@ impl Clone for Attempt {
             result: self.result.clone(),
             failed: self.failed.clone(),
             task: None,
+            remote: self.remote.clone(),
         }
     }
+}
+
+/// The account a finished Google sign-in becomes.
+fn new_credential(
+    credential: crate::credential::Credential,
+    label: Option<String>,
+) -> NewCredential {
+    let identity = credential
+        .email
+        .clone()
+        .unwrap_or_else(|| "antigravity-unknown".to_string());
+    NewCredential {
+        identity,
+        secret: credential
+            .secret()
+            .unwrap_or_else(|_| ob_core::Secret::new(Vec::new())),
+        meta: json!({
+            "email": credential.email,
+            "project_id": credential.project_id,
+            "label": label,
+        }),
+    }
+}
+
+impl AntigravityProvider {
+    /// One login at a time: refuses while another attempt is still running, and drops
+    /// finished or expired attempts.
+    fn claim_login_slot(&self, now: Instant) -> Result<(), ChatError> {
+        let mut attempts = self
+            .login
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        attempts.retain(|_, attempt| attempt.expires > now);
+        let mut active = self
+            .login
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(id) = active.clone() {
+            let finished = attempts.get(id.as_str()).is_none_or(|attempt| {
+                attempt.result.is_some() || attempt.failed.is_some() || attempt.expires <= now
+            });
+            if !finished {
+                return Err(ChatError::new(
+                    Kind::BadRequest,
+                    "another Antigravity login is already running",
+                )
+                .with_code("login_in_progress")
+                .with_status(409));
+            }
+            attempts.remove(&id);
+            *active = None;
+        }
+        Ok(())
+    }
+
+    fn set_active(&self, id: &str) {
+        *self
+            .login
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id.to_string());
+    }
+}
+
+fn paste_error(code: &str, message: &str) -> ChatError {
+    ChatError::new(Kind::BadRequest, message.to_string())
+        .with_code(code)
+        .with_status(400)
+}
+
+/// The query of a pasted redirect address: the whole address, or just its `?…` part.
+fn pasted_query(pasted: &str) -> Option<String> {
+    let text = pasted.trim();
+    let query = match text.split_once('?') {
+        Some((_, query)) => query,
+        None if text.contains("code=") || text.contains("error=") => text,
+        None => return None,
+    };
+    let query = query.split('#').next().unwrap_or_default();
+    (!query.is_empty()).then(|| query.to_string())
+}
+
+/// A loopback port for the paste-back redirect. Nothing listens on it: the browser shows an
+/// error page whose address the operator copies. A random port keeps it off any local server.
+fn remote_port() -> u16 {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    49_152 + (u16::from_be_bytes([bytes[0], bytes[1]]) % 16_384)
 }
 
 #[async_trait]
@@ -91,34 +193,7 @@ impl Loginer for AntigravityProvider {
         // the operator on a page that cannot finish.
         oauth::require_client_secret(&self.config)?;
         let now = Instant::now();
-        {
-            let mut attempts = self
-                .login
-                .attempts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            attempts.retain(|_, attempt| attempt.expires > now);
-            let mut active = self
-                .login
-                .active
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(id) = active.clone() {
-                let finished = attempts.get(id.as_str()).is_none_or(|attempt| {
-                    attempt.result.is_some() || attempt.failed.is_some() || attempt.expires <= now
-                });
-                if !finished {
-                    return Err(ChatError::new(
-                        Kind::BadRequest,
-                        "another Antigravity login is already running",
-                    )
-                    .with_code("login_in_progress")
-                    .with_status(409));
-                }
-                attempts.remove(&id);
-                *active = None;
-            }
-        }
+        self.claim_login_slot(now)?;
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|error| {
             ChatError::new(Kind::Upstream, format!("loopback listener: {error}"))
@@ -140,6 +215,7 @@ impl Loginer for AntigravityProvider {
             result: None,
             failed: None,
             task: None,
+            remote: None,
         };
         let holder = self.login_handle(id.clone(), attempt);
         let config = self.config.clone();
@@ -157,39 +233,152 @@ impl Loginer for AntigravityProvider {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(attempt) = attempts.get_mut(&task_id) {
                 match outcome {
-                    Ok(credential) => {
-                        let identity = credential
-                            .email
-                            .clone()
-                            .unwrap_or_else(|| "antigravity-unknown".to_string());
-                        attempt.result = Some(NewCredential {
-                            identity,
-                            secret: credential
-                                .secret()
-                                .unwrap_or_else(|_| ob_core::Secret::new(Vec::new())),
-                            meta: json!({
-                                "email": credential.email,
-                                "project_id": credential.project_id,
-                                "label": label,
-                            }),
-                        });
-                    }
+                    Ok(credential) => attempt.result = Some(new_credential(credential, label)),
                     Err(error) => attempt.failed = Some(error),
                 }
             }
         });
         self.set_task(&id, task);
-        *self
-            .login
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id.clone());
+        self.set_active(&id);
 
         Ok(LoginAttempt {
             id,
             flow: LoginFlow::Popup,
             expires_at_ms,
         })
+    }
+
+    fn signs_in_remotely(&self) -> bool {
+        true
+    }
+
+    async fn start_remote(&self, request: LoginStart) -> Result<LoginAttempt, ChatError> {
+        oauth::require_client_secret(&self.config)?;
+        let client = self.client_for(request.proxy_url.as_deref())?;
+        let now = Instant::now();
+        self.claim_login_slot(now)?;
+        let redirect_uri = format!("http://127.0.0.1:{}/callback", remote_port());
+        let state = uuid::Uuid::new_v4().simple().to_string();
+        let auth_url = consent_url(&self.config, &redirect_uri, &state);
+        let id = uuid::Uuid::new_v4().to_string();
+        let expires_at_ms = crate::credential::now_ms() + LOGIN_TTL.as_millis() as i64;
+        self.login_handle(
+            id.clone(),
+            Attempt {
+                expires: now + LOGIN_TTL,
+                expires_at_ms,
+                result: None,
+                failed: None,
+                task: None,
+                remote: Some(RemoteAttempt {
+                    state,
+                    redirect_uri,
+                    client,
+                    label: request.label,
+                    exchanging: false,
+                }),
+            },
+        );
+        self.set_active(&id);
+        Ok(LoginAttempt {
+            id,
+            flow: LoginFlow::Redirect { auth_url },
+            expires_at_ms,
+        })
+    }
+
+    async fn complete(&self, attempt_id: &str, pasted: &str) -> Result<(), ChatError> {
+        let query = pasted_query(pasted).ok_or_else(|| {
+            paste_error(
+                "login_paste_invalid",
+                "paste the whole address from the browser bar; it starts with http://127.0.0.1",
+            )
+        })?;
+        let params = parse_query(&query);
+        let (remote, code) = {
+            let mut attempts = self
+                .login
+                .attempts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let attempt = attempts.get_mut(attempt_id).ok_or_else(|| {
+                ChatError::new(
+                    Kind::BadRequest,
+                    "this sign-in is no longer running; start again",
+                )
+                .with_code("login_not_found")
+                .with_status(404)
+            })?;
+            if attempt.result.is_some() || attempt.failed.is_some() {
+                return Err(
+                    ChatError::new(Kind::BadRequest, "this sign-in already finished")
+                        .with_code("login_finished")
+                        .with_status(409),
+                );
+            }
+            if attempt.expires <= Instant::now() {
+                return Err(ChatError::new(Kind::Auth, "Antigravity login timed out")
+                    .with_code("login_timeout"));
+            }
+            let remote = attempt.remote.as_mut().ok_or_else(|| {
+                paste_error(
+                    "unsupported",
+                    "this sign-in finishes in its own browser window",
+                )
+            })?;
+            if params.get("state") != Some(&remote.state) {
+                return Err(paste_error(
+                    "login_state_mismatch",
+                    "this address belongs to another sign-in; use the link shown here",
+                ));
+            }
+            if let Some(error) = params.get("error") {
+                attempt.failed = Some(ChatError::new(
+                    Kind::Auth,
+                    format!("Google login failed: {error}"),
+                ));
+                return Ok(());
+            }
+            let code = params
+                .get("code")
+                .filter(|code| !code.is_empty())
+                .cloned()
+                .ok_or_else(|| {
+                    paste_error(
+                        "login_paste_invalid",
+                        "the pasted address carries no sign-in code",
+                    )
+                })?;
+            if remote.exchanging {
+                return Err(
+                    ChatError::new(Kind::BadRequest, "this sign-in is being finished")
+                        .with_code("login_in_progress")
+                        .with_status(409),
+                );
+            }
+            remote.exchanging = true;
+            (remote.clone(), code)
+        };
+        let outcome =
+            oauth::exchange_code(&remote.client, &self.config, &code, &remote.redirect_uri).await;
+        let mut attempts = self
+            .login
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(attempt) = attempts.get_mut(attempt_id) else {
+            return Ok(());
+        };
+        match outcome {
+            Ok(credential) => {
+                attempt.result = Some(new_credential(credential, remote.label));
+                Ok(())
+            }
+            Err(error) => {
+                attempt.failed = Some(error.clone());
+                Err(error)
+            }
+        }
     }
 
     async fn poll(&self, attempt_id: &str) -> LoginState {

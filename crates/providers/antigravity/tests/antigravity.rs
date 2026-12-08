@@ -2250,3 +2250,152 @@ async fn a_lease_taken_mid_poll_stops_before_the_next_rpc() {
     let paths: Vec<String> = upstream.requests().iter().map(|r| r.path.clone()).collect();
     assert_eq!(paths, vec!["/v1internal:loadCodeAssist".to_string()]);
 }
+
+/// A host without a display (bbserver) signs in through any browser: the dashboard shows the
+/// consent link and the operator pastes back the loopback address Google redirects to.
+#[tokio::test]
+async fn remote_login_completes_from_the_pasted_redirect_address() {
+    use ob_core::login::{LoginFlow, LoginStart, LoginState};
+    use ob_core::provider::Loginer;
+
+    let upstream =
+        ob_core::testkit::FakeUpstream::start(vec![Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"tok-remote","refresh_token":"ref-remote","expires_in":3600,"id_token":"h.eyJlbWFpbCI6ImxvZ2luQGV4YW1wbGUuY29tIn0.s"}"#, // gitleaks:allow (synthetic id_token)
+            0,
+        )])
+        .await
+        .unwrap();
+    let tmp = std::env::temp_dir().join(format!("ob-antigravity-remote-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let browser_file = tmp.join("browser-opened.txt");
+    let provider = ob_antigravity::AntigravityProvider::new(ob_antigravity::AntigravityConfig {
+        chat_base: upstream.base_url().to_string(),
+        prod_base: upstream.base_url().to_string(),
+        oauth_authorization_url: format!("{}/auth", upstream.base_url()),
+        oauth_token_url: format!("{}/token", upstream.base_url()),
+        client_secret: "test-secret".to_string(),
+        egress: Some("direct".to_string()),
+        allow_direct: true,
+        onboard_delay_ms: 0,
+        browser_command: Some(format!(
+            "sh -c 'printf \"%s\" \"$1\" > \"{}\"' _",
+            browser_file.display()
+        )),
+        ..ob_antigravity::AntigravityConfig::default()
+    })
+    .unwrap();
+    assert!(provider.signs_in_remotely());
+
+    let attempt = provider
+        .start_remote(LoginStart {
+            label: Some("remote".to_string()),
+            group: None,
+            proxy_url: None,
+        })
+        .await
+        .unwrap();
+    let LoginFlow::Redirect { auth_url } = attempt.flow.clone() else {
+        panic!(
+            "remote login must hand back the consent link, got {:?}",
+            attempt.flow
+        );
+    };
+    assert!(auth_url.starts_with(&format!("{}/auth?", upstream.base_url())));
+    assert!(auth_url.contains("access_type=offline") && auth_url.contains("prompt=consent"));
+    let query = auth_url.split_once('?').unwrap().1;
+    let param = |name: &str| {
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(&format!("{name}=")))
+            .unwrap()
+            .replace("%3A", ":")
+            .replace("%2F", "/")
+    };
+    let redirect_uri = param("redirect_uri");
+    let state = param("state");
+    assert!(redirect_uri.starts_with("http://127.0.0.1:") && redirect_uri.ends_with("/callback"));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !browser_file.exists(),
+        "a remote login must not open a browser on the host"
+    );
+    assert!(matches!(
+        provider.poll(&attempt.id).await,
+        LoginState::Pending
+    ));
+
+    // Text that is not the redirect address, or another login's address, changes nothing.
+    let garbage = provider.complete(&attempt.id, "hello").await.unwrap_err();
+    assert_eq!(garbage.code.as_deref(), Some("login_paste_invalid"));
+    let wrong = provider
+        .complete(&attempt.id, &format!("{redirect_uri}?state=other&code=abc"))
+        .await
+        .unwrap_err();
+    assert_eq!(wrong.code.as_deref(), Some("login_state_mismatch"));
+    assert!(matches!(
+        provider.poll(&attempt.id).await,
+        LoginState::Pending
+    ));
+    assert!(
+        upstream.requests().is_empty(),
+        "no token exchange before a valid paste"
+    );
+
+    // The real address (pasted with surrounding spaces) finishes the login.
+    provider
+        .complete(
+            &attempt.id,
+            &format!("  {redirect_uri}?state={state}&code=4%2Fgood-code&scope=email  \n"),
+        )
+        .await
+        .unwrap();
+    let LoginState::Done(credential) = provider.poll(&attempt.id).await else {
+        panic!("login must be done after a valid paste");
+    };
+    assert_eq!(credential.identity, "login@example.com");
+    let token_request = &upstream.requests()[0];
+    let body = String::from_utf8_lossy(&token_request.body);
+    assert!(body.contains("code=4%2Fgood-code"), "token body: {body}");
+    assert!(body.contains(&format!(
+        "redirect_uri={}",
+        param_raw(query, "redirect_uri")
+    )));
+
+    // A second paste after the login finished is refused.
+    let again = provider
+        .complete(&attempt.id, &format!("{redirect_uri}?state={state}&code=x"))
+        .await
+        .unwrap_err();
+    assert_eq!(again.code.as_deref(), Some("login_finished"));
+
+    // Google's own cancel (error=access_denied) fails the attempt.
+    let cancelled = provider.start_remote(LoginStart::default()).await.unwrap();
+    let LoginFlow::Redirect { auth_url } = cancelled.flow.clone() else {
+        panic!("expected redirect flow");
+    };
+    let q = auth_url.split_once('?').unwrap().1;
+    let s = q.split('&').find_map(|p| p.strip_prefix("state=")).unwrap();
+    provider
+        .complete(
+            &cancelled.id,
+            &format!("http://127.0.0.1:1/callback?error=access_denied&state={s}"),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        provider.poll(&cancelled.id).await,
+        LoginState::Failed(_)
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn param_raw<'a>(query: &'a str, name: &str) -> &'a str {
+    query
+        .split('&')
+        .find_map(|pair| {
+            pair.strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix('='))
+        })
+        .unwrap()
+}

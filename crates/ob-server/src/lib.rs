@@ -337,6 +337,10 @@ fn build(ctx: Ctx) -> Router {
             "/api/admin/login/{id}",
             get(admin::login_status).delete(admin::login_cancel),
         )
+        .route(
+            "/api/admin/login/{id}/complete",
+            post(admin::login_complete),
+        )
         .route("/api/admin/models", get(admin::list_models))
         .route("/api/admin/models/sync", post(admin::sync_models))
         .route(

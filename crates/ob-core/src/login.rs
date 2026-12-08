@@ -20,6 +20,10 @@ pub enum LoginFlow {
     Popup,
     /// Open `connect_url` in any browser and confirm `code` (FreePi).
     Url { connect_url: String, code: String },
+    /// Open `auth_url` in any browser; after consent the browser lands on a loopback address
+    /// that does not load, and the operator pastes that address back (Antigravity on a host
+    /// without a display).
+    Redirect { auth_url: String },
     /// Device code (freecode).
     DeviceCode {
         verification_uri: String,
