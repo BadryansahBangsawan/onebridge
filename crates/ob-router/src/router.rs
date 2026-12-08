@@ -1430,11 +1430,18 @@ impl Router {
         error: &ChatError,
         recorded: &mut Vec<RecordedCooldown>,
     ) {
+        // An empty stream means the upstream accepted the request and then sent no answer.
+        // That is not proof the account is unhealthy, and this request already fails over;
+        // cooling it would answer 429 for the whole ladder when it is the only account for
+        // the model (the old dsh bridge classified an upstream 5xx as transient, never an
+        // account cooldown).
+        let cool = error.code.as_deref() != Some(UPSTREAM_EMPTY_STREAM);
         let (snapshot, change) = admission.runtime.apply_failure(
             model,
             error,
             &self.config.cooldown_ladder,
             self.config.rate_limit_max,
+            cool,
             Instant::now(),
         );
         if let Some(snapshot) = snapshot {
@@ -1550,6 +1557,10 @@ const SWITCH_BUDGET: usize = 2;
 /// Longest an abandoned (failed, pre-commit) upstream stream may take to close before the
 /// router moves on.
 const ABANDON_WAIT: Duration = Duration::from_secs(1);
+
+/// The upstream ended (or answered with usage/done only) before producing any content.
+/// Fails over like an upstream error but never cools the account.
+const UPSTREAM_EMPTY_STREAM: &str = "upstream_empty_stream";
 
 /// Adaptive first-byte budget (PRD §5.9): `2 ×` the model's p95 TTFT, clamped.
 const DEFAULT_FIRST_BYTE: Duration = Duration::from_secs(30);
@@ -1782,7 +1793,7 @@ impl StallTracker {
 
 fn upstream_empty_stream() -> ChatError {
     ChatError::new(Kind::Upstream, "upstream stream ended before answering")
-        .with_code("upstream_empty_stream")
+        .with_code(UPSTREAM_EMPTY_STREAM)
 }
 
 /// Poll until the first event that actually answers: `Reasoning`, `Delta` or a tool call.

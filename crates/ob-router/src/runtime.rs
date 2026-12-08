@@ -275,13 +275,16 @@ impl Runtime {
     }
 
     /// Record one failed attempt. Returns the cooldown snapshot for stall rollback and the
-    /// status change that must be emitted and persisted.
+    /// status change that must be emitted and persisted. `cool` is false for a failure that
+    /// says nothing about the account (an empty stream): the attempt is still remembered in
+    /// `last_fail`, but the model is not parked for the ladder.
     pub(crate) fn apply_failure(
         self: &Arc<Self>,
         model: &str,
         err: &ChatError,
         ladder: &[Duration],
         rate_limit_max: Duration,
+        cool: bool,
         now: Instant,
     ) -> (Option<FailureSnapshot>, Option<StatusChange>) {
         let mut state = lock(&self.state);
@@ -292,7 +295,8 @@ impl Runtime {
             Kind::Banned => transition(&mut state.status, AccountStatus::Quarantined),
             _ => None,
         };
-        let snapshot = if matches!(err.kind, Kind::Quota | Kind::RateLimit | Kind::Upstream) {
+        let snapshot = if cool && matches!(err.kind, Kind::Quota | Kind::RateLimit | Kind::Upstream)
+        {
             let previous = state.cooldowns.get(model).cloned();
             let step = previous.as_ref().map_or(0, |c| c.step + 1);
             let ladder_step = ladder
