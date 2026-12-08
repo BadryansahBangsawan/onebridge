@@ -14,7 +14,7 @@ use ob_core::{
     Account, ChatError, ChatEvent, ChatRequest, EventStream, FinishReason, Kind, Model, Provider,
     Quota,
 };
-use ob_router::{Combo, ComboMode, Entry, Router, RouterConfig};
+use ob_router::{Combo, ComboMode, Entry, ErrorClass, Router, RouterConfig};
 use support::Scripted;
 
 fn request(model: &str) -> ChatRequest {
@@ -34,6 +34,7 @@ fn free_combo(name: &str, steps: &[&str]) -> Combo {
         mode: ComboMode::Fallback,
         steps: steps.iter().map(|s| s.to_string()).collect(),
         stickiness: 1,
+        step_over: ErrorClass::STEPS.to_vec(),
     }
 }
 
@@ -143,6 +144,76 @@ async fn capacity_moves_to_the_next_step_and_bad_request_stops_the_chain() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_step_over_list_without_capacity_returns_the_capacity_error() {
+    let free = Arc::new(Scripted::new("free"));
+    free.error("f1", ChatError::new(Kind::Capacity, "busy"));
+    let gemini = Arc::new(Scripted::new("gemini"));
+    gemini.ok("g1");
+    let providers: Vec<Arc<dyn Provider>> = vec![free.clone(), gemini.clone()];
+    let (router, _) = router(
+        providers,
+        vec![
+            support::account("f1", "free"),
+            support::account("g1", "gemini"),
+        ],
+    );
+    let mut combo = free_combo("chain", &["free/m1", "gemini/m2"]);
+    combo.step_over = vec![
+        ErrorClass::Quota,
+        ErrorClass::RateLimit,
+        ErrorClass::ServerError,
+    ];
+    router.set_combos(vec![combo]);
+
+    let target = router.resolve(Entry::V1, "combo:chain").unwrap();
+    let error = router
+        .chat(
+            &target,
+            &ob_router::AccountFilter::Any,
+            request("combo:chain"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::Capacity);
+    assert_eq!(free.called_accounts().len(), 1);
+    assert!(
+        gemini.called_accounts().is_empty(),
+        "capacity was not a step-over reason"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_step_over_list_that_keeps_quota_moves_to_the_next_step() {
+    let free = Arc::new(Scripted::new("free"));
+    free.error("f1", ChatError::new(Kind::Quota, "out"));
+    let gemini = Arc::new(Scripted::new("gemini"));
+    gemini.ok("g1");
+    let providers: Vec<Arc<dyn Provider>> = vec![free.clone(), gemini.clone()];
+    let (router, _) = router(
+        providers,
+        vec![
+            support::account("f1", "free"),
+            support::account("g1", "gemini"),
+        ],
+    );
+    let mut combo = free_combo("chain", &["free/m1", "gemini/m2"]);
+    combo.step_over = vec![ErrorClass::Quota];
+    router.set_combos(vec![combo]);
+
+    let target = router.resolve(Entry::V1, "combo:chain").unwrap();
+    let routed = router
+        .chat(
+            &target,
+            &ob_router::AccountFilter::Any,
+            request("combo:chain"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "gemini");
+    assert_eq!(routed.attempts, 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn fallback_always_starts_at_the_head() {
     let free = Arc::new(Scripted::new("free"));
     free.ok("f1");
@@ -175,6 +246,7 @@ async fn round_robin_keeps_a_step_for_its_stickiness_then_rotates() {
         mode: ComboMode::RoundRobin,
         steps: vec!["free/a".to_string(), "free/b".to_string()],
         stickiness: 2,
+        step_over: ErrorClass::STEPS.to_vec(),
     }]);
     let target = router.resolve(Entry::V1, "combo:rr").unwrap();
     for _ in 0..5 {

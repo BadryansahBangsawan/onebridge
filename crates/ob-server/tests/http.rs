@@ -2986,6 +2986,91 @@ async fn a_system_prompt_is_applied_and_recorded() {
     panic!("prompt id never reached the request row");
 }
 
+
+#[tokio::test]
+async fn combo_step_over_is_stored_validated_and_returned() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Events(vec![
+            ChatEvent::Start {
+                served_model: "model".to_string(),
+            },
+            ChatEvent::Done(FinishReason::Stop),
+        ]),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    // Omitted on a new combo: every pre-commit class (contract default).
+    let (status, combo) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/combos/solo",
+        Some(&json!({"mode": "fallback", "steps": ["fake/model"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{combo}");
+    assert_eq!(
+        combo["step_over"],
+        json!(["quota", "rate_limit", "capacity", "server_error"])
+    );
+
+    // A chosen list is stored and returned, and a later edit without it keeps it.
+    let (status, combo) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/combos/solo",
+        Some(&json!({"mode": "fallback", "steps": ["fake/model"], "step_over": ["capacity"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{combo}");
+    assert_eq!(combo["step_over"], json!(["capacity"]));
+    let (status, combo) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/combos/solo",
+        Some(&json!({"mode": "round-robin", "steps": ["fake/model"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{combo}");
+    assert_eq!(combo["step_over"], json!(["capacity"]));
+
+    // Only the four pre-commit classes are accepted.
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/combos/solo",
+        Some(&json!({"mode": "fallback", "steps": ["fake/model"], "step_over": ["auth"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+
+    // A row written without a step-over value (old data) reads as all four.
+    harness
+        .store
+        .upsert_combo("legacy", "fallback", 1, &["fake/model".to_string()])
+        .unwrap();
+    let (status, combos) = admin_call(&harness, Method::GET, "/api/admin/combos", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let legacy = combos
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|combo| combo["name"] == "legacy")
+        .unwrap();
+    assert_eq!(
+        legacy["step_over"],
+        json!(["quota", "rate_limit", "capacity", "server_error"])
+    );
+}
+
 #[tokio::test]
 async fn combos_and_aliases_round_trip_through_the_admin_api() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));

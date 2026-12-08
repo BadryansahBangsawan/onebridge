@@ -674,6 +674,11 @@ impl Surface {
                 },
                 stickiness: row.stickiness.max(1),
                 steps: row.steps,
+                step_over: row
+                    .step_over
+                    .iter()
+                    .filter_map(|class| ob_router::ErrorClass::parse(class))
+                    .collect(),
             })
             .collect();
         router.set_combos(combos);
@@ -3046,7 +3051,6 @@ impl Surface {
             .collect();
         Ok(Value::Array(out))
     }
-
     pub fn put_combo(&self, name: &str, body: Value) -> Result<Value, ApiError> {
         let name = name.trim();
         if !valid_combo_name(name) {
@@ -3108,9 +3112,35 @@ impl Surface {
             .map(|step| step.trim().to_string())
             .filter(|step| !step.is_empty())
             .collect();
-        self.inner
-            .store
-            .upsert_combo(name, mode, body.stickiness.unwrap_or(1), &steps)?;
+        let stored = self.inner.store.combos()?;
+        let step_over: Vec<String> = match body.step_over {
+            Some(list) => {
+                let mut classes = Vec::with_capacity(list.len());
+                for value in list {
+                    let class =
+                        ob_router::ErrorClass::parse(&value).filter(|class| class.is_step_over());
+                    let Some(class) = class else {
+                        return Err(ApiError::invalid(format!(
+                            "step_over must be one of quota, rate_limit, capacity, server_error, not `{value}`"
+                        )));
+                    };
+                    classes.push(class.as_str().to_string());
+                }
+                classes
+            }
+            None => stored
+                .iter()
+                .find(|row| row.name == name)
+                .map(|row| row.step_over.clone())
+                .unwrap_or_else(ob_store::default_step_over),
+        };
+        self.inner.store.upsert_combo_with_step_over(
+            name,
+            mode,
+            body.stickiness.unwrap_or(1),
+            &steps,
+            Some(&step_over),
+        )?;
         self.refresh_router_data()?;
         let row = self
             .inner
@@ -3130,7 +3160,6 @@ impl Surface {
         self.refresh_router_data()?;
         Ok(())
     }
-
     pub fn aliases_json(&self) -> Result<Value, ApiError> {
         let out: Vec<Value> = self
             .inner
@@ -4791,7 +4820,7 @@ fn apply_gates(policy: &mut ob_router::ProviderPolicy, gates: &serde_json::Map<S
 }
 
 /// The request id the server stashes in `ChatRequest.extra` for the tracking wrapper.
-pub const REQUEST_ID_EXTRA: &str = "_onebridge_request_id";
+pub const REQUEST_ID_EXTRA: &str = ob_router::REQUEST_ID_EXTRA;
 
 /// Wraps every router provider so each account attempt and pre-commit failure becomes an
 /// `events` row with the request id, which the Logs timeline reads (PRD §5.9, observe
@@ -4944,6 +4973,9 @@ struct ComboBody {
     #[serde(default)]
     stickiness: Option<u32>,
     steps: Vec<String>,
+    /// Contract A1: absent keeps the stored list; a new combo gets every pre-commit class.
+    #[serde(default)]
+    step_over: Option<Vec<String>>,
     #[serde(default)]
     force: Option<bool>,
 }
@@ -4977,8 +5009,6 @@ struct PeerBody {
     #[serde(default)]
     cf_client_secret: Option<String>,
 }
-
-/// One `requests` row as the dashboard sees it (observe contract).
 pub(crate) fn request_row_json(
     row: &ob_store::RequestLog,
     keys: &HashMap<String, String>,
@@ -5170,10 +5200,10 @@ fn combo_json(
         "mode": row.mode,
         "stickiness": row.stickiness,
         "steps": steps,
+        "step_over": row.step_over,
         "updated_at_ms": row.updated_at_ms,
     })
 }
-
 fn alias_json(row: ob_store::AliasRow) -> Value {
     json!({
         "id": row.id.to_string(),

@@ -134,7 +134,6 @@ pub struct RequestLog {
     pub tokens_reasoning: u64,
     pub failovers: u8,
 }
-
 #[derive(Clone, Debug, Default)]
 pub struct RequestFilter {
     pub since_ms: Option<i64>,
@@ -329,7 +328,18 @@ pub struct ComboRow {
     pub stickiness: u32,
     /// Client-facing model ids in chain order.
     pub steps: Vec<String>,
+    /// Contract classes that let the walk continue; JSON array in the row (dashboard v3 A1).
+    pub step_over: Vec<String>,
     pub updated_at_ms: Option<i64>,
+}
+
+/// The step-over classes a combo gets when none are chosen (dashboard v3 A1): every
+/// pre-commit routing class, which is today's behaviour.
+pub fn default_step_over() -> Vec<String> {
+    ["quota", "rate_limit", "capacity", "server_error"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 /// One free-lane availability probe result (PRD §5.6.1): `available`, `unavailable` or
@@ -1437,16 +1447,20 @@ impl Store {
     pub fn combos(&self) -> Result<Vec<ComboRow>> {
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT name, mode, stickiness, steps, updated_at FROM combos ORDER BY name",
+                "SELECT name, mode, stickiness, steps, step_over, updated_at
+                 FROM combos ORDER BY name",
             )?;
             let rows = stmt.query_map([], |row| {
                 let steps: String = row.get(3)?;
+                let step_over: String = row.get(4)?;
                 Ok(ComboRow {
                     name: row.get(0)?,
                     mode: row.get(1)?,
                     stickiness: row.get::<_, i64>(2)?.max(1) as u32,
                     steps: serde_json::from_str(&steps).unwrap_or_default(),
-                    updated_at_ms: row.get(4)?,
+                    step_over: serde_json::from_str(&step_over)
+                        .unwrap_or_else(|_| default_step_over()),
+                    updated_at_ms: row.get(5)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -1457,6 +1471,8 @@ impl Store {
         })
     }
 
+    /// Insert or update a combo without touching its step-over list: MCP and older callers
+    /// keep whatever the row already has (a new row gets the contract default).
     pub fn upsert_combo(
         &self,
         name: &str,
@@ -1464,21 +1480,36 @@ impl Store {
         stickiness: u32,
         steps: &[String],
     ) -> Result<()> {
+        self.upsert_combo_with_step_over(name, mode, stickiness, steps, None)
+    }
+
+    /// `step_over: None` keeps the stored list (contract A1: omitted means unchanged).
+    pub fn upsert_combo_with_step_over(
+        &self,
+        name: &str,
+        mode: &str,
+        stickiness: u32,
+        steps: &[String],
+        step_over: Option<&[String]>,
+    ) -> Result<()> {
         let name = name.to_string();
         let mode = mode.to_string();
         let stickiness = i64::from(stickiness.max(1));
         let steps = serde_json::to_string(steps)?;
+        let step_over = step_over.map(serde_json::to_string).transpose()?;
+        let default_json = serde_json::to_string(&default_step_over())?;
         let now = db::now_ms();
         self.write(move |conn| {
             conn.execute(
-                "INSERT INTO combos (name, mode, stickiness, steps, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO combos (name, mode, stickiness, steps, step_over, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, COALESCE(?5, ?6), ?7)
                  ON CONFLICT(name) DO UPDATE SET
                      mode = excluded.mode,
                      stickiness = excluded.stickiness,
                      steps = excluded.steps,
+                     step_over = COALESCE(?5, combos.step_over),
                      updated_at = excluded.updated_at",
-                params![name, mode, stickiness, steps, now],
+                params![name, mode, stickiness, steps, step_over, default_json, now],
             )?;
             Ok(())
         })
@@ -1994,7 +2025,6 @@ impl Store {
                 .optional()?)
         })
     }
-
     pub fn events_for_request(&self, request_id: &str) -> Result<Vec<Event>> {
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(

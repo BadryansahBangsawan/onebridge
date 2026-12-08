@@ -31,6 +31,7 @@ use crate::{
     catalog::{Catalog, CatalogEntry},
     combo::{Combo, ComboChain, ComboSet, Rotations},
     config::{ProviderPolicy, RouterConfig, Strategy},
+    policy::{ErrorClass, class_of},
     resolve::{self, COMBO_PROVIDER, Entry, ProviderIds, Target},
     runtime::{FailureSnapshot, Runtime, StatusChange, View, lock, now_ms},
     stream::{self, Routed},
@@ -507,6 +508,7 @@ impl Router {
         self.chat_chain(
             &format!("combo:{name}"),
             "combo.step_skipped",
+            Some(&combo.step_over),
             order,
             filter,
             request,
@@ -549,6 +551,7 @@ impl Router {
         self.chat_chain(
             &format!("auto/{name}"),
             "auto.step_skipped",
+            None,
             chain.steps.clone(),
             filter,
             request,
@@ -676,6 +679,7 @@ impl Router {
         &self,
         label: &str,
         event_kind: &str,
+        step_over: Option<&[ErrorClass]>,
         ordered: Vec<String>,
         filter: &AccountFilter,
         mut request: ChatRequest,
@@ -705,7 +709,13 @@ impl Router {
                     }
                 };
             if gone.contains(&(step_target.provider.clone(), step_target.model.clone())) {
-                self.emit_step_skipped(event_kind, label, step, "gone", "model_gone");
+                self.emit_step_skipped(
+                    event_kind,
+                    label,
+                    step,
+                    "gone",
+                    "model_gone",
+                );
                 continue;
             }
             // The last step may let the provider pick its own fallback model; every step with
@@ -722,10 +732,26 @@ impl Router {
                     return Ok(routed);
                 }
                 Err(error) => {
-                    let stop = !error.fails_over_step() || *budget == 0;
+                    let moves = match step_over {
+                        Some(classes) => match class_of(&error) {
+                            Some(class) if class.is_step_over() => classes.contains(&class),
+                            // `auth` and errors outside the routing classes keep today's rule.
+                            _ => error.fails_over_step(),
+                        },
+                        None => error.fails_over_step(),
+                    };
+                    let stop = !moves || *budget == 0;
                     last_error = Some(error.clone());
                     if stop {
                         return Err(error);
+                    }
+                    if step_over.is_some() {
+                        self.emit_step_over(
+                            label,
+                            step,
+                            ordered.get(index + 1).map(String::as_str),
+                            &error,
+                        );
                     }
                 }
             }
@@ -736,7 +762,14 @@ impl Router {
         }))
     }
 
-    fn emit_step_skipped(&self, kind: &str, chain: &str, step: &str, reason: &str, detail: &str) {
+    fn emit_step_skipped(
+        &self,
+        kind: &str,
+        chain: &str,
+        step: &str,
+        reason: &str,
+        detail: &str,
+    ) {
         self.events.emit(Event {
             ts_ms: now_ms(),
             level: Level::Warn,
@@ -752,6 +785,35 @@ impl Router {
                 "step": step,
                 "reason": reason,
                 "detail": detail,
+            }),
+        });
+    }
+
+    /// One combo step failed before the commit point and the walk continues (dashboard v3 A1,
+    /// A2, A4): the Logs path and the combo's `last_step_over` read this row.
+    fn emit_step_over(
+        &self,
+        chain: &str,
+        from: &str,
+        to: Option<&str>,
+        error: &ChatError,
+    ) {
+        let class = class_of(error);
+        self.events.emit(Event {
+            ts_ms: now_ms(),
+            level: Level::Warn,
+            kind: "combo.step_over".to_string(),
+            provider: None,
+            account_id: None,
+            request_id: None,
+            message: format!("combo `{chain}` steps over `{from}` ({})", error.message),
+            data: json!({
+                "chain": chain,
+                "combo": chain,
+                "from": from,
+                "to": to,
+                "code": class.map_or_else(|| error.envelope_code(), |class| class.as_str().to_string()),
+                "detail": error.envelope_code(),
             }),
         });
     }
