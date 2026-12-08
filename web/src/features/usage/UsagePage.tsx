@@ -550,7 +550,7 @@ export function UsagePage() {
             </div>
             <div className="flex flex-1 flex-col">
               <div
-                className="flex h-[220px] items-end gap-[4px]"
+                className="flex min-h-[220px] flex-1 items-end gap-[4px]"
                 role="img"
                 aria-label={providerStack ? "Daily tokens stacked by provider" : "Daily token trend"}
               >
