@@ -6,7 +6,11 @@
 //! PRD asks for (the client's model name after a `default_model` fallback) is carried by
 //! `ChatEvent::Start { served_model }`; chunks do not name a model.
 
-use std::{collections::VecDeque, pin::Pin, time::Duration};
+use std::{
+    collections::VecDeque,
+    pin::Pin,
+    time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt, stream};
@@ -15,7 +19,7 @@ use ob_core::{
     http::{from_reqwest_error, send_with_header_timeout, with_idle_timeout},
     sse::{SseEvent, SseParser},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
@@ -29,11 +33,18 @@ impl super::provider::Inner {
     pub(crate) async fn start_chat(
         &self,
         acc: &Account,
-        request: ChatRequest,
+        mut request: ChatRequest,
     ) -> Result<ob_core::EventStream, ChatError> {
+        // Stage marks for `RUST_LOG=ob_freepi=debug`: they split a live TTFT into the
+        // crate's own work and the upstream's, with no allocation unless debug is on.
+        let started = Instant::now();
+        let mut last = started;
         let session = self.session_id(acc).await?;
+        let session_us = lap(&mut last);
         let client = self.client_for(acc)?;
+        let client_us = lap(&mut last);
         let permit = self.acquire(acc).await?;
+        let gate_us = lap(&mut last);
         let token = acc
             .secret
             .expose_str()
@@ -41,19 +52,6 @@ impl super::provider::Inner {
             .ok_or_else(|| {
                 ChatError::new(Kind::Auth, "freepi account has no token").with_code("missing_token")
             })?;
-        let mut body = serde_json::to_value(&request).map_err(|error| {
-            ChatError::new(
-                Kind::BadRequest,
-                format!("request could not be encoded: {error}"),
-            )
-        })?;
-        if !body.is_object() {
-            return Err(ChatError::new(
-                Kind::BadRequest,
-                "request must encode as a JSON object",
-            ));
-        }
-
         let requested = request.model.clone();
         let mut target = requested.clone();
         let mut ads_retried = false;
@@ -63,18 +61,20 @@ impl super::provider::Inner {
         let mut upgrade_retried = false;
         let mut last_error: Option<ChatError> = None;
 
-        for _ in 0..MAX_ATTEMPTS {
+        for attempt in 0..MAX_ATTEMPTS {
+            let retry_us = if attempt == 0 { 0 } else { lap(&mut last) };
             let turn_id = Uuid::new_v4().to_string();
-            body["model"] = json!(target);
+            request.model.clone_from(&target);
             self.version.spawn_refresh_if_stale();
             let version = self.version.current();
 
-            let request_body = serde_json::to_vec(&body).map_err(|error| {
+            let request_body = serde_json::to_vec(&request).map_err(|error| {
                 ChatError::new(
                     Kind::BadRequest,
                     format!("request could not be encoded: {error}"),
                 )
             })?;
+            let encode_us = lap(&mut last);
             let upstream = client
                 .post(format!(
                     "{}/v1/chat/completions",
@@ -93,11 +93,32 @@ impl super::provider::Inner {
                         format!("could not build the freepi request: {error}"),
                     )
                 })?;
+            let sent_at = Instant::now();
             let response =
                 send_with_header_timeout(&client, upstream, self.cfg.http.header_timeout).await?;
+            let headers_us = lap(&mut last);
 
             if response.status().is_success() {
-                return self.success_stream(response, target, permit).await;
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    tracing::debug!(
+                        provider = "freepi",
+                        model = %target,
+                        attempt,
+                        retry_us,
+                        session_us,
+                        client_us,
+                        gate_us,
+                        encode_us,
+                        headers_us,
+                        total_us = started.elapsed().as_micros() as u64,
+                        client_version = %version,
+                        version_warm = self.version.has_snapshot(),
+                        "freepi chat request accepted"
+                    );
+                }
+                return self
+                    .success_stream(response, target, permit, sent_at, attempt)
+                    .await;
             }
 
             let status = response.status().as_u16();
@@ -189,6 +210,8 @@ impl super::provider::Inner {
         response: reqwest::Response,
         sent_model: String,
         permit: Option<OwnedSemaphorePermit>,
+        sent_at: Instant,
+        attempt: usize,
     ) -> Result<ob_core::EventStream, ChatError> {
         let event_stream = response
             .headers()
@@ -206,6 +229,8 @@ impl super::provider::Inner {
                 sent_model,
                 permit,
                 self.cfg.http.idle_timeout,
+                sent_at,
+                attempt,
             ));
         }
 
@@ -226,10 +251,26 @@ impl super::provider::Inner {
             .filter(|model| !model.is_empty())
             .map(str::to_string)
             .unwrap_or(sent_model);
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                provider = "freepi",
+                attempt,
+                to_body_us = sent_at.elapsed().as_micros() as u64,
+                "freepi upstream body complete"
+            );
+        }
         let events = json_events(&value, served_model)?;
         drop(permit);
         Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
     }
+}
+
+/// Closes the stage that began at the previous mark and returns it in microseconds.
+fn lap(last: &mut Instant) -> u64 {
+    let now = Instant::now();
+    let us = now.duration_since(*last).as_micros() as u64;
+    *last = now;
+    us
 }
 
 /// Reads at most `limit` bytes of a body. A larger body is truncated; callers that need more
@@ -260,6 +301,8 @@ fn sse_stream(
     served_model: String,
     permit: Option<OwnedSemaphorePermit>,
     idle_timeout: Duration,
+    sent_at: Instant,
+    attempt: usize,
 ) -> ob_core::EventStream {
     let inner: Pin<Box<dyn Stream<Item = Result<Bytes, ChatError>> + Send>> = Box::pin(
         with_idle_timeout(Box::pin(response.bytes_stream()), idle_timeout),
@@ -274,6 +317,9 @@ fn sse_stream(
         usage: None,
         finish: None,
         done: false,
+        sent_at,
+        attempt,
+        first_byte_logged: false,
         _permit: permit,
     };
 
@@ -287,6 +333,19 @@ fn sse_stream(
             }
             match state.inner.as_mut().next().await {
                 Some(Ok(chunk)) => {
+                    if !state.first_byte_logged {
+                        state.first_byte_logged = true;
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            tracing::debug!(
+                                provider = "freepi",
+                                model = %state.served_model,
+                                attempt = state.attempt,
+                                to_first_byte_us = state.sent_at.elapsed().as_micros() as u64,
+                                first_chunk_bytes = chunk.len(),
+                                "freepi upstream first byte"
+                            );
+                        }
+                    }
                     for event in state.parser.feed(&chunk) {
                         process_sse(event, &mut state);
                         if state.done {
@@ -325,6 +384,9 @@ struct SseState {
     usage: Option<Usage>,
     finish: Option<FinishReason>,
     done: bool,
+    sent_at: Instant,
+    attempt: usize,
+    first_byte_logged: bool,
     _permit: Option<OwnedSemaphorePermit>,
 }
 

@@ -69,6 +69,11 @@ impl VersionCache {
             .unwrap_or_else(|| self.fallback.clone())
     }
 
+    /// Whether a real snapshot has been fetched (otherwise `current` is the fallback).
+    pub(crate) fn has_snapshot(&self) -> bool {
+        self.lock().catalog.is_some()
+    }
+
     pub(crate) fn default_model(&self) -> Option<String> {
         self.lock()
             .catalog
