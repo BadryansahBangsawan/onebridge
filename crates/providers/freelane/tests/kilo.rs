@@ -6,7 +6,7 @@ mod common;
 
 use ob_core::Kind;
 use ob_core::testkit::FakeUpstream;
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn listing() -> ob_core::testkit::Fixture {
     common::json_fixture(
@@ -148,7 +148,7 @@ async fn kilo_listing_supports_etag_304_and_parses_architecture_metadata() {
 }
 
 #[tokio::test]
-async fn paid_and_eac_models_fail_fast_without_an_upstream_call() {
+async fn catalog_known_paid_models_are_400_and_unknown_ids_are_404_without_an_upstream_call() {
     let listing = common::json_fixture(
         "GET",
         "/models",
@@ -156,6 +156,7 @@ async fn paid_and_eac_models_fail_fast_without_an_upstream_call() {
         json!({
             "data": [
                 {"id": "kilo-auto/free", "isFree": true, "name": "Kilo Auto Free"},
+                {"id": "stealth/tinsel-alpha", "isFree": true},
                 {"id": "nvidia/nemotron-3-ultra-550b-a55b:free", "isFree": true},
                 {"id": "nvidia/nemotron-3-ultra-550b-a55b", "isFree": false},
                 {"id": "moonshotai/kimi-k3.1-pro", "isFree": false},
@@ -167,16 +168,23 @@ async fn paid_and_eac_models_fail_fast_without_an_upstream_call() {
     let provider = common::provider(upstream.base_url());
     let account = common::account(&provider);
 
-    // Paid and EAC models fail fast even before the catalog is synced.
+    let models = provider.models(&account).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "kilo-auto/free",
+            "stealth/tinsel-alpha",
+            "nvidia/nemotron-3-ultra-550b-a55b:free"
+        ]
+    );
+
+    let before_chat = upstream.requests().len();
+    // The listing named these rows as not free: a local 400, no upstream call.
     for paid in [
-        "nvidia/riva-translate-4b-instruct-v2",
-        "nvidia/nemotron-3.5-super-vl-120b-a12b",
-        "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "nvidia/nemotron-3.5-bolt-e4b",
         "nvidia/nemotron-3-ultra-550b-a55b",
-        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-        "nvidia/ising-calibration-1.5-31b",
         "moonshotai/kimi-k3.1-pro",
+        "vendor/removed-free:free",
     ] {
         let error = common::expect_error(&provider, &account, common::request(paid)).await;
         assert_eq!(error.kind, Kind::BadRequest, "expected 400 for {paid}");
@@ -187,32 +195,66 @@ async fn paid_and_eac_models_fail_fast_without_an_upstream_call() {
             "expected paid_model_auth_required for {paid}"
         );
     }
-    assert!(
-        upstream.requests().is_empty(),
-        "paid models must not hit upstream: {:?}",
-        upstream.requests()
-    );
-
-    // After catalog sync, paid rows (even with a :free suffix when isFree is false) are not
-    // listed and fail fast locally without calling upstream.
-    let models = provider.models(&account).await.unwrap();
-    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(
-        ids,
-        vec!["kilo-auto/free", "nvidia/nemotron-3-ultra-550b-a55b:free"]
-    );
-    let before_chat = upstream.requests().len();
-    let error = common::expect_error(
-        &provider,
-        &account,
-        common::request("vendor/removed-free:free"),
-    )
-    .await;
-    assert_eq!(error.kind, Kind::BadRequest);
-    assert_eq!(error.code.as_deref(), Some("paid_model_auth_required"));
+    // Rows the listing never names (the old OFM EAC ids) are a 404, not a paid claim.
+    for unknown in [
+        "nvidia/riva-translate-4b-instruct-v2",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "nvidia/nemotron-3.5-bolt-e4b",
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "nvidia/ising-calibration-1.5-31b",
+        "nvidia/nemotron-3-typo",
+    ] {
+        let error = common::expect_error(&provider, &account, common::request(unknown)).await;
+        assert_eq!(error.kind, Kind::BadRequest, "expected 404 for {unknown}");
+        assert_eq!(
+            error.upstream_status,
+            Some(404),
+            "expected HTTP 404 for {unknown}"
+        );
+        assert_eq!(
+            error.code.as_deref(),
+            Some("model_not_found"),
+            "expected model_not_found for {unknown}"
+        );
+    }
     assert_eq!(
         upstream.requests().len(),
         before_chat,
-        "a model marked isFree: false must fail fast without an upstream call"
+        "known-paid and unknown models must fail fast without an upstream call"
     );
+}
+
+#[tokio::test]
+async fn a_free_kilo_row_without_a_free_suffix_routes_after_a_failed_catalog_fetch() {
+    let failed_listing =
+        common::json_fixture("GET", "/models", 500, json!({"error": {"message": "boom"}}));
+    let chat = common::sse_fixture("POST", "/chat/completions", "stealth/tinsel-alpha");
+    let upstream = FakeUpstream::start(vec![failed_listing, chat])
+        .await
+        .unwrap();
+    let provider = common::provider(upstream.base_url());
+    let account = common::account(&provider);
+
+    // Cold start: the persisted catalog still lists the row, but this process's fetch failed.
+    assert!(provider.models(&account).await.is_err());
+
+    // The local router cannot positively say the row is not free, so it must let Kilo answer.
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("stealth/tinsel-alpha"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+
+    let request = upstream
+        .requests()
+        .into_iter()
+        .find(|request| request.method == "POST")
+        .expect("chat request");
+    assert_eq!(request.path, "/chat/completions");
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["model"], json!("stealth/tinsel-alpha"));
 }

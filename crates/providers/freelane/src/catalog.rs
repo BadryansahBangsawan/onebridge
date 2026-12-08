@@ -4,7 +4,7 @@
 //! `isFreeLane` rule (`ALWAYS_FREE` + `(?:^|[-_])free(?:$|[-_.])`) plus any entry marked
 //! `isFree`; Kilo's listing carries `isFree` and supports conditional `ETag`/`304` rounds.
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use ob_core::{Cap, ChatError, Kind, Model, http::send_with_header_timeout};
 use serde_json::Value;
@@ -286,10 +286,18 @@ fn opencode_display_name(base: &str) -> Option<&'static str> {
     }
 }
 
+/// One OpenCode listing round. `paid` keeps the ids the listing names but this lane cannot
+/// serve keyless, so a request can tell a paid row from a mistyped one without guessing.
+pub(crate) struct OpenCodeFetch {
+    pub models: Vec<Model>,
+    pub paid: HashSet<String>,
+}
+
 pub(crate) enum KiloFetch {
     NotModified,
     Fresh {
         models: Vec<Model>,
+        paid: HashSet<String>,
         etag: Option<String>,
     },
 }
@@ -299,7 +307,7 @@ pub(crate) async fn fetch_opencode(
     url: &str,
     user_agent: &str,
     header_timeout: Duration,
-) -> Result<Vec<Model>, ChatError> {
+) -> Result<OpenCodeFetch, ChatError> {
     let auth = format!("Bearer {ANONYMOUS_KEY}");
     let ua = sanitized_user_agent(user_agent);
     let entries = fetch_listing(
@@ -310,27 +318,30 @@ pub(crate) async fn fetch_opencode(
     )
     .await?;
     let mut models = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut paid = HashSet::new();
+    let mut seen = HashSet::new();
     for entry in entries {
-        if entry.get("isFree").and_then(Value::as_bool) == Some(false) {
-            continue;
-        }
         let Some(raw_id) = entry.get("id").and_then(Value::as_str).map(str::trim) else {
             continue;
         };
         let (base, _) = split_effort_suffix(raw_id);
         let base = base.strip_prefix("opencode/").unwrap_or(base);
-        if base.is_empty() || base.contains('/') {
+        if base.is_empty() {
             continue;
         }
-        let free =
-            entry.get("isFree").and_then(Value::as_bool) == Some(true) || is_opencode_free_id(base);
-        if !free || !seen.insert(base.to_string()) {
+        let explicit_free = entry.get("isFree").and_then(Value::as_bool);
+        let free = explicit_free != Some(false)
+            && (explicit_free == Some(true) || is_opencode_free_id(base));
+        if !free || base.contains('/') {
+            paid.insert(base.to_string());
+            continue;
+        }
+        if !seen.insert(base.to_string()) {
             continue;
         }
         models.push(opencode_model(base, &entry));
     }
-    Ok(models)
+    Ok(OpenCodeFetch { models, paid })
 }
 
 pub(crate) async fn fetch_kilo(
@@ -373,11 +384,9 @@ pub(crate) async fn fetch_kilo(
     }
     let entries = parse_listing_entries(&raw)?;
     let mut models = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut paid = HashSet::new();
+    let mut seen = HashSet::new();
     for entry in entries {
-        if entry.get("isFree").and_then(Value::as_bool) != Some(true) {
-            continue;
-        }
         let Some(id) = entry
             .get("id")
             .and_then(Value::as_str)
@@ -386,6 +395,10 @@ pub(crate) async fn fetch_kilo(
         else {
             continue;
         };
+        if entry.get("isFree").and_then(Value::as_bool) != Some(true) {
+            paid.insert(id.to_string());
+            continue;
+        }
         if !seen.insert(id.to_string()) {
             continue;
         }
@@ -393,6 +406,7 @@ pub(crate) async fn fetch_kilo(
     }
     Ok(KiloFetch::Fresh {
         models,
+        paid,
         etag: next_etag,
     })
 }

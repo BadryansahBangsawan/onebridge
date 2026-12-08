@@ -1,7 +1,7 @@
 //! `FreelaneProvider`: one shared account over OpenCode and Kilo (PRD §5.6).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
@@ -43,7 +43,9 @@ pub struct ProbeReport {
 #[derive(Default)]
 struct CatalogCache {
     opencode: Option<Vec<Model>>,
+    opencode_paid: HashSet<String>,
     kilo: Option<Vec<Model>>,
+    kilo_paid: HashSet<String>,
     kilo_etag: Option<String>,
     probes: HashMap<String, ProbeReport>,
 }
@@ -55,12 +57,8 @@ pub(crate) struct Inner {
     catalog: StdMutex<CatalogCache>,
     pub(crate) sessions: StdMutex<HashMap<String, String>>,
     pub(crate) opencode_pacer: crate::opencode::OpencodePacer,
-    opencode_cooldowns: StdMutex<HashMap<String, tokio::time::Instant>>,
     probe_enabled: AtomicBool,
 }
-
-/// Cap on tracked per-model OpenCode cooldown entries so memory stays bounded.
-const MAX_OPENCODE_COOLDOWNS: usize = 256;
 
 /// The free lane provider. Cloning is cheap; every clone shares catalog and sessions.
 #[derive(Clone)]
@@ -90,7 +88,6 @@ impl FreelaneProvider {
                 catalog: StdMutex::new(CatalogCache::default()),
                 sessions: StdMutex::new(HashMap::new()),
                 opencode_pacer,
-                opencode_cooldowns: StdMutex::new(HashMap::new()),
                 probe_enabled,
             }),
         })
@@ -295,9 +292,10 @@ impl Inner {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match opencode {
-                Ok(models_now) => {
-                    cache.opencode = Some(models_now.clone());
-                    models.extend(models_now);
+                Ok(catalog::OpenCodeFetch { models: now, paid }) => {
+                    cache.opencode = Some(now.clone());
+                    cache.opencode_paid = paid;
+                    models.extend(now);
                 }
                 Err(failure) => {
                     if let Some(cached) = cache.opencode.clone() {
@@ -307,8 +305,13 @@ impl Inner {
                 }
             }
             match kilo {
-                Ok(catalog::KiloFetch::Fresh { models: now, etag }) => {
+                Ok(catalog::KiloFetch::Fresh {
+                    models: now,
+                    paid,
+                    etag,
+                }) => {
                     cache.kilo = Some(now.clone());
+                    cache.kilo_paid = paid;
                     cache.kilo_etag = etag;
                     models.extend(now);
                 }
@@ -368,46 +371,20 @@ impl Inner {
             .is_some_and(|list| list.iter().any(|model| model.id == prefixed))
     }
 
-    pub(crate) fn active_opencode_cooldown(&self, bare: &str) -> Option<Duration> {
-        let now = tokio::time::Instant::now();
-        let mut cooldowns = self
-            .opencode_cooldowns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let until = *cooldowns.get(bare)?;
-        if until > now {
-            Some(until.saturating_duration_since(now))
-        } else {
-            cooldowns.remove(bare);
-            None
-        }
-    }
-
-    pub(crate) fn record_opencode_cooldown(&self, bare: &str, duration: Duration) {
-        if duration.is_zero() {
-            return;
-        }
-        let now = tokio::time::Instant::now();
-        let until = now + duration;
-        let mut cooldowns = self
-            .opencode_cooldowns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cooldowns.retain(|_, deadline| *deadline > now);
-        if !cooldowns.contains_key(bare)
-            && cooldowns.len() >= MAX_OPENCODE_COOLDOWNS
-            && let Some(evicted) = cooldowns.keys().next().cloned()
-        {
-            cooldowns.remove(&evicted);
-        }
-        cooldowns.insert(bare.to_string(), until);
-    }
-
-    pub(crate) fn clear_opencode_cooldown(&self, bare: &str) {
-        self.opencode_cooldowns
+    pub(crate) fn is_known_paid_kilo(&self, id: &str) -> bool {
+        self.catalog
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(bare);
+            .kilo_paid
+            .contains(id)
+    }
+
+    pub(crate) fn is_known_paid_opencode(&self, bare: &str) -> bool {
+        self.catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .opencode_paid
+            .contains(bare)
     }
 
     /// Models the picker shows: probe failures are hidden only while probing is enabled.

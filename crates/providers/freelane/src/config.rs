@@ -22,8 +22,6 @@ pub struct FreelaneConfig {
     pub opencode_max_concurrency: usize,
     /// Minimum interval between consecutive OpenCode request dispatches (OFM ModelGate gap).
     pub opencode_min_interval: Duration,
-    /// Short per-model cooldown applied when an OpenCode burst 429 omits `Retry-After`.
-    pub opencode_rate_limit_cooldown: Duration,
     /// Connect/header timeouts plus the body idle timeout used as the stream timeout.
     pub http: HttpOpts,
 }
@@ -37,7 +35,6 @@ impl Default for FreelaneConfig {
             probe_enabled: false,
             opencode_max_concurrency: 1,
             opencode_min_interval: Duration::from_millis(500),
-            opencode_rate_limit_cooldown: Duration::from_secs(15),
             http: HttpOpts {
                 connect_timeout: Duration::from_secs(10),
                 header_timeout: Duration::from_secs(60),
@@ -59,10 +56,6 @@ impl std::fmt::Debug for FreelaneConfig {
             .field("probe_enabled", &self.probe_enabled)
             .field("opencode_max_concurrency", &self.opencode_max_concurrency)
             .field("opencode_min_interval", &self.opencode_min_interval)
-            .field(
-                "opencode_rate_limit_cooldown",
-                &self.opencode_rate_limit_cooldown,
-            )
             .field("connect_timeout", &self.http.connect_timeout)
             .field("header_timeout", &self.http.header_timeout)
             .field("idle_timeout", &self.http.idle_timeout)

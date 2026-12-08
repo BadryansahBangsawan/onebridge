@@ -35,16 +35,13 @@ impl Target {
             .strip_prefix("free/")
             .or_else(|| base.strip_prefix("ofm/"))
             .unwrap_or(base);
-        if is_kilo_free_id(base) {
-            return Some((Target::Kilo, base));
-        }
         if let Some(upstream) = base.strip_prefix("opencode/") {
             return is_opencode_free_id(upstream).then_some((Target::OpenCode, upstream));
         }
-        if is_opencode_free_id(base) {
-            return Some((Target::OpenCode, base));
+        if is_kilo_free_id(base) {
+            return Some((Target::Kilo, base));
         }
-        None
+        is_opencode_free_id(base).then_some((Target::OpenCode, base))
     }
 }
 
@@ -55,6 +52,15 @@ fn paid_model_error(model: &str) -> ChatError {
     )
     .with_code("paid_model_auth_required")
     .with_status(400)
+}
+
+fn model_not_found_error(model: &str) -> ChatError {
+    ChatError::new(
+        Kind::BadRequest,
+        format!("model `{model}` is not in the free lane catalog"),
+    )
+    .with_code("model_not_found")
+    .with_status(404)
 }
 
 impl super::provider::Inner {
@@ -83,42 +89,75 @@ impl super::provider::Inner {
         if self.is_cached_kilo(base) {
             return Ok((Target::Kilo, base, effort));
         }
-        if is_kilo_free_id(base) {
-            if self.has_kilo_catalog() {
-                return Err(paid_model_error(base));
-            }
-            return Ok((Target::Kilo, base, effort));
-        }
+        // The OpenCode cache/prefix decides before Kilo's `:free` suffix heuristic: a listed
+        // `opencode/foo:free` is an OpenCode model even though it ends in `:free`.
         if let Some(upstream) = base.strip_prefix("opencode/") {
-            if self.has_opencode_catalog() {
-                return if self.is_cached_opencode(upstream) {
-                    Ok((Target::OpenCode, upstream, effort))
-                } else {
-                    Err(paid_model_error(base))
-                };
-            }
-            return Target::for_model(base)
-                .map(|(target, id)| (target, id, effort))
-                .ok_or_else(|| paid_model_error(base));
+            return self.resolve_opencode(base, upstream, effort);
         }
         if !base.contains('/') {
-            if self.has_opencode_catalog() {
-                return if self.is_cached_opencode(base) {
-                    Ok((Target::OpenCode, base, effort))
-                } else {
-                    Err(paid_model_error(base))
-                };
-            }
-            return Target::for_model(base)
-                .map(|(target, id)| (target, id, effort))
-                .ok_or_else(|| paid_model_error(base));
+            return self.resolve_bare(base, effort);
         }
-        if self.has_kilo_catalog() {
-            return Err(paid_model_error(base));
+        self.resolve_kilo(base, effort)
+    }
+
+    fn resolve_opencode<'a>(
+        &self,
+        full: &'a str,
+        upstream: &'a str,
+        effort: Option<&'a str>,
+    ) -> Result<(Target, &'a str, Option<&'a str>), ChatError> {
+        if self.is_cached_opencode(upstream) {
+            return Ok((Target::OpenCode, upstream, effort));
+        }
+        if self.has_opencode_catalog() {
+            return if self.is_known_paid_opencode(upstream) {
+                Err(paid_model_error(full))
+            } else {
+                Err(model_not_found_error(full))
+            };
+        }
+        if is_opencode_free_id(upstream) {
+            return Ok((Target::OpenCode, upstream, effort));
+        }
+        Err(paid_model_error(full))
+    }
+
+    fn resolve_bare<'a>(
+        &self,
+        base: &'a str,
+        effort: Option<&'a str>,
+    ) -> Result<(Target, &'a str, Option<&'a str>), ChatError> {
+        if self.is_cached_opencode(base) {
+            return Ok((Target::OpenCode, base, effort));
+        }
+        if self.has_opencode_catalog() {
+            return if self.is_known_paid_opencode(base) {
+                Err(paid_model_error(base))
+            } else {
+                Err(model_not_found_error(base))
+            };
         }
         Target::for_model(base)
             .map(|(target, id)| (target, id, effort))
             .ok_or_else(|| paid_model_error(base))
+    }
+
+    /// Namespaced ids without `:free` stay Kilo's (the stealth/contributor free rows look
+    /// like `org/model`). Without a loaded catalog the id is let through to the upstream, so
+    /// a persisted catalog's rows keep working after a restart where the fetch failed.
+    fn resolve_kilo<'a>(
+        &self,
+        id: &'a str,
+        effort: Option<&'a str>,
+    ) -> Result<(Target, &'a str, Option<&'a str>), ChatError> {
+        if !self.has_kilo_catalog() {
+            return Ok((Target::Kilo, id, effort));
+        }
+        if self.is_known_paid_kilo(id) {
+            Err(paid_model_error(id))
+        } else {
+            Err(model_not_found_error(id))
+        }
     }
 
     pub(crate) async fn start_chat(
@@ -129,17 +168,6 @@ impl super::provider::Inner {
         let client = self.client_for(acc)?;
         let (target, upstream_model, suffix_effort) = self.resolve_target(&request.model)?;
         let upstream_model = upstream_model.to_string();
-        if target == Target::OpenCode
-            && let Some(remaining) = self.active_opencode_cooldown(&upstream_model)
-        {
-            return Err(ChatError::new(
-                Kind::RateLimit,
-                format!("opencode model `{upstream_model}` is cooling down after a 429"),
-            )
-            .with_code("rate_limited")
-            .with_status(429)
-            .with_retry_after(remaining));
-        }
         if request.reasoning_effort.is_none()
             && let Some(effort) = suffix_effort
         {
@@ -169,7 +197,7 @@ impl super::provider::Inner {
         })?;
 
         let pace_permit = if target == Target::OpenCode {
-            Some(self.opencode_pacer.acquire().await?)
+            Some(self.opencode_pacer.acquire().await)
         } else {
             None
         };
@@ -183,28 +211,9 @@ impl super::provider::Inner {
                 .await
                 .unwrap_or_default();
             return Err(match target {
-                Target::OpenCode => {
-                    let mut mapped = error::map_upstream(status, &headers, &raw);
-                    if status == 429 {
-                        if mapped.kind == Kind::RateLimit
-                            && mapped.retry_after.is_none()
-                            && !self.cfg.opencode_rate_limit_cooldown.is_zero()
-                        {
-                            mapped = mapped.with_retry_after(self.cfg.opencode_rate_limit_cooldown);
-                        }
-                        if let Some(cooldown) = mapped.retry_after
-                            && !cooldown.is_zero()
-                        {
-                            self.record_opencode_cooldown(&upstream_model, cooldown);
-                        }
-                    }
-                    mapped
-                }
+                Target::OpenCode => error::map_upstream(status, &headers, &raw),
                 Target::Kilo => error::map_kilo(status, &headers, &raw),
             });
-        }
-        if target == Target::OpenCode {
-            self.clear_opencode_cooldown(&upstream_model);
         }
         Ok(stream::events_from_response(
             response,

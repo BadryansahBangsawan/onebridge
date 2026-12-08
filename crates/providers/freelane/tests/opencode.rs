@@ -246,11 +246,12 @@ async fn paid_opencode_models_are_not_listed_and_fail_fast_without_upstream_call
     assert_eq!(ids, vec!["opencode/iceman-free"]);
 
     let before_chat = upstream.requests().len();
+    // The listing names these rows as paid/not servable on the free lane: a local 400.
     for paid in [
         "opencode/claude-opus-4-6",
         "claude-opus-4-6",
-        "opencode/kimi-k3.1-pro",
         "opencode/explicit-paid-free",
+        "opencode/moonshotai/kimi-k3.1-pro",
     ] {
         let error = common::expect_error(&provider, &account, common::request(paid)).await;
         assert_eq!(error.kind, Kind::BadRequest, "expected 400 for {paid}");
@@ -261,11 +262,78 @@ async fn paid_opencode_models_are_not_listed_and_fail_fast_without_upstream_call
             "expected paid_model_auth_required for {paid}"
         );
     }
+    // A mistyped id the listing never names is a 404, not a paid claim.
+    for unknown in ["opencode/kimi-k3.1-pro", "opencode/definitely-not-listed"] {
+        let error = common::expect_error(&provider, &account, common::request(unknown)).await;
+        assert_eq!(error.kind, Kind::BadRequest, "expected 404 for {unknown}");
+        assert_eq!(
+            error.upstream_status,
+            Some(404),
+            "expected HTTP 404 for {unknown}"
+        );
+        assert_eq!(
+            error.code.as_deref(),
+            Some("model_not_found"),
+            "expected model_not_found for {unknown}"
+        );
+    }
     assert_eq!(
         upstream.requests().len(),
         before_chat,
-        "paid OpenCode models must not hit upstream"
+        "paid and unknown OpenCode models must not hit upstream"
     );
+}
+
+#[tokio::test]
+async fn a_listed_opencode_id_with_a_free_suffix_routes_to_opencode_not_kilo() {
+    let oc_listing = common::json_fixture(
+        "GET",
+        "/oc/models",
+        200,
+        json!({
+            "data": [
+                {"id": "foo:free", "isFree": true}
+            ]
+        }),
+    );
+    let kilo_listing = common::json_fixture(
+        "GET",
+        "/models",
+        200,
+        json!({
+            "data": [
+                {"id": "kilo-auto/free", "isFree": true}
+            ]
+        }),
+    );
+    let chat = common::sse_fixture("POST", "/oc/chat/completions", "foo:free");
+    let upstream = FakeUpstream::start(vec![oc_listing, kilo_listing, chat])
+        .await
+        .unwrap();
+    let provider = common::provider(upstream.base_url());
+    let account = common::account(&provider);
+
+    let models = provider.models(&account).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert!(ids.contains(&"opencode/foo:free"), "{ids:?}");
+
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("opencode/foo:free"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+
+    let request = upstream
+        .requests()
+        .into_iter()
+        .find(|request| request.method == "POST")
+        .expect("chat request");
+    assert_eq!(request.path, "/oc/chat/completions");
+    let body: Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["model"], json!("foo:free"));
 }
 
 #[tokio::test]
@@ -382,7 +450,7 @@ async fn every_listed_model_and_bare_alias_routes_to_its_exact_upstream_wire_id(
 }
 
 #[tokio::test]
-async fn a_burst_429_opens_a_short_per_model_cooldown_honouring_retry_after() {
+async fn a_429_returns_only_the_upstream_retry_after_and_keeps_no_provider_local_cooldown() {
     let big_pickle_429 = ob_core::testkit::Fixture::new("POST", "/oc/chat/completions", 429)
         .header("retry-after-ms", "120")
         .request_body(json!({ "model": "big-pickle" }))
@@ -390,16 +458,12 @@ async fn a_burst_429_opens_a_short_per_model_cooldown_honouring_retry_after() {
             json!({"error": {"type": "error", "message": "Too many requests"}}).to_string(),
             0,
         );
-    let big_pickle_ok = common::sse_fixture("POST", "/oc/chat/completions", "big-pickle");
-    let iceman_ok = common::sse_fixture("POST", "/oc/chat/completions", "iceman-free");
-    let kilo_ok = common::sse_fixture("POST", "/chat/completions", "kilo-auto/free");
     let hy4_429_no_header = ob_core::testkit::Fixture::new("POST", "/oc/chat/completions", 429)
         .request_body(json!({ "model": "hy4-flash-free" }))
         .chunk(
             json!({"error": {"type": "error", "message": "Too many requests"}}).to_string(),
             0,
         );
-    let hy4_ok = common::sse_fixture("POST", "/oc/chat/completions", "hy4-flash-free");
     let flint_429_zero = ob_core::testkit::Fixture::new("POST", "/oc/chat/completions", 429)
         .header("retry-after", "0")
         .request_body(json!({ "model": "flint-40b-free" }))
@@ -407,27 +471,22 @@ async fn a_burst_429_opens_a_short_per_model_cooldown_honouring_retry_after() {
             json!({"error": {"type": "error", "message": "Try again now"}}).to_string(),
             0,
         );
-    let flint_ok = common::sse_fixture("POST", "/oc/chat/completions", "flint-40b-free");
+    let hy4_ok = common::sse_fixture("POST", "/oc/chat/completions", "hy4-flash-free");
 
     let upstream = FakeUpstream::start(vec![
         big_pickle_429,
-        big_pickle_ok,
-        iceman_ok,
-        kilo_ok,
         hy4_429_no_header,
-        hy4_ok,
         flint_429_zero,
-        flint_ok,
+        hy4_ok,
     ])
     .await
     .unwrap();
     let mut config = common::config(upstream.base_url());
     config.opencode_min_interval = std::time::Duration::ZERO;
-    config.opencode_rate_limit_cooldown = std::time::Duration::from_millis(80);
     let provider = ob_freelane::FreelaneProvider::new(config).unwrap();
     let account = common::account(&provider);
 
-    // 1. 429 with retry-after-ms opens a short per-model cooldown (RateLimit, not Auth/Quota).
+    // A 429 keeps the time the upstream named, and stays a rate limit (not auth/quota).
     let error =
         common::expect_error(&provider, &account, common::request("opencode/big-pickle")).await;
     assert_eq!(error.kind, Kind::RateLimit);
@@ -435,53 +494,8 @@ async fn a_burst_429_opens_a_short_per_model_cooldown_honouring_retry_after() {
         error.retry_after,
         Some(std::time::Duration::from_millis(120))
     );
-    let after_first_429 = upstream.requests().len();
 
-    // 2. Immediate retry for the same model (prefixed or bare) fails fast without hitting upstream.
-    for same in ["opencode/big-pickle", "big-pickle"] {
-        let cooling = common::expect_error(&provider, &account, common::request(same)).await;
-        assert_eq!(cooling.kind, Kind::RateLimit, "cooling error for {same}");
-        assert!(
-            cooling.retry_after.is_some_and(|d| !d.is_zero()),
-            "cooling error must report remaining retry_after"
-        );
-    }
-    assert_eq!(
-        upstream.requests().len(),
-        after_first_429,
-        "cooled-down model must fail fast locally"
-    );
-
-    // 3. Another OpenCode model AND Kilo still succeed (cooldown is per-model, not account-wide).
-    let events = common::collect(
-        provider
-            .chat(&account, common::request("opencode/iceman-free"))
-            .await
-            .expect("other opencode model must not be blocked"),
-    )
-    .await;
-    assert!(events.iter().all(Result::is_ok));
-    let events = common::collect(
-        provider
-            .chat(&account, common::request("kilo-auto/free"))
-            .await
-            .expect("kilo must not be blocked by opencode 429"),
-    )
-    .await;
-    assert!(events.iter().all(Result::is_ok));
-
-    // 4. Once big-pickle's Retry-After expires, it succeeds again.
-    tokio::time::sleep(std::time::Duration::from_millis(140)).await;
-    let events = common::collect(
-        provider
-            .chat(&account, common::request("opencode/big-pickle"))
-            .await
-            .expect("model must recover once cooldown expires"),
-    )
-    .await;
-    assert!(events.iter().all(Result::is_ok));
-
-    // 5. A burst 429 without Retry-After uses the short fallback cooldown and recovers after it.
+    // A header-less 429 carries no retry_after: the router's ladder owns the backoff.
     let error = common::expect_error(
         &provider,
         &account,
@@ -489,30 +503,20 @@ async fn a_burst_429_opens_a_short_per_model_cooldown_honouring_retry_after() {
     )
     .await;
     assert_eq!(error.kind, Kind::RateLimit);
-    assert_eq!(
-        error.retry_after,
-        Some(std::time::Duration::from_millis(80))
-    );
-    let before_cooled_hy4 = upstream.requests().len();
-    let cooling = common::expect_error(
-        &provider,
-        &account,
-        common::request("opencode/hy4-flash-free"),
-    )
-    .await;
-    assert_eq!(cooling.kind, Kind::RateLimit);
-    assert_eq!(upstream.requests().len(), before_cooled_hy4);
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(error.retry_after, None);
+
+    // The provider keeps no local cooldown, so the next request reaches the upstream and
+    // only the router decides whether to hold it back.
     let events = common::collect(
         provider
             .chat(&account, common::request("opencode/hy4-flash-free"))
             .await
-            .expect("hy4-flash-free must recover after fallback cooldown"),
+            .expect("provider must not block the retry locally"),
     )
     .await;
-    assert!(events.iter().all(Result::is_ok));
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
 
-    // 6. Retry-After: 0 means lift immediately (no cooldown recorded).
+    // Retry-After: 0 stays an explicit immediate-lift signal.
     let error = common::expect_error(
         &provider,
         &account,
@@ -521,14 +525,6 @@ async fn a_burst_429_opens_a_short_per_model_cooldown_honouring_retry_after() {
     .await;
     assert_eq!(error.kind, Kind::RateLimit);
     assert_eq!(error.retry_after, Some(std::time::Duration::ZERO));
-    let events = common::collect(
-        provider
-            .chat(&account, common::request("opencode/flint-40b-free"))
-            .await
-            .expect("retry-after: 0 must not block the immediate next request"),
-    )
-    .await;
-    assert!(events.iter().all(Result::is_ok));
 }
 
 #[tokio::test]

@@ -3,7 +3,6 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use ob_core::{ChatError, Kind};
 use serde_json::{Value, json};
 
 /// Per-upstream pacing gate for OpenCode (matches OFM's `ModelGate` / `runtime.js`):
@@ -24,12 +23,12 @@ impl OpencodePacer {
         }
     }
 
-    pub(crate) async fn acquire(&self) -> Result<tokio::sync::SemaphorePermit<'_>, ChatError> {
-        let permit = self
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| ChatError::new(Kind::Upstream, "opencode pacing gate closed"))?;
+    pub(crate) async fn acquire(&self) -> tokio::sync::SemaphorePermit<'_> {
+        // The provider owns the only handle to this semaphore and never closes it, so the
+        // wait cannot fail.
+        let Ok(permit) = self.permits.acquire().await else {
+            unreachable!("the opencode pacing semaphore is never closed")
+        };
         if !self.min_interval.is_zero() {
             let wait_until = {
                 let mut next = self.next_dispatch.lock().await;
@@ -45,7 +44,7 @@ impl OpencodePacer {
                 tokio::time::sleep_until(wait_until).await;
             }
         }
-        Ok(permit)
+        permit
     }
 }
 
