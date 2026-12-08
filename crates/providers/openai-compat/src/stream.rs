@@ -62,7 +62,9 @@ impl EventBuilder {
         if let Some(choice) = first_choice(&value) {
             // A gateway that ignores `stream: true` answers one frame with `message`
             // instead of `delta` (OFM wires.mjs reads `choice.delta ?? choice.message`).
-            if let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) {
+            if let Some(delta) =
+                object_field(choice, "delta").or_else(|| object_field(choice, "message"))
+            {
                 self.push_delta(delta);
             }
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
@@ -110,9 +112,8 @@ impl EventBuilder {
         }
         self.ensure_started(value.get("model").and_then(Value::as_str));
         if let Some(choice) = first_choice(value) {
-            let message = choice
-                .get("message")
-                .or_else(|| choice.get("delta"))
+            let message = object_field(choice, "message")
+                .or_else(|| object_field(choice, "delta"))
                 .cloned()
                 .unwrap_or(Value::Null);
             self.push_delta(&message);
@@ -187,6 +188,12 @@ impl EventBuilder {
             }));
         }
     }
+}
+
+/// A `delta`/`message` field is read only when it is an object: an explicit `null` (or a
+/// scalar) counts as absent so the other field is used (`choice.delta ?? choice.message`).
+fn object_field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.get(key).filter(|field| field.is_object())
 }
 
 fn first_choice(value: &Value) -> Option<&Value> {

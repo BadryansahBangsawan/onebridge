@@ -249,3 +249,56 @@ async fn the_last_usage_frame_wins() {
         .expect("one usage event");
     assert_eq!(usage, (120, 340), "{events:?}");
 }
+
+#[tokio::test]
+async fn a_null_or_scalar_delta_falls_back_to_message() {
+    // A gateway serializing both fields emits `"delta": null` (or a scalar). Reading
+    // `.get("delta")` alone yields `Some(Null)`, so the `.or_else` never ran and the
+    // message was dropped: `502 upstream_empty_stream`.
+    let upstream = start(vec![sse_fixture(concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":null,\"message\":{\"role\":\"assistant\",\"content\":\"po\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ng\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    ))])
+    .await;
+    let provider = provider(&upstream);
+    let events = events_of(&provider).await;
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            Ok(ChatEvent::Delta(text)) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "pong", "{events:?}");
+}
+
+#[tokio::test]
+async fn a_json_completion_with_a_null_message_falls_back_to_delta() {
+    // The same gateway without streaming answers one JSON document whose `message` is
+    // explicitly null and whose `delta` carries the answer.
+    let body = serde_json::json!({
+        "model": "served-json",
+        "choices": [{
+            "index": 0,
+            "message": null,
+            "delta": {"role": "assistant", "content": "whole"},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 2}
+    });
+    let upstream = start(vec![
+        Fixture::new("POST", "/v1/chat/completions", 200)
+            .header("content-type", "application/json")
+            .chunk(body.to_string(), 0),
+    ])
+    .await;
+    let provider = provider(&upstream);
+    let events = events_of(&provider).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Ok(ChatEvent::Delta(text)) if text == "whole")),
+        "{events:?}"
+    );
+}
