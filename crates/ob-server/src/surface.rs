@@ -2601,9 +2601,10 @@ impl Surface {
             accounts
         };
         if accounts.is_empty() {
-            // A static instance answers without an account only through its own provider;
-            // `models()` still needs one, so skip rather than marking the catalog gone.
-            return None;
+            // A provider with a public catalog (Command Code) answers without an account, so
+            // its card and `/p/<id>/v1/models` are populated before the first key is added.
+            // Everything else still needs an account; `models()` cannot run without one.
+            return provider.static_catalog();
         }
         let mut merged: BTreeMap<String, Model> = BTreeMap::new();
         let mut answered = false;
