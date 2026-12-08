@@ -330,6 +330,10 @@ pub(crate) async fn overview(State(ctx): State<Ctx>) -> Response {
     result(ctx.surface.overview_json(), false)
 }
 
+pub(crate) async fn doctor(State(ctx): State<Ctx>) -> Response {
+    ok(ctx.surface.doctor_json())
+}
+
 // --- manage (.briefs/m3-manage-contract.md) ------------------------------------------------
 
 pub(crate) async fn list_combos(State(ctx): State<Ctx>) -> Response {

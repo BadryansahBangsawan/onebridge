@@ -1,122 +1,11 @@
 //! `onebridge doctor`: the start sequence without opening the port (PRD §5.12).
 
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use anyhow::{Result, bail};
 use ob_store::Store;
 
 use crate::{cli::Cli, config::Config, home::Home, serve::key_source};
 
-pub const BACKUP_OK_MS: i64 = 26 * 60 * 60 * 1000;
-pub const BACKUP_WARN_MS: i64 = 48 * 60 * 60 * 1000;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
-    Ok,
-    Warn,
-    Fail,
-}
-
-impl Status {
-    pub fn label(self) -> &'static str {
-        match self {
-            Status::Ok => "OK",
-            Status::Warn => "WARN",
-            Status::Fail => "FAIL",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Check {
-    pub name: &'static str,
-    pub status: Status,
-    pub detail: String,
-}
-
-impl Check {
-    fn ok(name: &'static str, detail: impl Into<String>) -> Self {
-        Self {
-            name,
-            status: Status::Ok,
-            detail: detail.into(),
-        }
-    }
-    fn warn(name: &'static str, detail: impl Into<String>) -> Self {
-        Self {
-            name,
-            status: Status::Warn,
-            detail: detail.into(),
-        }
-    }
-    fn fail(name: &'static str, detail: impl Into<String>) -> Self {
-        Self {
-            name,
-            status: Status::Fail,
-            detail: detail.into(),
-        }
-    }
-}
-
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
-
-/// `< 26 h` OK, `26–48 h` WARN, `> 48 h` or no snapshot FAIL.
-pub fn backup_age(now_ms: i64, newest_ms: Option<i64>) -> Check {
-    let Some(newest) = newest_ms else {
-        return Check::fail("backup", "no backup snapshot found");
-    };
-    let age = now_ms.saturating_sub(newest);
-    let hours = age / (60 * 60 * 1000);
-    let detail = format_mask(age, hours);
-    if age < BACKUP_OK_MS {
-        Check::ok("backup", detail)
-    } else if age <= BACKUP_WARN_MS {
-        Check::warn("backup", detail)
-    } else {
-        Check::fail("backup", detail)
-    }
-}
-
-fn format_mask(age_ms: i64, hours: i64) -> String {
-    let minutes = (age_ms / 60_000) % 60;
-    if hours > 0 {
-        format!("last snapshot {hours} h {minutes} min ago")
-    } else {
-        format!("last snapshot {minutes} min ago")
-    }
-}
-
-/// Newest `onebridge-*.db` in `dir` with its mtime in unix milliseconds.
-pub fn newest_backup(dir: &Path) -> std::io::Result<Option<(PathBuf, i64)>> {
-    let mut newest: Option<(PathBuf, i64)> = None;
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("onebridge-") || !name.ends_with(".db") {
-            continue;
-        }
-        let modified = entry.metadata()?.modified()?;
-        let ms = modified
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
-        if newest.as_ref().is_none_or(|(_, best)| ms > *best) {
-            newest = Some((path, ms));
-        }
-    }
-    Ok(newest)
-}
+pub use ob_server::doctor::{Check, Status, backup_age, newest_backup, now_ms};
 
 /// Runs the start steps without binding the port.
 pub fn run(config: &Config) -> Vec<Check> {
@@ -220,6 +109,9 @@ pub fn run_cli(cli: &Cli) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::time::UNIX_EPOCH;
+
     use super::*;
 
     const HOUR: i64 = 60 * 60 * 1000;

@@ -5075,3 +5075,34 @@ async fn a_strict_instance_refuses_unknown_models_without_an_upstream_call() {
         "passthrough did not reach the upstream (status {status})"
     );
 }
+
+#[tokio::test]
+async fn doctor_serves_the_cli_checks_read_only() {
+    let harness = build_harness(
+        Arc::new(TestProvider::with_model("fake", "model")),
+        HarnessOptions::default(),
+    )
+    .await;
+    let req = json_request(Method::POST, "/api/admin/doctor", &json!({}));
+    let (status, _, bytes) = call(&harness.router, req).await;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    let checks = value["checks"].as_array().unwrap();
+    let by_name = |name: &str| {
+        checks
+            .iter()
+            .find(|check| check["name"] == name)
+            .unwrap_or_else(|| panic!("missing check {name}: {value}"))
+    };
+    for name in ["config", "store", "master key", "backup"] {
+        assert!(by_name(name)["ok"].is_boolean(), "{value}");
+        assert!(by_name(name)["detail"].is_string(), "{value}");
+    }
+    assert_eq!(by_name("backup")["ok"], false, "{value}");
+    assert!(
+        !text.contains(ADMIN_KEY),
+        "the doctor response leaked a key: {text}"
+    );
+}
+

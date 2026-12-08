@@ -3170,6 +3170,48 @@ impl Surface {
         }))
     }
 
+    /// `POST /api/admin/doctor`: the CLI's read-only start checks against the live process.
+    /// A running daemon holds the home lock, so the lock step is inherent rather than probed,
+    /// and no check ever reads a secret value.
+    pub fn doctor_json(&self) -> Value {
+        use crate::doctor::{Check, Status, backup_age, newest_backup, now_ms};
+        let info = &self.inner.server;
+        let admin = if info.admin_key_set {
+            format!("admin key set ({})", info.admin_key_origin)
+        } else {
+            "admin key unset".to_string()
+        };
+        let mut checks = vec![Check::ok(
+            "config",
+            format!("bind {}:{}, {admin}", info.bind, info.port),
+        )];
+        let db = self.inner.store.db_path();
+        checks.push(Check::ok(
+            "store",
+            format!(
+                "{} ({} bytes)",
+                db.display(),
+                self.inner.store.db_size_bytes()
+            ),
+        ));
+        checks.push(Check::ok("master key", info.master_key_source.clone()));
+        match db.parent().map(|home| newest_backup(&home.join("backups"))) {
+            Some(Ok(found)) => checks.push(backup_age(now_ms(), found.map(|(_, ms)| ms))),
+            Some(Err(error)) => checks.push(Check::fail("backup", error.to_string())),
+            None => checks.push(Check::fail("backup", "store has no home directory")),
+        }
+        json!({
+            "checks": checks
+                .iter()
+                .map(|check| json!({
+                    "name": check.name,
+                    "ok": check.status == Status::Ok,
+                    "detail": check.detail,
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
     pub fn overview_json(&self) -> Result<Value, ApiError> {
         let now = now_ms();
         let today_start = now - now.rem_euclid(86_400_000);
