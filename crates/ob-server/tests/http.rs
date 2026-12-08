@@ -573,6 +573,7 @@ struct HarnessOptions {
     host_name: String,
     /// Overrides the in-memory factory, to drive a real provider crate.
     instance_factory: Option<Arc<dyn InstanceFactory>>,
+    router_config: RouterConfig,
 }
 
 impl Default for HarnessOptions {
@@ -590,6 +591,7 @@ impl Default for HarnessOptions {
             browser_login: true,
             host_name: "test-host".to_string(),
             instance_factory: None,
+            router_config: RouterConfig::default(),
         }
     }
 }
@@ -622,7 +624,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
     let surface = Surface::assemble(Assembly {
         store: store.clone(),
         events: Arc::clone(&events),
-        router_config: RouterConfig::default(),
+        router_config: options.router_config,
         providers: builtins,
         enabled: vec![id.clone()],
         instance_factory: Some(
@@ -1726,6 +1728,136 @@ fn provider_row<'a>(value: &'a Value, id: &str) -> &'a Value {
         .iter()
         .find(|provider| provider["id"] == id)
         .unwrap_or_else(|| panic!("{id} is missing from {value}"))
+}
+
+/// A cooldown ladder short enough that every request in a test reaches the upstream.
+fn short_cooldowns() -> RouterConfig {
+    RouterConfig {
+        cooldown_ladder: vec![Duration::from_millis(1)],
+        ..RouterConfig::default()
+    }
+}
+
+fn device_blocked() -> Behaviour {
+    Behaviour::Error(
+        ChatError::new(Kind::Upstream, "couldn't verify this device").with_code("api_error"),
+    )
+}
+
+fn answer() -> Behaviour {
+    Behaviour::Events(vec![
+        ChatEvent::Start {
+            served_model: "model".to_string(),
+        },
+        ChatEvent::Delta("hi".to_string()),
+        ChatEvent::Done(FinishReason::Stop),
+    ])
+}
+
+/// Sends `count` chats, each waiting out the short cooldown of the one before.
+async fn failing_chats(harness: &Harness, model: &str, count: usize) {
+    for _ in 0..count {
+        let (status, body) = chat(harness, chat_body(model, false, false)).await;
+        assert!(!status.is_success(), "{body}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn provider_health(harness: &Harness, id: &str) -> Value {
+    let (status, value) = admin_call(harness, Method::GET, "/api/admin/providers", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    provider_row(&value, id).clone()
+}
+
+#[tokio::test]
+async fn an_account_whose_attempts_all_fail_makes_the_provider_down() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave("a", device_blocked());
+    let harness = build_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            router_config: short_cooldowns(),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    failing_chats(&harness, "fake/model", 2).await;
+    assert_eq!(provider_health(&harness, "fake").await["health"], "healthy");
+    failing_chats(&harness, "fake/model", 1).await;
+
+    // Health only: the account is still ready and routable.
+    let fake = provider_health(&harness, "fake").await;
+    assert_eq!(fake["accounts_ready"], 1, "{fake}");
+    assert_eq!(fake["accounts_blocked"], 0, "{fake}");
+    assert_eq!(fake["health"], "down", "{fake}");
+
+    // One committed answer clears it.
+    provider.behave("a", answer());
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(provider_health(&harness, "fake").await["health"], "healthy");
+}
+
+#[tokio::test]
+async fn a_failing_shared_account_makes_the_provider_down() {
+    let provider = Arc::new(TestProvider::with_model("free", "model").with_shared_account());
+    provider.behave("shared", device_blocked());
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            router_config: short_cooldowns(),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    failing_chats(&harness, "free/model", 3).await;
+
+    let free = provider_health(&harness, "free").await;
+    assert_eq!(free["accounts_ready"], 1, "{free}");
+    assert_eq!(free["health"], "down", "{free}");
+}
+
+#[tokio::test]
+async fn an_account_starting_and_stopping_to_fail_publishes_provider_health() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave("a", device_blocked());
+    let harness = build_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            router_config: short_cooldowns(),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let mut events = harness.events.subscribe();
+
+    failing_chats(&harness, "fake/model", 3).await;
+    let event = next_provider_health(&mut events).await;
+    assert_eq!(event.data["id"], "fake", "{:?}", event.data);
+    assert_eq!(event.data["health"], "down", "{:?}", event.data);
+
+    provider.behave("a", answer());
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let event = next_provider_health(&mut events).await;
+    assert_eq!(event.data["health"], "healthy", "{:?}", event.data);
+}
+
+async fn next_provider_health(events: &mut tokio::sync::broadcast::Receiver<Event>) -> Event {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("the bus stays open");
+            if event.kind == "provider.health" {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("a provider.health event")
 }
 
 #[tokio::test]

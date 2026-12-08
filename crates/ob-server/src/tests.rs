@@ -1243,3 +1243,17 @@ fn account_status_events_publish_the_contract_payload() {
         ob_core::AccountStatus::Expired
     );
 }
+
+#[test]
+fn failing_ready_accounts_lower_provider_health() {
+    let tally = |failing| crate::surface::ProviderTally {
+        total: 2,
+        ready: 2,
+        managed: 2,
+        disabled: 0,
+        failing,
+    };
+    assert_eq!(tally(0).health(true), "healthy");
+    assert_eq!(tally(1).health(true), "limited");
+    assert_eq!(tally(2).health(true), "down");
+}

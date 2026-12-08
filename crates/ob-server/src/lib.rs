@@ -162,6 +162,7 @@ impl EventSink for EventBus {
     fn emit(&self, event: Event) {
         // A router status change is persisted before it is published, so the dashboard and
         // the next account snapshot agree with what the router decided (PRD §5.9).
+        let mut status_change = false;
         if event.kind == "account.status"
             && let Some(id) = &event.account_id
             && let Some((status, reason)) = surface::emitted_status(&event)
@@ -173,36 +174,39 @@ impl EventSink for EventBus {
             if let Err(error) = self.store.update_account(id, patch) {
                 tracing::warn!(error = %error, "persisting account status failed");
             }
-            if let Some(provider) = &event.provider {
-                let shared = self
-                    .shared
-                    .read()
-                    .unwrap_or_else(|error| error.into_inner());
-                let health = self
-                    .health
-                    .read()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .as_ref()
-                    .and_then(|source| source.health(provider))
-                    .unwrap_or_else(|| {
-                        surface::stored_provider_health(&self.store, &shared, provider)
-                    });
-                let health_event = Event {
-                    ts_ms: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|duration| duration.as_millis() as i64)
-                        .unwrap_or(0),
-                    level: tracing_level(health),
-                    kind: "provider.health".to_string(),
-                    provider: Some(provider.clone()),
-                    account_id: None,
-                    request_id: None,
-                    message: format!("provider {provider} is {health}"),
-                    data: serde_json::json!({"id": provider, "health": health}),
-                };
-                let _ = self.store.append_event(health_event.clone());
-                let _ = self.tx.send(health_event);
-            }
+            status_change = true;
+        }
+        // An account that starts or stops failing changes the provider's health without
+        // changing its status; both answer with the same `provider.health` event.
+        if (status_change || event.kind == "account.failing")
+            && let Some(provider) = &event.provider
+        {
+            let shared = self
+                .shared
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            let health = self
+                .health
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .and_then(|source| source.health(provider))
+                .unwrap_or_else(|| surface::stored_provider_health(&self.store, &shared, provider));
+            let health_event = Event {
+                ts_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_millis() as i64)
+                    .unwrap_or(0),
+                level: tracing_level(health),
+                kind: "provider.health".to_string(),
+                provider: Some(provider.clone()),
+                account_id: None,
+                request_id: None,
+                message: format!("provider {provider} is {health}"),
+                data: serde_json::json!({"id": provider, "health": health}),
+            };
+            let _ = self.store.append_event(health_event.clone());
+            let _ = self.tx.send(health_event);
         }
         // `append_event` is fire-and-forget by contract; its result only says whether the row
         // fit the writer queue, never whether the live subscribers got it.
