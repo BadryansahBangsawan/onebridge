@@ -242,11 +242,16 @@ export function OverviewPage() {
         reasoning: rangeUsage.totals.tokens_reasoning,
       })
     : (kpis?.tokens_today ?? o.today.tokens);
-  const heroSuccessRate = rangeUsage
-    ? Math.max(0, 1 - rangeUsage.totals.error_rate)
-    : kpis?.success_rate !== undefined && kpis.success_rate !== null
-      ? kpis.success_rate
-      : Math.max(0, 1 - o.today.error_rate);
+  // No requests means no success rate yet: show "—", not 100%.
+  const heroSuccessRate =
+    heroRequests === 0
+      ? Number.NaN
+      : rangeUsage
+        ? Math.max(0, 1 - rangeUsage.totals.error_rate)
+        : kpis?.success_rate !== undefined && kpis.success_rate !== null
+          ? kpis.success_rate
+          : Math.max(0, 1 - o.today.error_rate);
+  const successTone = Number.isFinite(heroSuccessRate) ? "text-ok" : "text-fg";
   const heroErrors = kpis?.errors_today;
   const heroTtft = rangeUsage ? rangeUsage.totals.ttft_p50_ms : (kpis?.ttft_p50_ms ?? o.today.ttft_p50_ms);
   const heroFailovers = kpis?.failovers_today;
@@ -332,7 +337,9 @@ export function OverviewPage() {
                 </div>
                 <div>
                   <p className="text-xs text-fg-3">Success</p>
-                  <p className="mt-1 flex items-baseline gap-1.5 text-xl leading-none font-semibold tracking-[-0.02em] text-ok num">
+                  <p
+                    className={`mt-1 flex items-baseline gap-1.5 text-xl leading-none font-semibold tracking-[-0.02em] num ${successTone}`}
+                  >
                     <span>{formatPercent(heroSuccessRate)}</span>
                     {heroErrors !== undefined && (
                       <span className="text-xs font-normal text-fg-3">{exact(heroErrors)} err</span>
@@ -383,7 +390,7 @@ export function OverviewPage() {
               </div>
               <div className="rounded-[12px] border border-line bg-panel-2 p-2.5">
                 <p className="text-[11px] text-fg-3">Success</p>
-                <p className="mt-1 text-base leading-none font-semibold text-ok num">
+                <p className={`mt-1 text-base leading-none font-semibold num ${successTone}`}>
                   {formatPercent(heroSuccessRate)}
                 </p>
               </div>

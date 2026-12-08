@@ -191,4 +191,63 @@ describe("OverviewPage", () => {
     expect(screen.queryByText("Failovers")).toBeNull();
     expect(screen.queryByText(/err$/)).toBeNull();
   });
+
+  it("shows no success rate before the first request instead of 100%", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "/api/admin/overview") {
+          return jsonReply({
+            today: { requests: 0, tokens: 0, error_rate: 0, ttft_p50_ms: null },
+            per_minute: [],
+            providers: [
+              { id: "free", display: "Free lane", health: "healthy", accounts_ready: 1, accounts_total: 1 },
+            ],
+            attention: [],
+            activity: [],
+            kpis: {
+              requests_today: 0,
+              tokens_today: 0,
+              success_rate: null,
+              errors_today: 0,
+              ttft_p50_ms: null,
+              failovers_today: 0,
+              requests_delta_pct: null,
+            },
+          });
+        }
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply({
+            totals: {
+              requests: 0,
+              tokens_in: 0,
+              tokens_out: 0,
+              tokens_cached: 0,
+              tokens_reasoning: 0,
+              error_rate: 0,
+              ttft_p50_ms: null,
+            },
+            daily: [],
+            by_provider: [],
+            by_model: [],
+          });
+        }
+        return jsonReply([]);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <OverviewPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getAllByText("Success").length).toBeGreaterThan(0));
+    expect(screen.queryAllByText("100%")).toHaveLength(0);
+  });
 });
