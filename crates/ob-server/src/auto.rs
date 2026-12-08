@@ -319,9 +319,15 @@ pub(crate) fn stats_from_store(
     Ok(stats.into_values().collect())
 }
 
+/// Fewest TTFT samples a p95 may rest on (the N the project uses for latency cells). Below it
+/// the p95 stays unset and the router keeps its default first-byte budget.
+const MIN_P95_SAMPLES: usize = 20;
+
 /// Nearest-rank p95 of an ascending slice, the value the adaptive first-byte timeout uses.
+/// `None` under `MIN_P95_SAMPLES`: a p95 of one or two samples is their maximum, and a budget
+/// of twice that cuts off the next normal, slower answer.
 fn percentile_95(sorted: &[u32]) -> Option<f64> {
-    if sorted.is_empty() {
+    if sorted.len() < MIN_P95_SAMPLES {
         return None;
     }
     let index = ((sorted.len() as f64 * 0.95).ceil() as usize).saturating_sub(1);

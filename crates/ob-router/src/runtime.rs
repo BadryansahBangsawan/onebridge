@@ -73,6 +73,10 @@ pub(crate) struct State {
     pub order: usize,
     /// Time-decayed EWMA of this account's time to first token (PRD §5.9.1).
     pub ttft: Option<TtftEwma>,
+    /// Counted failed attempts since the last success, and when the newest one happened.
+    /// Health only; selection never reads it.
+    pub fail_streak: u32,
+    pub fail_streak_at: Option<Instant>,
 }
 
 /// Time constant of the TTFT EWMA: a sample an hour old weighs `e^-1` of a fresh one.
@@ -85,6 +89,11 @@ const DRAIN_HORIZON: Duration = Duration::from_secs(15 * 60);
 const SAMPLE_WINDOW: Duration = Duration::from_secs(60 * 60);
 /// Hard cap per bucket; one reading a minute needs 60, the rest is headroom.
 const MAX_SAMPLES: usize = 256;
+
+/// Failed attempts in a row after which the account counts as failing for provider health.
+const FAILING_STREAK: u32 = 3;
+/// The streak stops counting once its newest failure is this old.
+const FAILING_WINDOW: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TtftEwma {
@@ -142,6 +151,8 @@ impl Runtime {
                 waiting: 0,
                 order,
                 ttft: None,
+                fail_streak: 0,
+                fail_streak_at: None,
             }),
         }
     }
@@ -404,15 +415,56 @@ impl Runtime {
         Some((until_ms, latest.reason.clone()))
     }
 
-    /// The answer committed: this account serves the model again.
-    pub(crate) fn mark_served(&self, model: &str, now: Instant) {
+    /// Whether the account's recent attempts all failed (see [`FAILING_STREAK`]).
+    pub(crate) fn failing(&self, now: Instant) -> bool {
+        is_failing(&lock(&self.state), now)
+    }
+
+    /// Count one failed attempt toward the failing streak. Client errors and conversation
+    /// refusals say nothing about the account and are ignored. Returns true when this
+    /// attempt made the account failing.
+    pub(crate) fn note_failure(&self, kind: Kind, now: Instant) -> bool {
+        if matches!(
+            kind,
+            Kind::BadRequest | Kind::Unsupported | Kind::Conversation
+        ) {
+            return false;
+        }
         let mut state = lock(&self.state);
+        let before = is_failing(&state, now);
+        // An expired streak starts over: only failures inside the window count together.
+        if !state
+            .fail_streak_at
+            .is_some_and(|at| now.duration_since(at) < FAILING_WINDOW)
+        {
+            state.fail_streak = 0;
+        }
+        state.fail_streak = state.fail_streak.saturating_add(1);
+        state.fail_streak_at = Some(now);
+        !before && is_failing(&state, now)
+    }
+
+    /// The answer committed: this account serves the model again. Returns true when the
+    /// account was failing until now.
+    pub(crate) fn mark_served(&self, model: &str, now: Instant) -> bool {
+        let mut state = lock(&self.state);
+        let was_failing = is_failing(&state, now);
+        state.fail_streak = 0;
+        state.fail_streak_at = None;
         state.last_used = Some(now);
         state.cooldowns.remove(model);
         // A success ends the fill-first demotion window too; otherwise a healthy primary
         // keeps losing to idle siblings until the old failure ages out.
         state.last_fail = None;
+        was_failing
     }
+}
+
+fn is_failing(state: &State, now: Instant) -> bool {
+    state.fail_streak >= FAILING_STREAK
+        && state
+            .fail_streak_at
+            .is_some_and(|at| now.duration_since(at) < FAILING_WINDOW)
 }
 
 pub(crate) struct FailureSnapshot {

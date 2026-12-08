@@ -158,3 +158,9 @@ Every item below has a test that fails without it (`crates/ob-server/tests/http.
 
 - The `request.commit` event data, shown as `data` on each timeline entry of `GET /api/admin/requests/{id}`, carries the stage timings `parse_ms` (JSON body), `resolve_ms` (model to target), `select_ms` (account selection and permit wait of the serving attempt only), `upstream_ms` (provider call to the first committed event) and `route_ms`, plus `attempts`. Measured overhead before the provider call is 0–1 ms and after the commit 1–4 ms.
 - `scripts/latency.py` measures TTFT per provider directly, through OneBridge and through 9router, and splits OneBridge's time into before and inside the provider call from that timeline (see the README benchmark section).
+
+## Provider health counts failing accounts (2026-12-08, v0.1.13)
+
+- A ready account counts as failing when its last 3 counted attempts failed, the newest less than 15 minutes ago, with no success since (`Router::account_failing`; in memory, not kept across restarts). `BadRequest`, `Unsupported` and `Conversation` errors neither count nor reset the streak. Every ready account failing gives `down`, some give `limited`. `accounts_ready`, `accounts_blocked` and routing do not change. Before this, health came from account status alone, so FreeCode on bbserver read `healthy` while every request failed with `api_error`.
+- The router emits `account.failing` (`data {failing, reason}`) when an account starts or stops failing, and the event bus answers it with `provider.health` (no status is written). When the 15 minutes pass with no traffic, the admin JSON shows the new health but no event fires until the next change.
+- Tests: `http.rs::an_account_whose_attempts_all_fail_makes_the_provider_down`, `::a_failing_shared_account_makes_the_provider_down`, `::an_account_starting_and_stopping_to_fail_publishes_provider_health`, `tests.rs::failing_ready_accounts_lower_provider_health`.

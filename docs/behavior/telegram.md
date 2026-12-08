@@ -23,3 +23,4 @@ No old bridge sent notifications; the rules come from PRD §5.10.
 - Any transition to `cooling` uses the `acct:cooldown24h` key, because `account.status` events do not carry the cooldown length.
 - The threshold is `quota_low_percent` inside the `telegram` setting (1–50, default 10; the legacy flat `telegram.quota_low_percent` is still read), editable in Settings.
 - `provider:down:<provider>` fires on a `provider.health` event to `down`; `pool:eta:<provider>` fires once per transition when a 60 s job forecasts every active account of the provider to run dry within 1 h (`provider.pool_eta`); `backup:failed` fires on `job.failed` with `job: "backup"`. All use the `notification_claim` dedupe (2026-12-07).
+- `provider:down:<provider>` also fires when every ready account of a provider is failing (`account.failing`, 2026-12-08, v0.1.13), since that publishes `provider.health` `down`.
