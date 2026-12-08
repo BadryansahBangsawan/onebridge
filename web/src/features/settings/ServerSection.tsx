@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Lock } from "lucide-react";
 import type { ReactNode } from "react";
 import type { AdminKeyOrigin, MasterKeySource, SystemInfoWithServer } from "../../lib/adminExtras";
-import { systemQuery } from "../../lib/queries";
+import { settingQuery, systemQuery } from "../../lib/queries";
 import { Pill } from "../../ui/Pill";
 import { Skeleton } from "../../ui/States";
 import { LoadError, Section } from "./Section";
@@ -19,23 +19,39 @@ const MASTER_SOURCE_LABEL: Record<MasterKeySource, string> = {
   file: "Key file",
 };
 
-export function ServerSection() {
+export function ServerSection({ onOpenAgy }: { onOpenAgy?: () => void }) {
   const system = useQuery(systemQuery);
+  const agy = useQuery(settingQuery("agy"));
   const server = (system.data as SystemInfoWithServer | undefined)?.server;
 
   return (
     <Section
       id="server"
-      title="Server"
-      description="Read-only. Change these in config.env, environment variables, or CLI flags and restart."
+      title="Server & runtime"
+      description="Change these via environment variables or CLI flags and restart."
       headerAction={
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-raise px-2.5 py-1 text-xs font-medium text-fg-3">
-          <Lock size={11} aria-hidden />
-          Read-only
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {agy.data && (
+            <button
+              type="button"
+              onClick={onOpenAgy}
+              disabled={!onOpenAgy}
+              className={`inline-flex items-center gap-1.5 rounded-full border border-lime/25 bg-olive-tint px-2.5 py-1 text-xs font-medium text-fg-2 ${
+                onOpenAgy ? "cursor-pointer hover:border-lime/45" : "cursor-default"
+              }`}
+            >
+              <span>agy reserve:</span>
+              <span className="font-semibold text-lime num">{agy.data.reserve_percent}%</span>
+            </button>
+          )}
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-raise px-2.5 py-1 text-xs font-medium text-fg-3">
+            <Lock size={11} aria-hidden />
+            Read-only · config.env
+          </span>
+        </div>
       }
     >
-      {system.isPending && <Skeleton className="h-36" />}
+      {system.isPending && <Skeleton className="h-28" />}
       {system.isError && (
         <LoadError error={system.error} onRetry={() => system.refetch()} retrying={system.isFetching} />
       )}
@@ -45,65 +61,52 @@ export function ServerSection() {
         </p>
       )}
       {server && (
-        <dl className="flex flex-col gap-3.5">
-          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-[minmax(0,1fr)_140px]">
-            <ReadOnlyField label="Bind address">
-              <span className="block truncate font-medium text-fg num" title={server.bind}>
+        <dl className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+          <ReadOnlyTile label="Bind address">
+            <span className="inline-flex min-w-0 items-baseline font-mono text-[13px] font-medium text-fg num">
+              <span className="truncate" title={server.bind}>
                 {server.bind}
               </span>
-            </ReadOnlyField>
-            <ReadOnlyField label="Port">
-              <span className="block truncate font-medium text-fg num">{server.port}</span>
-            </ReadOnlyField>
-          </div>
+              <span className="text-fg-3">:</span>
+              <span>{server.port}</span>
+            </span>
+          </ReadOnlyTile>
 
-          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-            <ReadOnlyField label="Admin key">
-              <span className="flex min-w-0 items-center gap-2 overflow-hidden">
-                <Pill tone={server.admin_key_set ? "ok" : "neutral"}>
-                  {server.admin_key_set ? "Set" : "Not set"}
-                </Pill>
-                {server.admin_key_origin !== "unset" && (
-                  <span className="min-w-0 truncate text-xs text-fg-3">
-                    {ADMIN_ORIGIN_LABEL[server.admin_key_origin] ?? server.admin_key_origin}
-                  </span>
-                )}
-              </span>
-            </ReadOnlyField>
+          <ReadOnlyTile label="Admin key">
+            <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <Pill tone={server.admin_key_set ? "ok" : "neutral"}>
+                {server.admin_key_set ? "Set" : "Not set"}
+              </Pill>
+              {server.admin_key_origin !== "unset" && (
+                <span className="min-w-0 truncate text-xs text-fg-3">
+                  {ADMIN_ORIGIN_LABEL[server.admin_key_origin] ?? server.admin_key_origin}
+                </span>
+              )}
+            </span>
+          </ReadOnlyTile>
 
-            <ReadOnlyField
-              label={server.master_key_source === "file" ? "Master key file" : "Master key"}
-              hint={
-                server.master_key_source === "file" && server.master_key_file
-                  ? MASTER_SOURCE_LABEL[server.master_key_source]
-                  : undefined
-              }
+          <ReadOnlyTile label={server.master_key_source === "file" ? "Master key file" : "Master key"}>
+            <span
+              className="block truncate font-mono text-[12.5px] font-medium text-fg num"
+              title={server.master_key_file ?? MASTER_SOURCE_LABEL[server.master_key_source]}
             >
-              <span
-                className="block truncate font-medium text-fg num"
-                title={server.master_key_file ?? MASTER_SOURCE_LABEL[server.master_key_source]}
-              >
-                {server.master_key_file || MASTER_SOURCE_LABEL[server.master_key_source]}
-              </span>
-            </ReadOnlyField>
-          </div>
+              {server.master_key_file || MASTER_SOURCE_LABEL[server.master_key_source]}
+            </span>
+          </ReadOnlyTile>
         </dl>
       )}
     </Section>
   );
 }
 
-function ReadOnlyField({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
+function ReadOnlyTile({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="flex min-w-0 flex-col gap-1.5">
-      <dt className="flex items-center justify-between gap-2 text-[13px] font-medium text-fg-2">
+    <div className="flex min-w-0 flex-col gap-1.5 rounded-[13px] border border-line bg-panel-2/60 p-3">
+      <dt className="flex items-center justify-between gap-2 text-[11.5px] font-medium text-fg-3">
         <span>{label}</span>
-        {hint && <span className="text-[11px] font-normal text-fg-3">{hint}</span>}
+        <Lock size={11} aria-hidden className="shrink-0 text-fg-4" />
       </dt>
-      <dd className="flex min-h-10 min-w-0 items-center justify-between gap-2 overflow-hidden rounded-[12px] border border-line bg-panel-2 px-3.5 py-2 text-sm">
-        <div className="min-w-0 flex-1 overflow-hidden">{children}</div>
-        <Lock size={13} aria-hidden className="shrink-0 text-fg-4" />
-      </dd>
+      <dd className="min-w-0 overflow-hidden">{children}</dd>
     </div>
   );
 }
