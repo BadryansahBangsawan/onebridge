@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Provider, UsageReport } from "../../lib/api";
+import type { ApiKey, Provider, UsageReport } from "../../lib/api";
 import { ShellContext } from "../shell/ShellContext";
+import type { V3UsageReport } from "./api";
 import { UsagePage } from "./UsagePage";
 
-const USAGE: UsageReport = {
+const USAGE_LEGACY: UsageReport = {
   totals: {
     requests: 5,
     tokens_in: 480,
@@ -56,6 +57,44 @@ const USAGE: UsageReport = {
   ],
 };
 
+const USAGE_V3: V3UsageReport = {
+  ...USAGE_LEGACY,
+  previous: {
+    requests: 4,
+    tokens: 500,
+    success_rate: 0.85,
+    ttft_p50_ms: 87,
+  },
+  daily_by_provider: [
+    { day: "2026-12-06", provider: "fake-openai", tokens: 330 },
+    { day: "2026-12-07", provider: "fake-openai", tokens: 330 },
+  ],
+  performance: {
+    by_model: [
+      {
+        provider: "fake-openai",
+        model: "fake-openai/gpt-4o-mini",
+        requests: 4,
+        success_rate: 1,
+        ttft_p50_ms: 29,
+        tok_s: 88.4,
+      },
+    ],
+    by_key: [
+      {
+        key_id: "k1",
+        key_name: "omp-mac",
+        requests: 5,
+        tokens: 660,
+        success_rate: 0.98,
+        ttft_p50_ms: 30,
+        tok_s: 92,
+      },
+    ],
+  },
+  detail_days: 14,
+};
+
 const PROVIDERS: Provider[] = [
   {
     id: "fake-openai",
@@ -74,6 +113,17 @@ const PROVIDERS: Provider[] = [
   },
 ];
 
+const KEYS: ApiKey[] = [
+  {
+    id: "k1",
+    name: "omp-mac",
+    scopes: [{ kind: "pool" }],
+    created_at_ms: 1_700_000_000_000,
+    last_used_at_ms: 1_700_000_100_000,
+    revoked_at_ms: null,
+  },
+];
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -87,9 +137,9 @@ function renderUsage() {
         value={{
           caps: {
             browser_login: true,
-            version: "0.1.4",
+            version: "0.1.5",
             auth: "loopback",
-            api_base: "http://127.0.0.1:20194/v1",
+            api_base: "http://127.0.0.1:20198/v1",
           },
           stream: "live",
           openDrawer: () => {},
@@ -103,10 +153,14 @@ function renderUsage() {
 }
 
 describe("UsagePage", () => {
-  it("excludes cached tokens from totals, shows Success rate without a fake delta, and formats provider display + model metrics", async () => {
+  it("falls back cleanly on older servers without previous/daily_by_provider/performance and excludes cached tokens", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
-      const body = url.includes("/api/admin/providers") ? PROVIDERS : USAGE;
+      const body = url.includes("/api/admin/providers")
+        ? PROVIDERS
+        : url.includes("/api/admin/keys")
+          ? KEYS
+          : USAGE_LEGACY;
       return new Response(JSON.stringify(body), {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -115,7 +169,6 @@ describe("UsagePage", () => {
 
     renderUsage();
 
-    // Wait for both usage and provider display names
     expect(await screen.findByText("Success rate")).toBeTruthy();
     expect(await screen.findAllByText("Fake OpenAI")).toBeTruthy();
 
@@ -123,12 +176,60 @@ describe("UsagePage", () => {
     expect(screen.queryByText("820")).toBeNull();
     expect(screen.getByText(/660 tokens · 30 days/)).toBeTruthy();
 
-    // Success rate card should not show a fake -20% trend badge
+    // No fake deltas when `previous` is absent
     expect(screen.queryByText("-20%")).toBeNull();
+
+    // Falls back to stacked token types chart & hides By key tab when performance.by_key is absent
+    expect(screen.getByText(/Stacked token types/)).toBeTruthy();
+    expect(screen.queryByRole("tab", { name: "By key" })).toBeNull();
 
     // tok/s rounded to integer and 0% success colored bad
     expect(screen.getByText("1667")).toBeTruthy();
     const zeroCell = screen.getByText("0%");
     expect(zeroCell.className).toContain("text-bad");
+  });
+
+  it("renders v3 7d/30d/90d, API key filter, previous deltas, daily_by_provider chart, and Per model / By key table", async () => {
+    const usageUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/api/admin/usage")) usageUrls.push(url);
+      const body = url.includes("/api/admin/providers")
+        ? PROVIDERS
+        : url.includes("/api/admin/keys")
+          ? KEYS
+          : USAGE_V3;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    renderUsage();
+
+    // Period deltas from `previous` (tokens +32%, requests +25%, success -5%, ttft -60ms)
+    expect(await screen.findByText("+32%")).toBeTruthy();
+    expect(screen.getByText("+25%")).toBeTruthy();
+    expect(screen.getByText("-5%")).toBeTruthy();
+    expect(screen.getByText("-60ms")).toBeTruthy();
+
+    // Stacked by provider chart renders when daily_by_provider is provided
+    expect(screen.getByText(/Stacked by provider/)).toBeTruthy();
+
+    // Switch Performance to By key
+    const perfTabs = screen.getByRole("tablist", { name: "Performance breakdown" });
+    fireEvent.click(within(perfTabs).getByRole("tab", { name: "By key" }));
+    expect(await screen.findByText("92")).toBeTruthy();
+
+    // Switch range to 90d and filter by API key
+    const rangeTabs = screen.getByRole("tablist", { name: "Usage timeframe" });
+    fireEvent.click(within(rangeTabs).getByRole("tab", { name: "90d" }));
+    const keySelect = screen.getByLabelText("Filter by API key") as HTMLSelectElement;
+    await waitFor(() => expect(keySelect.options.length).toBeGreaterThan(1));
+    fireEvent.change(keySelect, { target: { value: "k1" } });
+
+    await waitFor(() => {
+      expect(usageUrls.some((u) => u.includes("days=90") && u.includes("key=k1"))).toBe(true);
+    });
   });
 });

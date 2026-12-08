@@ -2,24 +2,42 @@ import { createFileRoute } from "@tanstack/react-router";
 import { BookOpen, Check, Copy } from "lucide-react";
 import { useState } from "react";
 import { KeysPanel } from "../../features/keys/KeysPanel";
+import { BenchSettingsSection } from "../../features/settings/BenchSettingsSection";
 import { EgressSection } from "../../features/settings/EgressSection";
 import { ImportSection } from "../../features/settings/ImportSection";
 import { R2Section, TelegramSection } from "../../features/settings/NotificationsSection";
 import { PeersSection } from "../../features/settings/PeersSection";
 import { AgySection, RetentionSection } from "../../features/settings/RetentionSection";
 import { ServerSection } from "../../features/settings/ServerSection";
+import {
+  PeersEgressOverviewCard,
+  RetentionAlertsSummaryCard,
+} from "../../features/settings/SettingsOverviewCards";
 import { SystemSection } from "../../features/settings/SystemSection";
 import { useCopy } from "../../features/shell/clipboard";
 import { useShell } from "../../features/shell/ShellContext";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
+import { easeOutExpo, motion, Reveal } from "../../ui/motion";
 import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
+import { Segmented } from "../../ui/Segmented";
 
-export const Route = createFileRoute("/_app/settings")({ component: Settings });
+export const Route = createFileRoute("/_app/settings")({ component: SettingsPage });
 
-function Settings() {
+type SettingsTab = "access" | "peers" | "alerts" | "retention" | "system";
+
+const SETTINGS_TABS = [
+  { value: "access", label: "Access & Keys" },
+  { value: "peers", label: "Peers & Egress" },
+  { value: "alerts", label: "Alerts & R2 Backup" },
+  { value: "retention", label: "Retention & Bench" },
+  { value: "system", label: "System & Import" },
+] as const;
+
+export function SettingsPage() {
   const { caps } = useShell();
+  const [tab, setTab] = useState<SettingsTab>("access");
   const [docsOpen, setDocsOpen] = useState(false);
   const { state: copyState, copy } = useCopy();
 
@@ -36,13 +54,13 @@ function Settings() {
           <>
             <Button variant="secondary" onClick={() => setDocsOpen(true)} className="hidden sm:inline-flex">
               <BookOpen size={15} />
-              API docs
+              API docs & curl
             </Button>
             <Button
               variant="secondary"
               size="icon"
               onClick={() => setDocsOpen(true)}
-              aria-label="API docs"
+              aria-label="API docs & curl"
               className="sm:hidden"
             >
               <BookOpen size={17} />
@@ -50,42 +68,75 @@ function Settings() {
           </>
         }
       />
-      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_400px]">
-        <div className="contents xl:flex xl:flex-col xl:gap-4">
-          <div className="order-1 min-w-0 xl:order-none">
-            <KeysPanel />
+
+      <Reveal className="mb-4">
+        <Segmented
+          ariaLabel="Settings sections"
+          value={tab}
+          onChange={setTab}
+          options={SETTINGS_TABS}
+          className="w-full"
+        />
+      </Reveal>
+
+      <motion.div
+        key={tab}
+        initial={{ opacity: 0, y: 8 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.22, ease: easeOutExpo }}
+      >
+        {tab === "access" && (
+          <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
+            <div className="flex min-w-0 flex-col gap-4">
+              <KeysPanel />
+              <ServerSection onOpenAgy={() => setTab("retention")} />
+              <PeersEgressOverviewCard onManagePeers={() => setTab("peers")} />
+            </div>
+            <div className="flex min-w-0 flex-col gap-4">
+              <RetentionAlertsSummaryCard
+                onOpenAlerts={() => setTab("alerts")}
+                onOpenRetention={() => setTab("retention")}
+              />
+              <ImportSection />
+              <SystemSection compact />
+            </div>
           </div>
-          <div className="order-2 min-w-0 xl:order-none">
-            <ServerSection />
-          </div>
-          <div className="order-5 min-w-0 xl:order-none">
+        )}
+
+        {tab === "peers" && (
+          <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
+            <PeersSection />
             <EgressSection />
           </div>
-          <div className="order-7 min-w-0 xl:order-none">
-            <PeersSection />
-          </div>
-          <div className="order-9 min-w-0 xl:order-none">
+        )}
+
+        {tab === "alerts" && (
+          <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
+            <TelegramSection />
             <R2Section />
           </div>
-        </div>
-        <div className="contents xl:flex xl:flex-col xl:gap-4">
-          <div className="order-3 min-w-0 xl:order-none">
-            <RetentionSection />
+        )}
+
+        {tab === "retention" && (
+          <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
+            <div className="flex min-w-0 flex-col gap-4">
+              <RetentionSection />
+              <AgySection />
+            </div>
+            <BenchSettingsSection />
           </div>
-          <div className="order-4 min-w-0 xl:order-none">
+        )}
+
+        {tab === "system" && (
+          <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
+            <div className="flex min-w-0 flex-col gap-4">
+              <SystemSection />
+              <ServerSection onOpenAgy={() => setTab("retention")} />
+            </div>
             <ImportSection />
           </div>
-          <div className="order-6 min-w-0 xl:order-none">
-            <SystemSection />
-          </div>
-          <div className="order-8 min-w-0 xl:order-none">
-            <TelegramSection />
-          </div>
-          <div className="order-10 min-w-0 xl:order-none">
-            <AgySection />
-          </div>
-        </div>
-      </div>
+        )}
+      </motion.div>
 
       <Dialog
         open={docsOpen}

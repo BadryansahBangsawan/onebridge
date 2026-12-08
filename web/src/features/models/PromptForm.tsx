@@ -1,8 +1,9 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Eye } from "lucide-react";
+import { Check, Eye, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { ApiError, api, type PromptMode, type PromptTargetKind, type SystemPrompt } from "../../lib/api";
 import { Button } from "../../ui/Button";
+import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Field, Select, TextArea, TextInput } from "../../ui/Fields";
 import { errorText } from "../../ui/States";
 import { Toggle } from "../../ui/Toggle";
@@ -24,15 +25,26 @@ const KINDS: PromptTargetKind[] = ["model", "combo", "auto", "provider"];
 const MODES: PromptMode[] = ["prepend", "append", "replace"];
 const VARIABLES = ["{{date}}", "{{model}}", "{{provider}}"] as const;
 
-/** Write or edit one prompt. Fixed-target mode is the model panel; free mode is the list dialog. */
+export interface FixedScopeOption {
+  value: "model" | "provider";
+  label: string;
+}
+
+/** Write or edit one prompt. Fixed-target mode is the model inspector; free mode is the list dialog. */
 export function PromptForm({
   initial,
   fixedTarget,
+  scopeOptions,
+  activeScope,
+  onScopeChange,
   sources,
   onSaved,
 }: {
   initial: SystemPrompt | null;
   fixedTarget?: { kind: PromptTargetKind; target: string };
+  scopeOptions?: readonly FixedScopeOption[];
+  activeScope?: "model" | "provider";
+  onScopeChange?: (scope: "model" | "provider") => void;
   sources: PromptSources;
   onSaved?: (p: SystemPrompt) => void;
 }) {
@@ -51,6 +63,8 @@ export function PromptForm({
   );
   const [attempted, setAttempted] = useState(false);
   const [preview, setPreview] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
   const errors = promptErrors(draft);
   const targets = fixedTarget ? [] : promptTargets(draft.target_kind, sources);
 
@@ -62,13 +76,33 @@ export function PromptForm({
     onSuccess: (p) => {
       void qc.invalidateQueries({ queryKey: ["system-prompts"] });
       setAttempted(false);
+      setSavedNotice(true);
       onSaved?.(p);
+    },
+  });
+
+  const remove = useMutation({
+    mutationFn: () => {
+      if (!initial) throw new Error("No prompt to delete");
+      return api.systemPrompts.remove(initial.id);
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["system-prompts"] });
+      setConfirmDelete(false);
+      setSavedNotice(false);
     },
   });
 
   const blocked = !!errors.target || !!errors.text;
 
+  function updateDraft(patch: Partial<PromptDraft>) {
+    setDraft((prev) => ({ ...prev, ...patch }));
+    setSavedNotice(false);
+    save.reset();
+  }
+
   function insertVar(token: string) {
+    setSavedNotice(false);
     setDraft((prev) => ({
       ...prev,
       text: prev.text
@@ -88,19 +122,38 @@ export function PromptForm({
   return (
     <div className={`flex flex-col gap-3.5 ${fixedTarget ? "flex-1" : ""}`}>
       {fixedTarget ? (
-        <div className="grid grid-cols-2 gap-2">
-          <div className="flex flex-col gap-[7px]">
-            <span className="text-[13px] font-medium text-fg-2">Applies to</span>
-            <div className="flex h-[38px] items-center rounded-[11px] border border-line-2 bg-panel-2 px-3 text-[13px] text-fg">
-              This model
+        <div className="grid grid-cols-2 gap-2.5">
+          {scopeOptions && activeScope && onScopeChange ? (
+            <Field label="Applies to">
+              {({ id }) => (
+                <Select
+                  id={id}
+                  value={activeScope}
+                  onChange={(e) => onScopeChange(e.target.value as "model" | "provider")}
+                  className="h-[38px] rounded-[11px] text-[13px]"
+                >
+                  {scopeOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </Field>
+          ) : (
+            <div className="flex flex-col gap-[7px]">
+              <span className="text-[13px] font-medium text-fg-2">Applies to</span>
+              <div className="flex h-[38px] items-center rounded-[11px] border border-line-2 bg-panel-2 px-3 text-[13px] text-fg">
+                This model
+              </div>
             </div>
-          </div>
-          <Field label="Mode">
+          )}
+          <Field label="Injection mode">
             {({ id }) => (
               <Select
                 id={id}
                 value={draft.mode}
-                onChange={(e) => setDraft({ ...draft, mode: e.target.value as PromptMode })}
+                onChange={(e) => updateDraft({ mode: e.target.value as PromptMode })}
                 className="h-[38px] rounded-[11px] text-[13px]"
               >
                 {MODES.map((m) => (
@@ -121,7 +174,7 @@ export function PromptForm({
                   id={id}
                   value={draft.target_kind}
                   onChange={(e) =>
-                    setDraft({ ...draft, target_kind: e.target.value as PromptTargetKind, target: "" })
+                    updateDraft({ target_kind: e.target.value as PromptTargetKind, target: "" })
                   }
                 >
                   {KINDS.map((k) => (
@@ -153,7 +206,7 @@ export function PromptForm({
                     invalid={invalid}
                     list={`${id}-targets`}
                     value={draft.target}
-                    onChange={(e) => setDraft({ ...draft, target: e.target.value })}
+                    onChange={(e) => updateDraft({ target: e.target.value })}
                     autoComplete="off"
                     spellCheck={false}
                     placeholder={draft.target_kind === "auto" ? "auto/coding" : ""}
@@ -167,13 +220,13 @@ export function PromptForm({
               )}
             </Field>
           </div>
-          <Field label="Mode" hint={PROMPT_MODE_HINT[draft.mode]}>
+          <Field label="Injection mode" hint={PROMPT_MODE_HINT[draft.mode]}>
             {({ id, described }) => (
               <Select
                 id={id}
                 described={described}
                 value={draft.mode}
-                onChange={(e) => setDraft({ ...draft, mode: e.target.value as PromptMode })}
+                onChange={(e) => updateDraft({ mode: e.target.value as PromptMode })}
               >
                 {MODES.map((m) => (
                   <option key={m} value={m}>
@@ -188,19 +241,19 @@ export function PromptForm({
 
       <div className={`flex flex-col gap-2 ${fixedTarget ? "flex-1" : ""}`}>
         {fixedTarget ? (
-          <div className="flex flex-col gap-1.5">
+          <div className="flex flex-1 flex-col gap-1.5">
             <label htmlFor="fixed-model-prompt" className="sr-only">
               System prompt
             </label>
             <TextArea
               id="fixed-model-prompt"
               invalid={attempted && !!errors.text}
-              rows={7}
+              rows={10}
               value={draft.text}
-              onChange={(e) => setDraft({ ...draft, text: e.target.value })}
+              onChange={(e) => updateDraft({ text: e.target.value })}
               spellCheck={false}
               placeholder="You are a coding assistant. Answer in the language the user writes in."
-              className="min-h-[156px] rounded-[14px] border-lime/25 bg-well p-3.5 text-[13px] leading-relaxed text-[#e4e4e7] focus:border-lime"
+              className="min-h-[210px] flex-1 rounded-[14px] border-lime/35 bg-well p-3.5 text-[13px] leading-relaxed text-fg focus:border-lime"
             />
             {attempted && errors.text && (
               <p role="alert" className="text-xs text-bad">
@@ -217,22 +270,22 @@ export function PromptForm({
                 invalid={invalid}
                 rows={9}
                 value={draft.text}
-                onChange={(e) => setDraft({ ...draft, text: e.target.value })}
+                onChange={(e) => updateDraft({ text: e.target.value })}
                 spellCheck={false}
                 placeholder="You are a coding assistant. Answer in the language the user writes in."
-                className="min-h-[220px] rounded-[14px] border-lime/20 bg-well p-3.5 text-[13px] leading-relaxed text-[#e4e4e7] focus:border-lime"
+                className="min-h-[220px] rounded-[14px] border-lime/30 bg-well p-3.5 text-[13px] leading-relaxed text-fg focus:border-lime"
               />
             )}
           </Field>
         )}
         <div className="flex items-center justify-between gap-1.5">
-          <div className="flex min-w-0 items-center gap-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-1">
             {VARIABLES.map((token) => (
               <button
                 key={token}
                 type="button"
                 onClick={() => insertVar(token)}
-                className="inline-flex h-[26px] shrink-0 items-center rounded-[8px] border border-line-2 bg-raise px-[7px] text-[11px] font-medium text-fg-2 transition-colors hover:border-line-3 hover:text-fg"
+                className="inline-flex h-[26px] shrink-0 items-center rounded-[8px] border border-line-2 bg-panel-2 px-2 font-mono text-[11px] font-medium text-fg-2 transition-colors hover:border-line-3 hover:bg-raise hover:text-fg"
               >
                 {token}
               </button>
@@ -257,15 +310,38 @@ export function PromptForm({
         <div className="flex items-center gap-2.5">
           <Toggle
             checked={draft.enabled}
-            onChange={(enabled) => setDraft({ ...draft, enabled })}
+            onChange={(enabled) => updateDraft({ enabled })}
             label="Apply this prompt"
           />
-          <span className="text-[13px] font-medium text-fg">Enabled</span>
+          <span className="text-[13px] font-semibold text-fg">Enabled</span>
         </div>
-        <span className="truncate text-xs text-fg-3">
-          {initial ? `v${initial.version} · overrides provider` : "Applies to matching calls"}
-        </span>
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="truncate text-xs text-fg-3">
+            {initial
+              ? `v${initial.version} · ${fixedTarget?.kind === "model" ? "overrides provider" : "provider default"}`
+              : fixedTarget?.kind === "model"
+                ? "Overrides provider prompt"
+                : "Applies to matching calls"}
+          </span>
+          {initial && fixedTarget && (
+            <button
+              type="button"
+              onClick={() => setConfirmDelete(true)}
+              aria-label="Delete prompt"
+              title="Delete prompt"
+              className="grid size-7 shrink-0 place-items-center rounded-lg text-fg-3 transition-colors hover:bg-bad/15 hover:text-bad"
+            >
+              <Trash2 size={13} />
+            </button>
+          )}
+        </div>
       </div>
+
+      {savedNotice && !save.isPending && (
+        <p role="status" className="rounded-xl bg-ok/10 px-3 py-2 text-xs text-ok">
+          Prompt saved{initial ? ` (v${initial.version})` : ""}.
+        </p>
+      )}
 
       {save.isError && (
         <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
@@ -278,7 +354,7 @@ export function PromptForm({
       <div className="mt-auto flex items-center gap-2 pt-1">
         <Button
           variant="secondary"
-          className="h-10 rounded-[12px] bg-panel-2 px-4 text-sm"
+          className="h-10 rounded-[12px] bg-panel-2 px-4 text-[13px]"
           onClick={() => setPreview((v) => !v)}
         >
           <Eye size={14} />
@@ -286,7 +362,7 @@ export function PromptForm({
         </Button>
         <Button
           variant="primary"
-          className="h-10 flex-1 rounded-[12px] text-sm"
+          className="h-10 flex-1 rounded-[12px] text-[13px]"
           onClick={() => {
             setAttempted(true);
             if (!blocked) save.mutate();
@@ -294,9 +370,34 @@ export function PromptForm({
           disabled={save.isPending}
           busy={save.isPending}
         >
-          {save.isPending ? "Saving…" : initial ? "Save prompt" : "Save prompt"}
+          <Check size={14} />
+          {save.isPending ? "Saving…" : "Save prompt"}
         </Button>
       </div>
+
+      {initial && fixedTarget && (
+        <div className="flex items-center justify-between gap-2 border-t border-line pt-3 text-xs">
+          <span className="text-fg-3">Active prompt version</span>
+          <span className="font-medium text-[#60a5fa] num">
+            v{initial.version} · {PROMPT_MODE_LABEL[initial.mode]}
+            {initial.enabled ? "" : " (disabled)"}
+          </span>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={confirmDelete}
+        onClose={() => setConfirmDelete(false)}
+        title="Delete system prompt?"
+        body={
+          <>
+            The prompt for <span className="num">{fixedTarget?.target ?? draft.target}</span> stops applying
+            on the next request.
+          </>
+        }
+        confirmLabel="Delete prompt"
+        onConfirm={() => remove.mutateAsync()}
+      />
     </div>
   );
 }
