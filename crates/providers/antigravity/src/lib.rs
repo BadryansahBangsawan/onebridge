@@ -6,6 +6,7 @@
 //! Mac. `Account::secret` holds the OAuth credential JSON; `meta.project_id` and `meta.email`
 //! hold the onboarding results.
 
+mod breaker;
 mod catalog;
 mod config;
 mod credential;
@@ -20,6 +21,7 @@ mod stream;
 mod time;
 mod translate;
 
+pub use breaker::{LaneBreaker, LaneSwitch, LaneTrip, is_lane_stop};
 pub use config::{AntigravityConfig, PUBLIC_CLIENT_ID, SCOPES};
 pub use credential::Credential;
 pub use model::{discoverable, resolve};
@@ -27,8 +29,8 @@ pub use oauth::{claims_email, exchange_code};
 pub use provider::AntigravityProvider;
 pub use signature::DEFAULT as DEFAULT_THINKING_SIGNATURE;
 pub use translate::{
-    DEFAULT_SYSTEM, NATIVE_TOOL_NAMES, numeric_session_id,
-    replace_thought_signatures, strip_thought_signatures, upstream_model, uuid_from_seed,
+    DEFAULT_SYSTEM, NATIVE_TOOL_NAMES, numeric_session_id, replace_thought_signatures,
+    strip_thought_signatures, upstream_model, uuid_from_seed,
 };
 
 /// The id the router uses for this provider.

@@ -68,16 +68,16 @@ fn stream_fixture() -> Fixture {
 async fn contract_stream_error_and_cancel() {
     let upstream = std::sync::Arc::new(ob_core::testkit::FakeUpstream::start(vec![
         stream_fixture(),
-        Fixture::new("POST", STREAM, 403).chunk(
-            sse("{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"details\":[{\"reason\":\"TOS_VIOLATION\"}]}}"),
-            0,
-        ),
         Fixture::new("POST", STREAM, 200)
             .chunk(
                 sse("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"stay\"}]}}]}\n\n"),
                 0,
             )
             .stall(),
+        Fixture::new("POST", STREAM, 403).chunk(
+            sse("{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"details\":[{\"reason\":\"TOS_VIOLATION\"}]}}"),
+            0,
+        ),
     ])
     .await
     .unwrap());
@@ -88,14 +88,15 @@ async fn contract_stream_error_and_cancel() {
             "normal",
             chat_request("gemini-4-hydrogen"),
         ))
+        .with_case(ContractCase::drop_closes_upstream(
+            "cancel",
+            chat_request("gemini-4-hydrogen"),
+        ))
+        // Last: a ToS flag pauses the whole lane, so nothing runs after it.
         .with_case(ContractCase::error(
             "tos ban",
             chat_request("gemini-4-hydrogen"),
             Kind::Banned,
-        ))
-        .with_case(ContractCase::drop_closes_upstream(
-            "cancel",
-            chat_request("gemini-4-hydrogen"),
         ))
         .with_cancel_probe(upstream.clone())
         .with_cancel_timeout(std::time::Duration::from_millis(500));
@@ -2026,4 +2027,149 @@ async fn duplicate_clean_tool_call_ids_and_non_object_args_translate_correctly()
         tool_parts[1]["functionResponse"]["id"], "call_1-2",
         "second duplicate clean tool_call_id must map to call_1-2, not call_1"
     );
+}
+
+#[derive(Default)]
+struct FakeSwitch {
+    paused: std::sync::Mutex<Vec<ob_antigravity::LaneTrip>>,
+    resumed: std::sync::atomic::AtomicBool,
+}
+impl ob_antigravity::LaneSwitch for FakeSwitch {
+    fn paused(&self, trip: &ob_antigravity::LaneTrip) {
+        self.paused.lock().unwrap().push(trip.clone());
+    }
+    fn resumed(&self) -> bool {
+        self.resumed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn second_account() -> ob_core::Account {
+    let mut account = make_account(&credential("tok-b", 3_600_000));
+    account.id = AccountId("acc-2".to_string());
+    account
+}
+
+/// Round 6: the first ban signal on any account pauses every account of the lane, for chat,
+/// catalog, quota and rotation, until the owner resumes it. Nothing reaches Google meanwhile.
+#[tokio::test]
+async fn a_ban_signal_pauses_the_whole_lane_until_the_owner_resumes() {
+    for body in [
+        r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com"}]}}"#,
+        r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED"}]}}"#,
+    ] {
+        let upstream = ob_core::testkit::FakeUpstream::start(vec![
+            Fixture::new("POST", STREAM, 403).chunk(body, 0),
+            stream_fixture(),
+        ])
+        .await
+        .unwrap();
+        let switch = Arc::new(FakeSwitch::default());
+        let breaker = Arc::new(ob_antigravity::LaneBreaker::new(
+            Some(switch.clone() as Arc<dyn ob_antigravity::LaneSwitch>),
+            None,
+        ));
+        let provider = make_provider(&upstream).await.with_breaker(breaker);
+        let first = make_account(&credential("tok", 3_600_000));
+        let error = provider
+            .chat(&first, chat_request("m"))
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error.kind, Kind::Banned | Kind::Auth));
+        {
+            let paused = switch.paused.lock().unwrap();
+            assert_eq!(paused.len(), 1, "one alert per pause");
+            assert_eq!(paused[0].account, first.id);
+        }
+
+        let other = second_account();
+        let refusals = [
+            provider.chat(&other, chat_request("m")).await.err(),
+            provider.models(&other).await.err(),
+            provider.quota(&other).await.err(),
+            provider.rotate_credential(&other).await.err(),
+            provider.chat(&first, chat_request("m")).await.err(),
+        ];
+        for refusal in refusals {
+            assert_eq!(refusal.unwrap().code.as_deref(), Some("lane_paused"));
+        }
+        assert_eq!(
+            upstream.requests().len(),
+            1,
+            "nothing may reach Google while paused"
+        );
+        assert_eq!(switch.paused.lock().unwrap().len(), 1);
+
+        switch
+            .resumed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        collect(provider.chat(&other, chat_request("m")).await.unwrap()).await;
+        assert_eq!(upstream.requests().len(), 2);
+    }
+}
+
+/// A ToS flag that arrives as an in-stream error frame trips the breaker as well.
+#[tokio::test]
+async fn an_in_stream_ban_frame_pauses_the_lane() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 200)
+            .header("content-type", "text/event-stream")
+            .chunk(
+                "data: {\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"details\":[{\"reason\":\"TOS_VIOLATION\",\"domain\":\"cloudcode-pa.googleapis.com\"}]}}\n\n",
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let switch = Arc::new(FakeSwitch::default());
+    let breaker = Arc::new(ob_antigravity::LaneBreaker::new(
+        Some(switch.clone() as Arc<dyn ob_antigravity::LaneSwitch>),
+        None,
+    ));
+    let provider = make_provider(&upstream).await.with_breaker(breaker);
+    let mut stream = provider
+        .chat(
+            &make_account(&credential("tok", 3_600_000)),
+            chat_request("m"),
+        )
+        .await
+        .unwrap();
+    while let Some(item) = stream.next().await {
+        if item.is_err() {
+            break;
+        }
+    }
+    assert_eq!(switch.paused.lock().unwrap().len(), 1);
+    let refusal = provider
+        .chat(&second_account(), chat_request("m"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal.code.as_deref(), Some("lane_paused"));
+    assert_eq!(upstream.requests().len(), 1);
+}
+
+/// A pause persisted before a restart keeps the lane closed after it.
+#[tokio::test]
+async fn a_persisted_pause_survives_a_restart() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![stream_fixture()])
+        .await
+        .unwrap();
+    let switch = Arc::new(FakeSwitch::default());
+    let breaker = Arc::new(ob_antigravity::LaneBreaker::new(
+        Some(switch.clone() as Arc<dyn ob_antigravity::LaneSwitch>),
+        Some(ob_antigravity::LaneTrip {
+            account: AccountId("acc-1".to_string()),
+            code: "TOS_VIOLATION".to_string(),
+            at_ms: 0,
+        }),
+    ));
+    let provider = make_provider(&upstream).await.with_breaker(breaker);
+    let refusal = provider
+        .chat(&second_account(), chat_request("m"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal.code.as_deref(), Some("lane_paused"));
+    assert!(upstream.requests().is_empty());
 }

@@ -245,6 +245,7 @@ impl Loginer for AntigravityProvider {
     }
 
     async fn verify(&self, cred: &NewCredential, proxy_url: Option<&str>) -> Result<(), ChatError> {
+        self.breaker.check()?;
         let credential = crate::credential::Credential::from_secret(&cred.secret, &cred.meta)?;
         let client = self.client_for(proxy_url)?;
         let project = crate::onboarding::fetch_project(
