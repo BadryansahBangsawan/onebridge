@@ -812,6 +812,60 @@ async fn a_catalog_miss_on_every_account_tries_each_once_and_reports_model_not_f
     }
 }
 
+/// Live Gemini (round 6): carbon is missing from one account's catalog and the accounts that
+/// have it are cooling. The miss on the one account left must not become the answer: the
+/// client gets the cooling answer with a Retry-After, as when every account cools.
+#[tokio::test]
+async fn a_catalog_miss_while_the_other_accounts_cool_reports_the_cooldown() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.error("a", catalog_miss());
+    for account in ["b", "c"] {
+        provider.error(
+            account,
+            ChatError::new(Kind::RateLimit, "slow down").with_retry_after(Duration::from_secs(60)),
+        );
+    }
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            strategy: Strategy::FillFirst,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = support::router_with(
+        config,
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![
+            support::account("a", "fake"),
+            support::account("b", "fake"),
+            support::account("c", "fake"),
+        ],
+    );
+
+    // The first request cools `b` and `c` for the model.
+    let first = router
+        .chat(&target("m"), &AccountFilter::Any, request("m"))
+        .await
+        .unwrap_err();
+    assert_eq!(first.kind, Kind::RateLimit, "{first:?}");
+
+    // Only `a` is left, and it lacks the model.
+    let error = router
+        .chat(&target("m"), &AccountFilter::Any, request("m"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        provider.called_accounts().last().map(|id| id.0.as_str()),
+        Some("a")
+    );
+    assert_eq!(error.kind, Kind::RateLimit, "{error:?}");
+    assert_eq!(error.code.as_deref(), Some("account_cooling"));
+    let retry_after = error
+        .retry_after
+        .expect("cooling answer carries Retry-After");
+    assert!(retry_after > Duration::from_secs(50), "{retry_after:?}");
+}
+
 #[tokio::test]
 async fn a_provider_without_account_rows_uses_its_shared_account() {
     let provider =

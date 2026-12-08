@@ -17,7 +17,7 @@ use std::{
 
 use bytes::Bytes;
 use futures::Stream;
-use ob_core::{ChatError, ChatEvent, EventStream, FinishReason, Kind};
+use ob_core::{ChatError, ChatEvent, EventStream, FinishReason, Kind, stages};
 use serde_json::Value;
 use tokio::time::{Instant, Sleep, sleep_until};
 
@@ -459,6 +459,7 @@ pub fn events(
         emitted_text: String::new(),
         emitted_reasoning: String::new(),
         saw_frame: false,
+        upstream_chars: 0,
         saw_done: false,
         watchdog: Box::pin(sleep_until(Instant::now() + no_frame_timeout)),
         no_frame_timeout,
@@ -496,6 +497,8 @@ struct Events {
     emitted_text: String,
     emitted_reasoning: String,
     saw_frame: bool,
+    /// Longest answer (text plus thoughts) the upstream has sent so far, released or not.
+    upstream_chars: usize,
     saw_done: bool,
     watchdog: Pin<Box<Sleep>>,
     no_frame_timeout: Duration,
@@ -557,9 +560,23 @@ impl Events {
             || !line.frames.is_empty()
             || !line.activity.is_empty();
         if meaningful {
+            stages::mark("first_frame_ms");
             self.saw_frame = true;
             let deadline = Instant::now() + self.no_frame_timeout;
             self.watchdog.as_mut().reset(deadline);
+        }
+        // Frames are cumulative: growth means the upstream is writing the answer, even while
+        // the identity check or a gate still holds it back from the client.
+        let upstream_chars = line
+            .frames
+            .iter()
+            .map(|frame| frame.text.len() + frame.thoughts.len())
+            .max()
+            .unwrap_or(0);
+        if upstream_chars > self.upstream_chars {
+            self.upstream_chars = upstream_chars;
+            stages::mark("first_text_ms");
+            stages::progress();
         }
         if !self.started {
             if line.answered_model_id.is_empty() && line.answered_model_label.is_empty() {
@@ -972,7 +989,7 @@ impl Stream for Events {
         let this = self.as_mut().get_mut();
         loop {
             if let Some(item) = this.pending.pop_front() {
-                return Poll::Ready(Some(item));
+                return Poll::Ready(Some(released(item)));
             }
             if this.finished {
                 return Poll::Ready(None);
@@ -980,9 +997,11 @@ impl Stream for Events {
             match this.body.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(chunk))) => match this.scanner.push(&chunk) {
                     Ok(values) => {
+                        // Every line of the chunk is handled: a later line can carry the
+                        // rest of the answer and its done marker. Only a finished turn stops.
                         for value in values {
                             this.handle(&value);
-                            if !this.pending.is_empty() || this.finished {
+                            if this.finished {
                                 break;
                             }
                         }
@@ -1017,13 +1036,24 @@ impl Stream for Events {
                 }
             }
             if let Some(item) = this.pending.pop_front() {
-                return Poll::Ready(Some(item));
+                return Poll::Ready(Some(released(item)));
             }
             if this.finished {
                 return Poll::Ready(None);
             }
         }
     }
+}
+
+/// Marks the first answer event that passed every gate (`released_ms`).
+fn released(item: Result<ChatEvent, ChatError>) -> Result<ChatEvent, ChatError> {
+    if matches!(
+        item,
+        Ok(ChatEvent::Delta(_) | ChatEvent::Reasoning(_) | ChatEvent::ToolCall { .. })
+    ) {
+        stages::mark("released_ms");
+    }
+    item
 }
 
 #[cfg(test)]
@@ -1164,6 +1194,44 @@ mod tests {
         Box::pin(futures::stream::iter(
             chunks.into_iter().map(|chunk| Ok(Bytes::from(chunk))),
         ))
+    }
+
+    /// Two JSPB lines can arrive in one network chunk. The line after the one that produced
+    /// an event must still be handled: here it carries the rest of the answer and the done
+    /// marker, and dropping it truncated the answer and failed the turn after the commit.
+    #[tokio::test]
+    async fn two_frames_in_one_chunk_are_both_handled() {
+        let chunk = format!(
+            "{}\n{}\n",
+            line(&inner("954c0abcba24364", "4 Hydrogen", "Hel", "", false)),
+            line(&inner("954c0abcba24364", "4 Hydrogen", "Hello", "", true)),
+        );
+        let events = collect(events(
+            body(vec![chunk]),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            None,
+            false,
+            None,
+            None,
+            true,
+            None,
+            None,
+        ))
+        .await;
+        let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+        assert_eq!(
+            events,
+            vec![
+                ChatEvent::Start {
+                    served_model: "gemini-4-hydrogen".into()
+                },
+                ChatEvent::Delta("Hel".into()),
+                ChatEvent::Delta("lo".into()),
+                ChatEvent::Done(FinishReason::Stop),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1465,6 +1533,92 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// Round 6 (F2): with tools the gate holds every byte until the turn ends, so the router
+    /// sees no delta while the upstream writes. Each new upstream text frame must still be
+    /// reported as progress, so the first-byte budget does not kill a live answer.
+    #[tokio::test(start_paused = true)]
+    async fn held_tool_turn_text_is_reported_as_upstream_progress() {
+        let frames: Vec<String> = [
+            "Let me think",
+            "Let me think about it.",
+            "Let me think about it. Done.",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            format!(
+                "{}\n",
+                line(&inner(
+                    "954c0abcba24364",
+                    "4 Hydrogen",
+                    text,
+                    "",
+                    index == 2
+                ))
+            )
+        })
+        .collect();
+        // One frame every 20 s: the whole turn takes 60 s, longer than the 30 s budget.
+        let paced = futures::StreamExt::then(futures::stream::iter(frames), |frame| async move {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            Ok::<Bytes, ChatError>(Bytes::from(frame))
+        });
+        let mut stream = events(
+            Box::pin(paced),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(180),
+            Some(tool_contract()),
+            false,
+            None,
+            None,
+            true,
+            None,
+            None,
+        );
+        let begin = Instant::now();
+        let stages = ob_core::stages::Stages::new(begin);
+        let mut progress = Vec::new();
+        let first_answer = stages
+            .scope(async {
+                loop {
+                    let item = futures::StreamExt::next(&mut stream)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    progress.push(stages.last_progress().map(|at| at - begin));
+                    if !matches!(item, ChatEvent::Start { .. }) {
+                        return (item, begin.elapsed());
+                    }
+                }
+            })
+            .await;
+        assert!(
+            matches!(first_answer.0, ChatEvent::Delta(_)),
+            "{first_answer:?}"
+        );
+        assert_eq!(
+            first_answer.1,
+            Duration::from_secs(60),
+            "the gate held the text to the end"
+        );
+        // Start came with the first frame at 20 s and already counted as progress; the last
+        // progress is the final frame at 60 s.
+        assert_eq!(
+            progress.first().copied().flatten(),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            stages.last_progress().map(|at| at - begin),
+            Some(Duration::from_secs(60))
+        );
+        let names: Vec<&str> = stages.marks().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(
+            names,
+            vec!["first_frame_ms", "first_text_ms", "released_ms"]
+        );
     }
 
     #[tokio::test]

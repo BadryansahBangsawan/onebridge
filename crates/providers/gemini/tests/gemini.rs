@@ -646,6 +646,49 @@ async fn chat_sends_the_gsb_envelope_and_streams_events() {
     );
 }
 
+/// Round 6: the lead measures Gemini's latency stages on bbserver from these marks (they end
+/// up in the `request.commit` event). Every stage of a served turn is marked, in order.
+#[tokio::test]
+async fn a_served_turn_marks_every_latency_stage() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(
+            300_000,
+            &answer_inner("Hello", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    let stages = ob_core::stages::Stages::new(tokio::time::Instant::now());
+    let events = stages
+        .scope(async {
+            let stream = provider
+                .chat(&account, normal_request("gsb/gemini-4-hydrogen"))
+                .await
+                .unwrap();
+            collect(stream).await
+        })
+        .await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    let names: Vec<&str> = stages.marks().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(
+        names,
+        vec![
+            "prepared_ms",
+            "headers_ms",
+            "first_frame_ms",
+            "first_text_ms",
+            "released_ms"
+        ]
+    );
+    let times: Vec<u64> = stages.marks().into_iter().map(|(_, ms)| ms).collect();
+    assert!(times.windows(2).all(|pair| pair[0] <= pair[1]), "{times:?}");
+    assert!(stages.last_progress().is_some());
+}
+
 #[tokio::test]
 async fn downgrade_is_rejected_before_the_first_delta() {
     let upstream = FakeUpstream::start(vec![

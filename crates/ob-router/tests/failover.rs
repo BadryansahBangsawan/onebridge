@@ -747,3 +747,178 @@ async fn usage_after_the_commit_point_still_reaches_the_client() {
     assert!(matches!(items[2], Ok(ChatEvent::Usage(_))));
     assert_eq!(event(items[3].clone()), event(done()));
 }
+
+/// Answers like Gemini with a gate: `Start`, then upstream text that the provider holds back
+/// (reported through `ob_core::stages::progress`) every `every`, `frames` times, then the
+/// released delta. With `stall_after` the stream stops making progress after that many
+/// frames and never answers.
+struct GatedUpstream {
+    every: Duration,
+    frames: u32,
+    stall_after: Option<u32>,
+}
+
+#[async_trait::async_trait]
+impl Provider for GatedUpstream {
+    fn id(&self) -> &str {
+        "fake"
+    }
+
+    async fn models(&self, _acc: &ob_core::Account) -> Result<Vec<ob_core::Model>, ChatError> {
+        Ok(Vec::new())
+    }
+
+    async fn chat(
+        &self,
+        _acc: &ob_core::Account,
+        _req: ChatRequest,
+    ) -> Result<ob_core::EventStream, ChatError> {
+        let (every, frames, stall_after) = (self.every, self.frames, self.stall_after);
+        let steps = futures::stream::unfold(0u32, move |step| async move {
+            if step == 0 {
+                return Some((Some(start()), 1));
+            }
+            if stall_after.is_some_and(|limit| step > limit) {
+                futures::future::pending::<()>().await;
+            }
+            tokio::time::sleep(every).await;
+            if step <= frames {
+                ob_core::stages::progress();
+                return Some((None, step + 1));
+            }
+            if step == frames + 1 {
+                return Some((Some(delta()), step + 1));
+            }
+            if step == frames + 2 {
+                return Some((Some(done()), step + 1));
+            }
+            None
+        });
+        Ok(Box::pin(futures::StreamExt::filter_map(
+            steps,
+            |item| async move { item },
+        )))
+    }
+
+    async fn quota(&self, _acc: &ob_core::Account) -> Result<ob_core::Quota, ChatError> {
+        Ok(ob_core::Quota::default())
+    }
+}
+
+fn gated_router(upstream: GatedUpstream) -> Arc<Router> {
+    let (router, _) = support::router_with(
+        RouterConfig::default(),
+        vec![Arc::new(upstream) as Arc<dyn Provider>],
+        vec![support::account("a", "fake")],
+    );
+    router
+}
+
+/// Gemini holds text behind its stock-apology and tool gates, so the first released delta
+/// can come long after the upstream started answering. A frame-producing upstream is alive:
+/// the first-byte budget (30 s default) must not kill it.
+#[tokio::test(start_paused = true)]
+async fn upstream_progress_before_the_first_delta_keeps_the_attempt_alive() {
+    // Text frames every 5 s for 50 s before the first released delta.
+    let router = gated_router(GatedUpstream {
+        every: Duration::from_secs(5),
+        frames: 10,
+        stall_after: None,
+    });
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    assert!(routed.upstream_ms >= 50_000, "{}", routed.upstream_ms);
+    let items = support::collect(routed.stream).await;
+    assert!(
+        items
+            .iter()
+            .any(|item| matches!(item, Ok(ChatEvent::Delta(_))))
+    );
+}
+
+/// Progress only extends the budget from the newest frame: an upstream that goes quiet
+/// before answering still times out one budget after its last frame.
+#[tokio::test(start_paused = true)]
+async fn an_upstream_that_stops_progressing_still_times_out() {
+    let router = gated_router(GatedUpstream {
+        every: Duration::from_secs(5),
+        frames: 10,
+        stall_after: Some(4),
+    });
+    let started = tokio::time::Instant::now();
+    let error = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("upstream_first_byte_timeout"));
+    // Last progress at 20 s, default budget 30 s.
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(50) && waited < Duration::from_secs(51),
+        "{waited:?}"
+    );
+}
+
+/// Round 6: a first-byte timeout or another failure on the stream (after the provider call
+/// returned) left no `request.failover` event, so the request timeline showed a 30 s attempt
+/// with no reason. The router reports it, with the failed attempt's stage marks.
+#[tokio::test(start_paused = true)]
+async fn a_failure_on_the_stream_is_reported_as_a_failover_event() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start()]);
+    provider.hold("a");
+    // Two Upstream failures would trip the stall stop; a substitution is a Quota failure.
+    provider.script(
+        "b",
+        vec![
+            start(),
+            Err(ChatError::new(Kind::Quota, "served another model").with_code("model_substitution")),
+        ],
+    );
+    provider.ok("c");
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            strategy: Strategy::FillFirst,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, sink) = router_for(config, Arc::clone(&provider), &["a", "b", "c"]);
+    let mut req = request();
+    req.extra.insert(
+        ob_router::REQUEST_ID_EXTRA.to_string(),
+        serde_json::json!("req-1"),
+    );
+
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, req)
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "c");
+    let failovers: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter(|event| event.kind == "request.failover")
+        .collect();
+    let codes: Vec<_> = failovers
+        .iter()
+        .map(|event| event.data["code"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(
+        codes,
+        vec!["upstream_first_byte_timeout", "model_substitution"]
+    );
+    assert!(
+        failovers
+            .iter()
+            .all(|event| event.request_id.as_deref() == Some("req-1"))
+    );
+    assert!(
+        failovers[0].data["call_ms"].is_u64(),
+        "{:?}",
+        failovers[0].data
+    );
+}

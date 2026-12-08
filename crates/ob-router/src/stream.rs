@@ -19,6 +19,9 @@ pub struct Routed {
     pub select_ms: u64,
     /// Milliseconds from the provider call to the commit event (first answer).
     pub upstream_ms: u64,
+    /// Where the serving attempt's provider time went, in milliseconds after the provider
+    /// call started: `call_ms` (the call returned its stream) plus the provider's own marks.
+    pub stages: Vec<(&'static str, u64)>,
     /// System prompt applied to the serving attempt, `(prompt_id, version)` (PRD §5.16).
     pub prompt: Option<(String, i64)>,
     pub stream: EventStream,
