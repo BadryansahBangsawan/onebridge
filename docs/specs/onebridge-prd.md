@@ -1,6 +1,6 @@
 # PRD: OneBridge — satu binary, satu dashboard untuk semua bridge AI
 
-Status: disetujui owner, belum mulai implementasi · Tanggal: 2026-12-06, diperbarui 2026-12-07 · Repo: `badrylabs/onebridge` (private) · Folder kerja: `bridge/OneBrige` · Sumber pembanding: `bridge/remake-to-one-bridge/`
+Status: disetujui owner, belum mulai implementasi · Tanggal: 2026-12-06, diperbarui 2026-12-07 · Repo: `BadryansahBangsawan/onebridge` (dipindah dari org `badrylabs` 2026-12-08) (private) · Folder kerja: `bridge/OneBrige` · Sumber pembanding: `bridge/remake-to-one-bridge/`
 
 Isi: 1 Masalah · 2 Tujuan · 3 Bukan tujuan · 4 Pengguna · 5 Arsitektur · 6 API · 7 Dashboard · 8 Data dan keamanan · 9 Migrasi · 10 Tahapan · 11 Risiko · 12 Metrik · 13 Keputusan
 
@@ -716,7 +716,7 @@ Perkiraan dihitung untuk owner + agent paruh waktu: total sekitar 7–9 minggu s
 3. **Fitur OFM lain** (token saver, Headroom, account channel): tidak dibawa.
 4. **Port**: `20140`, berdampingan dengan service lama selama migrasi.
 5. **Command Code**: provider `commandcode` jalan di bbserver.
-6. **Repo**: `badrylabs/onebridge`, private, tanpa lisensi publik (lihat §11 Lisensi).
+6. **Repo**: `BadryansahBangsawan/onebridge` (sejak 2026-12-08; sebelumnya org `badrylabs`), private, tanpa lisensi publik (lihat §11 Lisensi).
 7. **Target deploy**: bbserver (Debian 12, x86_64, 2 vCPU / 4 GB RAM, swap sudah terpakai, jadi RAM idle kecil penting) sebagai instance utama, ditambah Mac (LaunchAgent) untuk agy dan egress freecode.
 8. **Akses publik**: tidak ada hostname API publik. `/v1/*`, `/p/*`, `/mcp` loopback-only di bbserver; 9router memanggil `127.0.0.1:20140`. Hanya dashboard `onebridge.badry.engineer` yang publik lewat Cloudflare Tunnel + Access (email owner) + admin key. Peer Mac → bbserver `/api/admin` memakai service token Access + admin key, keduanya disegel.
 9. **`/readyz`**: proses siap melayani (DB terbuka, router terbangun, HTTP up); tidak bergantung pada kesehatan provider/akun, supaya akun yang cooldown tidak memicu rollback deploy.
