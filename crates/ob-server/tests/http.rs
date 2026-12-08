@@ -856,6 +856,82 @@ async fn failover_before_commit_then_post_commit_error() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
     assert!(body.contains("\"code\":\"upstream_error\""), "{body}");
 }
+
+#[tokio::test]
+async fn request_detail_has_a_per_attempt_path_and_offsets() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Error(ChatError::new(Kind::Quota, "out of quota")),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![
+                account("fake", "a", 10, None),
+                account("fake", "b", 0, None),
+            ],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let detail = loop {
+        let (status, list) = admin_call(&harness, Method::GET, "/api/admin/requests", None).await;
+        assert_eq!(status, StatusCode::OK);
+        if let Some(id) = list["items"][0]["id"].as_str() {
+            let (status, value) = admin_call(
+                &harness,
+                Method::GET,
+                &format!("/api/admin/requests/{id}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{value}");
+            // Wait until both attempt events and the commit are in the detail.
+            if value["path"].as_array().is_some_and(|path| path.len() == 2) {
+                break value;
+            }
+        }
+        assert!(Instant::now() < deadline, "request detail never completed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let path = detail["path"].as_array().unwrap();
+    assert_eq!(path[0]["provider"], "fake");
+    assert!(path[0]["account_id"].as_str().unwrap().starts_with("acc_"));
+    assert_eq!(path[0]["account_name"], "a");
+    assert_eq!(path[0]["model"], "model");
+    assert_eq!(path[0]["outcome"], "failed");
+    assert_eq!(path[0]["code"], "quota");
+    assert_eq!(path[1]["account_name"], "b");
+    assert_eq!(path[1]["outcome"], "served");
+    assert!(path[1]["code"].is_null());
+    assert!(path[1]["duration_ms"].as_i64().unwrap() >= 0);
+
+    let timeline = detail["timeline"].as_array().unwrap();
+    let kinds: Vec<&str> = timeline
+        .iter()
+        .filter_map(|item| item["kind"].as_str())
+        .collect();
+    for kind in [
+        "received", "attempt", "failover", "commit", "routed", "done",
+    ] {
+        assert!(kinds.contains(&kind), "timeline lacks {kind}: {kinds:?}");
+    }
+    assert!(timeline.iter().all(|item| item["offset_ms"].is_i64()));
+    assert_eq!(timeline[0]["kind"], "received");
+    let attempt = timeline
+        .iter()
+        .find(|item| item["kind"] == "attempt")
+        .unwrap();
+    assert_eq!(attempt["model"], "model");
+}
+
 #[tokio::test]
 async fn strict_unknown_model_is_404_and_scope_denial_is_400() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));

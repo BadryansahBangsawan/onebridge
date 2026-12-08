@@ -2779,34 +2779,11 @@ impl Surface {
         let accounts = self.account_names();
         let keys = self.key_names();
         let mut value = request_row_json(&row, &keys, &accounts);
-        let timeline: Vec<Value> = self
-            .inner
-            .store
-            .events_for_request(id)?
-            .into_iter()
-            .filter_map(|event| {
-                let kind = match event.kind.as_str() {
-                    "request.attempt" => "attempt",
-                    "request.failover" => "failover",
-                    "request.commit" => "commit",
-                    "request.error" => "error",
-                    "request.done" => "done",
-                    _ => return None,
-                };
-                let account = event.account_id.as_ref().map(|id| id.0.clone());
-                json!({
-                    "ts_ms": event.ts_ms,
-                    "kind": kind,
-                    "provider": event.provider,
-                    "account_id": account,
-                    "account_name": account.as_ref().and_then(|id| accounts.get(id)).cloned(),
-                    "message": event.message,
-                    "code": event.data.get("code").cloned(),
-                })
-                .into()
-            })
-            .collect();
-        value["timeline"] = Value::Array(timeline);
+        let events = self.inner.store.events_for_request(id)?;
+        // The row is written when the request ends, so the log's `duration_ms` gives its start.
+        let start_ms = row.ts_ms.saturating_sub(i64::from(row.duration_ms));
+        value["timeline"] = request_timeline(&row, &events, start_ms, &accounts);
+        value["path"] = request_path(&events, &accounts);
         Ok(value)
     }
 
@@ -5003,7 +4980,11 @@ impl Provider for TrackingProvider {
                         account_id: Some(account.id.clone()),
                         request_id: Some(id.clone()),
                         message: format!("attempt on {} failed: {}", account.name, error.message),
-                        data: json!({"code": error.envelope_code(), "model": model}),
+                        data: json!({
+                            "code": error.envelope_code(),
+                            "class": ob_router::class_of(&error).map(|class| class.as_str()),
+                            "model": model,
+                        }),
                     });
                 }
                 Err(error)
@@ -5135,6 +5116,221 @@ struct PeerBody {
     #[serde(default)]
     cf_client_secret: Option<String>,
 }
+
+/// One `requests` row as the dashboard sees it (observe contract).
+/// The Logs side panel's per-attempt timeline (dashboard v3 A4): the stored request events
+/// plus `received`, `routed` (from the commit) and `first_token` (from TTFT), each with its
+/// offset from the request start and the model the attempt used where known.
+fn request_timeline(
+    row: &ob_store::RequestLog,
+    events: &[Event],
+    start_ms: i64,
+    accounts: &HashMap<String, String>,
+) -> Value {
+    let mut items: Vec<(i64, Value)> = Vec::with_capacity(events.len() + 3);
+    items.push((
+        start_ms,
+        json!({
+            "ts_ms": start_ms,
+            "offset_ms": 0,
+            "kind": "received",
+            "provider": row.provider,
+            "account_id": row.account_id.as_ref().map(|id| id.0.clone()),
+            "account_name": row
+                .account_id
+                .as_ref()
+                .and_then(|id| accounts.get(&id.0))
+                .cloned(),
+            "model": row.model,
+            "message": "request received",
+            "code": Value::Null,
+        }),
+    ));
+    for event in events {
+        let kind = match event.kind.as_str() {
+            "request.attempt" => "attempt",
+            "request.failover" => "failover",
+            "request.commit" => "commit",
+            "request.error" => "error",
+            "request.done" => "done",
+            _ => continue,
+        };
+        let account = event.account_id.as_ref().map(|id| id.0.clone());
+        let model = if event.kind == "request.commit" {
+            row.routed_model.clone()
+        } else {
+            event
+                .data
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        items.push((
+            event.ts_ms,
+            json!({
+                "ts_ms": event.ts_ms,
+                "offset_ms": (event.ts_ms - start_ms).max(0),
+                "kind": kind,
+                "provider": event.provider,
+                "account_id": account,
+                "account_name": account.as_ref().and_then(|id| accounts.get(id)).cloned(),
+                "model": model,
+                "message": event.message,
+                "code": event.data.get("code").cloned(),
+            }),
+        ));
+        // `routed` names the same moment as `commit` for the v3 timeline; older clients keep
+        // reading `commit` unchanged.
+        if event.kind == "request.commit" {
+            items.push((
+                event.ts_ms,
+                json!({
+                    "ts_ms": event.ts_ms,
+                    "offset_ms": (event.ts_ms - start_ms).max(0),
+                    "kind": "routed",
+                    "provider": event.provider,
+                    "account_id": account,
+                    "account_name": account.as_ref().and_then(|id| accounts.get(id)).cloned(),
+                    "model": row.routed_model,
+                    "message": event.message,
+                    "code": Value::Null,
+                }),
+            ));
+        }
+    }
+    if let Some(ttft) = row.ttft_ms {
+        let ts = start_ms + i64::from(ttft);
+        items.push((
+            ts,
+            json!({
+                "ts_ms": ts,
+                "offset_ms": i64::from(ttft),
+                "kind": "first_token",
+                "provider": row.provider,
+                "account_id": row.account_id.as_ref().map(|id| id.0.clone()),
+                "account_name": row
+                    .account_id
+                    .as_ref()
+                    .and_then(|id| accounts.get(&id.0))
+                    .cloned(),
+                "model": row.served_model.clone().or(row.routed_model.clone()),
+                "message": "first token",
+                "code": Value::Null,
+            }),
+        ));
+    }
+    items.sort_by_key(|(ts, _)| *ts);
+    Value::Array(items.into_iter().map(|(_, value)| value).collect())
+}
+
+/// The routing-path chips (dashboard v3 A4): every account attempt in order, the failed ones
+/// with their class, the served one, and chain steps that were skipped before an attempt.
+fn request_path(events: &[Event], accounts: &HashMap<String, String>) -> Value {
+    struct Attempt {
+        provider: Option<String>,
+        account_id: Option<String>,
+        model: Option<String>,
+        outcome: &'static str,
+        code: Option<String>,
+        started_ms: i64,
+        duration_ms: i64,
+    }
+    let mut path: Vec<Attempt> = Vec::new();
+    let mut open: Option<usize> = None;
+    for event in events {
+        match event.kind.as_str() {
+            "request.attempt" => {
+                path.push(Attempt {
+                    provider: event.provider.clone(),
+                    account_id: event.account_id.as_ref().map(|id| id.0.clone()),
+                    model: event
+                        .data
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    outcome: "failed",
+                    code: None,
+                    started_ms: event.ts_ms,
+                    duration_ms: 0,
+                });
+                open = Some(path.len() - 1);
+            }
+            "request.failover" => {
+                if let Some(index) = open.take() {
+                    let attempt = &mut path[index];
+                    attempt.code = failover_code(event);
+                    attempt.duration_ms = (event.ts_ms - attempt.started_ms).max(0);
+                }
+            }
+            "request.commit" => {
+                if let Some(index) = open.take() {
+                    let attempt = &mut path[index];
+                    attempt.outcome = "served";
+                    attempt.code = None;
+                    attempt.duration_ms = (event.ts_ms - attempt.started_ms).max(0);
+                }
+            }
+            "combo.step_skipped" | "auto.step_skipped" => {
+                path.push(Attempt {
+                    provider: None,
+                    account_id: None,
+                    model: event
+                        .data
+                        .get("step")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    outcome: "skipped",
+                    code: event
+                        .data
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    started_ms: event.ts_ms,
+                    duration_ms: 0,
+                });
+            }
+            _ => {}
+        }
+    }
+    Value::Array(
+        path.into_iter()
+            .map(|attempt| {
+                json!({
+                    "provider": attempt.provider,
+                    "account_id": attempt.account_id,
+                    "account_name": attempt
+                        .account_id
+                        .as_ref()
+                        .and_then(|id| accounts.get(id))
+                        .cloned(),
+                    "model": attempt.model,
+                    "outcome": attempt.outcome,
+                    "code": attempt.code,
+                    "duration_ms": attempt.duration_ms,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The contract class of a failed attempt. New events carry `class`; events written before
+/// dashboard v3 are mapped from their envelope code.
+fn failover_code(event: &Event) -> Option<String> {
+    if let Some(class) = event.data.get("class").and_then(Value::as_str) {
+        return Some(class.to_string());
+    }
+    let code = event.data.get("code").and_then(Value::as_str)?;
+    let class = match code {
+        "quota_exhausted" => "quota",
+        "rate_limited" => "rate_limit",
+        "model_at_capacity" => "capacity",
+        "upstream_auth" | "upstream_account_banned" => "auth",
+        other if other.starts_with("upstream") => "server_error",
+        _ => return None,
+    };
+    Some(class.to_string())
+}
+
 pub(crate) fn request_row_json(
     row: &ob_store::RequestLog,
     keys: &HashMap<String, String>,

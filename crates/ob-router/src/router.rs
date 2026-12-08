@@ -22,6 +22,7 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use crate::{
+    REQUEST_ID_EXTRA,
     admission::{self, Admission, AdmitError},
     alias::{Alias, AliasKind, Aliases},
     auto::{
@@ -706,6 +707,11 @@ impl Router {
         let combos = self.combos.load_full();
         let gone = self.gone.load();
         let aliases = self.aliases.load();
+        let request_id = request
+            .extra
+            .get(REQUEST_ID_EXTRA)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
         let mut last_error: Option<ChatError> = None;
         let mut attempts = 0usize;
         let total = ordered.len();
@@ -721,6 +727,7 @@ impl Router {
                             step,
                             "unresolved",
                             &error.envelope_code(),
+                            request_id.as_deref(),
                         );
                         continue;
                     }
@@ -732,6 +739,7 @@ impl Router {
                     step,
                     "gone",
                     "model_gone",
+                    request_id.as_deref(),
                 );
                 continue;
             }
@@ -768,6 +776,7 @@ impl Router {
                             step,
                             ordered.get(index + 1).map(String::as_str),
                             &error,
+                            request_id.as_deref(),
                         );
                     }
                 }
@@ -786,6 +795,7 @@ impl Router {
         step: &str,
         reason: &str,
         detail: &str,
+        request_id: Option<&str>,
     ) {
         self.events.emit(Event {
             ts_ms: now_ms(),
@@ -793,7 +803,7 @@ impl Router {
             kind: kind.to_string(),
             provider: None,
             account_id: None,
-            request_id: None,
+            request_id: request_id.map(str::to_string),
             message: format!("chain `{chain}` skips step `{step}` ({reason})"),
             data: json!({
                 "chain": chain,
@@ -814,6 +824,7 @@ impl Router {
         from: &str,
         to: Option<&str>,
         error: &ChatError,
+        request_id: Option<&str>,
     ) {
         let class = class_of(error);
         self.events.emit(Event {
@@ -822,7 +833,7 @@ impl Router {
             kind: "combo.step_over".to_string(),
             provider: None,
             account_id: None,
-            request_id: None,
+            request_id: request_id.map(str::to_string),
             message: format!("combo `{chain}` steps over `{from}` ({})", error.message),
             data: json!({
                 "chain": chain,
