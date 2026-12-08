@@ -54,8 +54,13 @@ pub(crate) struct Inner {
     clients: StdMutex<HashMap<String, reqwest::Client>>,
     catalog: StdMutex<CatalogCache>,
     pub(crate) sessions: StdMutex<HashMap<String, String>>,
+    pub(crate) opencode_pacer: crate::opencode::OpencodePacer,
+    opencode_cooldowns: StdMutex<HashMap<String, tokio::time::Instant>>,
     probe_enabled: AtomicBool,
 }
+
+/// Cap on tracked per-model OpenCode cooldown entries so memory stays bounded.
+const MAX_OPENCODE_COOLDOWNS: usize = 256;
 
 /// The free lane provider. Cloning is cheap; every clone shares catalog and sessions.
 #[derive(Clone)]
@@ -73,6 +78,10 @@ impl FreelaneProvider {
             .with_code("bad_http_config")
         })?;
         let probe_enabled = AtomicBool::new(config.probe_enabled);
+        let opencode_pacer = crate::opencode::OpencodePacer::new(
+            config.opencode_max_concurrency,
+            config.opencode_min_interval,
+        );
         Ok(Self {
             inner: Arc::new(Inner {
                 cfg: config,
@@ -80,6 +89,8 @@ impl FreelaneProvider {
                 clients: StdMutex::new(HashMap::new()),
                 catalog: StdMutex::new(CatalogCache::default()),
                 sessions: StdMutex::new(HashMap::new()),
+                opencode_pacer,
+                opencode_cooldowns: StdMutex::new(HashMap::new()),
                 probe_enabled,
             }),
         })
@@ -355,6 +366,48 @@ impl Inner {
             .opencode
             .as_ref()
             .is_some_and(|list| list.iter().any(|model| model.id == prefixed))
+    }
+
+    pub(crate) fn active_opencode_cooldown(&self, bare: &str) -> Option<Duration> {
+        let now = tokio::time::Instant::now();
+        let mut cooldowns = self
+            .opencode_cooldowns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let until = *cooldowns.get(bare)?;
+        if until > now {
+            Some(until.saturating_duration_since(now))
+        } else {
+            cooldowns.remove(bare);
+            None
+        }
+    }
+
+    pub(crate) fn record_opencode_cooldown(&self, bare: &str, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let until = now + duration;
+        let mut cooldowns = self
+            .opencode_cooldowns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cooldowns.retain(|_, deadline| *deadline > now);
+        if !cooldowns.contains_key(bare)
+            && cooldowns.len() >= MAX_OPENCODE_COOLDOWNS
+            && let Some(evicted) = cooldowns.keys().next().cloned()
+        {
+            cooldowns.remove(&evicted);
+        }
+        cooldowns.insert(bare.to_string(), until);
+    }
+
+    pub(crate) fn clear_opencode_cooldown(&self, bare: &str) {
+        self.opencode_cooldowns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(bare);
     }
 
     /// Models the picker shows: probe failures are hidden only while probing is enabled.

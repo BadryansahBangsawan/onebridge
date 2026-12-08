@@ -119,7 +119,7 @@ async fn a_quota_429_clamps_retry_after_and_never_invents_one() {
             0,
         );
     let bare = ob_core::testkit::Fixture::new("POST", "/oc/chat/completions", 429)
-        .request_body(json!({ "model": "big-pickle" }))
+        .request_body(json!({ "model": "iceman-free" }))
         .chunk(
             json!({"error": {"type": "FreeUsageLimitError"}}).to_string(),
             0,
@@ -137,7 +137,7 @@ async fn a_quota_429_clamps_retry_after_and_never_invents_one() {
     );
 
     let error =
-        common::expect_error(&provider, &account, common::request("opencode/big-pickle")).await;
+        common::expect_error(&provider, &account, common::request("opencode/iceman-free")).await;
     assert_eq!(error.kind, Kind::Quota);
     assert_eq!(error.retry_after, None);
 }
@@ -379,4 +379,269 @@ async fn every_listed_model_and_bare_alias_routes_to_its_exact_upstream_wire_id(
             "alias `{alias}`: {events:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_burst_429_opens_a_short_per_model_cooldown_honouring_retry_after() {
+    let big_pickle_429 = ob_core::testkit::Fixture::new("POST", "/oc/chat/completions", 429)
+        .header("retry-after-ms", "120")
+        .request_body(json!({ "model": "big-pickle" }))
+        .chunk(
+            json!({"error": {"type": "error", "message": "Too many requests"}}).to_string(),
+            0,
+        );
+    let big_pickle_ok = common::sse_fixture("POST", "/oc/chat/completions", "big-pickle");
+    let iceman_ok = common::sse_fixture("POST", "/oc/chat/completions", "iceman-free");
+    let kilo_ok = common::sse_fixture("POST", "/chat/completions", "kilo-auto/free");
+    let hy4_429_no_header = ob_core::testkit::Fixture::new("POST", "/oc/chat/completions", 429)
+        .request_body(json!({ "model": "hy4-flash-free" }))
+        .chunk(
+            json!({"error": {"type": "error", "message": "Too many requests"}}).to_string(),
+            0,
+        );
+    let hy4_ok = common::sse_fixture("POST", "/oc/chat/completions", "hy4-flash-free");
+    let flint_429_zero = ob_core::testkit::Fixture::new("POST", "/oc/chat/completions", 429)
+        .header("retry-after", "0")
+        .request_body(json!({ "model": "flint-40b-free" }))
+        .chunk(
+            json!({"error": {"type": "error", "message": "Try again now"}}).to_string(),
+            0,
+        );
+    let flint_ok = common::sse_fixture("POST", "/oc/chat/completions", "flint-40b-free");
+
+    let upstream = FakeUpstream::start(vec![
+        big_pickle_429,
+        big_pickle_ok,
+        iceman_ok,
+        kilo_ok,
+        hy4_429_no_header,
+        hy4_ok,
+        flint_429_zero,
+        flint_ok,
+    ])
+    .await
+    .unwrap();
+    let mut config = common::config(upstream.base_url());
+    config.opencode_min_interval = std::time::Duration::ZERO;
+    config.opencode_rate_limit_cooldown = std::time::Duration::from_millis(80);
+    let provider = ob_freelane::FreelaneProvider::new(config).unwrap();
+    let account = common::account(&provider);
+
+    // 1. 429 with retry-after-ms opens a short per-model cooldown (RateLimit, not Auth/Quota).
+    let error =
+        common::expect_error(&provider, &account, common::request("opencode/big-pickle")).await;
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert_eq!(
+        error.retry_after,
+        Some(std::time::Duration::from_millis(120))
+    );
+    let after_first_429 = upstream.requests().len();
+
+    // 2. Immediate retry for the same model (prefixed or bare) fails fast without hitting upstream.
+    for same in ["opencode/big-pickle", "big-pickle"] {
+        let cooling = common::expect_error(&provider, &account, common::request(same)).await;
+        assert_eq!(cooling.kind, Kind::RateLimit, "cooling error for {same}");
+        assert!(
+            cooling.retry_after.is_some_and(|d| !d.is_zero()),
+            "cooling error must report remaining retry_after"
+        );
+    }
+    assert_eq!(
+        upstream.requests().len(),
+        after_first_429,
+        "cooled-down model must fail fast locally"
+    );
+
+    // 3. Another OpenCode model AND Kilo still succeed (cooldown is per-model, not account-wide).
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("opencode/iceman-free"))
+            .await
+            .expect("other opencode model must not be blocked"),
+    )
+    .await;
+    assert!(events.iter().all(Result::is_ok));
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("kilo-auto/free"))
+            .await
+            .expect("kilo must not be blocked by opencode 429"),
+    )
+    .await;
+    assert!(events.iter().all(Result::is_ok));
+
+    // 4. Once big-pickle's Retry-After expires, it succeeds again.
+    tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("opencode/big-pickle"))
+            .await
+            .expect("model must recover once cooldown expires"),
+    )
+    .await;
+    assert!(events.iter().all(Result::is_ok));
+
+    // 5. A burst 429 without Retry-After uses the short fallback cooldown and recovers after it.
+    let error = common::expect_error(
+        &provider,
+        &account,
+        common::request("opencode/hy4-flash-free"),
+    )
+    .await;
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert_eq!(
+        error.retry_after,
+        Some(std::time::Duration::from_millis(80))
+    );
+    let before_cooled_hy4 = upstream.requests().len();
+    let cooling = common::expect_error(
+        &provider,
+        &account,
+        common::request("opencode/hy4-flash-free"),
+    )
+    .await;
+    assert_eq!(cooling.kind, Kind::RateLimit);
+    assert_eq!(upstream.requests().len(), before_cooled_hy4);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("opencode/hy4-flash-free"))
+            .await
+            .expect("hy4-flash-free must recover after fallback cooldown"),
+    )
+    .await;
+    assert!(events.iter().all(Result::is_ok));
+
+    // 6. Retry-After: 0 means lift immediately (no cooldown recorded).
+    let error = common::expect_error(
+        &provider,
+        &account,
+        common::request("opencode/flint-40b-free"),
+    )
+    .await;
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert_eq!(error.retry_after, Some(std::time::Duration::ZERO));
+    let events = common::collect(
+        provider
+            .chat(&account, common::request("opencode/flint-40b-free"))
+            .await
+            .expect("retry-after: 0 must not block the immediate next request"),
+    )
+    .await;
+    assert!(events.iter().all(Result::is_ok));
+}
+
+#[tokio::test]
+async fn opencode_burst_is_paced_by_concurrency_and_min_interval_without_blocking_kilo() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let oc_starts: Arc<Mutex<Vec<std::time::Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let kilo_done_at: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+
+    let in_flight_s = Arc::clone(&in_flight);
+    let peak_s = Arc::clone(&peak_in_flight);
+    let oc_starts_s = Arc::clone(&oc_starts);
+    let kilo_done_s = Arc::clone(&kilo_done_at);
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let in_flight = Arc::clone(&in_flight_s);
+            let peak = Arc::clone(&peak_s);
+            let oc_starts = Arc::clone(&oc_starts_s);
+            let kilo_done = Arc::clone(&kilo_done_s);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let is_oc = head.starts_with("POST /oc/chat/completions");
+                if is_oc {
+                    let now_in = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now_in, Ordering::SeqCst);
+                    oc_starts.lock().unwrap().push(std::time::Instant::now());
+                    // Hold headers for 25 ms so an unpaced burst would overlap.
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                let body = "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+                if is_oc {
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                } else {
+                    *kilo_done.lock().unwrap() = Some(std::time::Instant::now());
+                }
+            });
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let mut config = common::config(&base);
+    config.opencode_max_concurrency = 1;
+    config.opencode_min_interval = std::time::Duration::from_millis(45);
+    let provider = ob_freelane::FreelaneProvider::new(config).unwrap();
+    let account = common::account(&provider);
+
+    let models = [
+        "opencode/big-pickle",
+        "opencode/iceman-free",
+        "opencode/hy4-flash-free",
+        "opencode/flint-40b-free",
+        "opencode/beam-free",
+    ];
+    let mut set = tokio::task::JoinSet::new();
+    for model in models {
+        let p = provider.clone();
+        let a = account.clone();
+        set.spawn(async move {
+            let stream = p.chat(&a, common::request(model)).await.unwrap();
+            let events = common::collect(stream).await;
+            assert!(events.iter().all(Result::is_ok), "{model}: {events:?}");
+        });
+    }
+    let kilo_task = {
+        let p = provider.clone();
+        let a = account.clone();
+        tokio::spawn(async move {
+            let stream = p.chat(&a, common::request("kilo-auto/free")).await.unwrap();
+            let events = common::collect(stream).await;
+            assert!(events.iter().all(Result::is_ok));
+        })
+    };
+    while let Some(res) = set.join_next().await {
+        res.unwrap();
+    }
+    kilo_task.await.unwrap();
+    server.abort();
+
+    assert_eq!(
+        peak_in_flight.load(Ordering::SeqCst),
+        1,
+        "OpenCode requests must not overlap beyond opencode_max_concurrency"
+    );
+    let starts = oc_starts.lock().unwrap();
+    assert_eq!(starts.len(), models.len());
+    for pair in starts.windows(2) {
+        let gap = pair[1].saturating_duration_since(pair[0]);
+        assert!(
+            gap >= std::time::Duration::from_millis(38),
+            "expected >=45ms dispatch gap (38ms tolerance), got {gap:?}"
+        );
+    }
+    let kilo_at = kilo_done_at.lock().unwrap().expect("kilo completed");
+    assert!(
+        kilo_at < *starts.last().unwrap(),
+        "Kilo must not wait behind the OpenCode burst pacer"
+    );
 }

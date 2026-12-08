@@ -129,6 +129,17 @@ impl super::provider::Inner {
         let client = self.client_for(acc)?;
         let (target, upstream_model, suffix_effort) = self.resolve_target(&request.model)?;
         let upstream_model = upstream_model.to_string();
+        if target == Target::OpenCode
+            && let Some(remaining) = self.active_opencode_cooldown(&upstream_model)
+        {
+            return Err(ChatError::new(
+                Kind::RateLimit,
+                format!("opencode model `{upstream_model}` is cooling down after a 429"),
+            )
+            .with_code("rate_limited")
+            .with_status(429)
+            .with_retry_after(remaining));
+        }
         if request.reasoning_effort.is_none()
             && let Some(effort) = suffix_effort
         {
@@ -157,8 +168,14 @@ impl super::provider::Inner {
             )
         })?;
 
+        let pace_permit = if target == Target::OpenCode {
+            Some(self.opencode_pacer.acquire().await?)
+        } else {
+            None
+        };
         let response =
             send_with_header_timeout(&client, upstream, self.cfg.http.header_timeout).await?;
+        drop(pace_permit);
         let status = response.status().as_u16();
         if !(200..300).contains(&status) {
             let headers = response.headers().clone();
@@ -166,9 +183,28 @@ impl super::provider::Inner {
                 .await
                 .unwrap_or_default();
             return Err(match target {
-                Target::OpenCode => error::map_upstream(status, &headers, &raw),
+                Target::OpenCode => {
+                    let mut mapped = error::map_upstream(status, &headers, &raw);
+                    if status == 429 {
+                        if mapped.kind == Kind::RateLimit
+                            && mapped.retry_after.is_none()
+                            && !self.cfg.opencode_rate_limit_cooldown.is_zero()
+                        {
+                            mapped = mapped.with_retry_after(self.cfg.opencode_rate_limit_cooldown);
+                        }
+                        if let Some(cooldown) = mapped.retry_after
+                            && !cooldown.is_zero()
+                        {
+                            self.record_opencode_cooldown(&upstream_model, cooldown);
+                        }
+                    }
+                    mapped
+                }
                 Target::Kilo => error::map_kilo(status, &headers, &raw),
             });
+        }
+        if target == Target::OpenCode {
+            self.clear_opencode_cooldown(&upstream_model);
         }
         Ok(stream::events_from_response(
             response,
