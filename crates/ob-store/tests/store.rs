@@ -160,11 +160,11 @@ fn migrations_apply_once_and_file_modes_are_0600() {
         })
         .expect("count")
     };
-    assert_eq!(count(&db), 9);
+    assert_eq!(count(&db), 10);
 
     let (store, _) = open_store(dir.path());
     store.close().expect("close");
-    assert_eq!(count(&db), 9, "reopen must not re-apply migrations");
+    assert_eq!(count(&db), 10, "reopen must not re-apply migrations");
 }
 
 #[test]
@@ -1015,4 +1015,51 @@ fn account_sync_replaces_static_snapshot_immediately_while_account_syncs_keep_gr
         .map(|row| row.id)
         .collect();
     assert_eq!(routed_after_two, vec!["shared"]);
+}
+
+/// Live bbserver 2026-12-08: 0009 kept every existing row listed, so a provider with no
+/// account (Command Code) still published 55 models that answer 502. 0010 hides every model
+/// that never passed; one pass lists it again.
+#[test]
+fn models_never_checked_are_hidden_by_migration_0010_until_they_pass() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    let model = ob_core::Model {
+        id: "m".to_string(),
+        display: None,
+        context: None,
+        caps: Default::default(),
+    };
+    store.sync_models("commandcode", &[model]).expect("sync");
+    store.close().expect("close");
+
+    // The row as 0009 left it on an upgraded database: listed, never checked; 0010 not run.
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open db");
+        conn.execute("UPDATE models SET listed = 1", [])
+            .expect("grandfather");
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE version = '0010_hide_unchecked_models'",
+            [],
+        )
+        .expect("forget 0010");
+    }
+
+    let (store, _) = open_store(dir.path());
+    let row = store
+        .list_models(Some("commandcode"))
+        .expect("models")
+        .remove(0);
+    assert_eq!(row.health, "unknown");
+    assert!(!row.listed, "an unchecked model is hidden after 0010");
+
+    store
+        .record_model_health("commandcode", "m", ob_store::ModelHealth::Pass, now_ms())
+        .expect("pass");
+    let row = store
+        .list_models(Some("commandcode"))
+        .expect("models")
+        .remove(0);
+    assert!(row.listed, "one pass lists it again");
+    store.close().expect("close");
 }
