@@ -1580,3 +1580,463 @@ async fn login_loopback_validates_early_handles_callbacks_clears_active_and_veri
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn concurrent_cold_requests_share_one_onboarding_and_preserve_project_across_refresh() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).header_delay(40).chunk(
+            r#"{"access_token":"fresh-1","refresh_token":"rot-1","expires_in":3600}"#,
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .header_delay(40)
+            .chunk(r#"{"cloudaicompanionProject":"proj-conc"}"#, 0),
+        Fixture::new("POST", "/v1internal:loadCodeAssist", 200)
+            .header_delay(40)
+            .chunk(r#"{"cloudaicompanionProject":"proj-conc"}"#, 0),
+        stream_fixture(),
+        stream_fixture(),
+        // Subsequent rotation after onboarding
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh-2","refresh_token":"rot-2","expires_in":3600}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let sink = shared_sink();
+    let provider = make_provider(&upstream)
+        .await
+        .with_credential_sink(sink.clone());
+    let mut secret: Value = serde_json::from_str(&credential("old", -60_000)).unwrap();
+    secret.as_object_mut().unwrap().remove("project_id");
+    let mut account = make_account(&secret.to_string());
+    account.meta = json!({});
+
+    let (first, second) = tokio::join!(
+        provider.chat(&account, chat_request("m")),
+        provider.chat(&account, chat_request("m")),
+    );
+    collect(first.expect("first succeeds")).await;
+    collect(second.expect("second succeeds")).await;
+
+    let lcas = upstream
+        .requests()
+        .iter()
+        .filter(|r| r.path == "/v1internal:loadCodeAssist")
+        .count();
+    assert_eq!(
+        lcas, 1,
+        "concurrent cold requests must share one loadCodeAssist onboarding call"
+    );
+
+    provider
+        .rotate_credential(&account)
+        .await
+        .expect("rotate succeeds");
+    let last_saved = sink.saved.lock().unwrap().last().cloned().unwrap();
+    let saved_json: Value = serde_json::from_str(&last_saved.1).unwrap();
+    assert_eq!(
+        saved_json.get("project_id").and_then(Value::as_str),
+        Some("proj-conc"),
+        "token refresh must preserve onboarded project_id in saved secret"
+    );
+}
+
+#[tokio::test]
+async fn multi_hop_rotation_does_not_replay_revoked_refresh_token_for_stale_snapshot() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"tok-1","refresh_token":"ref-1","expires_in":3600}"#,
+            0,
+        ),
+        stream_fixture(),
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"tok-2","refresh_token":"ref-2","expires_in":3600}"#,
+            0,
+        ),
+        // If the provider replays ref-0, Google answers refresh_token_reused
+        Fixture::new("POST", "/token", 400).chunk(r#"{"error":"refresh_token_reused"}"#, 0),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let stale_s0 = make_account(&credential("tok-0", -60_000));
+
+    // Hop 1: tok-0/ref-0 -> tok-1/ref-1
+    collect(provider.chat(&stale_s0, chat_request("m")).await.unwrap()).await;
+    // Hop 2: tok-1/ref-1 -> tok-2/ref-2
+    provider
+        .rotate_credential(&stale_s0)
+        .await
+        .expect("second rotation succeeds");
+    // Stale snapshot S0 arrives again: must reuse tok-2 without replaying ref-0
+    collect(
+        provider
+            .chat(&stale_s0, chat_request("m"))
+            .await
+            .expect("stale snapshot must reuse tok-2 instead of replaying ref-0"),
+    )
+    .await;
+
+    let token_posts: Vec<_> = upstream
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/token")
+        .collect();
+    assert_eq!(token_posts.len(), 2, "must not issue a 3rd /token POST");
+    let last_chat = upstream
+        .requests()
+        .into_iter()
+        .rfind(|r| r.path == STREAM)
+        .unwrap();
+    assert_eq!(
+        last_chat.headers.get("authorization").map(String::as_str),
+        Some("Bearer tok-2")
+    );
+}
+
+#[tokio::test]
+async fn relogin_with_empty_access_token_does_not_reuse_previous_account_token() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"tok-a1","refresh_token":"ref-a1","expires_in":3600}"#,
+            0,
+        ),
+        stream_fixture(),
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"tok-b1","refresh_token":"ref-b1","expires_in":3600}"#,
+            0,
+        ),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let acc_a = make_account(
+        &json!({
+            "access_token": "",
+            "refresh_token": "ref-a",
+            "expires_at_ms": 0,
+            "project_id": "proj-test",
+        })
+        .to_string(),
+    );
+    collect(provider.chat(&acc_a, chat_request("m")).await.unwrap()).await;
+
+    // Re-login replaces the credential on the same account id with a brand-new refresh_token
+    // and empty access_token.
+    let acc_b = make_account(
+        &json!({
+            "access_token": "",
+            "refresh_token": "ref-b",
+            "expires_at_ms": 0,
+            "project_id": "proj-test",
+        })
+        .to_string(),
+    );
+    collect(provider.chat(&acc_b, chat_request("m")).await.unwrap()).await;
+
+    let last_chat = upstream
+        .requests()
+        .into_iter()
+        .rfind(|r| r.path == STREAM)
+        .unwrap();
+    assert_eq!(
+        last_chat.headers.get("authorization").map(String::as_str),
+        Some("Bearer tok-b1"),
+        "new login with empty access_token must refresh ref-b, not reuse tok-a1"
+    );
+}
+
+#[tokio::test]
+async fn linked_to_agy_meta_is_refused_even_without_external_lease() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![stream_fixture()])
+        .await
+        .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut account = make_account(&credential("tok-linked", 3_600_000));
+    account.meta["linked_to_agy"] = json!(true);
+
+    let chat_err = provider
+        .chat(&account, chat_request("m"))
+        .await
+        .err()
+        .expect("linked_to_agy account must be refused for chat");
+    assert_eq!(chat_err.kind, Kind::Capacity);
+    assert_eq!(chat_err.code.as_deref(), Some("account_leased"));
+
+    let models_err = provider
+        .models(&account)
+        .await
+        .expect_err("linked_to_agy account must be refused for models");
+    assert_eq!(models_err.code.as_deref(), Some("account_leased"));
+
+    let quota_err = provider
+        .quota(&account)
+        .await
+        .expect_err("linked_to_agy account must be refused for quota");
+    assert_eq!(quota_err.code.as_deref(), Some("account_leased"));
+
+    let rotate_err = provider
+        .rotate_credential(&account)
+        .await
+        .expect_err("linked_to_agy account must be refused for rotate");
+    assert_eq!(rotate_err.code.as_deref(), Some("account_leased"));
+    assert!(upstream.requests().is_empty());
+}
+
+struct DynamicLease(Arc<std::sync::atomic::AtomicBool>);
+impl AccountLease for DynamicLease {
+    fn is_leased(&self, _account: &AccountId) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn dynamic_lease_acquired_while_waiting_for_refresh_lock_blocks_refresh() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/token", 503)
+            .header_delay(60)
+            .chunk("busy", 0),
+        Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"should-not-happen","refresh_token":"rot","expires_in":3600}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let leased = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider = make_provider(&upstream)
+        .await
+        .with_lease(Arc::new(DynamicLease(Arc::clone(&leased))));
+    let account = make_account(&credential("old", -60_000));
+
+    let flip = {
+        let leased = Arc::clone(&leased);
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            leased.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    };
+    let (r1, r2, _) = tokio::join!(
+        provider.chat(&account, chat_request("m")),
+        provider.chat(&account, chat_request("m")),
+        flip,
+    );
+    let codes: Vec<_> = [r1.err(), r2.err()]
+        .into_iter()
+        .flatten()
+        .map(|e| e.code)
+        .collect();
+    assert!(
+        codes.iter().any(|c| c.as_deref() == Some("account_leased")),
+        "waiter must abort with account_leased once lease activates, got: {codes:?}"
+    );
+    let token_posts = upstream
+        .requests()
+        .iter()
+        .filter(|r| r.path == "/token")
+        .count();
+    assert_eq!(
+        token_posts, 1,
+        "must not issue a second /token POST after lease became active"
+    );
+}
+
+#[tokio::test]
+async fn models_skips_weekly_quota_rpc_and_warms_quota_cache() {
+    // 1. models() with no quotaInfo must NOT fire retrieveUserQuotaSummary.
+    let up1 = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            r#"{"models":{"gemini-4-neon":{"displayName":"Neon","maxInputTokens":128000}}}"#,
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:retrieveUserQuotaSummary", 200)
+            .chunk(r#"{"groups":[]}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let p1 = make_provider(&up1).await;
+    let account = make_account(&credential("tok", 3_600_000));
+    let models = p1.models(&account).await.unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(
+        up1.requests().len(),
+        1,
+        "models() must not call retrieveUserQuotaSummary when quotaInfo is absent"
+    );
+
+    // 2. models() with quotaInfo warms quota_cache so an immediate quota() costs 0 round trips.
+    let up2 = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            std::fs::read_to_string("tests/fixtures/available-models.json").unwrap(),
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            std::fs::read_to_string("tests/fixtures/available-models.json").unwrap(),
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let p2 = make_provider(&up2).await;
+    let _ = p2.models(&account).await.unwrap();
+    let quota = p2.quota(&account).await.unwrap();
+    assert_eq!(quota.buckets.len(), 2);
+    assert_eq!(
+        up2.requests().len(),
+        1,
+        "quota() right after models() must reuse the warmed quota_cache"
+    );
+}
+
+#[tokio::test]
+async fn quota_cache_expires_immediately_when_zero_bucket_reset_passes() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            r#"{"models":{"gemini-4-neon":{"displayName":"Neon","quotaInfo":{"remaining_fraction":0.0,"reset_time":"2020-01-01T00:00:00Z"}}}}"#,
+            0,
+        ),
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            r#"{"models":{"gemini-4-neon":{"displayName":"Neon","quotaInfo":{"remainingFraction":1.0,"resetTime":"2099-01-01T00:00:00Z"}}}}"#,
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("tok", 3_600_000));
+
+    let first = provider.quota(&account).await.unwrap();
+    assert_eq!(first.buckets.len(), 1);
+    assert_eq!(first.buckets[0].remaining, 0.0);
+
+    // Even inside the 30 s cache TTL, a 0% bucket whose resetTime already passed must re-fetch.
+    let second = provider.quota(&account).await.unwrap();
+    assert_eq!(
+        second.buckets[0].remaining, 1.0,
+        "cached 0% bucket with passed reset_at_ms must expire immediately"
+    );
+    assert_eq!(upstream.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn quota_429_with_reset_metadata_skips_fold_retry_and_maps_to_quota() {
+    let body = r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You have exhausted your capacity on this model. Your quota will reset after 2h30m.","details":[{"metadata":{"quotaResetDelay":"2h30m"}}]}}"#;
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", STREAM, 429).chunk(body, 0),
+        Fixture::new("POST", STREAM, 429).chunk(body, 0),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("tok", 3_600_000));
+
+    let err = provider
+        .chat(&account, chat_request("m"))
+        .await
+        .err()
+        .expect("429 quota error");
+    assert_eq!(
+        upstream.requests().len(),
+        1,
+        "quota 429 with reset metadata must not trigger a bare-429 fold retry"
+    );
+    assert_eq!(err.kind, Kind::Quota);
+    assert_eq!(err.code.as_deref(), Some("QUOTA_EXHAUSTED"));
+    assert_eq!(
+        err.retry_after,
+        Some(std::time::Duration::from_secs(2 * 3600 + 30 * 60))
+    );
+}
+
+#[tokio::test]
+async fn wrapped_non_stream_error_preserves_structured_classification() {
+    let body = r#"{"response":{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com","metadata":{"appeal_url":"https://forms.gle/wrapped-tok"}}]}}}"#;
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE, 200).chunk(body, 0),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut req = chat_request("m");
+    req.extra.insert("stream".into(), json!(false));
+
+    let err = provider
+        .chat(&make_account(&credential("tok", 3_600_000)), req)
+        .await
+        .err()
+        .expect("wrapped error must fail");
+    assert_eq!(err.kind, Kind::Banned);
+    assert_eq!(
+        err.code.as_deref(),
+        Some("TOS_VIOLATION::[verification-url]")
+    );
+}
+
+#[tokio::test]
+async fn duplicate_clean_tool_call_ids_and_non_object_args_translate_correctly() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![stream_fixture()])
+        .await
+        .unwrap();
+    let provider = make_provider(&upstream).await;
+    let mut req = chat_request("gemini-4-hydrogen");
+    req.tools = Some(vec![json!({
+        "type": "function",
+        "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}
+    })]);
+    req.messages.push(Message {
+        role: Role::Assistant,
+        content: json!(""),
+        name: None,
+        tool_calls: Some(vec![
+            json!({"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"k\":1}"}}),
+            json!({"id":"call_1","type":"function","function":{"name":"lookup","arguments":"null"}}),
+        ]),
+        tool_call_id: None,
+        reasoning_content: None,
+    });
+    req.messages.push(Message {
+        role: Role::Tool,
+        content: json!("{\"v\":1}"),
+        name: None,
+        tool_calls: None,
+        tool_call_id: Some("call_1".to_string()),
+        reasoning_content: None,
+    });
+    req.messages.push(Message {
+        role: Role::Tool,
+        content: json!("{\"v\":2}"),
+        name: None,
+        tool_calls: None,
+        tool_call_id: Some("call_1".to_string()),
+        reasoning_content: None,
+    });
+
+    collect(
+        provider
+            .chat(&make_account(&credential("tok", 3_600_000)), req)
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    let body: Value = serde_json::from_slice(&upstream.requests()[0].body).unwrap();
+    let model_parts = body["request"]["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(model_parts[0]["functionCall"]["id"], "call_1");
+    assert_eq!(model_parts[1]["functionCall"]["id"], "call_1-2");
+    assert!(
+        model_parts[1]["functionCall"]["args"].is_object(),
+        "non-object JSON arguments must be coerced to an empty object, got: {}",
+        model_parts[1]["functionCall"]["args"]
+    );
+
+    let tool_parts = body["request"]["contents"][2]["parts"].as_array().unwrap();
+    assert_eq!(tool_parts[0]["functionResponse"]["id"], "call_1");
+    assert_eq!(
+        tool_parts[1]["functionResponse"]["id"], "call_1-2",
+        "second duplicate clean tool_call_id must map to call_1-2, not call_1"
+    );
+}

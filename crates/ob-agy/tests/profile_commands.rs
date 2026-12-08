@@ -574,3 +574,85 @@ fn status_reports_an_unrecognised_live_credential_without_touching_it() {
         Some(Harness::blob("unknown@example.com").as_str())
     );
 }
+
+#[test]
+fn check_profile_usage_cleans_up_switch_backup_when_live_write_fails() {
+    let harness = Harness::new();
+    let e = harness.seed_three();
+    harness.quota(&e[0], 0.0);
+    harness.quota(&e[1], 0.5);
+    // Corrupt the last profile's stored secret so live.write_raw fails after saving _switch.
+    harness
+        .vault()
+        .set_secret(&e[2], "not-valid-agy-json")
+        .expect("store corrupt secret");
+
+    harness.run_ok(&["use", "best", "--refresh"]);
+    assert_eq!(
+        harness.secret(SWITCH_BACKUP_ACCOUNT),
+        None,
+        "_switch backup must be cleaned up when write_raw fails"
+    );
+    assert_eq!(
+        harness.active().as_deref(),
+        Some(e[1].as_str()),
+        "healthy sibling b must still be selected"
+    );
+}
+
+#[test]
+fn cmd_login_keeps_pending_backup_when_restore_fails_and_preserves_concurrent_index_edits() {
+    // Part A: when restore_live fails during a cancelled login, _pending must NOT be deleted.
+    let harness = Harness::new();
+    let e = harness.seed_three();
+    let token_path = harness.live().token_path().to_path_buf();
+    *harness.backend.launch_hook.borrow_mut() = Some(Box::new(move || {
+        // Plant a directory at the token path so rename/write_raw fails during restore_live.
+        let _ = std::fs::remove_file(&token_path);
+        std::fs::create_dir_all(&token_path).expect("block token path with dir");
+    }));
+
+    let err = harness.run_err(&["login", "--default-browser"]);
+    assert!(err.contains("no new sign-in"), "{err}");
+    assert_eq!(
+        harness.secret(PENDING_ACCOUNT).as_deref(),
+        Some(Harness::blob(&e[0]).as_str()),
+        "_pending backup must be kept when restore_live fails"
+    );
+
+    // Once the path is cleared, crash recovery restores the previous credential cleanly.
+    std::fs::remove_dir_all(harness.live().token_path()).expect("unblock token path");
+    harness.run_ok(&["list"]);
+    assert_eq!(
+        harness.live_raw().as_deref(),
+        Some(Harness::blob(&e[0]).as_str())
+    );
+    assert_eq!(harness.secret(PENDING_ACCOUNT), None);
+
+    // Part B: edits to profiles.json made while agy is running must survive cmd_login.
+    let harness2 = Harness::new();
+    let e2 = harness2.seed_three();
+    let token_path2 = harness2.live().token_path().to_path_buf();
+    let vault_dir2 = harness2.vault_dir.clone();
+    let target_email = e2[1].clone();
+    *harness2.backend.launch_hook.borrow_mut() = Some(Box::new(move || {
+        // Concurrent process labels profile 2 while agy login is running.
+        let keyring = ob_agy::keyring::MemoryKeyring::failing();
+        let vault = ob_agy::Vault::new(vault_dir2.clone(), &keyring);
+        let idx = vault.load_index().expect("load index");
+        let mut p = idx.find(&target_email).expect("p2").clone();
+        p.label = Some("concurrent".to_string());
+        let updated = ob_agy::vault::upsert(&idx, p);
+        vault.save_index(&updated).expect("save concurrent label");
+        // And user completes login as new@example.com.
+        std::fs::write(&token_path2, Harness::blob("new@example.com")).expect("write new login");
+    }));
+
+    harness2.run_ok(&["login", "--email", "new@example.com", "--default-browser"]);
+    let index = harness2.vault().load_index().expect("index");
+    assert_eq!(
+        index.find(&e2[1]).and_then(|p| p.label.as_deref()),
+        Some("concurrent"),
+        "cmd_login must reload profiles.json after launch instead of clobbering concurrent edits"
+    );
+}
