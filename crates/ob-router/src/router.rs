@@ -116,8 +116,12 @@ pub struct Router {
     lease: Option<Arc<dyn AccountLease>>,
     /// Round-robin position per provider, an index into the account snapshot.
     cursors: Vec<AtomicUsize>,
-    /// Conversation → account that served it last, so a conversation keeps its cache hit.
+    /// FreePi conversation pins: a conversation is served by one account only, 24 h TTL.
     affinity: Mutex<HashMap<String, Affinity>>,
+    /// Soft session affinity for every other provider (gsb parity): the account that served
+    /// the conversation ranks first, 30 min TTL. Kept apart from `affinity` so neither class
+    /// can evict the other's live pins.
+    soft_affinity: Mutex<HashMap<String, Affinity>>,
     auto_profiles: ArcSwap<Vec<AutoProfile>>,
     model_stats: ArcSwap<HashMap<(String, String), ModelStats>>,
     /// `auto/<name>` chains, rebuilt from the snapshots at most once a minute (PRD §5.16).
@@ -171,6 +175,7 @@ impl Router {
             lease,
             cursors,
             affinity: Mutex::new(HashMap::new()),
+            soft_affinity: Mutex::new(HashMap::new()),
             auto_profiles: ArcSwap::from_pointee(Vec::new()),
             model_stats: ArcSwap::from_pointee(HashMap::new()),
             auto_chains: ArcSwap::from_pointee(AutoChains::default()),
@@ -473,8 +478,16 @@ impl Router {
                 .chat_auto(&target.model, filter, request, &mut budget, &requested)
                 .await;
         }
-        self.chat_target(target, filter, request, &mut budget, &requested)
-            .await
+        let mut attempts = 0usize;
+        self.chat_target(
+            target,
+            filter,
+            request,
+            &mut budget,
+            &requested,
+            &mut attempts,
+        )
+        .await
     }
 
     /// Walk one combo chain (PRD §5.9 combo row). Nested combos are flattened; a step whose
@@ -711,16 +724,20 @@ impl Router {
             // The last step may let the provider pick its own fallback model; every step with
             // a next one must report Capacity instead of silently changing the model.
             request.allow_model_fallback = index + 1 == total;
-            let budget_before = *budget;
+            // `attempts` counts every account try across steps. The budget cannot stand in
+            // for it: a conversation refusal fails over without spending a budget unit.
             let result = self
-                .chat_target(&step_target, filter, request.clone(), budget, requested)
+                .chat_target(
+                    &step_target,
+                    filter,
+                    request.clone(),
+                    budget,
+                    requested,
+                    &mut attempts,
+                )
                 .await;
-            attempts += budget_before - *budget;
             match result {
-                Ok(mut routed) => {
-                    routed.attempts = attempts;
-                    return Ok(routed);
-                }
+                Ok(routed) => return Ok(routed),
                 Err(error) => {
                     let stop = !error.fails_over_step() || *budget == 0;
                     last_error = Some(error.clone());
@@ -763,6 +780,7 @@ impl Router {
         mut request: ChatRequest,
         budget: &mut usize,
         requested: &Target,
+        attempts: &mut usize,
     ) -> Result<Routed, ChatError> {
         let Some(provider) = self.provider(&target.provider) else {
             return Err(ChatError::new(
@@ -792,7 +810,6 @@ impl Router {
         let mut last_error: Option<ChatError> = None;
         let mut recorded: Vec<RecordedCooldown> = Vec::new();
         let mut stall = StallTracker::default();
-        let mut attempts = 0usize;
 
         while *budget > 0 {
             if let Some(pause) = self.provider_pause(&target.provider, Instant::now()) {
@@ -818,7 +835,7 @@ impl Router {
             let account = admission.runtime.account();
             let account_id = account.id.clone();
             tried.push(account_id.clone());
-            attempts += 1;
+            *attempts += 1;
             self.advance_cursor(&target.provider, admission.runtime.order());
 
             let started = Instant::now();
@@ -863,6 +880,7 @@ impl Router {
                     admission.runtime.record_ttft(upstream, now);
                     admission.runtime.mark_served(&target.model, now);
                     self.remember_affinity(
+                        policy.conversation_affinity,
                         &target.provider,
                         request.conversation_key.as_deref(),
                         &account_id,
@@ -871,8 +889,8 @@ impl Router {
                         provider: target.provider.clone(),
                         account: account_id,
                         model: target.model.clone(),
-                        attempts,
-                        select_ms: admit_started.elapsed().as_millis() as u64,
+                        attempts: *attempts,
+                        select_ms: started.duration_since(admit_started).as_millis() as u64,
                         upstream_ms: upstream.as_millis() as u64,
                         prompt: prompt.clone(),
                         stream: stream::committed(prefix, rest, admission.into_permit()),
@@ -1047,6 +1065,20 @@ impl Router {
             ready.sort_by_key(|(runtime, _)| has_credits(&runtime.account()));
         }
 
+        // Soft session affinity (every provider without `conversation_affinity`, gsb parity):
+        // the account that served this conversation ranks first, but siblings stay usable —
+        // no queue, no exclusivity (origin/main v0.1.9 behaviour).
+        if !policy.conversation_affinity
+            && let Some(conversation) = conversation
+            && let Some(preferred) = self.soft_affinity_account(&target.provider, conversation, now)
+            && let Some(index) = ready
+                .iter()
+                .position(|(runtime, _)| runtime.account().id == preferred)
+        {
+            let preferred = ready.remove(index);
+            ready.insert(0, preferred);
+        }
+
         // Conversation affinity: an eligible pinned account goes first. When it is only
         // waiting for its own slot or the minimum gap, the request waits for that permit
         // instead of borrowing a sibling, so an upstream that refuses a conversation on any
@@ -1059,16 +1091,28 @@ impl Router {
                 .iter()
                 .position(|(runtime, _)| runtime.account().id == preferred)
         {
-            let (runtime, _) = ready.remove(index);
+            let (runtime, view) = ready.remove(index);
             match admission::try_admit(&runtime, policy) {
                 Ok(admission) => return Ok(admission),
                 Err(AdmitError::Busy { .. }) => {
-                    return admission::queue_admit(&runtime, policy, deadline)
-                        .await
-                        .map_err(admit_error);
+                    // A pin that is out of RPM tokens as well is not worth a wait: the bucket
+                    // refills on its own schedule, so use a sibling that can serve now.
+                    let out_of_rpm = policy
+                        .rpm
+                        .is_some_and(|rpm| runtime.rpm_retry_after(rpm, now).is_some());
+                    if !out_of_rpm {
+                        match admission::queue_admit(&runtime, policy, deadline).await {
+                            Ok(admission) => return Ok(admission),
+                            Err(AdmitError::Rpm { .. }) => {}
+                            Err(error) => return Err(admit_error(error)),
+                        }
+                    }
                 }
                 Err(AdmitError::Rpm { .. }) => {}
             }
+            // RPM exhaustion is not a wait: put the pin back into the normal selection, so a
+            // sole account still reports `rpm_limit` with its Retry-After and siblings are used.
+            ready.insert(index, (runtime, view));
         }
 
         if ready.is_empty() {
@@ -1392,17 +1436,45 @@ impl Router {
             .map(|cached| cached.account.clone())
     }
 
+    /// The soft pin of one conversation on one provider, while it is younger than
+    /// [`SOFT_AFFINITY_TTL`].
+    fn soft_affinity_account(
+        &self,
+        provider: &str,
+        conversation: &str,
+        now: Instant,
+    ) -> Option<AccountId> {
+        let key = affinity_key(provider, conversation);
+        let affinity = lock(&self.soft_affinity);
+        affinity
+            .get(&key)
+            .filter(|cached| now.duration_since(cached.at) < SOFT_AFFINITY_TTL)
+            .map(|cached| cached.account.clone())
+    }
+
     /// Pin the conversation to the account that just served it. Bounded to
     /// [`AFFINITY_CAP`] entries: when full, expired pins go first and then the least recently
     /// used one, so memory cannot grow without bound and a hot conversation stays.
-    fn remember_affinity(&self, provider: &str, conversation: Option<&str>, account: &AccountId) {
+    fn remember_affinity(
+        &self,
+        conversation_affinity: bool,
+        provider: &str,
+        conversation: Option<&str>,
+        account: &AccountId,
+    ) {
         let Some(conversation) = conversation else {
             return;
         };
+        // Two TTL classes, two maps: a hard pin lives for `session_affinity` (24 h) and is
+        // only ever evicted by another hard pin of the same class.
+        let (affinity, ttl) = if conversation_affinity {
+            (&self.affinity, self.config.session_affinity)
+        } else {
+            (&self.soft_affinity, SOFT_AFFINITY_TTL)
+        };
         let now = Instant::now();
-        let mut affinity = lock(&self.affinity);
+        let mut affinity = lock(affinity);
         if affinity.len() >= AFFINITY_CAP {
-            let ttl = self.config.session_affinity;
             affinity.retain(|_, cached| now.duration_since(cached.at) < ttl);
             while affinity.len() >= AFFINITY_CAP {
                 let Some(oldest) = affinity
@@ -1593,6 +1665,155 @@ mod sticky_tests {
     }
 }
 
+#[cfg(test)]
+mod affinity_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use ob_core::Secret;
+
+    #[derive(Default)]
+    struct NullSink;
+
+    impl EventSink for NullSink {
+        fn emit(&self, _event: Event) {}
+    }
+
+    /// Answers every request with one delta, so `chat_target` reaches its commit point.
+    struct Answering;
+
+    #[async_trait::async_trait]
+    impl Provider for Answering {
+        fn id(&self) -> &str {
+            "fake"
+        }
+
+        async fn models(&self, _account: &Account) -> Result<Vec<Model>, ChatError> {
+            Ok(Vec::new())
+        }
+
+        async fn chat(
+            &self,
+            _account: &Account,
+            request: ChatRequest,
+        ) -> Result<EventStream, ChatError> {
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(ChatEvent::Start {
+                    served_model: request.model,
+                }),
+                Ok(ChatEvent::Delta("hi".to_string())),
+                Ok(ChatEvent::Done(ob_core::FinishReason::Stop)),
+            ])))
+        }
+
+        async fn quota(&self, _account: &Account) -> Result<Quota, ChatError> {
+            Ok(Quota::default())
+        }
+    }
+
+    fn account() -> Account {
+        Account {
+            id: AccountId("a".to_string()),
+            provider: "fake".to_string(),
+            name: "a".to_string(),
+            label: None,
+            group: None,
+            plan: None,
+            priority: 0,
+            status: AccountStatus::Active,
+            proxy_url: None,
+            secret: Secret::new("test-secret"),
+            meta: serde_json::Value::Null,
+        }
+    }
+
+    /// Finding 6: pins live in two TTL classes with their own map, so one provider's traffic
+    /// can never evict the other class's live pins.
+    async fn pins_after_one_chat(conversation_affinity: bool) -> (usize, usize) {
+        let config = RouterConfig::default().with_policy(
+            "fake",
+            ProviderPolicy {
+                conversation_affinity,
+                ..ProviderPolicy::default()
+            },
+        );
+        let router = Router::new(
+            config,
+            vec![Arc::new(Answering) as Arc<dyn Provider>],
+            Arc::new(NullSink),
+            None,
+        );
+        router.set_accounts(vec![account()]);
+        let request = ChatRequest {
+            model: "m".to_string(),
+            messages: Vec::new(),
+            tools: None,
+            tool_choice: None,
+            max_tokens: None,
+            temperature: None,
+            top_p: None,
+            stop: None,
+            response_format: None,
+            reasoning_effort: None,
+            extra: serde_json::Map::new(),
+            allow_model_fallback: false,
+            conversation_key: Some("conv-1".to_string()),
+        };
+        let target = Target {
+            provider: "fake".to_string(),
+            model: "m".to_string(),
+        };
+        let routed = router
+            .chat(&target, &AccountFilter::Any, request)
+            .await
+            .unwrap();
+        drop(routed.stream);
+        (
+            lock(&router.affinity).len(),
+            lock(&router.soft_affinity).len(),
+        )
+    }
+
+    #[tokio::test]
+    async fn only_affinity_providers_store_hard_pins() {
+        assert_eq!(pins_after_one_chat(true).await, (1, 0));
+        assert_eq!(
+            pins_after_one_chat(false).await,
+            (0, 1),
+            "a provider without conversation affinity stored a hard pin"
+        );
+    }
+
+    /// Finding 6: the two pin classes own separate bounded maps. Filling the soft map must
+    /// not evict a live FreePi pin.
+    #[tokio::test]
+    async fn soft_pins_never_evict_a_freepi_pin() {
+        let router = Router::new(
+            RouterConfig::default(),
+            Vec::new(),
+            Arc::new(NullSink),
+            None,
+        );
+        let pinned = AccountId("a".to_string());
+        let other = AccountId("o".to_string());
+        router.remember_affinity(true, "freepi", Some("conv-keep"), &pinned);
+
+        for index in 0..AFFINITY_CAP {
+            router.remember_affinity(false, "other", Some(&format!("conv-{index}")), &other);
+        }
+
+        let hard = lock(&router.affinity);
+        assert_eq!(
+            hard.get(&affinity_key("freepi", "conv-keep"))
+                .map(|pin| pin.account.clone()),
+            Some(pinned),
+            "filling the soft map evicted a live FreePi pin"
+        );
+        assert!(hard.len() <= 1);
+        assert!(lock(&router.soft_affinity).len() <= AFFINITY_CAP);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Block {
     Status(AccountStatus),
@@ -1696,9 +1917,14 @@ fn affinity_key(provider: &str, conversation: &str) -> String {
     format!("{provider}\u{1f}{conversation}")
 }
 
-/// Bound of the conversation → account map; expired pins are dropped first, then the least
+/// Bound of each conversation → account map; expired pins are dropped first, then the least
 /// recently used (PRD §5.1: bounded in-memory state, never a disk read on the request path).
+/// Only a full map is pruned, so a commit normally takes one insert.
 const AFFINITY_CAP: usize = 10_000;
+
+/// Soft session affinity TTL (gsb `hasSessionCacheHit` parity, origin/main v0.1.9): a
+/// provider without `conversation_affinity` keeps its cache hit for half an hour.
+const SOFT_AFFINITY_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// One egress per proxy URL; every unproxied account shares the direct egress.
 fn egress_key(account: &Account) -> String {

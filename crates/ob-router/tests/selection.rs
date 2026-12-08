@@ -513,15 +513,7 @@ async fn catalog_publishes_canonical_ids_and_passthrough_routes_unknown_models()
 async fn a_conversation_sticks_to_the_account_that_served_it() {
     let provider = Arc::new(Counting::new("fake"));
     script_ok(provider.fake());
-    let config = RouterConfig::default().with_policy(
-        "fake",
-        ProviderPolicy {
-            conversation_affinity: true,
-            ..ProviderPolicy::default()
-        },
-    );
-    let (router, _) = support::router_with(
-        config,
+    let (router, _) = support::router(
         vec![provider],
         vec![support::account("a", "fake"), support::account("b", "fake")],
     );
@@ -967,4 +959,137 @@ async fn router_uses_provider_plan_priority_when_the_account_priority_is_unset()
         .unwrap();
     assert_eq!(routed.account.0, "second");
     support::collect(routed.stream).await;
+}
+
+/// Finding 1: `select_ms` is admission time only. A slow upstream inflates `upstream_ms`,
+/// never `select_ms`.
+#[tokio::test(start_paused = true)]
+async fn select_ms_excludes_the_upstream_call() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.ok("a");
+    provider.delay("a", Duration::from_millis(300));
+    let (router, _) = support::router(vec![provider], vec![support::account("a", "fake")]);
+
+    let routed = router
+        .chat(&target("m"), &AccountFilter::Any, request("m"))
+        .await
+        .unwrap();
+    assert_eq!(routed.upstream_ms, 300);
+    assert_eq!(
+        routed.select_ms, 0,
+        "select_ms must not include the provider call"
+    );
+}
+
+fn affinity_policy(rpm: Option<u32>, queue_wait: Duration) -> ProviderPolicy {
+    ProviderPolicy {
+        conversation_affinity: true,
+        concurrency: 1,
+        rpm,
+        queue_wait,
+        ..ProviderPolicy::default()
+    }
+}
+
+fn pinned() -> ChatRequest {
+    let mut request = request("m");
+    request.conversation_key = Some("conv-1".to_string());
+    request
+}
+
+/// Finding 2: a pinned account that is out of RPM goes back into the normal selection, so a
+/// sole account answers `rpm_limit` with its Retry-After instead of `no_active_account`.
+#[tokio::test]
+async fn an_rpm_exhausted_pin_reports_rpm_limit() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.ok("a");
+    let config = RouterConfig::default()
+        .with_policy("fake", affinity_policy(Some(1), Duration::from_secs(30)));
+    let (router, _) =
+        support::router_with(config, vec![provider], vec![support::account("a", "fake")]);
+
+    let routed = router
+        .chat(&target("m"), &AccountFilter::Any, pinned())
+        .await
+        .unwrap();
+    support::collect(routed.stream).await;
+
+    let error = router
+        .chat(&target("m"), &AccountFilter::Any, pinned())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, Kind::RateLimit);
+    assert_eq!(error.code.as_deref(), Some("rpm_limit"));
+    assert!(error.retry_after.is_some(), "the pin's Retry-After is lost");
+}
+
+/// Finding 2: a pinned account that is busy *and* out of RPM must not queue on it; an idle
+/// sibling serves instead.
+#[tokio::test]
+async fn a_busy_pin_out_of_rpm_falls_back_to_an_idle_sibling() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.ok("a");
+    provider.ok("b");
+    provider.hold("a");
+    let config = RouterConfig::default()
+        .with_policy("fake", affinity_policy(Some(1), Duration::from_millis(300)));
+    let (router, _) = support::router_with(
+        config,
+        vec![provider],
+        vec![support::account("a", "fake"), support::account("b", "fake")],
+    );
+
+    let first = router
+        .chat(&target("m"), &AccountFilter::Any, pinned())
+        .await
+        .unwrap();
+    assert_eq!(first.account.0, "a");
+
+    let second = router
+        .chat(&target("m"), &AccountFilter::Any, pinned())
+        .await
+        .unwrap();
+    assert_eq!(
+        second.account.0, "b",
+        "the pin queued behind a busy, RPM-dry account"
+    );
+    support::collect(second.stream).await;
+}
+/// Finding 3: a conversation refusal says nothing about account health: it must not demote a
+/// healthy primary in fill-first.
+#[tokio::test]
+async fn a_conversation_refusal_does_not_demote_a_healthy_account() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.error("a", ChatError::new(Kind::Conversation, "not this account"));
+    provider.ok("b");
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            strategy: Strategy::FillFirst,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = support::router_with(
+        config,
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![support::account("a", "fake"), support::account("b", "fake")],
+    );
+
+    let routed = router
+        .chat(&target("m"), &AccountFilter::Any, request("m"))
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    support::collect(routed.stream).await;
+
+    // The refusal was a one-off: `a` is healthy again for the next request.
+    provider.ok("a");
+    let routed = router
+        .chat(&target("m"), &AccountFilter::Any, request("m"))
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.account.0, "a",
+        "a conversation refusal demoted the healthy primary"
+    );
 }
