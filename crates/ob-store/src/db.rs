@@ -42,6 +42,10 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
         "0009_model_health",
         include_str!("../migrations/0009_model_health.sql"),
     ),
+    (
+        "0010_hide_unchecked_models",
+        include_str!("../migrations/0010_hide_unchecked_models.sql"),
+    ),
 ];
 
 pub(crate) fn now_ms() -> i64 {
