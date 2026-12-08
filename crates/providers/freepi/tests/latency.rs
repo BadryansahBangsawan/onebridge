@@ -52,9 +52,13 @@ async fn ttft(freepi: &ob_freepi::FreepiProvider, acc: &ob_core::Account, model:
 
 #[tokio::test]
 async fn a_warm_chat_makes_exactly_one_upstream_request() {
-    let upstream = FakeUpstream::start(vec![client_version("0.6.28"), chat_stream("m")])
-        .await
-        .unwrap();
+    let upstream = FakeUpstream::start(vec![
+        client_version(r#"{"latest":"0.6.28"}"#),
+        chat_stream("m"),
+        chat_stream("m"),
+    ])
+    .await
+    .unwrap();
     let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
     let acc = account(
         "acc-warm",
@@ -62,12 +66,22 @@ async fn a_warm_chat_makes_exactly_one_upstream_request() {
         json!({"session_id": "s", "auto_ad": false}),
     );
 
+    // The first chat spawns the asynchronous client-version refresh; let both requests land
+    // so the measured chat starts on a warm cache.
+    ok_events(collect(freepi.chat(&acc, request("m", true, false)).await.unwrap()).await);
+    wait_for_path(&upstream, "/client-version", 1).await;
+    let before = upstream.requests().len();
+
     ok_events(collect(freepi.chat(&acc, request("m", true, false)).await.unwrap()).await);
 
+    let paths: Vec<String> = upstream.requests()[before..]
+        .iter()
+        .map(|request| request.path.clone())
+        .collect();
     assert_eq!(
-        chat_paths(&upstream),
+        paths,
         vec!["/v1/chat/completions".to_string()],
-        "a warm chat is a single POST; anything else is on the blocking path"
+        "a warm chat is a single POST; any other path is on the blocking path"
     );
 }
 

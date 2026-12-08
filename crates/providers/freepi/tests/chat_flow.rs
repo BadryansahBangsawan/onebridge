@@ -7,8 +7,8 @@ mod common;
 use std::{sync::Arc, time::Duration};
 
 use common::*;
-use ob_core::testkit::FakeUpstream;
-use ob_core::{ChatEvent, Kind, Provider};
+use ob_core::testkit::{FakeUpstream, Fixture};
+use ob_core::{ChatEvent, FinishReason, Kind, Provider};
 use serde_json::json;
 
 #[tokio::test]
@@ -883,4 +883,137 @@ async fn a_cross_account_refusal_in_a_json_body_is_a_conversation_error() {
     };
     assert_eq!(error.kind, Kind::Conversation);
     assert_eq!(error.code.as_deref(), Some("conversation_foreign"));
+}
+
+/// The guard holds a refusal prefix back, but a non-content event must not overtake it:
+/// the held text is flushed (and the guard disarmed) before the reasoning delta.
+#[tokio::test]
+async fn held_refusal_prefix_text_is_flushed_before_a_reasoning_delta() {
+    let chunk = |value: serde_json::Value| format!("data: {value}\n\n");
+    let body = format!(
+        "{}{}data: [DONE]\n\n",
+        chunk(json!({"model":"model-a","choices":[{"index":0,"delta":{"content":"This"}}]})),
+        chunk(json!({"model":"model-a","choices":[{"index":0,"delta":{"reasoning":"thinking"}}]})),
+    );
+    let upstream = FakeUpstream::start(vec![sse_fixture("POST", "/v1/chat/completions", &body)])
+        .await
+        .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let acc = account(
+        "acc-order-reasoning",
+        "t",
+        json!({"session_id": "s", "auto_ad": false}),
+    );
+
+    let events = ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("model-a", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert_eq!(
+        events,
+        vec![
+            ChatEvent::Start {
+                served_model: "model-a".to_string(),
+            },
+            ChatEvent::Delta("This".to_string()),
+            ChatEvent::Reasoning("thinking".to_string()),
+            ChatEvent::Done(FinishReason::Stop),
+        ],
+        "held content must leave the guard before the reasoning delta"
+    );
+}
+
+/// Same rule for a tool call: content that arrived first must reach the client first, even
+/// when it is still being compared with the cross-account refusal.
+#[tokio::test]
+async fn held_refusal_prefix_text_is_flushed_before_a_tool_call() {
+    let chunk = |value: serde_json::Value| format!("data: {value}\n\n");
+    let body = format!(
+        "{}{}data: [DONE]\n\n",
+        chunk(json!({"model":"model-a","choices":[{"index":0,"delta":{"content":"This"}}]})),
+        chunk(
+            json!({"model":"model-a","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{}"}}]}}]})
+        ),
+    );
+    let upstream = FakeUpstream::start(vec![sse_fixture("POST", "/v1/chat/completions", &body)])
+        .await
+        .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |_| {});
+    let acc = account(
+        "acc-order-tool",
+        "t",
+        json!({"session_id": "s", "auto_ad": false}),
+    );
+
+    let events = ok_events(
+        collect(
+            freepi
+                .chat(&acc, request("model-a", true, false))
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert_eq!(
+        events,
+        vec![
+            ChatEvent::Start {
+                served_model: "model-a".to_string(),
+            },
+            ChatEvent::Delta("This".to_string()),
+            ChatEvent::ToolCall {
+                index: 0,
+                id: Some("call_1".to_string()),
+                name: Some("read".to_string()),
+                arguments: "{}".to_string(),
+            },
+            ChatEvent::Done(FinishReason::ToolCalls),
+        ],
+        "held content must leave the guard before the tool call"
+    );
+}
+
+/// A stalled error body must idle out (the provider's configured idle timeout) instead of
+/// holding the account permit forever; once it returns, the next chat for the same account
+/// must still get through.
+#[tokio::test]
+async fn a_stalled_error_body_idles_out_instead_of_holding_the_account() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1/chat/completions", 502).stall(),
+        chat_stream("m"),
+    ])
+    .await
+    .unwrap();
+    let freepi = provider(upstream.base_url(), Arc::new(TestSink::new()), |config| {
+        config.http.idle_timeout = Duration::from_millis(100);
+    });
+    let acc = account(
+        "acc-stalled-error",
+        "t",
+        json!({"session_id": "s", "auto_ad": false}),
+    );
+
+    let error = match tokio::time::timeout(
+        Duration::from_secs(2),
+        freepi.chat(&acc, request("m", true, false)),
+    )
+    .await
+    .expect("a stalled error body must not hold the account forever")
+    {
+        Ok(_) => panic!("a 502 is an upstream error"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, Kind::Upstream, "{error}");
+
+    let events = tokio::time::timeout(Duration::from_secs(2), async {
+        ok_events(collect(freepi.chat(&acc, request("m", true, false)).await.unwrap()).await)
+    })
+    .await
+    .expect("the first attempt must release the account permit");
+    assert!(finishes(&events));
 }
