@@ -130,6 +130,8 @@ export interface Account {
   status_reason: string;
   cooldown_until_ms?: number;
   cooldown_reason?: string;
+  /** The model a per-model cooldown holds back; absent for an account-wide one. */
+  cooldown_model?: string;
   quota: QuotaBucket[];
   details: Record<string, unknown>;
   proxy_url_set: boolean;

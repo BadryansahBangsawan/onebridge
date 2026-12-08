@@ -401,18 +401,27 @@ impl Runtime {
         lock(&self.state).status
     }
 
-    /// The active cooldown that clears last, as `(epoch_ms, upstream code)`, so account JSON
-    /// can show when the account is fully out of cooldown. `None` when nothing is cooling.
-    pub(crate) fn cooldown_snapshot(&self, now: Instant) -> Option<(i64, Option<String>)> {
+    /// The active cooldown that clears last, so account JSON can show when the account is
+    /// fully out of cooldown and which model holds it. `None` when nothing is cooling.
+    pub(crate) fn cooldown_snapshot(&self, now: Instant) -> Option<crate::AccountCooldown> {
         let state = lock(&self.state);
-        let latest = state
+        let (model, latest) = state
             .cooldowns
-            .values()
-            .chain(state.account_cooldown.iter())
-            .filter(|cooldown| cooldown.until > now)
-            .max_by(|a, b| a.until.cmp(&b.until))?;
-        let until_ms = now_ms() + latest.until.duration_since(now).as_millis() as i64;
-        Some((until_ms, latest.reason.clone()))
+            .iter()
+            .map(|(model, cooldown)| (Some(model), cooldown))
+            .chain(
+                state
+                    .account_cooldown
+                    .iter()
+                    .map(|cooldown| (None, cooldown)),
+            )
+            .filter(|(_, cooldown)| cooldown.until > now)
+            .max_by(|a, b| a.1.until.cmp(&b.1.until))?;
+        Some(crate::AccountCooldown {
+            until_ms: now_ms() + latest.until.duration_since(now).as_millis() as i64,
+            reason: latest.reason.clone(),
+            model: model.cloned(),
+        })
     }
 
     /// Whether the account's recent attempts all failed (see [`FAILING_STREAK`]).

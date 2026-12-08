@@ -95,6 +95,17 @@ struct Pause {
     code: String,
 }
 
+/// An account's cooldown as the dashboard shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountCooldown {
+    /// When it clears, epoch ms.
+    pub until_ms: i64,
+    /// The upstream error code that opened it, when the provider sent one.
+    pub reason: Option<String>,
+    /// The model it holds back; `None` for an account-wide cooldown.
+    pub model: Option<String>,
+}
+
 /// Model resolution, account selection, admission and failover. One instance per process.
 pub struct Router {
     config: RouterConfig,
@@ -372,9 +383,9 @@ impl Router {
             .is_some_and(|runtime| runtime.used_within(window))
     }
 
-    /// In-memory cooldown for one account: the latest `(epoch_ms, upstream code)` across
-    /// its model cooldowns, or `None` when it is not cooling. Dashboard account JSON only.
-    pub fn cooldown(&self, account: &AccountId) -> Option<(i64, Option<String>)> {
+    /// In-memory cooldown for one account: the one that clears last across its model and
+    /// account-wide cooldowns, or `None` when it is not cooling. Dashboard account JSON only.
+    pub fn cooldown(&self, account: &AccountId) -> Option<AccountCooldown> {
         let snapshot = self.accounts.load();
         snapshot
             .by_id

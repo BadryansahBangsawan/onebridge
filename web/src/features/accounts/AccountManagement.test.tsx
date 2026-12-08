@@ -300,7 +300,7 @@ describe("AccountCard", () => {
       <AccountCard account={coolingAcc} selected={false} onSelect={() => {}} onManage={() => {}} now={now} />,
     );
     expect(screen.getByText("3 m")).toBeTruthy();
-    expect(screen.getByText("rate_limited")).toBeTruthy();
+    expect(screen.getByText("rate limited").getAttribute("title")).toBe("rate_limited");
 
     const perModelCooling: Account = {
       ...makeAccount("a-model-cool", "ActiveCool", "freepi"),
@@ -318,7 +318,7 @@ describe("AccountCard", () => {
       />,
     );
     expect(screen.getByText("45 s")).toBeTruthy();
-    expect(screen.getByText("model_at_capacity")).toBeTruthy();
+    expect(screen.getByText("model at capacity")).toBeTruthy();
   });
 
   it("renders FreePi token expiry and interactive Report ads toggle on the card", () => {
@@ -429,7 +429,21 @@ describe("AccountCard", () => {
     );
     expect(screen.getAllByText("Active").length).toBeGreaterThan(0);
     expect(screen.queryByText("Cooling down")).toBeNull();
-    expect(screen.getByText(/Cooling \(model\)/i)).toBeTruthy();
+    expect(screen.getByText(/One model cooling/i)).toBeTruthy();
+    expect(screen.getByText("rate limited")).toBeTruthy();
+
+    rerender(
+      <AccountCard
+        account={{ ...coolingAcc, cooldown_model: "glm-5.4", cooldown_reason: "model_requires_credits" }}
+        selected={false}
+        onSelect={() => {}}
+        onManage={() => {}}
+        now={now}
+      />,
+    );
+    expect(screen.getByText(/glm-5\.4 cooling/)).toBeTruthy();
+    expect(screen.getByText("needs credits").getAttribute("title")).toBe("model_requires_credits");
+    expect(screen.queryByText("model_requires_credits")).toBeNull();
 
     const onResume = vi.fn();
     const pausedAcc: Account = {

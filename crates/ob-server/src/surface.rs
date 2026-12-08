@@ -5355,7 +5355,7 @@ fn account_json_full(
     quota: Option<&Quota>,
     forecasts: &HashMap<String, i64>,
     linked_to_agy: bool,
-    cooldown: Option<(i64, Option<String>)>,
+    cooldown: Option<ob_router::AccountCooldown>,
 ) -> Value {
     let details = public_details(&row.meta);
     let buckets: Vec<Value> = quota
@@ -5400,10 +5400,13 @@ fn account_json_full(
     if linked_to_agy {
         value["linked_to_agy"] = json!(true);
     }
-    if let Some((until_ms, reason)) = cooldown {
-        value["cooldown_until_ms"] = json!(until_ms);
-        if let Some(reason) = reason {
+    if let Some(cooldown) = cooldown {
+        value["cooldown_until_ms"] = json!(cooldown.until_ms);
+        if let Some(reason) = cooldown.reason {
             value["cooldown_reason"] = json!(reason);
+        }
+        if let Some(model) = cooldown.model {
+            value["cooldown_model"] = json!(model);
         }
     }
     value

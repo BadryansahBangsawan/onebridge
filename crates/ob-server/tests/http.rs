@@ -1655,6 +1655,7 @@ async fn account_json_exposes_the_router_cooldown() {
         .unwrap_or_else(|| panic!("no cooldown in {row}"));
     assert!(until > now_ms(), "{row}");
     assert_eq!(row["cooldown_reason"], "rate_limited", "{row}");
+    assert_eq!(row["cooldown_model"], "model", "{row}");
 }
 
 #[tokio::test]
