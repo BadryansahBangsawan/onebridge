@@ -15,6 +15,10 @@ pub struct Routed {
     pub model: String,
     /// Accounts tried for this request, the successful one included.
     pub attempts: usize,
+    /// Milliseconds spent selecting and admitting the serving attempt (permit wait included).
+    pub select_ms: u64,
+    /// Milliseconds from the provider call to the commit event (first answer).
+    pub upstream_ms: u64,
     /// System prompt applied to the serving attempt, `(prompt_id, version)` (PRD §5.16).
     pub prompt: Option<(String, i64)>,
     pub stream: EventStream,

@@ -798,6 +798,7 @@ impl Router {
             if let Some(pause) = self.provider_pause(&target.provider, Instant::now()) {
                 return Err(pause_error(&pause.code, pause.until, Instant::now()));
             }
+            let admit_started = Instant::now();
             let admission = match self
                 .next_admission(
                     target,
@@ -853,9 +854,8 @@ impl Router {
             match commit {
                 Ok((prefix, rest)) => {
                     let now = Instant::now();
-                    admission
-                        .runtime
-                        .record_ttft(now.duration_since(started), now);
+                    let upstream = now.duration_since(started);
+                    admission.runtime.record_ttft(upstream, now);
                     admission.runtime.mark_served(&target.model, now);
                     self.remember_affinity(request.conversation_key.as_deref(), &account_id);
                     return Ok(Routed {
@@ -863,6 +863,8 @@ impl Router {
                         account: account_id,
                         model: target.model.clone(),
                         attempts,
+                        select_ms: admit_started.elapsed().as_millis() as u64,
+                        upstream_ms: upstream.as_millis() as u64,
                         prompt: prompt.clone(),
                         stream: stream::committed(prefix, rest, admission.into_permit()),
                     });
@@ -1069,9 +1071,14 @@ impl Router {
             break;
         }
         if let Some(runtime) = queue_head {
-            return admission::queue_admit(runtime, policy, deadline)
-                .await
-                .map_err(admit_error);
+            let queued = Instant::now();
+            let admitted = admission::queue_admit(runtime, policy, deadline).await;
+            tracing::debug!(
+                wait_ms = queued.elapsed().as_millis() as u64,
+                account = %runtime.account().id.0,
+                "waited for a permit"
+            );
+            return admitted.map_err(admit_error);
         }
         let retry_after = rpm_retry
             .or_else(|| failures.iter().map(|(_, error)| error.retry_after()).min())
