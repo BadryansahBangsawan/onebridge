@@ -1,21 +1,23 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Activity, ArrowUpRight, GitBranch, Plug, Plus, X } from "lucide-react";
+import { Activity, GitBranch, Plug, Plus, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { type Account, api, type Provider, type TestAllItem } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
 import { groupAccountsByProvider } from "../../lib/providerHealth";
-import { accountsQuery, combosQuery, providersQuery } from "../../lib/queries";
+import { accountsQuery, providersQuery } from "../../lib/queries";
 import { useNow } from "../../lib/useNow";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
+import { Stagger, StaggerItem } from "../../ui/motion";
 import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
 import { AddAccountDialog, type AddedAccountInfo } from "../accounts/AddAccountDialog";
 import { useShell } from "../shell/ShellContext";
 import { AddProviderDialog } from "./AddProviderDialog";
-import { ProviderCard } from "./ProviderCard";
+import type { ProviderV3 } from "./api";
+import { CustomProviderRow, ProviderCard } from "./ProviderCard";
 import { ProviderSettingsDialog } from "./ProviderSettingsDialog";
 
 export function ProvidersPage() {
@@ -23,7 +25,6 @@ export function ProvidersPage() {
   const hostKey = host?.peerId ?? "";
   const providers = useQuery(providersQuery);
   const accounts = useQuery(accountsQuery);
-  const combos = useQuery(combosQuery);
   const qc = useQueryClient();
   const now = useNow(5000);
   const [adding, setAdding] = useState(false);
@@ -112,11 +113,27 @@ export function ProvidersPage() {
     },
   });
 
-  const list = providers.data ?? [];
-  const comboList = combos.data ?? [];
+  const list = (providers.data ?? []) as ProviderV3[];
+  const customProviders = list.filter((p) => p.removable || p.kind === "openai-compat");
+  const builtinProviders = list.filter((p) => !p.removable && p.kind !== "openai-compat");
+
+  const badge =
+    list.length > 0 ? (
+      <span className="inline-flex h-6 items-center rounded-full border border-line-2 bg-panel px-2.5 text-xs text-fg-3 num">
+        {builtinProviders.length} built-in
+        {customProviders.length > 0 ? ` · ${customProviders.length} custom` : ""}
+      </span>
+    ) : undefined;
 
   const headerActions = (
     <>
+      <Link
+        to="/routing"
+        className="hidden h-[38px] items-center gap-2 rounded-xl border border-line bg-panel px-3.5 text-[13px] font-medium text-fg transition-colors hover:border-line-2 hover:bg-panel-2 md:inline-flex"
+      >
+        <GitBranch size={14} className="text-fg-2" />
+        Failover &amp; combos
+      </Link>
       {list.length > 0 && (
         <>
           <Button
@@ -159,20 +176,16 @@ export function ProvidersPage() {
 
   return (
     <Page>
-      <PageHeader
-        title="Providers"
-        count={providers.data ? list.length : undefined}
-        actions={headerActions}
-      />
+      <PageHeader title="Providers" badge={badge} actions={headerActions} />
 
       {providers.isPending && (
         <div
-          className="grid gap-4 md:grid-cols-2 xl:grid-cols-4"
+          className="grid gap-4 md:grid-cols-2 xl:grid-cols-3"
           role="status"
           aria-label="Loading providers"
         >
-          {[0, 1, 2, 3].map((i) => (
-            <Skeleton key={i} className="h-[360px]" />
+          {[0, 1, 2, 3, 4, 5].map((i) => (
+            <Skeleton key={i} className="h-[340px]" />
           ))}
         </div>
       )}
@@ -266,83 +279,71 @@ export function ProvidersPage() {
         </div>
       )}
 
-      {list.length > 0 && (
-        <div className="grid min-w-0 gap-4 md:grid-cols-2 xl:grid-cols-4">
-          {list.map((p) => {
+      {builtinProviders.length > 0 && (
+        <Stagger className="grid min-w-0 gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {builtinProviders.map((p) => {
             const ext = testResults[p.id];
             return (
-              <ProviderCard
-                key={p.id}
-                provider={p}
-                accounts={accountsByProvider ? (accountsByProvider.get(p.id) ?? []) : undefined}
-                now={now}
-                externalTest={ext ? { run: testAllRun, item: ext } : null}
-                onConfigure={() => setConfiguring(p)}
-                onDelete={() => setDeleting(p)}
-                onReloginAccount={(account) => setReloginTarget({ account, kind: p.kind })}
-                onResumeAccounts={(targets) => resumeAccounts.mutate({ providerId: p.id, targets })}
-                resuming={resumingProviderId === p.id}
-                resumeError={resumeErrors[p.id] ?? null}
-              />
+              <StaggerItem key={p.id}>
+                <ProviderCard
+                  provider={p}
+                  accounts={accountsByProvider ? (accountsByProvider.get(p.id) ?? []) : undefined}
+                  now={now}
+                  externalTest={ext ? { run: testAllRun, item: ext } : null}
+                  onConfigure={() => setConfiguring(p)}
+                  onDelete={() => setDeleting(p)}
+                  onReloginAccount={(account) => setReloginTarget({ account, kind: p.kind })}
+                  onResumeAccounts={(targets) => resumeAccounts.mutate({ providerId: p.id, targets })}
+                  resuming={resumingProviderId === p.id}
+                  resumeError={resumeErrors[p.id] ?? null}
+                />
+              </StaggerItem>
             );
           })}
+        </Stagger>
+      )}
 
-          {comboList.length > 0 && (
-            <section className="panel flex min-w-0 flex-col gap-4 p-4 sm:p-[22px] md:col-span-2">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <h2 className="text-base font-semibold">Failover & combos</h2>
-                  <p className="mt-0.5 text-xs text-fg-3">
-                    Explicit fallback chains tried top to bottom before the first token.
-                  </p>
-                </div>
-                <Link
-                  to="/models"
-                  className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-fg-3 hover:text-fg"
-                >
-                  Manage
-                  <ArrowUpRight size={13} />
-                </Link>
+      {list.length > 0 && (
+        <div className="mt-4 flex flex-col gap-3">
+          {customProviders.length > 0 ? (
+            customProviders.map((p, idx) => {
+              const ext = testResults[p.id];
+              return (
+                <CustomProviderRow
+                  key={p.id}
+                  provider={p}
+                  accounts={accountsByProvider ? (accountsByProvider.get(p.id) ?? []) : undefined}
+                  now={now}
+                  externalTest={ext ? { run: testAllRun, item: ext } : null}
+                  onConfigure={() => setConfiguring(p)}
+                  onDelete={() => setDeleting(p)}
+                  onAddCustom={() => setAdding(true)}
+                  showAddButton={idx === customProviders.length - 1}
+                  onReloginAccount={(account) => setReloginTarget({ account, kind: p.kind })}
+                  onResumeAccounts={(targets) => resumeAccounts.mutate({ providerId: p.id, targets })}
+                  resuming={resumingProviderId === p.id}
+                  resumeError={resumeErrors[p.id] ?? null}
+                />
+              );
+            })
+          ) : (
+            <div className="panel flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+              <div className="min-w-0">
+                <p className="text-[14px] font-semibold text-fg">Custom OpenAI-compatible bridge</p>
+                <p className="mt-0.5 text-xs text-fg-3">
+                  Register any OpenAI-compatible upstream with its own model prefix and auth — no rebuild
+                  needed.
+                </p>
               </div>
-              <ul className="flex flex-col gap-2">
-                {comboList.slice(0, 4).map((combo, idx) => (
-                  <li
-                    key={combo.name}
-                    className={`flex h-12 items-center justify-between gap-3 rounded-[14px] border px-3 text-[13px] ${
-                      idx === 0 ? "border-lime/25 bg-panel-2" : "border-line bg-panel-2"
-                    }`}
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <GitBranch
-                        size={15}
-                        className={idx === 0 ? "shrink-0 text-lime" : "shrink-0 text-fg-3"}
-                      />
-                      <span className="shrink-0 font-semibold">{combo.name}</span>
-                      <span className="min-w-0 truncate text-xs text-fg-3">
-                        {combo.steps.map((s) => s.model).join(" → ")}
-                      </span>
-                    </div>
-                    <span
-                      className={`shrink-0 text-xs font-medium num ${idx === 0 ? "text-lime" : "text-fg-3"}`}
-                    >
-                      {idx === 0 ? "primary" : `${combo.steps.length} steps`}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-              <div className="mt-auto flex flex-col gap-2.5 border-t border-line pt-3.5 text-[12.5px]">
-                <div className="flex items-center justify-between">
-                  <span className="text-fg-3">Active chains</span>
-                  <Link
-                    to="/models"
-                    className="inline-flex items-center gap-1 font-medium text-fg-2 hover:text-fg num"
-                  >
-                    {comboList.length} {comboList.length === 1 ? "chain" : "chains"}
-                    <ArrowUpRight size={13} className="text-fg-3" />
-                  </Link>
-                </div>
-              </div>
-            </section>
+              <button
+                type="button"
+                onClick={() => setAdding(true)}
+                className="inline-flex h-[34px] shrink-0 items-center gap-1.5 rounded-[10px] border border-lime/35 bg-olive-tint px-3.5 text-[12.5px] font-semibold text-lime transition-colors hover:border-lime/55 hover:bg-lime/15"
+              >
+                <Plus size={13} />
+                Custom bridge
+              </button>
+            </div>
           )}
         </div>
       )}
