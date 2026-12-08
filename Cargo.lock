@@ -2235,6 +2235,7 @@ dependencies = [
  "jsonwebtoken",
  "ob-commandcode",
  "ob-core",
+ "ob-openai-compat",
  "ob-router",
  "ob-store",
  "rand",
