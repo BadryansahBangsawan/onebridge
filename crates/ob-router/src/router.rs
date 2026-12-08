@@ -1422,6 +1422,17 @@ impl Router {
 
     fn emit_status(&self, runtime: &Runtime, change: StatusChange, error: &ChatError) {
         let account = runtime.account();
+        let message = ob_core::error::redact_message(&error.message, 300);
+        tracing::warn!(
+            provider = %runtime.provider,
+            account = %account.name,
+            from = ?change.from,
+            to = ?change.to,
+            upstream_status = error.upstream_status,
+            code = %error.envelope_code(),
+            error = %message,
+            "account status changed after an upstream failure"
+        );
         self.events.emit(Event {
             ts_ms: now_ms(),
             level: Level::Warn,
@@ -1439,6 +1450,8 @@ impl Router {
                 "from": change.from,
                 "to": change.to,
                 "reason": error.envelope_code(),
+                "status": error.upstream_status,
+                "message": message,
             }),
         });
     }

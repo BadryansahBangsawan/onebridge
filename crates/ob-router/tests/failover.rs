@@ -298,6 +298,46 @@ async fn auth_and_banned_change_account_status_and_emit_events() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_status_event_records_the_upstream_status_and_a_redacted_capped_message() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script(
+        "a",
+        vec![
+            start(),
+            Err(ChatError::new(
+                Kind::Auth,
+                format!("refresh_token=test-secret-value {}", "word ".repeat(80)),
+            )
+            .with_status(400)
+            .with_code("invalid_grant")),
+        ],
+    );
+    let (router, sink) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a"]);
+
+    let error = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .expect_err("a rejected refresh token is an auth failure");
+    assert_eq!(error.kind, Kind::Auth);
+
+    let events = sink.status_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].data["reason"], "invalid_grant");
+    assert_eq!(
+        events[0].data["status"], 400,
+        "the next failure must record what the upstream answered"
+    );
+    let message = events[0].data["message"].as_str().unwrap();
+    assert!(
+        !message.contains("test-secret-value"),
+        "a token reached the event data: {message}"
+    );
+    assert!(message.contains("[redacted]"), "{message}");
+    assert_eq!(message.chars().count(), 300, "the message is capped");
+    assert!(message.ends_with('…'));
+}
+
+#[tokio::test(start_paused = true)]
 async fn post_commit_failures_are_forwarded_without_switching_accounts() {
     let provider = Arc::new(Scripted::new("fake"));
     provider.script(
