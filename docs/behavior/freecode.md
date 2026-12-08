@@ -66,3 +66,10 @@ On bbserver a freshly logged-in account went `active -> expired` (reason `api_er
 - The built-in catalog advertises the old bridge's `deepseek-4.1-flash-10-17` ("DeepSeek 4.1 Flash 10-17", upstream `free`) and hides upstream ids a declared model claims (`catalogue.go` `mergeModels`).
 - An account expired by the old rule stays `expired` after the upgrade: resume it (or log in again) once.
 - Proven against mock upstreams; not checked against FreeCode production in this pass.
+
+## Latency and stability pass (round 5, 2026-12-08, v0.1.10)
+
+- An in-stream `error` event with `authentication_error` or `permission_error` is `Kind::Upstream` (the code is kept), never `Kind::Auth`: only a refresh grant rejected with `invalid_grant`/`access_denied`/`device_revoked` expires an account (section above). Test `translate::tests::upstream_stream_errors_map_to_kinds`.
+- Every buffered body read (refresh, error bodies, catalog, device-code start and poll, probe) is capped and also bounded by the idle timeout, so a response that stalls mid-body fails instead of holding the refresh or catalog lock and the router permit. Test `tests/parity.rs::a_stalled_error_body_idles_out_instead_of_hanging`.
+- A cancelled login attempt can no longer be finished by a poll that lands after the cancel. Test in `src/login.rs` (cancel race).
+- Live: the bbserver account was expired at measurement time, so no live latency cell; the crate adds no round trip on the chat path.

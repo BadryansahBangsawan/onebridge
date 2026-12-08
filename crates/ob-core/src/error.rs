@@ -19,6 +19,10 @@ pub enum Kind {
     /// Upstream flagged the account (`403 TOS_VIOLATION`, FreePi `account_review`).
     /// The account becomes `quarantined` until the owner clears it.
     Banned,
+    /// This upstream refuses the conversation on this account because it was created on a
+    /// different one (FreePi account pinning). Another account may still serve it, and the
+    /// refusing account is healthy: never cool it, expire it or quarantine it.
+    Conversation,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -63,7 +67,12 @@ impl ChatError {
     pub fn fails_over_account(&self) -> bool {
         matches!(
             self.kind,
-            Kind::Auth | Kind::Quota | Kind::RateLimit | Kind::Upstream | Kind::Banned
+            Kind::Auth
+                | Kind::Quota
+                | Kind::RateLimit
+                | Kind::Upstream
+                | Kind::Banned
+                | Kind::Conversation
         )
     }
 
@@ -76,7 +85,7 @@ impl ChatError {
     /// Auth maps to 502, never 401: a 401 would tell the client its own key is wrong.
     pub fn http_status(&self) -> u16 {
         match self.kind {
-            Kind::Auth | Kind::Upstream | Kind::Banned => 502,
+            Kind::Auth | Kind::Upstream | Kind::Banned | Kind::Conversation => 502,
             Kind::Quota | Kind::RateLimit => 429,
             Kind::Capacity => 503,
             Kind::BadRequest | Kind::Unsupported => 400,
@@ -97,6 +106,7 @@ impl ChatError {
             Kind::BadRequest => "bad_request",
             Kind::Unsupported => "unsupported_input",
             Kind::Banned => "upstream_account_banned",
+            Kind::Conversation => "conversation_foreign",
         }
         .to_string()
     }

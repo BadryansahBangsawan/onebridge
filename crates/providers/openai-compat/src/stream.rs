@@ -16,7 +16,9 @@ use crate::error;
 pub(crate) struct EventBuilder {
     request_model: String,
     started: bool,
-    usage_sent: bool,
+    /// Parsed usage is held until `Done` so content that follows an early usage frame is
+    /// not dropped, while the wire order stays content-then-usage (PRD §5.5).
+    pending_usage: Option<Usage>,
     finish: Option<FinishReason>,
     done: bool,
     out: VecDeque<Result<ChatEvent, ChatError>>,
@@ -27,7 +29,7 @@ impl EventBuilder {
         Self {
             request_model: request_model.into(),
             started: false,
-            usage_sent: false,
+            pending_usage: None,
             finish: None,
             done: false,
             out: VecDeque::new(),
@@ -44,7 +46,7 @@ impl EventBuilder {
 
     /// One `data:` payload of a streaming response.
     pub fn push_data(&mut self, data: &str) {
-        if self.done || self.usage_sent {
+        if self.done {
             return;
         }
         let Ok(value) = serde_json::from_str::<Value>(data) else {
@@ -58,16 +60,20 @@ impl EventBuilder {
         }
         self.ensure_started(value.get("model").and_then(Value::as_str));
         if let Some(choice) = first_choice(&value) {
-            if let Some(delta) = choice.get("delta") {
+            // A gateway that ignores `stream: true` answers one frame with `message`
+            // instead of `delta` (OFM wires.mjs reads `choice.delta ?? choice.message`).
+            if let Some(delta) =
+                object_field(choice, "delta").or_else(|| object_field(choice, "message"))
+            {
                 self.push_delta(delta);
             }
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                 self.finish = Some(finish_reason(reason));
             }
         }
-        // Usage goes after this chunk's tokens: a `Usage` followed by content would break
-        // the wire order the SSE writer depends on.
-        self.push_usage(value.get("usage"));
+        // Usage is held for `finish_stream`: a `Usage` followed by content would break
+        // the wire order the SSE writer depends on, and dropping the content loses answers.
+        self.buffer_usage(value.get("usage"));
     }
 
     /// The `[DONE]` sentinel, or the body ending without one.
@@ -76,6 +82,9 @@ impl EventBuilder {
             return;
         }
         self.ensure_started(None);
+        if let Some(usage) = self.pending_usage.take() {
+            self.out.push_back(Ok(ChatEvent::Usage(usage)));
+        }
         let reason = self.finish.unwrap_or(FinishReason::Stop);
         self.out.push_back(Ok(ChatEvent::Done(reason)));
         self.done = true;
@@ -103,9 +112,8 @@ impl EventBuilder {
         }
         self.ensure_started(value.get("model").and_then(Value::as_str));
         if let Some(choice) = first_choice(value) {
-            let message = choice
-                .get("message")
-                .or_else(|| choice.get("delta"))
+            let message = object_field(choice, "message")
+                .or_else(|| object_field(choice, "delta"))
                 .cloned()
                 .unwrap_or(Value::Null);
             self.push_delta(&message);
@@ -113,7 +121,7 @@ impl EventBuilder {
                 self.finish = Some(finish_reason(reason));
             }
         }
-        self.push_usage(value.get("usage"));
+        self.buffer_usage(value.get("usage"));
         self.finish_stream();
     }
 
@@ -129,15 +137,13 @@ impl EventBuilder {
         self.out.push_back(Ok(ChatEvent::Start { served_model }));
     }
 
-    fn push_usage(&mut self, usage: Option<&Value>) {
+    /// The last usage frame wins: gateways send an early frame with partial counts and the
+    /// final totals in a later one.
+    fn buffer_usage(&mut self, usage: Option<&Value>) {
         let Some(usage) = usage.filter(|usage| usage.is_object()) else {
             return;
         };
-        if self.usage_sent {
-            return;
-        }
-        self.usage_sent = true;
-        self.out.push_back(Ok(ChatEvent::Usage(parse_usage(usage))));
+        self.pending_usage = Some(parse_usage(usage));
     }
 
     fn push_delta(&mut self, delta: &Value) {
@@ -182,6 +188,12 @@ impl EventBuilder {
             }));
         }
     }
+}
+
+/// A `delta`/`message` field is read only when it is an object: an explicit `null` (or a
+/// scalar) counts as absent so the other field is used (`choice.delta ?? choice.message`).
+fn object_field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.get(key).filter(|field| field.is_object())
 }
 
 fn first_choice(value: &Value) -> Option<&Value> {
@@ -244,6 +256,22 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_with_message_instead_of_delta_is_an_answer() {
+        let mut builder = EventBuilder::new("m");
+        builder.push_data(
+            r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}]}"#,
+        );
+        builder.finish_stream();
+        let events = drain(&mut builder);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Ok(ChatEvent::Delta(text)) if text == "pong")),
+            "{events:?}"
+        );
+    }
+
+    #[test]
     fn served_model_comes_from_the_first_chunk() {
         let mut builder = EventBuilder::new("requested");
         builder.push_data(r#"{"model":"served","choices":[{"index":0,"delta":{"content":"x"}}]}"#);
@@ -258,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_is_emitted_before_done_and_content_after_it_is_dropped() {
+    fn content_after_an_early_usage_frame_is_kept_and_usage_moves_before_done() {
         let mut builder = EventBuilder::new("m");
         builder.push_data(
             r#"{"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"stop"}]}"#,
@@ -277,6 +305,7 @@ mod tests {
                     served_model: "m".to_string()
                 },
                 ChatEvent::Delta("a".to_string()),
+                ChatEvent::Delta("late".to_string()),
                 ChatEvent::Usage(Usage {
                     input: 3,
                     output: 4,

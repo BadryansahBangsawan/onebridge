@@ -458,6 +458,28 @@ async fn an_empty_stream_is_an_upstream_failure_and_fails_over() {
     assert_eq!(routed.attempts, 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_empty_stream_does_not_cool_the_only_account_for_the_model() {
+    let provider = Arc::new(Scripted::new("fake"));
+    // The pool has one account, so there is nothing to fail over to: an empty answer must
+    // come back as the upstream's 502, not turn the next request into a 429.
+    provider.script("a", Vec::new());
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a"]);
+    let error = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .expect_err("an empty stream is an error");
+    assert_eq!(error.kind, Kind::Upstream);
+    assert_eq!(error.code.as_deref(), Some("upstream_empty_stream"));
+    // The account is not cooling: the next request reaches it again.
+    provider.ok("a");
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.attempts, 1);
+    assert_eq!(ids(&provider.called_accounts()), vec!["a", "a"]);
+}
 #[tokio::test]
 async fn an_answer_with_only_usage_and_done_is_empty_and_fails_over() {
     let provider = Arc::new(Scripted::new("fake"));

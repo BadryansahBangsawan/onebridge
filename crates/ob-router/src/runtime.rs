@@ -275,16 +275,24 @@ impl Runtime {
     }
 
     /// Record one failed attempt. Returns the cooldown snapshot for stall rollback and the
-    /// status change that must be emitted and persisted.
+    /// status change that must be emitted and persisted. `cool` is false for a failure that
+    /// says nothing about the account (an empty stream): the attempt is still remembered in
+    /// `last_fail`, but the model is not parked for the ladder.
     pub(crate) fn apply_failure(
         self: &Arc<Self>,
         model: &str,
         err: &ChatError,
         ladder: &[Duration],
         rate_limit_max: Duration,
+        cool: bool,
         now: Instant,
     ) -> (Option<FailureSnapshot>, Option<StatusChange>) {
         let mut state = lock(&self.state);
+        // A conversation refusal says nothing about this account's health: it must not
+        // demote the account in fill-first, touch a cooldown or change its status.
+        if err.kind == Kind::Conversation {
+            return (None, None);
+        }
         let previous_fail = state.last_fail;
         state.last_fail = Some(now);
         let change = match err.kind {
@@ -294,56 +302,64 @@ impl Runtime {
         };
         let snapshot = if matches!(err.kind, Kind::Quota | Kind::RateLimit | Kind::Upstream) {
             let previous = state.cooldowns.get(model).cloned();
-            let step = previous.as_ref().map_or(0, |c| c.step + 1);
-            let ladder_step = ladder
-                .get(step.min(ladder.len().saturating_sub(1)))
-                .copied()
-                .unwrap_or(Duration::from_secs(60));
-            let mut duration = err.retry_after.unwrap_or(ladder_step);
-            if err.kind == Kind::RateLimit {
-                duration = duration.min(rate_limit_max);
-            }
-            // The step is stored even when the cooldown is short: the ladder is per
-            // account+model and only a successful answer resets it.
-            state.cooldowns.insert(
-                model.to_string(),
-                Cooldown {
-                    until: now + duration,
-                    step,
-                    reason: err.code.clone(),
-                    bypass_free_unlimited: false,
-                },
-            );
-            // FreePi hourly caps cover every model of the account; a daily cap covers paid
-            // models only (PRD §5.6.1). Other providers' quota codes stay per account+model. Both keep the model cooldown above as well, so the
-            // account-limit ladder still advances on each failure.
-            let code = err
-                .code
-                .as_deref()
-                .filter(|_| self.provider == crate::router::FREEPI)
-                .map(str::to_ascii_lowercase);
-            let account_scope = code.as_deref().and_then(|code| {
-                if HOURLY_ACCOUNT_CODES.contains(&code) {
-                    Some(false)
-                } else if DAILY_ACCOUNT_CODES.contains(&code) {
-                    Some(true)
-                } else {
-                    None
+            if cool {
+                let step = previous.as_ref().map_or(0, |c| c.step + 1);
+                let ladder_step = ladder
+                    .get(step.min(ladder.len().saturating_sub(1)))
+                    .copied()
+                    .unwrap_or(Duration::from_secs(60));
+                let mut duration = err.retry_after.unwrap_or(ladder_step);
+                if err.kind == Kind::RateLimit {
+                    duration = duration.min(rate_limit_max);
                 }
-            });
-            if let Some(bypass_free_unlimited) = account_scope {
-                state.account_cooldown = Some(Cooldown {
-                    until: now + duration,
-                    step,
-                    reason: err.code.clone(),
-                    bypass_free_unlimited,
+                // The step is stored even when the cooldown is short: the ladder is per
+                // account+model and only a successful answer resets it.
+                state.cooldowns.insert(
+                    model.to_string(),
+                    Cooldown {
+                        until: now + duration,
+                        step,
+                        reason: err.code.clone(),
+                        bypass_free_unlimited: false,
+                    },
+                );
+                // FreePi hourly caps cover every model of the account; a daily cap covers
+                // paid models only (PRD §5.6.1). Other providers' quota codes stay per
+                // account+model. Both keep the model cooldown above as well, so the
+                // account-limit ladder still advances on each failure.
+                let code = err
+                    .code
+                    .as_deref()
+                    .filter(|_| self.provider == crate::router::FREEPI)
+                    .map(str::to_ascii_lowercase);
+                let account_scope = code.as_deref().and_then(|code| {
+                    if HOURLY_ACCOUNT_CODES.contains(&code) {
+                        Some(false)
+                    } else if DAILY_ACCOUNT_CODES.contains(&code) {
+                        Some(true)
+                    } else {
+                        None
+                    }
                 });
+                if let Some(bypass_free_unlimited) = account_scope {
+                    state.account_cooldown = Some(Cooldown {
+                        until: now + duration,
+                        step,
+                        reason: err.code.clone(),
+                        bypass_free_unlimited,
+                    });
+                }
             }
+            // Even a failure that does not cool keeps its `last_fail`, and the snapshot lets
+            // the stall tracker undo that when the whole conversation is at fault. It also
+            // remembers whether a cooldown was installed, so the rollback never removes or
+            // overwrites a cooldown another request installed afterwards.
             Some(FailureSnapshot {
                 runtime: Arc::clone(self),
                 model: model.to_string(),
                 previous,
                 previous_fail,
+                cooled: cool,
             })
         } else {
             None
@@ -404,6 +420,8 @@ pub(crate) struct FailureSnapshot {
     model: String,
     previous: Option<Cooldown>,
     previous_fail: Option<Instant>,
+    /// Whether the failed attempt installed a cooldown of its own.
+    cooled: bool,
 }
 
 impl FailureSnapshot {
@@ -411,6 +429,11 @@ impl FailureSnapshot {
     pub(crate) fn rollback(&self) {
         let mut state = lock(&self.runtime.state);
         state.last_fail = self.previous_fail;
+        if !self.cooled {
+            // An empty stream does not cool, and the account may have been cooled by another
+            // request since: leave that cooldown alone.
+            return;
+        }
         match &self.previous {
             Some(cooldown) => {
                 state.cooldowns.insert(self.model.clone(), cooldown.clone());

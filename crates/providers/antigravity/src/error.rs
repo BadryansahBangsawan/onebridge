@@ -67,9 +67,7 @@ pub fn from_upstream(status: u16, body: &[u8]) -> ChatError {
     }
 
     if status == 429 {
-        let quota = text.contains("QUOTA_EXHAUSTED")
-            || text.contains("RATE_LIMIT_EXCEEDED")
-            || text.contains("Individual quota reached");
+        let quota = has_quota_marker(&text);
         let kind = if quota { Kind::Quota } else { Kind::RateLimit };
         let code = if quota {
             "QUOTA_EXHAUSTED"
@@ -112,6 +110,17 @@ pub fn from_upstream(status: u16, body: &[u8]) -> ChatError {
     .with_status(status)
 }
 
+/// Whether a 429 body carries an explicit quota or reset marker rather than a bare
+/// `RESOURCE_EXHAUSTED` rejection of the request shape.
+fn has_quota_marker(text: &str) -> bool {
+    text.contains("QUOTA_EXHAUSTED")
+        || text.contains("RATE_LIMIT_EXCEEDED")
+        || text.contains("Individual quota reached")
+        || text.contains("quotaResetDelay")
+        || text.contains("quotaResetTimeStamp")
+        || text.to_ascii_lowercase().contains("quota will reset after")
+}
+
 /// A bare `RESOURCE_EXHAUSTED` with no quota marker means the backend objected to the request
 /// shape (the systemInstruction), not the account's quota; one retry with the instruction folded
 /// into `contents` is the upstream fix.
@@ -120,10 +129,7 @@ pub fn is_bare_resource_exhausted(status: u16, body: &[u8]) -> bool {
         return false;
     }
     let text = String::from_utf8_lossy(body);
-    text.contains("RESOURCE_EXHAUSTED")
-        && !text.contains("QUOTA_EXHAUSTED")
-        && !text.contains("RATE_LIMIT_EXCEEDED")
-        && !text.contains("Individual quota reached")
+    text.contains("RESOURCE_EXHAUSTED") && !has_quota_marker(&text)
 }
 
 /// Whether an error body names the thought signature, whatever its status.
@@ -156,7 +162,7 @@ pub fn is_tos_violation(body: &[u8]) -> bool {
     }
     // An explicit verification demand is never a ban, even though it also arrives as
     // `PERMISSION_DENIED` from `cloudcode-pa` (M0 spike b).
-    if reason.as_deref() == Some("VALIDATION_REQUIRED") {
+    if reason.as_deref() == Some("VALIDATION_REQUIRED") || lower.contains("validation_required") {
         return false;
     }
     if status == "PERMISSION_DENIED" {
@@ -394,6 +400,7 @@ fn parse_duration(value: &str) -> Option<Duration> {
             return None;
         }
         total += match unit {
+            "d" => amount * 86_400.0,
             "h" => amount * 3600.0,
             "m" => amount * 60.0,
             "s" => amount,
@@ -527,5 +534,29 @@ mod tests {
         let multi = br#"{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"SOME_INFO"},{"reason":"TOS_VIOLATION"}]}}"#;
         assert!(is_tos_violation(multi));
         assert_eq!(from_upstream(403, multi).kind, Kind::Banned);
+    }
+
+    #[test]
+    fn validation_required_in_message_with_cloudcode_domain_is_auth_not_banned() {
+        let body = br#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"VALIDATION_REQUIRED: please verify your account on cloudcode-pa.googleapis.com","details":[{"domain":"cloudcode-pa.googleapis.com"}]}}"#;
+        assert!(
+            !is_tos_violation(body),
+            "VALIDATION_REQUIRED in message must never trigger permanent ToS ban"
+        );
+        let err = from_upstream(403, body);
+        assert_eq!(err.kind, Kind::Auth);
+        assert_eq!(err.code.as_deref(), Some("VALIDATION_REQUIRED"));
+    }
+
+    #[test]
+    fn retry_delay_parses_days_unit() {
+        assert_eq!(
+            retry_delay(r#"{"error":{"message":"Quota will reset after 2d3h4m5s."}}"#),
+            Some(Duration::from_secs(2 * 86_400 + 3 * 3600 + 4 * 60 + 5))
+        );
+        assert_eq!(
+            retry_delay(r#"{"error":{"details":[{"metadata":{"quotaResetDelay":"1d"}}]}}"#),
+            Some(Duration::from_secs(86_400))
+        );
     }
 }

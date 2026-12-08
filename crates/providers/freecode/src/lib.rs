@@ -159,9 +159,13 @@ impl UpstreamResponse {
         }
     }
 
-    pub(crate) async fn bytes_bounded(self, limit: usize) -> Result<bytes::Bytes, ChatError> {
+    pub(crate) async fn bytes_bounded(
+        self,
+        limit: usize,
+        idle: Duration,
+    ) -> Result<bytes::Bytes, ChatError> {
         match self {
-            Self::Stream(response) => read_body_bounded(response, limit).await,
+            Self::Stream(response) => read_body_bounded(response, limit, idle).await,
             Self::Buffered { body, .. } => {
                 if body.len() > limit {
                     Ok(body.slice(..limit))
@@ -180,14 +184,21 @@ impl UpstreamResponse {
     }
 }
 
+/// Reads at most `limit` bytes from `response`, failing when the upstream stays
+/// silent for longer than `idle`. The caller may hold a refresh lock or a router
+/// permit, so a stalled body must never wait forever.
 pub(crate) async fn read_body_bounded(
     response: Response,
     limit: usize,
+    idle: Duration,
 ) -> Result<bytes::Bytes, ChatError> {
-    let mut stream = response.bytes_stream();
+    let mut stream = Box::pin(ob_core::http::with_idle_timeout(
+        response.bytes_stream(),
+        idle,
+    ));
     let mut buf = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(ob_core::http::from_reqwest_error)?;
+        let chunk = chunk?;
         let remaining = limit.saturating_sub(buf.len());
         if remaining == 0 {
             break;
@@ -355,7 +366,12 @@ impl FreecodeProvider {
                     }
                 } else if status == reqwest::StatusCode::BAD_REQUEST {
                     let headers = response.headers().clone();
-                    let body = read_body_bounded(response, MAX_ERROR_BODY_BYTES).await?;
+                    let body = read_body_bounded(
+                        response,
+                        MAX_ERROR_BODY_BYTES,
+                        self.cfg.http.idle_timeout,
+                    )
+                    .await?;
                     if String::from_utf8_lossy(&body).contains("use_dpop_nonce") {
                         last_nonce_status = Some(status.as_u16());
                         continue;
@@ -486,7 +502,9 @@ impl FreecodeProvider {
             .await?;
         let status = response.status().as_u16();
         let retry_after = retry_after(response.headers());
-        let body = response.bytes_bounded(MAX_ERROR_BODY_BYTES).await?;
+        let body = response
+            .bytes_bounded(MAX_ERROR_BODY_BYTES, self.cfg.http.idle_timeout)
+            .await?;
         if !(200..300).contains(&status) {
             let mut error = api_error(status, &body, retry_after);
             if matches!(
@@ -579,7 +597,9 @@ impl FreecodeProvider {
             .await?;
         let status = response.status().as_u16();
         let retry_after = retry_after(response.headers());
-        let body = response.bytes_bounded(MAX_BUFFERED_BODY_BYTES).await?;
+        let body = response
+            .bytes_bounded(MAX_BUFFERED_BODY_BYTES, self.cfg.http.idle_timeout)
+            .await?;
         if !(200..300).contains(&status) {
             return Err(api_error(status, &body, retry_after));
         }
@@ -749,7 +769,9 @@ impl Provider for FreecodeProvider {
             .map(str::to_string);
         if !(200..300).contains(&status) {
             let retry_after = retry_after(response.headers());
-            let body = response.bytes_bounded(MAX_ERROR_BODY_BYTES).await?;
+            let body = response
+                .bytes_bounded(MAX_ERROR_BODY_BYTES, self.cfg.http.idle_timeout)
+                .await?;
             let error = api_error(status, &body, retry_after);
             tracing::warn!(
                 provider = "freecode",

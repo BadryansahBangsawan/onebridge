@@ -33,6 +33,7 @@ pub(crate) struct VersionCache {
     ttl: Duration,
     fallback: String,
     header_timeout: Duration,
+    idle_timeout: Duration,
     state: StdMutex<State>,
     refresh_lock: tokio::sync::Mutex<()>,
 }
@@ -44,6 +45,7 @@ impl VersionCache {
         ttl: Duration,
         fallback: String,
         header_timeout: Duration,
+        idle_timeout: Duration,
     ) -> Self {
         Self {
             client,
@@ -51,6 +53,7 @@ impl VersionCache {
             ttl,
             fallback,
             header_timeout,
+            idle_timeout,
             state: StdMutex::new(State {
                 catalog: None,
                 fetched_at: None,
@@ -67,6 +70,11 @@ impl VersionCache {
             .as_ref()
             .map(|catalog| catalog.version.clone())
             .unwrap_or_else(|| self.fallback.clone())
+    }
+
+    /// Whether a real snapshot has been fetched (otherwise `current` is the fallback).
+    pub(crate) fn has_snapshot(&self) -> bool {
+        self.lock().catalog.is_some()
     }
 
     pub(crate) fn default_model(&self) -> Option<String> {
@@ -167,7 +175,7 @@ impl VersionCache {
             .with_status(status.as_u16())
             .with_code("client_version_failed"));
         }
-        let body = crate::chat::read_limited(response, MAX_VERSION_BODY).await?;
+        let body = crate::chat::read_limited(response, MAX_VERSION_BODY, self.idle_timeout).await?;
         let value: Value = serde_json::from_slice(&body).map_err(|error| {
             ChatError::new(
                 Kind::Upstream,

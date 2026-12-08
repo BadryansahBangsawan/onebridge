@@ -10,7 +10,7 @@
 | Upstream `model` in the first chunk becomes `ChatEvent::Start.served_model` (FreePi-style rewrite); request model otherwise | PRD §5.5 `Start`; OpenAI chunk shape | `src/stream.rs::served_model_comes_from_the_first_chunk`; `streaming.rs::a_recorded_stream_maps_to_ordered_events` |
 | `delta.reasoning_content` (or `reasoning`) -> `Reasoning`; `content` -> `Delta`; `tool_calls` fragments (index/id/name/arguments concatenated by the client) -> `ToolCall` | OpenAI protocol, same shape the old FreePi bridge forwards (`freepi-bridge/src/bridge.rs:1011`) | `streaming.rs::a_recorded_stream_maps_to_ordered_events` |
 | Usage from `prompt_tokens`/`completion_tokens` + `prompt_tokens_details.cached_tokens` + `completion_tokens_details.reasoning_tokens`; falls back to `input_tokens`/`output_tokens` | OpenAI/DeepSeek usage shape | same test; `src/stream.rs::usage_is_emitted_before_done...` |
-| `Done` is delayed to `[DONE]`/EOF so a trailing usage chunk precedes it; content after `Usage` is dropped to keep the wire order | ob_core contract (no content after Usage) | `src/stream.rs` unit test |
+| `Done` is delayed to `[DONE]`/EOF so a trailing usage chunk precedes it; usage is held and emitted just before `Done`, so content that follows an early usage chunk is kept and still precedes `Usage`; when usage comes more than once the last frame wins | ob_core contract (no content after Usage); OFM `wires.mjs` | `src/stream.rs::content_after_an_early_usage_frame_is_kept_and_usage_moves_before_done`; `streaming.rs::the_last_usage_frame_wins` |
 | `stream: true` forced and `stream_options.include_usage: true` added; a 400 whose body names `stream_options` is retried once without it | OpenAI-compatible servers that reject unknown args; needs usage for logs | `contract.rs::stream_options_rejected_once_is_retried_without_it`; `streaming.rs::request_extra_fields_pass_through_but_stream_is_forced` |
 | A 200 `application/json` answer (upstream ignored `stream`) is still served as a stream | OpenAI-compatible servers with partial streaming | `streaming.rs::a_whole_json_completion_is_still_a_stream` |
 | Status -> Kind: 401/403 `Auth`, 402 `Quota`, 429 `RateLimit` (+`Retry-After` seconds), 5xx `Upstream`, 400/404/405/413/415/422 `BadRequest`; a quota-naming body overrides 429/403/402 to `Quota`; upstream `code`/`type` kept | PRD §5.5 table; old bridge preserved upstream status/`Retry-After` (`freepi-bridge/src/bridge.rs:488-518`) | `contract.rs::upstream_statuses_map_to_kinds`; `src/error.rs` tests |
@@ -23,3 +23,9 @@
 
 
 Limits: `Mode::Strict` is enforced by the router, not the provider; `Retry-After` is read as seconds only; `quota()` is unknown (empty) for generic upstreams. Each upstream SSE chunk is parsed once into an event and forwarded immediately, never buffered.
+
+## Latency and stability pass (round 5, 2026-12-08, v0.1.10)
+
+- A frame whose `delta` (or, in a whole JSON answer, `message`) is JSON null or not an object counts as absent, so the other field is read (OFM `choice.delta ?? choice.message`). Tests `streaming.rs::a_null_or_scalar_delta_falls_back_to_message`, `::a_json_completion_with_a_null_message_falls_back_to_delta`.
+- Usage: held until `Done`; the last usage frame wins (above).
+- Overhead: the crate adds no upstream round trip; live numbers are in the README benchmark section.

@@ -271,7 +271,7 @@ async fn crush(
     token: &str,
     project: &str,
 ) -> Result<(), ChatError> {
-    crate::catalog::fetch_available(client, config, token, project)
+    crate::catalog::fetch_available(client, config, token, project, false)
         .await
         .map(|_| ())
 }

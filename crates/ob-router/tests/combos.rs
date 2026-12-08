@@ -452,3 +452,40 @@ async fn a_nested_combo_is_flattened_in_order() {
     let calls: Vec<String> = free.calls().into_iter().map(|(_, model)| model).collect();
     assert_eq!(calls, vec!["a", "a"]);
 }
+
+/// Finding 5: `chat_chain` reports the real number of account tries. Conversation refusals
+/// do not spend attempt budget, so the budget delta cannot stand in for the count.
+#[tokio::test(start_paused = true)]
+async fn a_conversation_refusal_still_counts_as_an_attempt() {
+    let fake = Arc::new(Scripted::new("fake"));
+    for account in ["a", "b", "c"] {
+        fake.error(
+            account,
+            ChatError::new(Kind::Conversation, "not this account"),
+        );
+    }
+    fake.ok("d");
+    let providers: Vec<Arc<dyn Provider>> = vec![fake.clone()];
+    let (router, _) = router(
+        providers,
+        vec![
+            support::account("a", "fake"),
+            support::account("b", "fake"),
+            support::account("c", "fake"),
+            support::account("d", "fake"),
+        ],
+    );
+    router.set_combos(vec![free_combo("chain", &["fake/m"])]);
+
+    let target = router.resolve(Entry::V1, "combo:chain").unwrap();
+    let routed = router
+        .chat(
+            &target,
+            &ob_router::AccountFilter::Any,
+            request("combo:chain"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "d");
+    assert_eq!(routed.attempts, 4);
+}

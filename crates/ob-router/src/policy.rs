@@ -64,7 +64,9 @@ pub fn class_of(error: &ChatError) -> Option<ErrorClass> {
         Kind::Capacity => Some(ErrorClass::Capacity),
         Kind::Upstream => Some(ErrorClass::ServerError),
         Kind::Auth | Kind::Banned => Some(ErrorClass::Auth),
-        Kind::BadRequest | Kind::Unsupported => None,
+        // A conversation refusal (FreePi `conversation_foreign`) is not a class the owner can
+        // switch off: it always moves to the next account (round 5, `docs/behavior/router.md`).
+        Kind::BadRequest | Kind::Unsupported | Kind::Conversation => None,
     }
 }
 

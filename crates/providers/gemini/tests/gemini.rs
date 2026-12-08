@@ -26,10 +26,14 @@ fn cookie() -> String {
 }
 
 fn account(secret: String) -> Account {
+    account_with("acct-1", secret)
+}
+
+fn account_with(id: &str, secret: String) -> Account {
     Account {
-        id: AccountId("acct-1".to_string()),
+        id: AccountId(id.to_string()),
         provider: "gemini".to_string(),
-        name: "main".to_string(),
+        name: id.to_string(),
         label: None,
         group: None,
         plan: None,
@@ -39,6 +43,16 @@ fn account(secret: String) -> Account {
         secret: Secret::new(secret.into_bytes()),
         meta: json!({}),
     }
+}
+
+/// The same cookie names with a marker in every value, so a recorded request can be traced to
+/// the account whose jar sent it.
+fn cookie_for(marker: &str) -> String {
+    ob_gemini::cookies::ESSENTIAL_NAMES
+        .iter()
+        .map(|name| format!("{name}=v-{marker}-{}", name.to_ascii_lowercase()))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn provider(base_url: &str, deps: GeminiDeps) -> GeminiProvider {
@@ -147,6 +161,396 @@ async fn collect(mut stream: ob_core::EventStream) -> Vec<Result<ChatEvent, ob_c
         out.push(item);
     }
     out
+}
+
+fn count_requests(upstream: &FakeUpstream, needle: &str) -> usize {
+    upstream
+        .requests()
+        .iter()
+        .filter(|request| request.path.contains(needle))
+        .count()
+}
+
+/// Latency: a cold provider spends one round trip on `/app`, one on the catalog and one on the
+/// turn; a warm provider (both caches hot) spends exactly one on the turn. 40 ms is the
+/// per-round-trip budget from the piece brief, so a regression to two calls is visible.
+#[tokio::test]
+async fn a_cold_chat_pays_three_round_trips_and_a_warm_one_pays_one() {
+    let answer: Value =
+        serde_json::from_str(include_str!("fixtures/stream_answer_inner.json")).unwrap();
+    let upstream = FakeUpstream::start(vec![
+        app_fixture().header_delay(40),
+        models_fixture().header_delay(40),
+        stream_fixture(300_000, &answer).header_delay(40),
+        stream_fixture(400_000, &answer).header_delay(40),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+
+    let cold = std::time::Instant::now();
+    let stream = provider
+        .chat(&account, normal_request("gemini-4-hydrogen"))
+        .await
+        .unwrap();
+    let cold_ms = cold.elapsed().as_millis();
+    collect(stream).await;
+    assert_eq!(upstream.requests().len(), 3, "cold chat round trips");
+
+    let before = upstream.requests().len();
+    let warm = std::time::Instant::now();
+    let stream = provider
+        .chat(&account, normal_request("gemini-4-hydrogen"))
+        .await
+        .unwrap();
+    let warm_ms = warm.elapsed().as_millis();
+    collect(stream).await;
+    assert_eq!(
+        upstream.requests().len() - before,
+        1,
+        "warm chat round trips"
+    );
+    eprintln!("cold chat rtt=3 {cold_ms}ms; warm chat rtt=1 {warm_ms}ms (40ms per round trip)");
+}
+
+/// Two cold callers at once must not each pay the `/app` handshake and the catalog RPC: that is
+/// two extra round trips and two cookie-rotation attempts through the same 60 s gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_cold_chats_share_one_bootstrap_and_catalog_fetch() {
+    let answer: Value =
+        serde_json::from_str(include_str!("fixtures/stream_answer_inner.json")).unwrap();
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        // Both request-id orders, so the old (buggy) code reaches the assertion below instead
+        // of a fixture 404.
+        models_fixture_at(200_000),
+        models_fixture_at(300_000),
+        stream_fixture(300_000, &answer),
+        stream_fixture(400_000, &answer),
+        stream_fixture(500_000, &answer),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    let request = || normal_request("gemini-4-hydrogen");
+    let (left, right) = tokio::join!(
+        provider.chat(&account, request()),
+        provider.chat(&account, request())
+    );
+    collect(left.unwrap()).await;
+    collect(right.unwrap()).await;
+    assert_eq!(
+        count_requests(&upstream, "/app"),
+        1,
+        "two cold callers each bootstrapped: {:?}",
+        upstream
+            .requests()
+            .iter()
+            .map(|request| request.path.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        count_requests(&upstream, "rpcids=otAQ7b"),
+        1,
+        "two cold callers each fetched the catalog"
+    );
+    assert_eq!(
+        count_requests(&upstream, "StreamGenerate"),
+        2,
+        "each chat still gets its own turn"
+    );
+}
+
+/// The warm job is the only thing that spends the catalog round trip while nobody is chatting:
+/// a fresh cache costs nothing, a stale one is refreshed once, and the token is left alone
+/// while it is still inside `bootstrap_ttl`.
+#[tokio::test]
+async fn the_warm_job_refreshes_a_stale_catalog_and_a_fresh_one_costs_nothing() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture_at(200_000),
+        models_fixture_at(300_000),
+    ])
+    .await
+    .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        catalog_ttl: Duration::from_millis(50),
+        initial_req_id: Some(100_000),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let account = account(cookie());
+    // Creates the account state and fills both caches.
+    provider.models(&account).await.unwrap();
+    provider.retain_accounts(std::slice::from_ref(&account));
+    let warm = provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_warm")
+        .expect("the warm job is scheduled");
+    warm.job.run().await.unwrap();
+    assert_eq!(
+        upstream.requests().len(),
+        2,
+        "a fresh cache costs no request"
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    warm.job.run().await.unwrap();
+    assert_eq!(
+        count_requests(&upstream, "rpcids=otAQ7b"),
+        2,
+        "the stale catalog is refreshed once"
+    );
+    assert_eq!(
+        count_requests(&upstream, "/app"),
+        1,
+        "fresh tokens are not bootstrapped again"
+    );
+}
+
+/// With a 50 ms catalog TTL and 40 ms per round trip: the first chat after the cache goes stale
+/// pays `otAQ7b` + the turn (80 ms); the same chat after the warm job pays the turn only.
+#[tokio::test]
+async fn a_stale_catalog_costs_a_round_trip_unless_the_warm_job_ran() {
+    let answer: Value =
+        serde_json::from_str(include_str!("fixtures/stream_answer_inner.json")).unwrap();
+    async fn chat_after_ttl(with_warm: bool, answer: &Value) -> (usize, u128) {
+        let upstream = FakeUpstream::start(vec![
+            app_fixture().header_delay(40),
+            models_fixture_at(200_000).header_delay(40),
+            models_fixture_at(300_000).header_delay(40),
+            stream_fixture(300_000, answer).header_delay(40),
+            stream_fixture(400_000, answer).header_delay(40),
+        ])
+        .await
+        .unwrap();
+        let config = GeminiConfig {
+            base_url: upstream.base_url().to_string(),
+            rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+            rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+            catalog_ttl: Duration::from_millis(50),
+            header_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(5),
+            no_frame_timeout: Duration::from_secs(5),
+            initial_req_id: Some(100_000),
+            ..Default::default()
+        };
+        let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+        let account = account(cookie());
+        provider.models(&account).await.unwrap();
+        provider.retain_accounts(std::slice::from_ref(&account));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if with_warm {
+            provider
+                .jobs()
+                .into_iter()
+                .find(|spec| spec.name == "gemini_warm")
+                .unwrap()
+                .job
+                .run()
+                .await
+                .unwrap();
+        }
+        let before = upstream.requests().len();
+        let started = std::time::Instant::now();
+        let stream = provider
+            .chat(&account, normal_request("gemini-4-hydrogen"))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed().as_millis();
+        collect(stream).await;
+        (upstream.requests().len() - before, elapsed)
+    }
+    let (before_rtt, before_ms) = chat_after_ttl(false, &answer).await;
+    let (after_rtt, after_ms) = chat_after_ttl(true, &answer).await;
+    assert_eq!(before_rtt, 2, "stale catalog: catalog + turn");
+    assert_eq!(after_rtt, 1, "warm job: turn only");
+    eprintln!(
+        "stale-catalog chat: {before_rtt} rtt {before_ms}ms before, {after_rtt} rtt {after_ms}ms after"
+    );
+}
+
+/// The warm job must not spend a request with an account whose live set the server never
+/// published: a paused account's jar may still be driving gemini-stealth-bridge.
+#[tokio::test]
+async fn the_warm_job_touches_no_jar_before_the_live_set_is_known() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture_at(200_000),
+        models_fixture_at(300_000),
+    ])
+    .await
+    .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        catalog_ttl: Duration::from_millis(10),
+        initial_req_id: Some(100_000),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let warm = || {
+        provider
+            .jobs()
+            .into_iter()
+            .find(|spec| spec.name == "gemini_warm")
+            .unwrap()
+            .job
+    };
+    warm().run().await.unwrap();
+    assert_eq!(
+        upstream.requests().len(),
+        2,
+        "the warm job sent a request before the live set was known: {:?}",
+        upstream
+            .requests()
+            .iter()
+            .map(|request| request.path.clone())
+            .collect::<Vec<_>>()
+    );
+
+    // Once the set is known and contains the account, the stale catalog is refreshed.
+    provider.retain_accounts(std::slice::from_ref(&account));
+    warm().run().await.unwrap();
+    assert_eq!(count_requests(&upstream, "rpcids=otAQ7b"), 2);
+}
+
+/// The catalog gate is single-flight both ways: when a chat holds `catalog_lock` and fills the
+/// catalog while the warm job waits at the gate, the job must reuse that result instead of
+/// sending a second `otAQ7b` (review finding 9).
+#[tokio::test]
+async fn the_warm_job_reuses_a_catalog_refreshed_while_it_waited_for_the_lock() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture_at(200_000),
+        models_fixture_at(300_000).header_delay(300),
+    ])
+    .await
+    .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        catalog_ttl: Duration::from_millis(50),
+        initial_req_id: Some(100_000),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    provider.retain_accounts(std::slice::from_ref(&account));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // A forced sync (`models()`) takes the catalog gate and keeps it across a 300 ms fetch.
+    let force = provider.clone();
+    let forced_account = account.clone();
+    let refresh = tokio::spawn(async move { force.models(&forced_account).await });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while count_requests(&upstream, "rpcids=otAQ7b") < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the forced catalog sync never reached the upstream"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Starts while the forced fetch is still open, so the job waits at the gate.
+    provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_warm")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
+    refresh.await.unwrap().unwrap();
+    assert_eq!(
+        count_requests(&upstream, "rpcids=otAQ7b"),
+        2,
+        "the warm job sent a second catalog RPC after the catalog it waited on became fresh"
+    );
+}
+
+/// Same rule for the warm job as for rotation: a pause that lands while an earlier account's
+/// catalog call is in flight must stop the job from spending a request with the paused jar.
+#[tokio::test]
+async fn the_warm_job_rechecks_the_live_set_before_each_account() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        models_fixture_at(300_000).header_delay(300),
+    ])
+    .await
+    .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        catalog_ttl: Duration::from_millis(10),
+        initial_req_id: Some(100_000),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let a = account_with("acct-a", cookie_for("a"));
+    let b = account_with("acct-b", cookie_for("b"));
+    provider.models(&a).await.unwrap();
+    provider.models(&b).await.unwrap();
+    provider.retain_accounts(&[a.clone(), b.clone()]);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let job = provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_warm")
+        .unwrap()
+        .job;
+    let run = tokio::spawn(async move { job.run().await });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while count_requests(&upstream, "rpcids=otAQ7b") < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the warm job never refreshed a catalog"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Requests are recorded in order: catalog calls 1 and 2 built the two caches; call 3 is the
+    // warm job's first account.
+    let cookies: Vec<String> = upstream
+        .requests()
+        .into_iter()
+        .filter(|request| request.path.contains("rpcids=otAQ7b"))
+        .filter_map(|request| request.headers.get("cookie").cloned())
+        .collect();
+    let first_is_a = cookies[2].contains("v-a-");
+    let paused_marker = if first_is_a { "v-b-" } else { "v-a-" };
+    let keep = if first_is_a { a.clone() } else { b.clone() };
+    provider.retain_accounts(std::slice::from_ref(&keep));
+    run.await.unwrap().unwrap();
+    let warm_calls_with_paused_jar = upstream
+        .requests()
+        .into_iter()
+        .filter(|request| request.path.contains("rpcids=otAQ7b"))
+        .filter(|request| {
+            request
+                .headers
+                .get("cookie")
+                .is_some_and(|cookie| cookie.contains(paused_marker))
+        })
+        .count();
+    assert_eq!(
+        warm_calls_with_paused_jar, 1,
+        "the warm job refreshed the paused account's catalog after it left the live set"
+    );
 }
 
 #[tokio::test]
@@ -419,9 +823,21 @@ async fn rotation_job_saves_rotated_cookies_through_the_sink() {
     let provider = provider(upstream.base_url(), deps);
     let account = account(cookie());
     provider.models(&account).await.unwrap();
+    provider.retain_accounts(std::slice::from_ref(&account));
     let jobs = provider.jobs();
-    assert_eq!(jobs.len(), 1);
-    jobs[0].job.run().await.unwrap();
+    assert_eq!(
+        jobs.iter()
+            .filter(|spec| spec.name == "gemini_cookie_rotate")
+            .count(),
+        1
+    );
+    jobs.iter()
+        .find(|spec| spec.name == "gemini_cookie_rotate")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
     let saves = sink.saves.lock().await;
     assert_eq!(saves.len(), 1);
     let saved = String::from_utf8(saves[0].1.clone()).unwrap();
@@ -454,14 +870,140 @@ async fn the_rotation_job_skips_an_account_the_server_dropped() {
     let account = account(cookie());
     provider.models(&account).await.unwrap();
     provider.retain_accounts(&[]);
-    provider.jobs()[0].job.run().await.unwrap();
+    provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_cookie_rotate")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
     assert_eq!(rotations(&upstream), 0, "a dropped account was rotated");
 
     // Back in the live set, it rotates again.
     provider.retain_accounts(std::slice::from_ref(&account));
     provider.models(&account).await.unwrap();
-    provider.jobs()[0].job.run().await.unwrap();
+    provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_cookie_rotate")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
     assert_eq!(rotations(&upstream), 1);
+}
+
+/// A loaded account whose live set was never published may be paused and its jar shared with
+/// gemini-stealth-bridge. Until `retain_accounts` runs, the job must not touch a single jar.
+#[tokio::test]
+async fn the_rotation_job_touches_no_jar_before_the_live_set_is_known() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", "/RotateCookies", 200)
+            .header("set-cookie", "__Secure-1PSIDTS=rotated-new"),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+    provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_cookie_rotate")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(
+        rotations(&upstream),
+        0,
+        "rotated before the server published the routed account set"
+    );
+
+    // Once the set is known and contains the account, the same run rotates it.
+    provider.retain_accounts(std::slice::from_ref(&account));
+    provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_cookie_rotate")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(rotations(&upstream), 1);
+}
+
+/// A pause that lands while the job is inside an earlier account's rotation (seconds on the
+/// wire) must stop it from touching the remaining jar: the paused account may be driving
+/// gemini-stealth-bridge by then (review finding 10, `docs/behavior/gemini.md`).
+#[tokio::test]
+async fn the_rotation_job_rechecks_the_live_set_before_each_account() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        Fixture::new("POST", "/RotateCookies", 200)
+            .header("set-cookie", "__Secure-1PSIDTS=rotated-new")
+            .header_delay(300),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let a = account_with("acct-a", cookie_for("a"));
+    let b = account_with("acct-b", cookie_for("b"));
+    provider.models(&a).await.unwrap();
+    provider.models(&b).await.unwrap();
+    provider.retain_accounts(&[a.clone(), b.clone()]);
+    let job = provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_cookie_rotate")
+        .unwrap()
+        .job;
+    let run = tokio::spawn(async move { job.run().await });
+
+    // Wait for the first rotation to reach the upstream and stay open for 300 ms.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while rotations(&upstream) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the rotation job never sent a request"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let first_cookie = upstream
+        .requests()
+        .into_iter()
+        .find(|request| request.path.starts_with("/RotateCookies"))
+        .and_then(|request| request.headers.get("cookie").cloned())
+        .unwrap_or_default();
+    let first_is_a = first_cookie.contains("v-a-");
+    let paused_marker = if first_is_a { "v-b-" } else { "v-a-" };
+    let keep = if first_is_a { a.clone() } else { b.clone() };
+    provider.retain_accounts(std::slice::from_ref(&keep));
+
+    run.await.unwrap().unwrap();
+    let touched_paused = upstream
+        .requests()
+        .into_iter()
+        .filter(|request| request.path.starts_with("/RotateCookies"))
+        .filter(|request| {
+            request
+                .headers
+                .get("cookie")
+                .is_some_and(|cookie| cookie.contains(paused_marker))
+        })
+        .count();
+    assert_eq!(
+        touched_paused, 0,
+        "the paused account's cookie jar was rotated after it left the live set"
+    );
 }
 
 #[tokio::test]

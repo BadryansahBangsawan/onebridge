@@ -2,10 +2,22 @@
 
 mod support;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 
+use async_trait::async_trait;
+use futures::{Stream, StreamExt};
 use ob_core::testkit::contract_request;
-use ob_core::{ChatEvent, ChatRequest, Kind};
+use ob_core::{
+    Account, ChatError, ChatEvent, ChatRequest, EventStream, Kind, Model, Provider, Quota,
+};
 use ob_router::{AccountFilter, ProviderPolicy, RouterConfig, Target};
 use support::Counting;
 
@@ -138,6 +150,121 @@ async fn a_queued_request_runs_when_the_slot_frees() {
     let second = waiting.await.unwrap().unwrap();
     assert_eq!(second.account.0, "a");
     support::collect(second.stream).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_client_stream_cancels_the_upstream_and_frees_the_slot() {
+    let provider = Arc::new(Cancellable::new("fake"));
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            concurrency: 1,
+            max_queue: 1,
+            queue_wait: Duration::from_millis(500),
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = support::router_with(
+        config,
+        vec![Arc::clone(&provider) as Arc<dyn Provider>],
+        vec![support::account("a", "fake")],
+    );
+
+    let mut routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert!(matches!(
+        routed.stream.next().await.unwrap().unwrap(),
+        ChatEvent::Start { .. }
+    ));
+    assert!(!provider.dropped());
+
+    // The client goes away: the server drops the response body, which must drop the
+    // upstream stream (cancel it) and release the concurrency permit.
+    drop(routed);
+    assert!(
+        provider.dropped(),
+        "dropping the client stream must cancel the upstream request"
+    );
+
+    // With the permit back, the same single-slot account admits a new request at once.
+    let routed = tokio::time::timeout(Duration::from_millis(1), async {
+        router
+            .chat(&target(), &AccountFilter::Any, request())
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("the freed permit admits the next request without waiting");
+    assert_eq!(routed.account.0, "a");
+    drop(routed);
+}
+
+/// Answers `Start`, `Delta`, then holds the stream open until it is dropped, and records that
+/// drop. That is how a real provider's response body behaves when the client disconnects.
+struct Cancellable {
+    dropped: Arc<AtomicBool>,
+}
+
+impl Cancellable {
+    fn new(_id: &str) -> Self {
+        Self {
+            dropped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn dropped(&self) -> bool {
+        self.dropped.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Provider for Cancellable {
+    fn id(&self) -> &str {
+        "fake"
+    }
+
+    async fn models(&self, _acc: &Account) -> Result<Vec<Model>, ChatError> {
+        Ok(Vec::new())
+    }
+
+    async fn chat(&self, _acc: &Account, _req: ChatRequest) -> Result<EventStream, ChatError> {
+        let events = futures::stream::iter(vec![
+            Ok(ChatEvent::Start {
+                served_model: "m".to_string(),
+            }),
+            Ok(ChatEvent::Delta("hi".to_string())),
+        ])
+        .chain(futures::stream::pending());
+        Ok(Box::pin(Guarded {
+            inner: Box::pin(events),
+            dropped: Arc::clone(&self.dropped),
+        }))
+    }
+
+    async fn quota(&self, _acc: &Account) -> Result<Quota, ChatError> {
+        Ok(Quota::default())
+    }
+}
+
+struct Guarded {
+    inner: Pin<Box<dyn Stream<Item = Result<ChatEvent, ChatError>> + Send>>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Stream for Guarded {
+    type Item = Result<ChatEvent, ChatError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
 }
 
 #[tokio::test]

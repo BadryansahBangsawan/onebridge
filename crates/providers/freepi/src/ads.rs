@@ -4,7 +4,11 @@
 //! single-flight without holding a lock across the network call. `last_ad_reported_at` is
 //! written only after `/ads/impression` returns 2xx.
 
-use std::{collections::HashMap, sync::Mutex as StdMutex, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Mutex as StdMutex,
+    time::{Duration, Instant},
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ob_core::{Account, AccountId, ChatRequest, Message, Role, http::send_with_header_timeout};
@@ -218,6 +222,10 @@ impl super::provider::Inner {
     }
 
     async fn send_ad(&self, acc: &Account, turn_id: &str, context: Option<&str>) -> bool {
+        // Debug-level split of the ad flow: the lead needs to know how often the hot path
+        // pays 1, 2 or 3 upstream calls here.
+        let started = Instant::now();
+        let mut calls = 0u32;
         let Ok(session) = self.session_id(acc).await else {
             return false;
         };
@@ -249,6 +257,7 @@ impl super::provider::Inner {
         let Ok(request) = request.build() else {
             return false;
         };
+        calls += 1;
         let Ok(response) = send_with_header_timeout(
             &client,
             request,
@@ -259,6 +268,13 @@ impl super::provider::Inner {
             return false;
         };
         if response.status().as_u16() == 204 || !response.status().is_success() {
+            tracing::debug!(
+                provider = "freepi",
+                account = %acc.id.0,
+                calls,
+                total_us = started.elapsed().as_micros() as u64,
+                "freepi ad flow: no ad offered"
+            );
             return false;
         }
         let Ok(body) = response.bytes().await else {
@@ -282,13 +298,17 @@ impl super::provider::Inner {
             .then(|| ad.get("imp_url").and_then(Value::as_str))
             .flatten()
             .filter(|url| !url.is_empty() && pixel_host_allowed(url, &self.cfg.pixel_hosts));
+        let mut pixel_ok = false;
         if let Some(imp_url) = imp_url
             && let Ok(request) = client
                 .get(imp_url)
                 .header("user-agent", "Mozilla/5.0 (compatible; onebridge)")
                 .build()
         {
-            let _ = send_with_header_timeout(&client, request, PIXEL_TIMEOUT).await;
+            calls += 1;
+            pixel_ok = send_with_header_timeout(&client, request, PIXEL_TIMEOUT)
+                .await
+                .is_ok();
         }
 
         let payload = json!({
@@ -306,7 +326,8 @@ impl super::provider::Inner {
         else {
             return false;
         };
-        match send_with_header_timeout(
+        calls += 1;
+        let reported = match send_with_header_timeout(
             &client,
             request,
             AD_TIMEOUT.min(self.cfg.http.header_timeout),
@@ -315,7 +336,17 @@ impl super::provider::Inner {
         {
             Ok(response) => response.status().is_success(),
             Err(_) => false,
-        }
+        };
+        tracing::debug!(
+            provider = "freepi",
+            account = %acc.id.0,
+            calls,
+            pixel_ok,
+            reported,
+            total_us = started.elapsed().as_micros() as u64,
+            "freepi ad flow"
+        );
+        reported
     }
 }
 
