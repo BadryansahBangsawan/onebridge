@@ -7369,3 +7369,88 @@ async fn bulk_remove_and_restore_count_only_the_models_they_change() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
     }
 }
+
+/// v0.1.21: Settings keep one Telegram flag per event and a Benchmark on/off switch. A
+/// missing flag reads as on, a partial update keeps the other flags, and the bench hour or
+/// budget update keeps the switch.
+#[tokio::test]
+async fn telegram_event_flags_and_the_bench_switch_round_trip() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let all_on = json!({
+        "quota_low": true, "provider_down": true, "pool_eta": true,
+        "new_models": true, "backup_failed": true,
+    });
+
+    let (_, telegram) =
+        admin_call(&harness, Method::GET, "/api/admin/settings/telegram", None).await;
+    assert_eq!(telegram["events"], all_on, "{telegram}");
+    let (_, bench) = admin_call(&harness, Method::GET, "/api/admin/settings/bench", None).await;
+    assert_eq!(bench["enabled"], true, "{bench}");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/telegram",
+        Some(&json!({"events": {"pool_eta": false}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/telegram",
+        Some(&json!({"events": {"new_models": false}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    let (_, telegram) =
+        admin_call(&harness, Method::GET, "/api/admin/settings/telegram", None).await;
+    let mut expected = all_on.clone();
+    expected["pool_eta"] = json!(false);
+    expected["new_models"] = json!(false);
+    assert_eq!(telegram["events"], expected, "{telegram}");
+
+    for body in [
+        json!({"events": {"pool_eta": "no"}}),
+        json!({"events": {"weather": true}}),
+        json!({"events": []}),
+    ] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::PUT,
+            "/api/admin/settings/telegram",
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {value}");
+    }
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/bench",
+        Some(&json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/bench",
+        Some(&json!({"hour": "03:30"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, bench) = admin_call(&harness, Method::GET, "/api/admin/settings/bench", None).await;
+    assert_eq!(bench["enabled"], false, "{bench}");
+    assert_eq!(bench["hour"], "03:30", "{bench}");
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/bench",
+        Some(&json!({"enabled": "off"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

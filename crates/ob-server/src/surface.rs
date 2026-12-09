@@ -4157,6 +4157,8 @@ impl Surface {
                 Ok(json!({
                     "nightly_budget": stored.get("nightly_budget").cloned().unwrap_or_else(|| json!({})),
                     "hour": stored.get("hour").cloned().unwrap_or_else(|| json!("02:00")),
+                    // Missing on settings written before the switch: the nightly run is on.
+                    "enabled": stored.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                 }))
             }
             "egress" => {
@@ -4218,6 +4220,7 @@ impl Surface {
                         .get("quota_low_percent")
                         .and_then(Value::as_f64)
                         .unwrap_or(10.0),
+                    "events": telegram_events(&stored),
                 }))
             }
             "r2" => {
@@ -4310,7 +4313,27 @@ impl Surface {
                 self.refresh_unstable_models()
             }
             "bench" => {
-                let hour = body.get("hour").and_then(Value::as_str).unwrap_or("02:00");
+                // A field left out keeps its stored value, so the on/off switch and the
+                // hour/budget form can save separately.
+                let stored = self
+                    .inner
+                    .store
+                    .setting("bench")
+                    .ok()
+                    .flatten()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                let enabled = match body.get("enabled") {
+                    None => stored.get("enabled").and_then(Value::as_bool),
+                    Some(Value::Bool(enabled)) => Some(*enabled),
+                    Some(_) => return Err(ApiError::invalid("enabled must be a bool")),
+                };
+                let stored_hour = stored.get("hour").and_then(Value::as_str);
+                let hour = body
+                    .get("hour")
+                    .and_then(Value::as_str)
+                    .or(stored_hour)
+                    .unwrap_or("02:00");
                 let valid_hour = hour
                     .split_once(':')
                     .map(|(h, m)| {
@@ -4334,12 +4357,19 @@ impl Surface {
                             budgets.insert(provider.clone(), json!(budget));
                         }
                     }
-                    None | Some(Value::Null) => {}
+                    None => {
+                        if let Some(Value::Object(map)) = stored.get("nightly_budget") {
+                            budgets = map.clone();
+                        }
+                    }
+                    Some(Value::Null) => {}
                     Some(_) => return Err(ApiError::invalid("nightly_budget must be an object")),
                 }
-                self.inner
-                    .store
-                    .set_setting("bench", &json!({"nightly_budget": budgets, "hour": hour}))?;
+                let mut next = json!({"nightly_budget": budgets, "hour": hour});
+                if let Some(enabled) = enabled {
+                    next["enabled"] = json!(enabled);
+                }
+                self.inner.store.set_setting("bench", &next)?;
                 Ok(())
             }
             "retention" => {
@@ -4474,6 +4504,30 @@ impl Surface {
                         return Err(ApiError::invalid("quota_low_percent must be 1..50"));
                     }
                     stored["quota_low_percent"] = json!(percent);
+                }
+                if let Some(events) = body.get("events") {
+                    let Value::Object(events) = events else {
+                        return Err(ApiError::invalid("events must be an object"));
+                    };
+                    let mut merged = stored
+                        .get("events")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (event, value) in events {
+                        if !TELEGRAM_EVENTS.contains(&event.as_str()) {
+                            return Err(ApiError::invalid(format!(
+                                "unknown telegram event `{event}`"
+                            )));
+                        }
+                        let Some(on) = value.as_bool() else {
+                            return Err(ApiError::invalid(format!(
+                                "events.{event} must be a bool"
+                            )));
+                        };
+                        merged.insert(event.clone(), json!(on));
+                    }
+                    stored["events"] = Value::Object(merged);
                 }
                 self.inner.store.set_setting("telegram", &stored)?;
                 Ok(())
@@ -5007,6 +5061,29 @@ impl Surface {
             data,
         });
     }
+}
+
+/// The Telegram triggers the owner can switch off one by one (`telegram.events`).
+const TELEGRAM_EVENTS: [&str; 5] = [
+    "quota_low",
+    "provider_down",
+    "pool_eta",
+    "new_models",
+    "backup_failed",
+];
+
+/// Every trigger's flag; a missing one is on, as the notifier reads it.
+fn telegram_events(stored: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for event in TELEGRAM_EVENTS {
+        let on = stored
+            .get("events")
+            .and_then(|events| events.get(event))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        out.insert(event.to_string(), json!(on));
+    }
+    Value::Object(out)
 }
 
 struct CatalogSyncJob {
