@@ -458,7 +458,7 @@ export function OverviewPage() {
                         to="/providers"
                         className="flex items-center gap-3.5 rounded-[14px] border border-line/70 bg-panel-2/50 px-3 py-2.5 transition-colors hover:border-line-2 hover:bg-panel-2"
                       >
-                        <ProviderLogo kind={kind} name={p.display} size={34} />
+                        <ProviderLogo kind={kind} name={p.display} profile={meta?.profile} size={34} />
                         <div className="min-w-0 flex-1 sm:w-[152px] sm:flex-none">
                           <p className="truncate text-[14px] font-semibold text-fg">{p.display}</p>
                           <div className="mt-1 sm:hidden">

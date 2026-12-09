@@ -320,7 +320,7 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
             title={`${providerTitle(p)} · ${HEALTH_LABEL[p.health]}`}
             className="relative grid size-8 shrink-0 place-items-center rounded-[8px] transition-transform hover:scale-105"
           >
-            <ProviderLogo kind={p.kind} name={providerTitle(p)} size={30} />
+            <ProviderLogo kind={p.kind} name={providerTitle(p)} profile={p.profile} size={30} />
             <span
               aria-hidden
               className={`absolute right-0 bottom-0 size-[9px] rounded-full border-2 border-[#0a0a0b] ${HEALTH_DOT[p.health]}`}

@@ -6,6 +6,7 @@ import { formatMs, kindLabel } from "../../lib/entities";
 import { formatDateTime } from "../../lib/format";
 import { compact, requestLabel, requestTone } from "../../lib/observe";
 import { useMediaQuery } from "../../lib/useMediaQuery";
+import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 
 const DESKTOP_GRID = "grid-cols-[58px_minmax(180px,1.6fr)_66px_64px_76px_48px_46px_74px]";
@@ -100,6 +101,7 @@ export function RequestTable({
 }) {
   const scrollRef = useRef<HTMLElement>(null);
   const desktop = useMediaQuery("(min-width: 1024px)");
+  const profileFor = useProviderProfiles();
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
@@ -172,6 +174,7 @@ export function RequestTable({
                         <ProviderLogo
                           kind={row.provider ?? "openai-compat"}
                           name={row.provider ? kindLabel(row.provider) : row.model}
+                          profile={profileFor(row.provider)}
                           size={22}
                         />
                       )}
@@ -221,6 +224,7 @@ export function RequestTable({
                         <ProviderLogo
                           kind={row.provider ?? "openai-compat"}
                           name={row.provider ? kindLabel(row.provider) : row.model}
+                          profile={profileFor(row.provider)}
                           size={30}
                         />
                       )}

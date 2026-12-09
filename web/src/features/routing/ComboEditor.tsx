@@ -6,6 +6,7 @@ import { formatMs, kindLabel } from "../../lib/entities";
 import { formatClock, formatPercent } from "../../lib/observe";
 import { systemPromptsQuery, usageQuery } from "../../lib/queries";
 import { useOnce } from "../../lib/useOnce";
+import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
 import { Field, TextInput } from "../../ui/Fields";
 import { SlidePanel } from "../../ui/motion";
@@ -93,6 +94,7 @@ export function ComboEditorForm({
   const testCombo = useMutation({
     mutationFn: () => api.models.test(`combo:${initial?.name ?? name.trim()}`),
   });
+  const profileFor = useProviderProfiles();
 
   const blocked = !!nameError || steps.length === 0 || (missing.length > 0 && !force);
 
@@ -317,7 +319,7 @@ export function ComboEditorForm({
                 >
                   <GripVertical size={13} className="shrink-0 cursor-grab text-fg-4" aria-hidden />
                   <span className="w-3.5 shrink-0 text-[11px] font-semibold text-fg-3 num">{i + 1}</span>
-                  <ProviderLogo kind={prov} name={kindLabel(prov)} size={22} />
+                  <ProviderLogo kind={prov} name={kindLabel(prov)} profile={profileFor(prov)} size={22} />
                   <div className="min-w-0 flex-1">
                     <p
                       className={`truncate font-mono text-xs font-medium num ${

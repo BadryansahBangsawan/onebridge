@@ -5,6 +5,7 @@ import { api } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
 import { exact, formatPercent } from "../../lib/observe";
 import { combosQuery, modelsQuery } from "../../lib/queries";
+import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Dialog } from "../../ui/Dialog";
@@ -73,6 +74,7 @@ export function CombosPanel({
     if (onRequestDelete) onRequestDelete(c);
     else setDeleting(c);
   }
+  const profileFor = useProviderProfiles();
 
   const body = (
     <>
@@ -238,7 +240,12 @@ export function CombosPanel({
                           <span className="w-3 shrink-0 text-[11px] font-semibold text-fg-3 num">
                             {i + 1}
                           </span>
-                          <ProviderLogo kind={prov} name={kindLabel(prov)} size={24} />
+                          <ProviderLogo
+                            kind={prov}
+                            name={kindLabel(prov)}
+                            profile={profileFor(prov)}
+                            size={24}
+                          />
                           <div className="min-w-0 flex-1">
                             <p className="truncate text-[10.5px] text-fg-3">{kindLabel(prov)}</p>
                             <p

@@ -5,6 +5,7 @@ import { type AutoProfile, api } from "../../lib/api";
 import { formatContext, formatMs, kindLabel } from "../../lib/entities";
 import { formatPercent } from "../../lib/observe";
 import { aliasesQuery, autoProfilesQuery, usageQuery } from "../../lib/queries";
+import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { HoverCard } from "../../ui/motion";
@@ -25,6 +26,7 @@ export function AutoPanel({
   const profiles = useQuery(autoProfilesQuery);
   const aliases = useQuery({ ...aliasesQuery, enabled: embedded });
   const usage = useQuery(usageQuery(7));
+  const profileFor = useProviderProfiles();
   const qc = useQueryClient();
   const [editor, setEditor] = useState<AutoProfile | "new" | null>(null);
   const [deleting, setDeleting] = useState<AutoProfile | null>(null);
@@ -166,7 +168,12 @@ export function AutoPanel({
                       className="flex items-center justify-between gap-2.5 rounded-lg border border-line/80 bg-panel px-2.5 py-2 text-left transition-colors hover:border-line-2"
                     >
                       <div className="flex min-w-0 items-center gap-2.5">
-                        <ProviderLogo kind={topProv} name={kindLabel(topProv)} size={24} />
+                        <ProviderLogo
+                          kind={topProv}
+                          name={kindLabel(topProv)}
+                          profile={profileFor(topProv)}
+                          size={24}
+                        />
                         <div className="min-w-0">
                           <p className="truncate text-xs font-semibold text-fg">#1 {topModelName}</p>
                           <p className="truncate text-[11px] text-fg-3 num">

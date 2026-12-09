@@ -6,6 +6,7 @@ import { api, type BenchRun } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
 import { benchQuery, modelsQuery, providersQuery, settingQuery } from "../../lib/queries";
+import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 import { errorText, Skeleton } from "../../ui/States";
@@ -112,6 +113,7 @@ function BenchEditor({
 }) {
   const [enabled, setEnabled] = useState(initial.enabled ?? true);
   const [form, setForm] = useState<BenchBudgetForm>(() => benchForm(initial, providers));
+  const profileFor = useProviderProfiles();
   const [timeError, setTimeError] = useState<string | null>(null);
   const [lastAttempt, setLastAttempt] = useState<BenchSettingsV2 | null>(null);
   const [saved, setSaved] = useState(false);
@@ -272,7 +274,7 @@ function BenchEditor({
                   className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 sm:px-[22px]"
                 >
                   <div className="flex min-w-0 flex-1 items-center gap-3">
-                    <ProviderLogo kind={kindFor(id)} name={name} size={30} />
+                    <ProviderLogo kind={kindFor(id)} name={name} profile={profileFor(id)} size={30} />
                     <span className="truncate text-[13.5px] font-medium text-fg">{name}</span>
                   </div>
                   <div className="inline-flex h-[34px] items-center rounded-[10px] border border-line-3 bg-well">

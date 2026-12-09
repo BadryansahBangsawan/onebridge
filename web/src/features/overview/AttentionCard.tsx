@@ -4,6 +4,7 @@ import type { Attention } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
 import { formatClock } from "../../lib/observe";
+import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 import { attentionTone } from "./derive";
 
@@ -22,6 +23,7 @@ export function AttentionCard({
   probedAccountIds?: Set<string>;
   probeError?: string | null;
 }) {
+  const profileFor = useProviderProfiles();
   return (
     <section
       className="panel flex h-full min-w-0 flex-col p-[18px] sm:p-[22px]"
@@ -77,7 +79,12 @@ export function AttentionCard({
                 key={`${a.ts_ms}-${a.kind}-${a.account_id ?? ""}-${a.message}`}
                 className={`flex items-center gap-3 rounded-2xl border p-3 transition-colors ${cardClass}`}
               >
-                <ProviderLogo kind={provider} name={a.provider ?? a.account_name ?? "OneBridge"} size={34} />
+                <ProviderLogo
+                  kind={provider}
+                  name={a.provider ?? a.account_name ?? "OneBridge"}
+                  profile={profileFor(a.provider)}
+                  size={34}
+                />
                 <div className="min-w-0 flex-1">
                   <p className="flex items-center gap-1.5 text-[13px] leading-snug font-semibold text-fg">
                     <span

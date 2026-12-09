@@ -5,6 +5,7 @@ import type { UsageDay } from "../../lib/api";
 import { formatMs, kindColor, kindLabel } from "../../lib/entities";
 import { compact, exact, formatDay, formatPercent, safeShare, totalTokens } from "../../lib/observe";
 import { keysQuery, providersQuery } from "../../lib/queries";
+import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Heatmap, HeatmapLegend } from "../../ui/Chart";
 import {
   CountUp,
@@ -109,6 +110,7 @@ export function UsagePage() {
   const heatmap = useQuery(v3UsageQuery(112, provider || undefined, keyId || undefined));
   const providers = useQuery(providersQuery);
   const keys = useQuery(keysQuery);
+  const profileFor = useProviderProfiles();
 
   const keyOptions = useMemo(() => (keys.data ?? []).filter((k) => k.revoked_at_ms === null), [keys.data]);
 
@@ -485,7 +487,12 @@ export function UsagePage() {
               >
                 {shareRows.map((p) => (
                   <li key={p.provider} className="flex items-center gap-2.5 py-0.5 text-[13px]">
-                    <ProviderLogo kind={providerKind(p.provider)} name={providerName(p.provider)} size={24} />
+                    <ProviderLogo
+                      kind={providerKind(p.provider)}
+                      name={providerName(p.provider)}
+                      profile={profileFor(p.provider)}
+                      size={24}
+                    />
                     <span className="min-w-0 flex-1 truncate font-medium text-fg">
                       {providerName(p.provider)}
                     </span>
@@ -686,6 +693,7 @@ export function UsagePage() {
                         <ProviderLogo
                           kind={providerKind(m.provider)}
                           name={providerName(m.provider)}
+                          profile={profileFor(m.provider)}
                           size={22}
                         />
                         <span className="truncate font-medium text-fg">{shortModelName(m.model)}</span>
