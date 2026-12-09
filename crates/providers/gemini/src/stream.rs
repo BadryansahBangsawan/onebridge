@@ -743,9 +743,14 @@ impl Events {
         if let Some(contract) = self.tools.clone().filter(Contract::enabled) {
             match toolbridge::interpret(&buffer, &contract) {
                 Ok(Some(interpreted)) => {
-                    if interpreted.text.len() > self.gate_emitted {
-                        let suffix = interpreted.text[self.gate_emitted..].to_string();
-                        self.pending.push_back(Ok(ChatEvent::Delta(suffix)));
+                    // The preamble is the reply up to the envelope, trimmed. If it no longer
+                    // starts with what already streamed, nothing more of it is sent.
+                    let streamed = &buffer[..self.gate_emitted];
+                    if let Some(rest) = interpreted.text.strip_prefix(streamed)
+                        && !rest.is_empty()
+                    {
+                        self.pending
+                            .push_back(Ok(ChatEvent::Delta(rest.to_string())));
                     }
                     for (index, call) in interpreted.calls.iter().enumerate() {
                         let id = tool_call_id(index);
@@ -783,11 +788,24 @@ impl Events {
         if self.append_citations {
             text = grounding::append_citations(&text, &self.grounding);
         }
-        if text.len() > self.gate_emitted {
-            let suffix = text[self.gate_emitted..].to_string();
+        let streamed = &buffer[..self.gate_emitted];
+        let suffix = match text.strip_prefix(streamed) {
+            Some(rest) => rest.to_string(),
+            None => {
+                // The cleanup removed something that already streamed (a budget line), so the
+                // final text no longer starts with it: an offset into it would skip or repeat
+                // text, or split a character. Clean only what has not been sent.
+                let rest = &buffer[self.gate_emitted..];
+                let lead = &rest[..rest.len() - rest.trim_start().len()];
+                let mut rest = format!("{lead}{}", toolbridge::strip_guard(rest));
+                if self.append_citations {
+                    rest = grounding::append_citations(&rest, &self.grounding);
+                }
+                rest
+            }
+        };
+        if !suffix.is_empty() {
             self.pending.push_back(Ok(ChatEvent::Delta(suffix)));
-        } else if self.gate_emitted == 0 && !text.is_empty() {
-            self.pending.push_back(Ok(ChatEvent::Delta(text.clone())));
         }
         self.persist_session(&text, &[]);
         self.finish(FinishReason::Stop);
@@ -2048,6 +2066,7 @@ mod tests {
         );
         assert!(events.iter().any(Result::is_err), "{events:?}");
     }
+
     /// Sends every frame but the last, collects the text released before the last frame, then
     /// sends it and returns the early text plus everything that followed.
     async fn early_and_rest(
@@ -2098,16 +2117,6 @@ mod tests {
             .collect()
     }
 
-    /// The early gate stays shut while the text mentions tools, even when it is no refusal:
-    /// such a reply waits for the 2000-byte gate or the end, as before.
-    #[tokio::test]
-    async fn prose_that_mentions_tools_is_not_released_early() {
-        let opening = format!("A hammer is the right tool for this job. {}", prose(10));
-        let parts = [opening.as_str(), " The end."];
-        let (early, rest) = early_and_rest(tool_contract(), &parts).await;
-        assert_eq!(early, "", "a reply mentioning tools streamed early");
-        assert_eq!(deltas(&rest), format!("{opening} The end.").trim());
-    }
     /// Review fix 1: with `tool_choice: required` a reply without a call is an error, so its
     /// prose must not stream: the failure stays pre-commit and the router can retry it.
     #[tokio::test]
@@ -2127,6 +2136,7 @@ mod tests {
         assert_eq!(deltas(&rest), "", "{rest:?}");
         assert!(rest.iter().any(Result::is_err), "{rest:?}");
     }
+
     /// Review fix 2: a refusal that starts after about 450 bytes of tool-free prose is still a
     /// pre-commit, retryable error: no text reaches the client.
     #[tokio::test]
@@ -2144,6 +2154,44 @@ mod tests {
         assert!(
             rest.iter()
                 .any(|item| matches!(item, Err(error) if error.code.as_deref() == Some("tool_call_error"))),
+            "{rest:?}"
+        );
+    }
+
+    /// The early gate stays shut while the text mentions tools, even when it is no refusal:
+    /// such a reply waits for the 2000-byte gate or the end, as before.
+    #[tokio::test]
+    async fn prose_that_mentions_tools_is_not_released_early() {
+        let opening = format!("A hammer is the right tool for this job. {}", prose(10));
+        let parts = [opening.as_str(), " The end."];
+        let (early, rest) = early_and_rest(tool_contract(), &parts).await;
+        assert_eq!(early, "", "a reply mentioning tools streamed early");
+        assert_eq!(deltas(&rest), format!("{opening} The end.").trim());
+    }
+
+    /// Review fix 3: a budget line streamed past the gate and then stripped from the final
+    /// answer must neither duplicate nor skip text, nor panic inside a multi-byte character.
+    #[tokio::test]
+    async fn a_stripped_budget_line_after_streaming_keeps_the_text_aligned() {
+        let opening =
+            "Sungai mengalir 🌊 melewati pasar dan rumah warga, kata Bu Siti. ".repeat(32);
+        assert!(opening.len() > 2000);
+        let budget = "\nNo remaining tool calls.\n";
+        let middle = "Lalu hujan turun 🌧️ dan anak-anak berlari pulang ke rumah. ".repeat(4);
+        let closing = "Selesai ✅.";
+        let parts = [opening.as_str(), budget, middle.as_str(), closing];
+        let (early, rest) = early_and_rest(tool_contract(), &parts).await;
+        assert!(!early.is_empty(), "the 2000-byte gate opened");
+        let whole = early + &deltas(&rest);
+        assert_eq!(whole.matches(closing).count(), 1, "{whole:?}");
+        assert!(
+            whole.ends_with(&format!("{middle}{closing}")),
+            "text after the budget line was skipped or repeated: {whole:?}"
+        );
+        assert!(whole.starts_with("Sungai mengalir"), "{whole:?}");
+        assert!(
+            rest.iter()
+                .any(|item| matches!(item, Ok(ChatEvent::Done(FinishReason::Stop)))),
             "{rest:?}"
         );
     }
