@@ -164,6 +164,14 @@ describe("HostSwitch in Sidebar", () => {
     expect(routingLink.getAttribute("href")).toBe("/routing");
     await waitFor(() => expect(routingLink.textContent).toContain("2"));
 
+    const keysLink = screen.getByRole("link", { name: /API keys/i });
+    expect(keysLink.getAttribute("href")).toBe("/keys");
+    const links = screen.getAllByRole("link");
+    const modelsIdx = links.findIndex((el) => el.getAttribute("href") === "/models");
+    const keysIdx = links.findIndex((el) => el.getAttribute("href") === "/keys");
+    expect(modelsIdx).toBeGreaterThan(-1);
+    expect(keysIdx).toBe(modelsIdx + 1);
+
     const localBtn = await screen.findByRole("button", { name: /^mac$/i });
     const peerBtn = await screen.findByRole("button", { name: /^bbserver$/i });
     expect(localBtn.getAttribute("aria-pressed")).toBe("true");

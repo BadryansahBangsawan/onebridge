@@ -8,6 +8,7 @@ import { compact } from "../../lib/observe";
 import {
   accountsQuery,
   combosQuery,
+  keysQuery,
   modelsQuery,
   overviewQuery,
   peersQuery,
@@ -168,6 +169,7 @@ function Nav({
   const accounts = useQuery(accountsQuery);
   const combos = useQuery(combosQuery);
   const models = useQuery(modelsQuery);
+  const keys = useQuery(keysQuery);
   const overview = useQuery(overviewQuery);
 
   const healthyCount = providers.data?.filter((p) => p.health === "healthy").length ?? 0;
@@ -219,6 +221,10 @@ function Nav({
     }
     if (to === "/models" && models.data) {
       return <span className="text-[11px] text-fg-3 num">{compact(models.data.length)}</span>;
+    }
+    if (to === "/keys" && keys.data) {
+      const activeKeys = keys.data.filter((k) => k.revoked_at_ms === null).length;
+      return <span className="text-[11px] text-fg-3 num">{activeKeys}</span>;
     }
     return null;
   }

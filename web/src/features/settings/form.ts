@@ -1,12 +1,5 @@
-import type { TelegramSettingsWithQuota } from "../../lib/adminExtras";
-import type {
-  AgySettings,
-  EgressSettings,
-  EgressWrite,
-  R2Settings,
-  RetentionSettings,
-  TelegramSettings,
-} from "../../lib/api";
+import type { R2Settings, RetentionSettings, TelegramSettings } from "../../lib/api";
+import type { TelegramEventKey, TelegramEvents, TelegramSettingsV2 } from "./api";
 
 // ---- Secrets (write-only, PRD §8) ----
 
@@ -40,9 +33,8 @@ export function retentionErrors(d: RetentionSettings): RetentionErrors {
   return errors;
 }
 
-// ---- Egress ----
+// ---- Egress routes & tunnels ----
 
-export type ProxyProtocol = "http:" | "https:" | "socks5:" | "socks5h:";
 const PROXY_PROTOCOLS = new Set<string>(["http:", "https:", "socks5:", "socks5h:"]);
 
 /** Empty means "no proxy"; anything else must be a proxy URL with a host. */
@@ -60,39 +52,93 @@ export function proxyUrlError(value: string): string | null {
   return null;
 }
 
-export interface EgressEdit {
-  value: string;
-  clear: boolean;
-}
+export type RouteFormErrors = Partial<Record<"name" | "proxy_url", string>>;
 
-/** Only touched providers are sent: `null` removes a stored proxy, a URL replaces it. */
-export function egressWrite(edits: Record<string, EgressEdit>): EgressWrite {
-  const out: EgressWrite = {};
-  for (const [provider, edit] of Object.entries(edits)) {
-    if (edit.clear) out[provider] = { proxy_url: null };
-    else if (edit.value.trim()) out[provider] = { proxy_url: edit.value.trim() };
+export function routeFormErrors({
+  name,
+  proxy_url,
+  requireUrl,
+}: {
+  name: string;
+  proxy_url: string;
+  requireUrl: boolean;
+}): RouteFormErrors {
+  const errors: RouteFormErrors = {};
+  if (!name.trim()) errors.name = "Give the route a name.";
+  const trimmedUrl = proxy_url.trim();
+  if (requireUrl && !trimmedUrl) errors.proxy_url = "Enter a proxy URL.";
+  else {
+    const urlErr = proxyUrlError(trimmedUrl);
+    if (urlErr) errors.proxy_url = urlErr;
   }
-  return out;
+  return errors;
 }
 
-/** Providers to list in the egress editor: every configured instance plus anything with a proxy. */
-export function egressProviders(providers: string[], current: EgressSettings): string[] {
-  return [...new Set([...providers, ...Object.keys(current)])].sort((a, b) => a.localeCompare(b));
+export type TunnelFormErrors = Partial<Record<"ssh_host" | "remote_port" | "local_port", string>>;
+
+export function tunnelErrors({
+  enabled,
+  ssh_host,
+  remote_port,
+  local_port,
+}: {
+  enabled: boolean;
+  ssh_host: string;
+  remote_port: string;
+  local_port: string;
+}): TunnelFormErrors {
+  const errors: TunnelFormErrors = {};
+  const host = ssh_host.trim();
+  if (enabled && !host) errors.ssh_host = "Enter the SSH host.";
+  else if (/\s/.test(host)) errors.ssh_host = "SSH host cannot contain spaces.";
+
+  const checkPort = (raw: string, field: "remote_port" | "local_port") => {
+    const t = raw.trim();
+    if (!t) return;
+    const err = intError(Number(t), 1, 65535);
+    if (err) errors[field] = err;
+  };
+  checkPort(remote_port, "remote_port");
+  checkPort(local_port, "local_port");
+  return errors;
 }
 
 // ---- Telegram ----
 
 export const DEFAULT_TELEGRAM_QUOTA_LOW_PERCENT = 10;
 
+export const DEFAULT_TELEGRAM_EVENTS: TelegramEvents = {
+  quota_low: true,
+  provider_down: true,
+  pool_eta: true,
+  new_models: true,
+  backup_failed: true,
+};
+
+const TELEGRAM_EVENT_KEYS: TelegramEventKey[] = [
+  "quota_low",
+  "provider_down",
+  "pool_eta",
+  "new_models",
+  "backup_failed",
+];
+
 export type NormalizedTelegramSettings = TelegramSettings & {
   quota_low_percent: number;
+  events: TelegramEvents;
 };
 
 export type TelegramErrors = Partial<Record<"chat_id" | "quota_low_percent", string>>;
 
 export function normalizeTelegram(
-  raw: Partial<TelegramSettingsWithQuota> | undefined | null,
+  raw: Partial<TelegramSettingsV2> | undefined | null,
 ): NormalizedTelegramSettings {
+  const events: TelegramEvents = { ...DEFAULT_TELEGRAM_EVENTS };
+  for (const key of TELEGRAM_EVENT_KEYS) {
+    if (raw?.events && typeof raw.events[key] === "boolean") {
+      events[key] = raw.events[key] as boolean;
+    }
+  }
   return {
     enabled: Boolean(raw?.enabled),
     chat_id: typeof raw?.chat_id === "string" ? raw.chat_id : "",
@@ -102,7 +148,12 @@ export function normalizeTelegram(
       typeof raw?.quota_low_percent === "number" && Number.isFinite(raw.quota_low_percent)
         ? raw.quota_low_percent
         : DEFAULT_TELEGRAM_QUOTA_LOW_PERCENT,
+    events,
   };
+}
+
+export function isTelegramConfigured(tg: NormalizedTelegramSettings): boolean {
+  return tg.bot_token_set || Boolean(tg.chat_id.trim());
 }
 
 export function telegramErrors(d: NormalizedTelegramSettings): TelegramErrors {
@@ -112,11 +163,16 @@ export function telegramErrors(d: NormalizedTelegramSettings): TelegramErrors {
   return errors;
 }
 
-export function telegramBody(d: TelegramSettingsWithQuota, token: string): Record<string, unknown> {
+export function telegramBody(
+  d: NormalizedTelegramSettings | TelegramSettingsV2,
+  token: string,
+): Record<string, unknown> {
+  const events: TelegramEvents = { ...DEFAULT_TELEGRAM_EVENTS, ...(d.events ?? {}) };
   const body: Record<string, unknown> = {
     enabled: d.enabled,
-    chat_id: d.chat_id.trim(),
+    chat_id: (d.chat_id ?? "").trim(),
     quota_low_percent: d.quota_low_percent ?? DEFAULT_TELEGRAM_QUOTA_LOW_PERCENT,
+    events,
   };
   const t = secretWrite(token);
   if (t) body.bot_token = t;
@@ -156,6 +212,10 @@ export function normalizeR2(raw: Partial<R2Settings> | undefined | null): R2Sett
   };
 }
 
+export function isR2Configured(r2: R2Settings): boolean {
+  return Boolean(r2.enabled || r2.bucket.trim() || r2.account_id.trim() || r2.secret_set);
+}
+
 export function r2Errors(d: R2Settings): R2Errors {
   const errors: R2Errors = {};
   const keep = intError(d.keep_days, 1, 60);
@@ -177,15 +237,6 @@ export function r2Body(d: R2Settings, secret: string): Record<string, unknown> {
   const s = secretWrite(secret);
   if (s) body.secret_access_key = s;
   return body;
-}
-
-// ---- agy ----
-
-export type AgyErrors = Partial<Record<keyof AgySettings, string>>;
-
-export function agyErrors(d: AgySettings): AgyErrors {
-  const err = intError(d.reserve_percent, 0, 50);
-  return err ? { reserve_percent: err } : {};
 }
 
 // ---- Peers ----

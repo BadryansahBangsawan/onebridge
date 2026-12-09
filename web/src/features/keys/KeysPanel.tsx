@@ -19,7 +19,13 @@ function sortKeys(keys: ApiKey[]): ApiKey[] {
   );
 }
 
-export function KeysPanel() {
+export function KeysPanel({
+  hideHeaderCreate = false,
+  onRequestCreate,
+}: {
+  hideHeaderCreate?: boolean;
+  onRequestCreate?: () => void;
+} = {}) {
   const keys = useQuery(keysQuery);
   const [creating, setCreating] = useState(false);
   const [rotating, setRotating] = useState<ApiKey | null>(null);
@@ -29,12 +35,13 @@ export function KeysPanel() {
   const activeCount = (keys.data?.length ?? 0) - revokedCount;
   // Revoked keys stay listed for the record, folded away so the live keys come first.
   const shown = keys.data ? sortKeys(keys.data).filter((k) => showRevoked || k.revoked_at_ms === null) : [];
+  const openCreate = onRequestCreate ?? (() => setCreating(true));
 
   const newKey = (
     <Button
       variant="primary"
       size="sm"
-      onClick={() => setCreating(true)}
+      onClick={openCreate}
       className="h-[30px] rounded-[9px] px-3 text-xs sm:h-[34px] sm:rounded-[10px] sm:px-3.5 sm:text-[13px]"
     >
       <Plus size={14} />
@@ -48,14 +55,20 @@ export function KeysPanel() {
       <div className="flex items-center justify-between gap-3 px-4 pt-4 pb-3 sm:items-start sm:px-[22px] sm:pt-[22px] sm:pb-3.5">
         <div className="min-w-0">
           <h2 id="keys-title" className="text-[15.5px] font-semibold sm:text-base">
-            API keys
+            Keys
           </h2>
           <p className="mt-0.5 hidden text-xs text-fg-3 sm:block">
-            Clients authenticate to <code className="text-fg-2">/v1</code>,{" "}
-            <code className="text-fg-2">/p/:provider/v1</code> and <code className="text-fg-2">/mcp</code>.
+            Each client gets its own key, so you can revoke one without breaking the others.
           </p>
         </div>
-        {activeCount > 0 && <div className="shrink-0">{newKey}</div>}
+        {keys.data && keys.data.length > 0 && (
+          <div className="flex shrink-0 items-center gap-3">
+            <span className="hidden text-xs text-fg-3 num sm:inline">
+              {activeCount} active{revokedCount > 0 ? ` · ${revokedCount} revoked` : ""}
+            </span>
+            {activeCount > 0 && !hideHeaderCreate && newKey}
+          </div>
+        )}
       </div>
 
       {keys.isPending && (
@@ -193,7 +206,7 @@ export function KeysPanel() {
         </div>
       )}
 
-      <CreateKeyDialog open={creating} onClose={() => setCreating(false)} />
+      {!onRequestCreate && <CreateKeyDialog open={creating} onClose={() => setCreating(false)} />}
       <RotateKeyDialog apiKey={rotating} onClose={() => setRotating(null)} />
       <RevokeKeyDialog apiKey={revoking} onClose={() => setRevoking(null)} />
     </section>
