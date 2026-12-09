@@ -2,6 +2,7 @@ import {
   Boxes,
   ChartSpline,
   GitBranch,
+  KeyRound,
   LayoutGrid,
   type LucideIcon,
   Plug,
@@ -11,7 +12,7 @@ import {
 } from "lucide-react";
 
 export interface NavItem {
-  to: "/" | "/logs" | "/usage" | "/providers" | "/accounts" | "/routing" | "/models" | "/settings";
+  to: "/" | "/logs" | "/usage" | "/providers" | "/accounts" | "/routing" | "/models" | "/keys" | "/settings";
   label: string;
   icon: LucideIcon;
 }
@@ -32,6 +33,7 @@ export const NAV: { section: string; items: NavItem[] }[] = [
       { to: "/accounts", label: "Accounts", icon: Users },
       { to: "/routing", label: "Routing", icon: GitBranch },
       { to: "/models", label: "Models", icon: Boxes },
+      { to: "/keys", label: "API keys", icon: KeyRound },
     ],
   },
   { section: "System", items: [{ to: "/settings", label: "Settings", icon: Settings2 }] },
