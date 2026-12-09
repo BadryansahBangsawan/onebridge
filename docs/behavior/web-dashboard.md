@@ -129,3 +129,16 @@ Spec: `docs/specs/remove-model.md`.
 - When the current provider has `gone` models, a bar above the table says how many and offers **Remove all gone (n)** with its own confirmation; it removes the gone models of the selected provider (or of every provider on All), not only the ones a search shows.
 - A **Model state** select next to Capability: All models (everything not removed), Gone (n), Removed (n). Removed models are left out of every other view, the provider tab counts and the header's synced count (the header adds "n removed"). A removed row reads Removed with no HIDDEN badge. In Removed, each row's action is **Restore** instead of Test, and the inspector shows "Removed. Not listed and not routed." with Restore. An empty Removed list reads "Nothing removed" with Show all models.
 - Tests: `ModelsPage.test.tsx` ("ModelsPage remove"), `adminExtras.test.ts`. Browser pass on a throwaway instance with the Command Code snapshot at 1440×900 and 390×844: remove with a slash in the id (`%2F`), Escape and Cancel, a double click sends one DELETE, bulk remove of 13 gone models, Removed filter, restore from the row and from the phone sheet (back as `new` or `gone`), forced 500s on remove (message stays in the dialog) and restore, the empty Removed state; console clean.
+
+## Stable listing and bulk select (2026-12-10, v0.1.20)
+
+Spec: `docs/specs/stable-models.md`.
+
+- **Clients see.** Under the filters, `Clients see` switches between `Stable only` and `All working` (`PUT /api/admin/settings/model-listing`). That is what `/v1/models` lists on this host, and so what clients that discover models see (omp's `onebridge` provider). A failed save shows its error next to the switch.
+- **Stable badge and filter.** Rows of stable models carry a `STABLE` badge. The state filter has `Stable (n)`.
+- **Selecting rows.** Every row has a checkbox. The bar at the top of the catalog shows the count of models in the view, or `N selected`; its checkbox selects every model in the current filter, across pages, and turns indeterminate on a partial selection.
+  - `Remove selected` opens a confirmation that names the count, then sends `POST /api/admin/models/remove` in batches of at most 500.
+  - In the Removed filter the button is `Restore selected` (no confirmation; nothing is lost).
+  - `Clear selection` empties the selection.
+  - The selection survives a filter change, but every action uses only the selected models the view shows.
+- Tests: `ModelsPage.test.tsx` ("ModelsPage stable listing and bulk select", 4 tests).

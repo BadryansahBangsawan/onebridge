@@ -162,6 +162,12 @@ The router has no model `state`, so the server pushes only active models (or `ne
 - **The measured first-byte budget covers the whole attempt.** It ran only from the provider call's return, so an upstream that held its response headers was cut by the provider's fixed 30 s header timeout. Live bbserver 2026-12-08: a FreePi `deepseek-v4.1-flash` attempt waited 30 s for headers, the next account answered in 4 s, and the client waited 34 s while the model's p95 TTFT was 7.6 s (budget 15.2 s). The budget now runs from the start of the attempt (the p95 it comes from is measured from the start of the request), still moves with upstream progress, and the provider call is cancelled when it runs out. A model without a measurement keeps the old behaviour. Live OneBridge overhead on bbserver over the 24 h before this change was 1 ms p50 and 2 ms p95 for FreePi (`route_ms − upstream_ms` from `request.commit` events), so the tail, not the overhead, was the latency to fix.
 - **A provider lists its models only while an account can serve it.** `Router::listed_catalog` (`/v1/models`, `/p/<id>/v1/models`) keeps a provider's models only while one of its accounts is active, cooling, degraded or exhausted and not leased to agy; combos and `auto/*` are listed as before. Live bbserver 2026-12-09: Gemini had no account left and still listed two models, so a client that picked one got 502 `no_active_account`. Test `auto.rs::a_provider_without_a_serving_account_lists_no_models`.
 
+## Unstable models (v0.1.20)
+
+- `Router::set_unstable_models` holds the listed models that fail the stable rule (`docs/specs/stable-models.md`). The server pushes an empty set in `all` mode.
+- `listed_catalog` (what `/v1/models` publishes) leaves them out. Routing, combos and `auto/*` candidates ignore the set: a client that names an unstable model is still routed, and `auto/*` keeps its own score.
+- Test: `stable_only_listing_hides_models_that_fail_health_or_real_traffic` (`crates/ob-server/tests/http.rs`).
+
 ## Removed models (v0.1.19)
 
 - `Router::set_removed_models` holds the `(provider, model)` pairs the owner removed (`docs/specs/remove-model.md`). A request that resolves to one answers 404 `model_not_found`, also on a passthrough provider, where an id missing from the catalog would otherwise still go upstream. The server pushes the set with the gone and hidden sets after every catalog change. Test: `crates/ob-server/tests/http.rs::a_removed_model_leaves_lists_and_routing_until_restored`.
