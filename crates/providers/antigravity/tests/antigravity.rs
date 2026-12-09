@@ -633,6 +633,34 @@ async fn catalog_filters_non_chat_models() {
     assert_eq!(upstream.requests().len(), 1);
 }
 
+/// Live bbserver 2026-12-09: the catalog lists `claude-opus-5-5-disabled`,
+/// `gemini-4-carbon-disabled` and `gemini-4-neon-disabled` with `"disabled": true` and no
+/// quota. They are the account's switched-off slots, not models it serves.
+#[tokio::test]
+async fn catalog_skips_models_the_upstream_marks_disabled() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            json!({"models": {
+                "gemini-4-hydrogen-high": {"displayName": "Gemini 4 Hydrogen (High)",
+                    "quotaInfo": {"remainingFraction": 1}},
+                "gemini-4-neon-disabled": {"displayName": "Gemini 4 Neon", "disabled": true},
+                "claude-opus-5-5-disabled": {"displayName": "Claude Opus 5.5", "disabled": true}
+            }})
+            .to_string(),
+            0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let models = provider
+        .models(&make_account(&credential("tok", 3_600_000)))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, vec!["gemini-4-hydrogen-high"]);
+}
+
 #[tokio::test]
 async fn quota_uses_model_fractions_then_weekly_fallback() {
     let upstream = ob_core::testkit::FakeUpstream::start(vec![
