@@ -201,8 +201,11 @@ impl Runtime {
     }
 
     /// Milliseconds until the bucket holds one token, or `None` when it can serve now.
-    /// Read-only: the token is spent only by an admitted request.
+    /// Read-only: the token is spent only by an admitted request. RPM 0 is "no limit".
     pub(crate) fn rpm_retry_after(&self, rpm: u32, now: Instant) -> Option<Duration> {
+        if rpm == 0 {
+            return None;
+        }
         let state = lock(&self.state);
         let capacity = f64::from(rpm);
         let elapsed = now.duration_since(state.tokens_at).as_secs_f64();

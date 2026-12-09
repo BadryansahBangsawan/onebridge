@@ -42,7 +42,8 @@ export type Health = "healthy" | "limited" | "down" | "idle";
 export type Strategy = "rotate" | "lru" | "priority" | "fill-first" | "sticky";
 
 export interface Gates {
-  rpm: number;
+  /** Requests per minute per account; null means no limit. */
+  rpm: number | null;
   concurrency: number;
   queue_wait_ms: number;
   min_interval_ms: number;

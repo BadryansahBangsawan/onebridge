@@ -163,7 +163,8 @@ fn commit(
             ));
         }
     }
-    if let Some(rpm) = policy.rpm {
+    // RPM 0 is "no limit": a zero-capacity bucket would never refill.
+    if let Some(rpm) = policy.rpm.filter(|rpm| *rpm > 0) {
         let capacity = f64::from(rpm);
         let elapsed = now.duration_since(state.tokens_at).as_secs_f64();
         state.tokens = (state.tokens + elapsed * (capacity / 60.0)).min(capacity);

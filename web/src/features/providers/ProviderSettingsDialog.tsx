@@ -37,6 +37,14 @@ const GATE_LABEL: Record<GateKey, string> = {
   min_interval_ms: "Min gap (ms)",
 };
 
+/** Field text to gate value. RPM: empty or 0 means "no limit" (null). */
+function gateInput(key: GateKey, text: string): number | null {
+  if (key !== "rpm") return Number(text);
+  if (text.trim() === "") return null;
+  const n = Number(text);
+  return n === 0 ? null : n;
+}
+
 const MAX_AVATAR_BYTES = 256 * 1024;
 const ALLOWED_AVATAR_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 const GRID_AVATARS: readonly AvatarKind[] = ["letter", ...AVATAR_TEMPLATES.map((t) => t.id)];
@@ -240,7 +248,7 @@ function SettingsForm({
       await providersApi.update(provider.id, {
         strategy,
         gates: {
-          rpm: gates.rpm,
+          rpm: gates.rpm && gates.rpm > 0 ? gates.rpm : null,
           concurrency: gates.concurrency,
           queue_wait_ms: gates.queue_wait_ms,
           min_interval_ms: gates.min_interval_ms,
@@ -326,7 +334,8 @@ function SettingsForm({
   function validateAndSave() {
     if (save.isPending) return;
     for (const [key, value] of Object.entries({
-      rpm: gates.rpm,
+      // An empty RPM field (null) means "no limit", so only a typed number is checked.
+      rpm: gates.rpm ?? 0,
       concurrency: gates.concurrency,
       queue_wait_ms: gates.queue_wait_ms,
       min_interval_ms: gates.min_interval_ms,
@@ -363,7 +372,7 @@ function SettingsForm({
   const hasUploadedImage = avatar === "upload" && Boolean(previewUrl || (!removeUploaded && initialImageUrl));
   const activeGridIndex = Math.max(0, GRID_AVATARS.indexOf(avatar));
   const routingSummary = `${STRATEGY_LABEL[strategy]} · ${
-    gates.rpm > 0 ? `${gates.rpm} RPM` : `${gates.concurrency} parallel`
+    (gates.rpm ?? 0) > 0 ? `${gates.rpm} RPM` : `${gates.concurrency} parallel`
   }`;
 
   return (
@@ -570,8 +579,9 @@ function SettingsForm({
                         type="number"
                         min={0}
                         step={1}
-                        value={gates[key] ?? 0}
-                        onChange={(e) => setGates((g) => ({ ...g, [key]: Number(e.target.value) }))}
+                        value={key === "rpm" ? (gates.rpm ?? "") : gates[key]}
+                        placeholder={key === "rpm" ? "No limit" : undefined}
+                        onChange={(e) => setGates((g) => ({ ...g, [key]: gateInput(key, e.target.value) }))}
                         className="num"
                       />
                     )}

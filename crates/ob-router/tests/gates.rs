@@ -83,6 +83,30 @@ async fn rpm_bucket_limits_per_account_and_refills() {
         .unwrap();
 }
 
+/// An RPM of 0 is "no limit", the same as `None`: it must neither panic (a 0-capacity
+/// bucket divides by zero into an infinite retry delay) nor block the provider forever.
+#[tokio::test]
+async fn rpm_zero_means_no_limit() {
+    let provider = Arc::new(Counting::new("fake"));
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            rpm: Some(0),
+            concurrency: 4,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) =
+        support::router_with(config, vec![provider], vec![support::account("a", "fake")]);
+
+    for _ in 0..3 {
+        router
+            .chat(&target(), &AccountFilter::Any, request())
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn concurrent_admissions_never_overspend_the_rpm_bucket() {
     let provider = Arc::new(Counting::new("fake"));
