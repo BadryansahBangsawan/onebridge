@@ -1,14 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { CloudUpload, Info, Send } from "lucide-react";
 import { type FormEvent, useState } from "react";
-import type { TelegramSettingsWithQuota } from "../../lib/adminExtras";
-import { api, type R2Settings } from "../../lib/api";
-import { settingQuery } from "../../lib/queries";
+import { api, type R2Settings, type RetentionSettings } from "../../lib/api";
+import { formatAgo } from "../../lib/format";
+import { settingQuery, systemQuery } from "../../lib/queries";
 import { useOnce } from "../../lib/useOnce";
 import { Button } from "../../ui/Button";
+import { Dialog } from "../../ui/Dialog";
 import { Field, TextInput } from "../../ui/Fields";
+import { Pill } from "../../ui/Pill";
+import { Segmented } from "../../ui/Segmented";
 import { errorText, Skeleton } from "../../ui/States";
 import { Toggle } from "../../ui/Toggle";
+import type { TelegramEventKey, TelegramSettingsV2 } from "./api";
 import {
+  formatBytes,
+  isR2Configured,
+  isTelegramConfigured,
   type NormalizedTelegramSettings,
   normalizeR2,
   normalizeTelegram,
@@ -17,39 +25,177 @@ import {
   telegramBody,
   telegramErrors,
 } from "./form";
-import { FormFooter, LoadError, SecretField, Section } from "./Section";
+import { mergePreset } from "./RetentionSection";
+import { LoadError, SecretField, Section } from "./Section";
+
+const TELEGRAM_EVENTS: { key: TelegramEventKey; label: string; hint?: (pct: number) => string }[] = [
+  {
+    key: "quota_low",
+    label: "An account runs low on quota",
+    hint: (pct) => `When it drops to ${pct}% or less.`,
+  },
+  {
+    key: "provider_down",
+    label: "A provider goes down or comes back",
+  },
+  {
+    key: "pool_eta",
+    label: "All accounts of a provider are cooling down",
+    hint: () => "With the time the first one is back.",
+  },
+  {
+    key: "new_models",
+    label: "New models appear",
+  },
+  {
+    key: "backup_failed",
+    label: "A backup fails",
+  },
+];
 
 export function TelegramSection() {
   const q = useQuery(settingQuery("telegram"));
+  const qc = useQueryClient();
+  const [setupOpen, setSetupOpen] = useState(false);
+
+  const raw = q.data as Partial<TelegramSettingsV2> | undefined;
+  const tg = normalizeTelegram(raw);
+  const configured = isTelegramConfigured(tg);
+
+  const toggleEvent = useMutation({
+    mutationFn: ({ key, value }: { key: TelegramEventKey; value: boolean }) => {
+      const next: NormalizedTelegramSettings = {
+        ...tg,
+        events: { ...tg.events, [key]: value },
+      };
+      return api.settings.put("telegram", telegramBody(next, ""));
+    },
+    onSuccess: (res, vars) => {
+      const next = res ?? { ...tg, events: { ...tg.events, [vars.key]: vars.value } };
+      qc.setQueryData(["settings", "telegram"], next);
+    },
+  });
+
   return (
-    <Section
-      id="telegram"
-      title="Telegram"
-      description="New models, quota warnings and failures can arrive in one chat."
-    >
-      {q.isPending ? (
-        <Skeleton className="h-28" />
-      ) : q.isError ? (
-        <LoadError error={q.error} onRetry={() => q.refetch()} retrying={q.isFetching} />
-      ) : (
-        <TelegramForm initial={q.data} />
+    <div className="flex flex-col gap-3">
+      <Section
+        id="telegram"
+        title="Telegram"
+        description={
+          configured
+            ? `Sending alerts to ${tg.chat_id || "your chat"} · quota threshold ${tg.quota_low_percent}%.`
+            : "Get a message when something needs you. Nothing is sent until you set it up."
+        }
+        headerAction={
+          q.data ? (
+            configured ? (
+              <div className="flex items-center gap-2">
+                <Pill tone={tg.enabled ? "ok" : "neutral"}>{tg.enabled ? "Active" : "Paused"}</Pill>
+                <Button variant="secondary" size="sm" onClick={() => setSetupOpen(true)}>
+                  Edit
+                </Button>
+              </div>
+            ) : (
+              <Button variant="primary" size="sm" onClick={() => setSetupOpen(true)}>
+                <Send size={14} />
+                Set up Telegram
+              </Button>
+            )
+          ) : undefined
+        }
+      >
+        {q.isPending && <Skeleton className="h-52" />}
+        {q.isError && <LoadError error={q.error} onRetry={() => q.refetch()} retrying={q.isFetching} />}
+        {q.data && (
+          <div className="-mx-5 -mb-5 divide-y divide-line border-t border-line sm:-mx-[22px] sm:-mb-[22px]">
+            {TELEGRAM_EVENTS.map((ev) => {
+              const checked = tg.events[ev.key];
+              return (
+                <div
+                  key={ev.key}
+                  className={`flex items-center justify-between gap-4 px-5 py-3.5 transition-opacity sm:px-[22px] ${
+                    configured ? "" : "opacity-45"
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[13.5px] font-medium text-fg">{ev.label}</p>
+                    {ev.hint && <p className="mt-0.5 text-xs text-fg-3">{ev.hint(tg.quota_low_percent)}</p>}
+                  </div>
+                  <Toggle
+                    checked={checked}
+                    disabled={!configured || toggleEvent.isPending}
+                    onChange={(value) => toggleEvent.mutate({ key: ev.key, value })}
+                    label={ev.label}
+                  />
+                </div>
+              );
+            })}
+            {(toggleEvent.isSuccess || toggleEvent.isError) && (
+              <div className="flex items-center justify-between gap-3 px-5 py-2.5 text-xs sm:px-[22px]">
+                {toggleEvent.isError ? (
+                  <span role="alert" className="text-bad">
+                    Couldn&apos;t save toggle. {errorText(toggleEvent.error)}
+                  </span>
+                ) : (
+                  <span role="status" className="text-ok">
+                    Saved
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </Section>
+
+      {!configured && q.data && (
+        <p className="flex items-center gap-2 px-0.5 text-xs text-fg-3">
+          <Info size={14} className="shrink-0 text-fg-4" aria-hidden />
+          Set up asks for the bot token and the chat, then sends a test message.
+        </p>
       )}
-    </Section>
+
+      {q.data && (
+        <TelegramDialog
+          key={setupOpen ? "open" : "closed"}
+          open={setupOpen}
+          initial={tg}
+          configured={configured}
+          onClose={() => setSetupOpen(false)}
+          onSaved={() => {
+            setSetupOpen(false);
+            void qc.invalidateQueries({ queryKey: ["settings", "telegram"] });
+          }}
+        />
+      )}
+    </div>
   );
 }
 
-function TelegramForm({ initial }: { initial: Partial<TelegramSettingsWithQuota> }) {
-  const qc = useQueryClient();
-  const safeInitial = normalizeTelegram(initial);
-  const [draft, setDraft] = useState<NormalizedTelegramSettings>(() => safeInitial);
+function TelegramDialog({
+  open,
+  initial,
+  configured,
+  onClose,
+  onSaved,
+}: {
+  open: boolean;
+  initial: NormalizedTelegramSettings;
+  configured: boolean;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const [draft, setDraft] = useState<NormalizedTelegramSettings>(() =>
+    configured ? initial : { ...initial, enabled: true },
+  );
   const [token, setToken] = useState("");
   const [attempted, setAttempted] = useState(false);
   const errors = telegramErrors(draft);
+
   const save = useMutation({
     mutationFn: () => api.settings.put("telegram", telegramBody(draft, token)),
     onSuccess: () => {
       setToken("");
-      void qc.invalidateQueries({ queryKey: ["settings", "telegram"] });
+      onSaved();
     },
   });
   const sendSave = useOnce(() => save.mutateAsync());
@@ -62,8 +208,39 @@ function TelegramForm({ initial }: { initial: Partial<TelegramSettingsWithQuota>
   }
 
   return (
-    <form onSubmit={submit} noValidate>
-      <div className="flex flex-col gap-4">
+    <Dialog
+      open={open}
+      onClose={onClose}
+      title={configured ? "Telegram settings" : "Set up Telegram"}
+      subtitle="New models, quota warnings and failures arrive in one chat."
+      width={520}
+      footer={
+        <>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => test.mutate()}
+            disabled={test.isPending || save.isPending}
+            busy={test.isPending}
+          >
+            {test.isPending ? "Testing…" : "Send test"}
+          </Button>
+          <Button variant="ghost" onClick={onClose} disabled={save.isPending}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            type="submit"
+            form="telegram-setup-form"
+            disabled={save.isPending}
+            busy={save.isPending}
+          >
+            {save.isPending ? "Saving…" : "Save"}
+          </Button>
+        </>
+      }
+    >
+      <form id="telegram-setup-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
         <div className="flex items-center justify-between gap-4 rounded-xl border border-line-2 bg-panel-2 px-3 py-2.5">
           <div>
             <p className="text-[13px] font-medium">Notifications</p>
@@ -78,6 +255,7 @@ function TelegramForm({ initial }: { initial: Partial<TelegramSettingsWithQuota>
             label="Send Telegram notifications"
           />
         </div>
+
         <Field label="Chat id" hint="Numeric id, or @channel for a public channel the bot is in.">
           {({ id, described }) => (
             <TextInput
@@ -94,6 +272,7 @@ function TelegramForm({ initial }: { initial: Partial<TelegramSettingsWithQuota>
             />
           )}
         </Field>
+
         <Field
           label="Quota low threshold (%)"
           hint="1–50. Warn when a quota bucket drops to or below this share."
@@ -119,16 +298,18 @@ function TelegramForm({ initial }: { initial: Partial<TelegramSettingsWithQuota>
             />
           )}
         </Field>
+
         <SecretField
           label="Bot token"
-          set={safeInitial.bot_token_set}
-          hint={safeInitial.bot_token_hint}
+          set={initial.bot_token_set}
+          hint={initial.bot_token_hint}
           value={token}
           onChange={(v) => {
             setToken(v);
             save.reset();
           }}
         />
+
         {test.data && (
           <p
             role="status"
@@ -139,69 +320,180 @@ function TelegramForm({ initial }: { initial: Partial<TelegramSettingsWithQuota>
         )}
         {test.isError && (
           <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-            Couldn't reach Telegram.
+            Couldn&apos;t reach Telegram.
           </p>
         )}
-      </div>
-      <div className="mt-4 flex flex-wrap items-center justify-end gap-3 border-t border-line pt-4">
-        <Button
-          size="sm"
-          variant="secondary"
-          onClick={() => test.mutate()}
-          disabled={test.isPending}
-          busy={test.isPending}
-        >
-          {test.isPending ? "Testing…" : "Send test"}
-        </Button>
-        <Button variant="primary" type="submit" disabled={save.isPending} busy={save.isPending}>
-          {save.isPending ? "Saving…" : "Save"}
-        </Button>
-        {save.isSuccess && (
-          <span role="status" className="text-xs text-ok">
-            Saved
-          </span>
+        {save.isError && (
+          <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+            Couldn&apos;t save Telegram settings. {errorText(save.error)}
+          </p>
         )}
-      </div>
-      {save.isError && (
-        <p role="alert" className="mt-2 text-xs text-bad">
-          Couldn't save Telegram settings. {errorText(save.error)}
-        </p>
-      )}
-    </form>
+      </form>
+    </Dialog>
   );
 }
 
+const BACKUP_PRESETS = [
+  { value: "7", label: "Keep 7" },
+  { value: "14", label: "14" },
+  { value: "30", label: "30" },
+] as const;
+
 export function R2Section() {
-  const q = useQuery(settingQuery("r2"));
+  const qc = useQueryClient();
+  const r2Query = useQuery(settingQuery("r2"));
+  const retentionQuery = useQuery(settingQuery("retention"));
+  const system = useQuery(systemQuery);
+  const [r2Open, setR2Open] = useState(false);
+  const [selectedKeep, setSelectedKeep] = useState<number | null>(null);
+  const [lastBackupAttempt, setLastBackupAttempt] = useState<RetentionSettings | null>(null);
+  const [backupSaved, setBackupSaved] = useState(false);
+
+  const saveKeep = useMutation({
+    mutationFn: (next: RetentionSettings) => api.settings.put("retention", next),
+    onMutate: (next) => {
+      setBackupSaved(false);
+      setLastBackupAttempt(next);
+    },
+    onSuccess: (res, vars) => {
+      const next = (res as RetentionSettings | undefined) ?? vars;
+      setSelectedKeep(next.backup_keep);
+      setBackupSaved(true);
+      qc.setQueryData(["settings", "retention"], next);
+    },
+  });
+
+  const backupKeep = selectedKeep ?? retentionQuery.data?.backup_keep ?? 7;
+  const r2 = r2Query.data ? normalizeR2(r2Query.data) : null;
+  const r2Configured = r2 ? isR2Configured(r2) : false;
+
+  const backupSummary = system.data
+    ? system.data.last_backup_ms
+      ? `Last backup ${formatAgo(system.data.last_backup_ms)} · ${formatBytes(system.data.db_size_bytes)}`
+      : `Database ${formatBytes(system.data.db_size_bytes)} · no backup yet`
+    : "Nightly snapshot on this host.";
+
+  function pickBackupKeep(val: string) {
+    const keep = Number(val);
+    setSelectedKeep(keep);
+    if (!retentionQuery.data) return;
+    saveKeep.mutate({ ...retentionQuery.data, backup_keep: keep });
+  }
+
   return (
-    <Section
-      id="r2"
-      title="Cloudflare R2"
-      description="Off-site backup of the database. Only the database goes up; the master key never does."
-    >
-      {q.isPending ? (
-        <Skeleton className="h-40" />
-      ) : q.isError ? (
-        <LoadError error={q.error} onRetry={() => q.refetch()} retrying={q.isFetching} />
-      ) : (
-        <R2Form initial={q.data} />
+    <Section id="backups" title="Backups" description="Copies of the database. Account secrets stay sealed.">
+      {(r2Query.isPending || retentionQuery.isPending) && <Skeleton className="h-32" />}
+      {(r2Query.isError || retentionQuery.isError) && (
+        <LoadError
+          error={r2Query.error ?? retentionQuery.error}
+          onRetry={() => {
+            void r2Query.refetch();
+            void retentionQuery.refetch();
+          }}
+          retrying={r2Query.isFetching || retentionQuery.isFetching}
+        />
+      )}
+      {r2Query.data && retentionQuery.data && r2 && (
+        <div className="-mx-5 -mb-5 divide-y divide-line border-t border-line sm:-mx-[22px] sm:-mb-[22px]">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 sm:px-[22px]">
+            <div className="min-w-0 flex-1">
+              <p className="text-[13.5px] font-medium text-fg">On this host, every night</p>
+              <p className="mt-0.5 text-xs text-fg-3 num">{backupSummary}</p>
+            </div>
+            <Segmented
+              size="sm"
+              surface="inset"
+              ariaLabel="Backups kept"
+              value={String(backupKeep)}
+              onChange={pickBackupKeep}
+              options={mergePreset(BACKUP_PRESETS, backupKeep, (v) => `Keep ${v}`)}
+            />
+          </div>
+
+          {(saveKeep.isPending || backupSaved || saveKeep.isError) && (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-2.5 text-xs sm:px-[22px]">
+              {saveKeep.isPending ? (
+                <span role="status" className="text-fg-3">
+                  Saving…
+                </span>
+              ) : saveKeep.isError ? (
+                <>
+                  <span role="alert" className="text-bad">
+                    Couldn&apos;t save. {errorText(saveKeep.error)}
+                  </span>
+                  {lastBackupAttempt && (
+                    <Button size="sm" onClick={() => saveKeep.mutate(lastBackupAttempt)}>
+                      Retry
+                    </Button>
+                  )}
+                </>
+              ) : (
+                <span role="status" className="text-ok">
+                  Saved
+                </span>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 sm:px-[22px]">
+            <div className="min-w-0 flex-1">
+              <p className="text-[13.5px] font-medium text-fg">Copy to Cloudflare R2</p>
+              <p className="mt-0.5 text-xs text-fg-3">An off-site copy in case this machine dies.</p>
+            </div>
+            <div className="flex items-center gap-3">
+              <span className="text-xs text-fg-3 num">
+                {r2Configured
+                  ? r2.enabled
+                    ? `${r2.bucket || "Configured"} · ${r2.keep_days}d`
+                    : `Paused · ${r2.bucket || "configured"}`
+                  : "Not set up"}
+              </span>
+              <Button size="sm" variant="secondary" onClick={() => setR2Open(true)}>
+                <CloudUpload size={14} className="text-fg-2" />
+                {r2Configured ? "Edit" : "Set up"}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {r2 && (
+        <R2Dialog
+          key={r2Open ? "open" : "closed"}
+          open={r2Open}
+          initial={r2}
+          onClose={() => setR2Open(false)}
+          onSaved={() => {
+            setR2Open(false);
+            void qc.invalidateQueries({ queryKey: ["settings", "r2"] });
+          }}
+        />
       )}
     </Section>
   );
 }
 
-function R2Form({ initial }: { initial: Partial<R2Settings> }) {
-  const qc = useQueryClient();
-  const safeInitial = normalizeR2(initial);
-  const [draft, setDraft] = useState<R2Settings>(() => safeInitial);
+function R2Dialog({
+  open,
+  initial,
+  onClose,
+  onSaved,
+}: {
+  open: boolean;
+  initial: R2Settings;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const [draft, setDraft] = useState<R2Settings>(() => initial);
   const [secret, setSecret] = useState("");
   const [attempted, setAttempted] = useState(false);
   const errors = r2Errors(draft);
+
   const save = useMutation({
     mutationFn: () => api.settings.put("r2", r2Body(draft, secret)),
     onSuccess: () => {
       setSecret("");
-      void qc.invalidateQueries({ queryKey: ["settings", "r2"] });
+      onSaved();
     },
   });
   const sendSave = useOnce(() => save.mutateAsync());
@@ -218,8 +510,30 @@ function R2Form({ initial }: { initial: Partial<R2Settings> }) {
   }
 
   return (
-    <form onSubmit={submit} noValidate>
-      <div className="flex flex-col gap-4">
+    <Dialog
+      open={open}
+      onClose={onClose}
+      title="Cloudflare R2"
+      subtitle="Off-site backup of the database. Only the database goes up; the master key never does."
+      width={540}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose} disabled={save.isPending}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            type="submit"
+            form="r2-backup-form"
+            disabled={save.isPending}
+            busy={save.isPending}
+          >
+            {save.isPending ? "Saving…" : "Save"}
+          </Button>
+        </>
+      }
+    >
+      <form id="r2-backup-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
         <div className="flex items-center justify-between gap-4 rounded-xl border border-line-2 bg-panel-2 px-3 py-2.5">
           <div>
             <p className="text-[13px] font-medium">Backups</p>
@@ -299,16 +613,20 @@ function R2Form({ initial }: { initial: Partial<R2Settings> }) {
         </div>
         <SecretField
           label="Secret access key"
-          set={safeInitial.secret_set}
-          hint={safeInitial.secret_hint}
+          set={initial.secret_set}
+          hint={initial.secret_hint}
           value={secret}
           onChange={(v) => {
             setSecret(v);
             save.reset();
           }}
         />
-      </div>
-      <FormFooter saved={save.isSuccess} error={save.error} pending={save.isPending} submit />
-    </form>
+        {save.isError && (
+          <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+            {errorText(save.error)}
+          </p>
+        )}
+      </form>
+    </Dialog>
   );
 }
