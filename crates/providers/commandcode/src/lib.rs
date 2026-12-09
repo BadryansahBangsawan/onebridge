@@ -106,6 +106,7 @@ impl CommandcodeProvider {
             ChatError::new(Kind::Upstream, "CommandCode proxy URL is invalid")
                 .with_code("bad_proxy")
         })?;
+        http::prune_stale_clients(&mut clients);
         clients.insert(key, client.clone());
         Ok(client)
     }

@@ -255,10 +255,12 @@ impl AntigravityProvider {
             ChatError::new(Kind::Upstream, "Antigravity egress proxy URL is invalid")
                 .with_code("egress_invalid")
         })?;
-        self.clients
+        let mut clients = self
+            .clients
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key, client.clone());
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        http::prune_stale_clients(&mut clients);
+        clients.insert(key, client.clone());
         Ok(client)
     }
 

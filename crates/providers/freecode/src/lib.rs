@@ -279,7 +279,9 @@ impl FreecodeProvider {
         opts.proxy = proxy;
         let client = ob_core::http::client(&opts)
             .map_err(|error| ChatError::new(Kind::Upstream, format!("http client: {error}")))?;
-        lock(&self.clients).insert(key, client.clone());
+        let mut clients = lock(&self.clients);
+        ob_core::http::prune_stale_clients(&mut clients);
+        clients.insert(key, client.clone());
         Ok(client)
     }
 

@@ -57,6 +57,14 @@ pub fn cache_key(proxy: Option<&str>) -> String {
     format!("{}:{}", connection_epoch(), proxy.unwrap_or("direct"))
 }
 
+/// Drops cached clients built for an older connection epoch. Called on a cache miss just
+/// before the new client is inserted, so a hit never pays for it; a tunnel that flaps does
+/// not grow the map forever.
+pub fn prune_stale_clients<V>(clients: &mut std::collections::HashMap<String, V>) {
+    let prefix = format!("{}:", connection_epoch());
+    clients.retain(|key, _| key.starts_with(&prefix));
+}
+
 /// The account's resolved egress. `direct` is a sentinel written by the store when a direct
 /// route is assigned; it must never be treated as a proxy URL or fall back to a default.
 pub fn proxy_from_account(proxy: Option<&str>) -> Option<&str> {
@@ -402,6 +410,26 @@ mod tests {
         );
         assert_eq!(redact_url("https://x.test/a"), "https://x.test/a");
         assert_eq!(redact_url("not a url?token=abc"), "not a url?[redacted]");
+    }
+
+    #[test]
+    fn stale_epoch_clients_are_evicted_from_a_provider_cache() {
+        use std::collections::HashMap;
+
+        let mut cache: HashMap<String, u8> = HashMap::new();
+        let stale = crate::http::cache_key(Some("socks5h://127.0.0.1:1080"));
+        crate::http::bump_connection_epoch();
+        let fresh = crate::http::cache_key(Some("socks5h://127.0.0.1:1080"));
+        assert_ne!(stale, fresh, "a new epoch gets a new cache key");
+        cache.insert(stale.clone(), 1);
+        cache.insert(fresh.clone(), 2);
+
+        crate::http::prune_stale_clients(&mut cache);
+        assert_eq!(
+            cache.into_keys().collect::<Vec<_>>(),
+            vec![fresh],
+            "only the current epoch's client survives"
+        );
     }
 
     /// A pooled connection survives a pause longer than the old 90 s idle window. The

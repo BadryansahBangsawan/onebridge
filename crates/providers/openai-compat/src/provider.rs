@@ -73,7 +73,9 @@ impl OpenaiCompatProvider {
             ..HttpOpts::default()
         };
         let client = http::client(&opts).map_err(http::from_reqwest_error)?;
-        lock(&self.clients).insert(key, client.clone());
+        let mut clients = lock(&self.clients);
+        http::prune_stale_clients(&mut clients);
+        clients.insert(key, client.clone());
         Ok(client)
     }
 
