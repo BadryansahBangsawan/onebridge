@@ -886,8 +886,8 @@ pub fn has_tool_marker(text: &str) -> bool {
 /// a bracket, fence or thought marker, no tool marker) and nothing so far mentions tools or
 /// functions. Every tool marker and every refusal pattern of [`is_tool_protocol_refusal`]
 /// needs `tool` or `function` in the text, so such a prefix is neither an envelope nor a
-/// refusal; an envelope that starts later is still held by the 140-byte tail and the marker
-/// check. Text that opens with whitespace waits, because the final answer is trimmed and the
+/// refusal; an envelope or refusal that starts later is still held by the stream's early tail
+/// (`EARLY_TAIL` in `stream.rs`) and the marker and refusal checks. Text that opens with whitespace waits, because the final answer is trimmed and the
 /// streamed offsets would no longer line up with it.
 pub fn opens_as_prose(text: &str) -> bool {
     if text.starts_with(char::is_whitespace) {

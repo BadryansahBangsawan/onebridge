@@ -427,6 +427,10 @@ impl Scanner {
     }
 }
 
+/// Bytes held back while tool-turn prose streams before the 2000-byte gate. A refusal whose
+/// first tool word arrives within this many bytes of the text is still a pre-commit error.
+const EARLY_TAIL: usize = 512;
+
 /// Builds the event stream from the response body. `Start` is emitted only once the answered
 /// model is known and accepted, so a downgrade fails before the router commits.
 // The turn needs its model identity, tool contract, response format, continuation saver and
@@ -682,40 +686,54 @@ impl Events {
         }
     }
 
-    /// Forward the safe prefix of buffered text. The gate opens after 2000 bytes without a
-    /// tool marker or refusal, or earlier once the text so far never mentions tools (see
-    /// [`toolbridge::opens_as_prose`]). After it opens, the last 140 bytes are always held
-    /// back so a tool envelope or refusal that starts late is not split into a public answer.
+    /// Forward the safe prefix of buffered text. The gate opens for good after 2000 bytes
+    /// without a tool marker or refusal; after that the last 140 bytes are always held back so
+    /// a tool envelope or refusal that starts late is not split into a public answer.
+    ///
+    /// Before 2000 bytes, prose may stream early, checked again on every frame: only while the
+    /// whole text so far [`toolbridge::opens_as_prose`] (no tool or function word, so no
+    /// envelope and no refusal yet), never when the request requires a call (a reply without
+    /// one is a retryable error), and holding back the last [`EARLY_TAIL`] bytes. A refusal
+    /// whose first tool word lands within those bytes therefore still fails before any text
+    /// reaches the client, so the router can retry it.
     fn emit_gate(&mut self) {
-        if self.tools.as_ref().is_some_and(Contract::enabled) {
-            if !self.gate_released {
-                let clean = !toolbridge::has_tool_marker(&self.gate_buffer)
-                    && !toolbridge::is_tool_protocol_refusal(&self.gate_buffer);
-                // A required call makes a call-less reply an error, so its prose waits.
-                let early = !self.tools.as_ref().is_some_and(|c| c.choice.needs_call())
-                    && toolbridge::opens_as_prose(&self.gate_buffer);
-                if clean && (self.gate_buffer.len() > 2000 || early) {
-                    self.gate_released = true;
-                } else {
-                    return;
-                }
+        let Some(contract) = self.tools.as_ref().filter(|contract| contract.enabled()) else {
+            return;
+        };
+        if toolbridge::has_tool_marker(&self.gate_buffer)
+            || toolbridge::is_tool_protocol_refusal(&self.gate_buffer)
+        {
+            return;
+        }
+        if self.gate_buffer.len() > 2000 {
+            self.gate_released = true;
+        }
+        let early = !self.gate_released;
+        if early && (contract.choice.needs_call() || !toolbridge::opens_as_prose(&self.gate_buffer))
+        {
+            return;
+        }
+        let mut safe = toolbridge::safe_streamable_prefix(&self.gate_buffer);
+        if early {
+            let mut end = self
+                .gate_buffer
+                .len()
+                .saturating_sub(EARLY_TAIL)
+                .min(safe.len());
+            while !safe.is_char_boundary(end) {
+                end -= 1;
             }
-            if toolbridge::has_tool_marker(&self.gate_buffer)
-                || toolbridge::is_tool_protocol_refusal(&self.gate_buffer)
-            {
-                return;
-            }
-            let mut safe = toolbridge::safe_streamable_prefix(&self.gate_buffer);
-            // Any code fence may hold a call list (`[{"name", "arguments"}]` needs no tool
-            // word), so nothing from a fence on is streamed before the turn ends.
-            if let Some(fence) = safe.find("```") {
-                safe = &safe[..fence];
-            }
-            if safe.len() > self.gate_emitted {
-                let suffix = safe[self.gate_emitted..].to_string();
-                self.gate_emitted = safe.len();
-                self.pending.push_back(Ok(ChatEvent::Delta(suffix)));
-            }
+            safe = &safe[..end];
+        }
+        // Any code fence may hold a call list (`[{"name", "arguments"}]` needs no tool
+        // word), so nothing from a fence on is streamed before the turn ends.
+        if let Some(fence) = safe.find("```") {
+            safe = &safe[..fence];
+        }
+        if safe.len() > self.gate_emitted {
+            let suffix = safe[self.gate_emitted..].to_string();
+            self.gate_emitted = safe.len();
+            self.pending.push_back(Ok(ChatEvent::Delta(suffix)));
         }
     }
 
@@ -2108,5 +2126,25 @@ mod tests {
         assert_eq!(early, "", "prose streamed before the turn ended");
         assert_eq!(deltas(&rest), "", "{rest:?}");
         assert!(rest.iter().any(Result::is_err), "{rest:?}");
+    }
+    /// Review fix 2: a refusal that starts after about 450 bytes of tool-free prose is still a
+    /// pre-commit, retryable error: no text reaches the client.
+    #[tokio::test]
+    async fn a_refusal_after_some_prose_stays_a_pre_commit_error() {
+        let opening = prose(7);
+        assert!(opening.len() > 400, "{}", opening.len());
+        let parts = [
+            opening.as_str(),
+            "However, I have reached the limit of tool calls for this turn, so I cannot go on.",
+            " Sorry.",
+        ];
+        let (early, rest) = early_and_rest(tool_contract(), &parts).await;
+        assert_eq!(early, "", "text streamed before the refusal was seen");
+        assert_eq!(deltas(&rest), "", "{rest:?}");
+        assert!(
+            rest.iter()
+                .any(|item| matches!(item, Err(error) if error.code.as_deref() == Some("tool_call_error"))),
+            "{rest:?}"
+        );
     }
 }
