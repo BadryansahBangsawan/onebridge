@@ -5343,17 +5343,17 @@ async fn failovers_only_filters_request_rows() {
     assert_eq!(value["items"].as_array().unwrap().len(), 2);
 }
 
+/// The dashboard labels these "last 24h". Live bbserver 2026-12-09 13:55 WIT: they counted from
+/// UTC midnight (09:00 WIT), so the morning's requests vanished and the tile read 0 (-100%).
 #[tokio::test]
-async fn overview_kpis_cover_today_and_the_same_slice_yesterday() {
+async fn overview_kpis_cover_the_last_24h_and_the_24h_before() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     let harness = build_harness(provider, HarnessOptions::default()).await;
     let now = now_ms();
     let day = 86_400_000i64;
-    let today_start = now - now.rem_euclid(day);
-    // Halfway through today, so the rows are never in the neighbouring day.
-    let offset = (now - today_start) / 2;
-    let today_ts = today_start + offset;
-    let yesterday_ts = today_start - day + offset;
+    // One second before the last UTC midnight: inside the last 24 h, outside a UTC "today".
+    let today_ts = now - now.rem_euclid(day) - 1_000;
+    let yesterday_ts = now - day - day / 2;
 
     let mut rows = Vec::new();
     for index in 0..4 {
@@ -5389,7 +5389,6 @@ async fn overview_kpis_cover_today_and_the_same_slice_yesterday() {
     assert_eq!(kpis["errors_today"], 1, "{kpis}");
     assert_eq!(kpis["ttft_p50_ms"], 100, "{kpis}");
     assert_eq!(kpis["failovers_today"], 2, "{kpis}");
-    // The existing today block is unchanged.
     assert_eq!(overview["today"]["requests"], 4);
 }
 
