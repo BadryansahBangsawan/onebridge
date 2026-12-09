@@ -7726,3 +7726,106 @@ async fn an_openai_compat_instance_has_a_profile_and_loses_it_when_deleted() {
         json!({"avatar": "letter", "color": null, "image_url": null})
     );
 }
+
+// --- v0.1.21 latency split ------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_latency_split_takes_medians_of_the_last_commits() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let now = now_ms();
+    let commit = |age: i64, provider: &str, data: Value| Event {
+        ts_ms: now - age,
+        level: Level::Info,
+        kind: "request.commit".to_string(),
+        provider: Some(provider.to_string()),
+        account_id: None,
+        request_id: Some(format!("req-{age}")),
+        message: "committed after 1 attempt(s)".to_string(),
+        data,
+    };
+    let timed = |parse: u64, resolve: u64, select: u64, upstream: u64, route: u64| {
+        json!({"attempts": 1, "parse_ms": parse, "resolve_ms": resolve, "select_ms": select,
+               "upstream_ms": upstream, "route_ms": route})
+    };
+    for event in [
+        // Oldest first. before = parse + resolve + select; after = route - before - upstream.
+        commit(5000, "fake", timed(1, 0, 2, 100, 105)),
+        commit(4000, "fake", timed(0, 1, 1, 300, 304)),
+        commit(3000, "fake", timed(2, 0, 0, 200, 210)),
+        commit(2000, "other", timed(0, 0, 10, 1000, 1013)),
+        // /v1/responses commits carry no stage timings and are not samples.
+        commit(1000, "fake", json!({"attempts": 1})),
+    ] {
+        harness.store.append_event(event);
+    }
+    harness
+        .store
+        .set_setting("test.flush", &json!(true))
+        .unwrap();
+
+    let (status, split) = admin_call(&harness, Method::GET, "/api/admin/stats/latency", None).await;
+    assert_eq!(status, StatusCode::OK, "{split}");
+    assert_eq!(
+        split,
+        json!({
+            "n": 4,
+            "ttft_ms": 257,
+            "before_provider_ms": 2,
+            "provider_ms": 250,
+            "after_commit_ms": 2,
+            "per_provider": [
+                {"provider": "fake", "n": 3, "ttft_ms": 210, "provider_ms": 200},
+                {"provider": "other", "n": 1, "ttft_ms": 1013, "provider_ms": 1000},
+            ],
+        })
+    );
+
+    let (_, split) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/stats/latency?last=50&provider=fake",
+        None,
+    )
+    .await;
+    assert_eq!(split["n"], 3, "{split}");
+    assert_eq!(split["ttft_ms"], 210);
+    assert_eq!(split["before_provider_ms"], 2);
+    assert_eq!(split["provider_ms"], 200);
+    assert_eq!(split["after_commit_ms"], 2);
+
+    let (_, split) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/stats/latency?last=2",
+        None,
+    )
+    .await;
+    assert_eq!(split["n"], 2, "{split}");
+    assert_eq!(split["ttft_ms"], 611, "the two newest: 210 and 1013");
+
+    let (status, _) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/stats/latency?last=0",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, split) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/stats/latency?provider=nobody",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        split,
+        json!({
+            "n": 0, "ttft_ms": null, "before_provider_ms": null, "provider_ms": null,
+            "after_commit_ms": null, "per_provider": [],
+        })
+    );
+}

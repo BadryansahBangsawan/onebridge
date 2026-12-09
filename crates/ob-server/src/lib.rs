@@ -44,6 +44,7 @@ mod handlers;
 pub mod health;
 mod http_error;
 mod jwt;
+mod latency;
 pub mod mcp;
 pub mod media;
 mod openai;
@@ -376,6 +377,7 @@ fn build(ctx: Ctx) -> Router {
         .route("/api/admin/requests/facets", get(admin::request_facets))
         .route("/api/admin/requests/{id}", get(admin::request_detail))
         .route("/api/admin/usage", get(admin::usage))
+        .route("/api/admin/stats/latency", get(admin::latency))
         .route("/api/admin/overview", get(admin::overview))
         .route("/api/admin/doctor", post(admin::doctor))
         .route("/api/admin/combos", get(admin::list_combos))

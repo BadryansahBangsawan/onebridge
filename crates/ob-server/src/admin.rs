@@ -487,6 +487,27 @@ pub(crate) async fn usage(State(ctx): State<Ctx>, Query(query): Query<UsageQuery
     )
 }
 
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct LatencyQuery {
+    #[serde(default)]
+    last: Option<u32>,
+    #[serde(default)]
+    provider: Option<String>,
+}
+
+/// `GET /api/admin/stats/latency`: median split of the last `last` (default 50, 1..=1000)
+/// timed commits, optionally for one provider.
+pub(crate) async fn latency(State(ctx): State<Ctx>, Query(query): Query<LatencyQuery>) -> Response {
+    let last = query.last.unwrap_or(50);
+    if !(1..=1000).contains(&last) {
+        return failure(ApiError::invalid("last must be 1..1000"));
+    }
+    result(
+        ctx.surface.latency_split(last, query.provider.as_deref()),
+        false,
+    )
+}
+
 pub(crate) async fn overview(State(ctx): State<Ctx>) -> Response {
     result(ctx.surface.overview_json(), false)
 }

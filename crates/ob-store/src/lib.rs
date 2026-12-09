@@ -2366,6 +2366,42 @@ impl Store {
         })
     }
 
+    /// The newest `request.commit` events that carry stage timings (`route_ms`), optionally
+    /// for one provider, newest first. Commits without timings (`/v1/responses`) are skipped
+    /// in SQL so `limit` counts samples.
+    pub fn recent_timed_commits(&self, provider: Option<&str>, limit: u32) -> Result<Vec<Event>> {
+        let provider = provider.map(str::to_string);
+        let limit = i64::from(limit.min(1000));
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT ts, level, kind, provider, account_id, request_id, message, data
+                 FROM events
+                 WHERE kind = 'request.commit' AND data LIKE '%\"route_ms\"%'
+                   AND (?1 IS NULL OR provider = ?1)
+                 ORDER BY ts DESC, id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![provider, limit], |row| {
+                let level: String = row.get(1)?;
+                let data: String = row.get(7)?;
+                Ok(Event {
+                    ts_ms: row.get(0)?,
+                    level: writer::level_from_str(&level),
+                    kind: row.get(2)?,
+                    provider: row.get(3)?,
+                    account_id: row.get::<_, Option<String>>(4)?.map(AccountId),
+                    request_id: row.get(5)?,
+                    message: row.get(6)?,
+                    data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn events_for_request(&self, request_id: &str) -> Result<Vec<Event>> {
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(

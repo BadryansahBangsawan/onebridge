@@ -1655,6 +1655,12 @@ impl Surface {
         Ok(object)
     }
 
+    /// The v0.1.21 latency split over the newest timed `request.commit` events.
+    pub fn latency_split(&self, last: u32, provider: Option<&str>) -> Result<Value, ApiError> {
+        let events = self.inner.store.recent_timed_commits(provider, last)?;
+        Ok(crate::latency::split(&events))
+    }
+
     /// One provider's admin JSON, as the list shows it.
     pub fn provider_object(&self, id: &str) -> Result<Value, ApiError> {
         self.providers_json()?
