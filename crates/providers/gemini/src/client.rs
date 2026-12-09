@@ -201,7 +201,7 @@ pub struct Clients {
     inner: Arc<ClientsInner>,
 }
 
-type ClientKey = (Option<String>, Option<String>);
+type ClientKey = (Option<String>, Option<String>, u64);
 
 struct ClientsInner {
     map: Mutex<HashMap<ClientKey, Client>>,
@@ -237,9 +237,12 @@ impl Clients {
         account_id: Option<&str>,
         proxy_url: Option<&str>,
     ) -> Result<Client, ChatError> {
+        // The epoch changes when a supervised tunnel reconnects, so the old pool is never
+        // reused across a dead tunnel.
         let key: ClientKey = (
             account_id.map(str::to_string),
             proxy_url.map(str::to_string),
+            ob_core::http::connection_epoch(),
         );
         if let Some(client) = self
             .inner
@@ -253,7 +256,7 @@ impl Clients {
         let client = build_client(proxy_url)?;
         let mut map = self.inner.map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = account_id {
-            map.retain(|(existing_id, _), _| existing_id.as_deref() != Some(id));
+            map.retain(|(existing_id, _, _), _| existing_id.as_deref() != Some(id));
         }
         map.insert(key, client.clone());
         Ok(client)
@@ -265,7 +268,7 @@ impl Clients {
             .map
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(account_id, _), _| account_id.as_ref().is_none_or(|id| live.contains(id)));
+            .retain(|(account_id, _, _), _| account_id.as_ref().is_none_or(|id| live.contains(id)));
     }
 
     #[cfg(test)]
@@ -285,13 +288,15 @@ impl Default for Clients {
 }
 
 fn build_client(proxy_url: Option<&str>) -> Result<Client, ChatError> {
-    let pool_idle = Duration::from_secs(90);
+    // Warm connections: keep the idle pool well past a long thinking pause and let TCP
+    // keep-alive detect a dead tunnel. `wreq` 0.16 exposes no HTTP/2 ping while idle.
     let mut builder = Client::builder()
         .emulation(browser_emulation())
         .redirect(wreq::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
-        .pool_idle_timeout(pool_idle)
-        .pool_max_idle_per_host(8);
+        .pool_idle_timeout(Duration::from_secs(300))
+        .pool_max_idle_per_host(8)
+        .tcp_keepalive(Duration::from_secs(30));
     builder = match proxy_url {
         Some(url) => {
             let proxy = Proxy::all(url).map_err(|error| {

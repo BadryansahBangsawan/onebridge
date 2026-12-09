@@ -226,11 +226,15 @@ impl AntigravityProvider {
             )
             .with_code("egress_required"));
         }
-        let key = if chosen == "direct" {
-            String::new()
-        } else {
-            chosen.clone()
-        };
+        let key = format!(
+            "{}:{}",
+            http::connection_epoch(),
+            if chosen == "direct" {
+                ""
+            } else {
+                chosen.as_str()
+            }
+        );
         if let Some(client) = self
             .clients
             .lock()

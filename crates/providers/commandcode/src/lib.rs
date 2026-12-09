@@ -85,18 +85,20 @@ impl CommandcodeProvider {
     }
 
     fn client(&self, proxy: Option<&str>) -> Result<reqwest::Client, ChatError> {
-        let Some(proxy) = proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) else {
+        let Some(account_proxy) = proxy else {
             return Ok(self.default_client.clone());
         };
+        let proxy = http::proxy_from_account(Some(account_proxy));
+        let key = http::cache_key(proxy);
         let mut clients = self
             .clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(client) = clients.get(proxy) {
+        if let Some(client) = clients.get(&key) {
             return Ok(client.clone());
         }
         let options = HttpOpts {
-            proxy: Some(proxy.to_string()),
+            proxy: proxy.map(str::to_string),
             ..self.config.http.clone()
         };
         let client = http::client(&options).map_err(|_| {
@@ -104,7 +106,7 @@ impl CommandcodeProvider {
             ChatError::new(Kind::Upstream, "CommandCode proxy URL is invalid")
                 .with_code("bad_proxy")
         })?;
-        clients.insert(proxy.to_string(), client.clone());
+        clients.insert(key, client.clone());
         Ok(client)
     }
 

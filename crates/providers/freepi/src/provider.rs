@@ -107,20 +107,22 @@ impl Inner {
         &self,
         proxy: Option<&str>,
     ) -> Result<reqwest::Client, ChatError> {
-        let Some(proxy) = proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) else {
+        let Some(account_proxy) = proxy else {
             return Ok(self.default_client.clone());
         };
+        let proxy = ob_core::http::proxy_from_account(Some(account_proxy));
+        let key = ob_core::http::cache_key(proxy);
         if let Some(client) = self
             .clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(proxy)
+            .get(&key)
             .cloned()
         {
             return Ok(client);
         }
         let options = HttpOpts {
-            proxy: Some(proxy.to_string()),
+            proxy: proxy.map(str::to_string),
             ..self.cfg.http.clone()
         };
         let client = ob_core::http::client(&options).map_err(|_| {
@@ -132,7 +134,7 @@ impl Inner {
         self.clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(proxy.to_string(), client.clone());
+            .insert(key, client.clone());
         Ok(client)
     }
 

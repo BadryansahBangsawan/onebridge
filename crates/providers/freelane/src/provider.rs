@@ -229,25 +229,23 @@ fn probe_state(error: &ChatError) -> (ProbeState, Option<String>) {
 impl Inner {
     /// A pooled client for this account's egress. An invalid proxy never falls back to direct.
     pub(crate) fn client_for(&self, acc: &Account) -> Result<reqwest::Client, ChatError> {
-        let Some(proxy) = acc
-            .proxy_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|proxy| !proxy.is_empty())
-        else {
+        let Some(account_proxy) = acc.proxy_url.as_deref() else {
             return Ok(self.default_client.clone());
         };
+        let proxy = ob_core::http::proxy_from_account(Some(account_proxy));
+        let key = ob_core::http::cache_key(proxy);
         if let Some(client) = self
             .clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(proxy)
+            .get(&key)
             .cloned()
         {
             return Ok(client);
         }
         let options = HttpOpts {
-            proxy: Some(proxy.to_string()),
+            // `direct` clears any provider-wide proxy instead of falling back to it.
+            proxy: proxy.map(str::to_string),
             ..self.cfg.http.clone()
         };
         let client = ob_core::http::client(&options).map_err(|_| {
@@ -258,7 +256,7 @@ impl Inner {
         self.clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(proxy.to_string(), client.clone());
+            .insert(key, client.clone());
         Ok(client)
     }
 

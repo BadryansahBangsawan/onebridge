@@ -423,9 +423,10 @@ impl GeminiProvider {
     }
 
     fn client(&self, account: &Account) -> Result<Client, ChatError> {
-        self.inner
-            .clients
-            .get_for_account(&account.id.0, account.proxy_url.as_deref())
+        self.inner.clients.get_for_account(
+            &account.id.0,
+            ob_core::http::proxy_from_account(account.proxy_url.as_deref()),
+        )
     }
 }
 
@@ -434,10 +435,10 @@ impl GeminiProvider {
     /// (PRD §7 account action). Saves the new credential through the sink and updates the
     /// provider's in-memory jar.
     pub async fn rotate_account(&self, account: &Account) -> Result<(), ChatError> {
-        let client = self
-            .inner
-            .clients
-            .get_for_account(&account.id.0, account.proxy_url.as_deref())?;
+        let client = self.inner.clients.get_for_account(
+            &account.id.0,
+            ob_core::http::proxy_from_account(account.proxy_url.as_deref()),
+        )?;
         let mut credential = Credential::from_account(account)?;
         let before = credential.jar.header();
         // A manual click must not be swallowed by the 60 s sentinel gate.
