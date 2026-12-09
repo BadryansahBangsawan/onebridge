@@ -1921,6 +1921,19 @@ impl Surface {
         }))
     }
 
+    /// The proxy a provider call must use before an account row exists: an explicit value
+    /// from the request wins, otherwise the provider's assigned route (which may be the
+    /// `direct` sentinel). `None` leaves the provider's own fallback in place.
+    fn effective_proxy(&self, provider: &str, account_proxy: Option<&str>) -> Option<String> {
+        if let Some(proxy) = account_proxy
+            .map(str::trim)
+            .filter(|proxy| !proxy.is_empty())
+        {
+            return Some(proxy.to_string());
+        }
+        self.inner.store.provider_egress(provider).ok().flatten()
+    }
+
     /// Shared verification for every account add (PRD §5.6.3): the provider must accept the
     /// credential from this instance's egress before anything is stored.
     async fn verify_and_upsert(
@@ -1940,7 +1953,7 @@ impl Surface {
             plan: verify.plan.clone(),
             priority: verify.priority.unwrap_or(0),
             status: AccountStatus::Active,
-            proxy_url: verify.proxy_url.clone(),
+            proxy_url: self.effective_proxy(&verify.provider, verify.proxy_url.as_deref()),
             secret: verify.secret.clone(),
             meta: verify.meta.clone(),
         };
@@ -2522,7 +2535,12 @@ impl Surface {
                             );
                             return;
                         }
-                        if let Err(error) = loginer.verify(&credential, proxy.as_deref()).await {
+                        // Relogin verifies from the same egress the account already uses:
+                        // the request's proxy, else the account's resolved route.
+                        let verify_proxy = proxy.clone().or_else(|| account.proxy_url.clone());
+                        if let Err(error) =
+                            loginer.verify(&credential, verify_proxy.as_deref()).await
+                        {
                             self.finish_login(
                                 &id,
                                 "failed",
@@ -2579,7 +2597,10 @@ impl Surface {
                         }
                         return;
                     }
-                    if let Err(error) = loginer.verify(&credential, proxy.as_deref()).await {
+                    // The new account will route through the provider assignment, so the
+                    // credential is verified on that egress, not from the host's own IP.
+                    let verify_proxy = self.effective_proxy(&provider_id, proxy.as_deref());
+                    if let Err(error) = loginer.verify(&credential, verify_proxy.as_deref()).await {
                         self.finish_login(
                             &id,
                             "failed",

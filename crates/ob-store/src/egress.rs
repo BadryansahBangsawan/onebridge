@@ -406,6 +406,20 @@ impl Store {
         })
     }
 
+    /// The effective proxy of a provider's route, for paths that verify a credential before
+    /// an account exists. `None` when no assignment: the provider keeps its own fallback.
+    pub fn provider_egress(&self, provider: &str) -> Result<Option<String>> {
+        let Some(assignment) = self
+            .egress_assignments()?
+            .into_iter()
+            .find(|row| row.provider == provider)
+        else {
+            return Ok(None);
+        };
+        let route = self.egress_route(&assignment.route_id)?;
+        Ok(Some(route_proxy(&route)))
+    }
+
     /// Removes one provider's assignment when it came from the given source.
     pub fn remove_egress_assignment(&self, provider: &str, source: &str) -> Result<()> {
         let provider = provider.to_string();

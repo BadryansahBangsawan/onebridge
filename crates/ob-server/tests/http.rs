@@ -95,6 +95,8 @@ struct TestProvider {
     chats: Mutex<Vec<(String, String)>>,
     /// `(call, account name)` for every `models()` and `quota()` call.
     polls: Mutex<Vec<(&'static str, String)>>,
+    /// The proxy URL of every account a credential verification saw.
+    verifications: Mutex<Vec<Option<String>>>,
 }
 
 impl TestProvider {
@@ -127,11 +129,16 @@ impl TestProvider {
             retained: Mutex::new(None),
             chats: Mutex::new(Vec::new()),
             polls: Mutex::new(Vec::new()),
+            verifications: Mutex::new(Vec::new()),
         }
     }
 
     fn chats(&self) -> Vec<(String, String)> {
         self.chats.lock().unwrap().clone()
+    }
+
+    fn verified_proxies(&self) -> Vec<Option<String>> {
+        self.verifications.lock().unwrap().clone()
     }
 
     fn polled(&self, call: &str) -> Vec<String> {
@@ -295,7 +302,11 @@ impl Provider for TestProvider {
         }
     }
 
-    async fn check_credential(&self, _account: &Account) -> Result<(), ChatError> {
+    async fn check_credential(&self, account: &Account) -> Result<(), ChatError> {
+        self.verifications
+            .lock()
+            .unwrap()
+            .push(account.proxy_url.clone());
         self.check_result.lock().unwrap().clone().unwrap_or(Ok(()))
     }
 
@@ -7776,6 +7787,53 @@ async fn the_legacy_egress_setting_updates_the_provider_assignment() {
             .iter()
             .all(|route| route["id"] != "setting:fake"),
         "the cleared route is gone: {routes}"
+    );
+}
+
+#[tokio::test]
+async fn adding_an_account_verifies_through_the_assigned_route() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let harness = build_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            importers: vec![("fake".to_string(), Arc::new(EmailImporter))],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, route) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/egress/routes",
+        Some(&json!({"name": "Office", "proxy_url": "socks5h://127.0.0.1:1080"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+    let route_id = route["id"].as_str().expect("id").to_string();
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/assignments/fake",
+        Some(&json!({"route": route_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "fake", "name": "through-route", "secret": "sk-route"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert!(
+        provider
+            .verified_proxies()
+            .contains(&Some("socks5h://127.0.0.1:1080".to_string())),
+        "the credential is verified on the provider's assigned route: {:?}",
+        provider.verified_proxies()
     );
 }
 
