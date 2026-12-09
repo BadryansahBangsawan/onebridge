@@ -324,10 +324,38 @@ impl Router {
     }
 
     /// [`Router::catalog`] without the hidden models: what `/v1/models` publishes.
+    ///
+    /// A provider lists its models only while an account could serve it: active, cooling,
+    /// degraded or exhausted (a 429 with a reset is still an answer), and not leased to agy.
+    /// Live bbserver 2026-12-09: Gemini models stayed listed with no account left, and every
+    /// client that picked one got 502 `no_active_account`.
     pub fn listed_catalog(&self) -> Vec<CatalogEntry> {
         let hidden = self.hidden.load();
+        let snapshot = self.accounts.load();
+        let serving: HashSet<&str> = snapshot
+            .accounts
+            .iter()
+            .filter(|runtime| {
+                matches!(
+                    runtime.status(),
+                    AccountStatus::Active
+                        | AccountStatus::Cooling
+                        | AccountStatus::Degraded
+                        | AccountStatus::Exhausted
+                ) && !self
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.is_leased(&runtime.account().id))
+            })
+            .map(|runtime| runtime.provider.as_str())
+            .collect();
         self.catalog()
             .into_iter()
+            .filter(|entry| {
+                entry.provider == COMBO_PROVIDER
+                    || entry.provider == AUTO_PROVIDER
+                    || serving.contains(entry.provider.as_str())
+            })
             .filter(|entry| !hidden.contains(&(entry.provider.clone(), entry.model.id.clone())))
             .collect()
     }

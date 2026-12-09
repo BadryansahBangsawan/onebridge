@@ -353,6 +353,45 @@ fn a_measured_healthy_model_outranks_an_unmeasured_one() {
     assert!((ob_router::auto_score(Some(&best), &weights) - 2.5).abs() < 1e-9);
 }
 
+/// Live bbserver 2026-12-09: Gemini had no account left, yet `/v1/models` still listed
+/// `gemini/gemini-4-carbon` and `gemini/gemini-4-hydrogen`; a client that picked one got 502
+/// `no_active_account`. A provider lists its models only while an account could serve it.
+/// Cooling or exhausted accounts still count (a 429 with a reset is an answer); expired,
+/// quarantined, paused and deleted ones do not.
+#[tokio::test]
+async fn a_provider_without_a_serving_account_lists_no_models() {
+    let free = Arc::new(Scripted::new("free"));
+    let gemini = Arc::new(Scripted::new("gemini"));
+    let freepi = Arc::new(Scripted::new("freepi"));
+    let mut expired = support::account("g1", "gemini");
+    expired.status = ob_core::AccountStatus::Expired;
+    let mut cooling = support::account("p1", "freepi");
+    cooling.status = ob_core::AccountStatus::Cooling;
+    let (router, _) = build(
+        vec![free.clone(), gemini.clone(), freepi.clone()],
+        vec![support::account("f1", "free"), expired, cooling],
+    );
+    router.set_catalog("free", vec![model("m1", Cap::Yes, Cap::No, None)]);
+    router.set_catalog("gemini", vec![model("m2", Cap::Yes, Cap::No, None)]);
+    router.set_catalog("freepi", vec![model("m3", Cap::Yes, Cap::No, None)]);
+    router.set_catalog("commandcode", vec![model("m4", Cap::Yes, Cap::No, None)]);
+    router.set_auto_profiles(vec![profile("fast")]);
+
+    let listed: Vec<String> = router
+        .listed_catalog()
+        .into_iter()
+        .map(|entry| entry.public_id)
+        .collect();
+    assert!(listed.contains(&"free/m1".to_string()), "{listed:?}");
+    assert!(listed.contains(&"freepi/m3".to_string()), "{listed:?}");
+    assert!(!listed.contains(&"gemini/m2".to_string()), "{listed:?}");
+    assert!(
+        !listed.contains(&"commandcode/m4".to_string()),
+        "{listed:?}"
+    );
+    assert!(listed.contains(&"auto/fast".to_string()), "{listed:?}");
+}
+
 #[tokio::test]
 async fn a_hidden_model_is_neither_listed_nor_an_auto_candidate_but_still_routes() {
     let free = Arc::new(Scripted::new("free"));
