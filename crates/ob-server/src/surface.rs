@@ -31,6 +31,9 @@ use tracing::warn;
 
 use crate::{EventBus, media::MediaStore};
 
+#[path = "egress.rs"]
+pub mod egress;
+
 const LOGIN_INTERVAL_MS: u64 = 2000;
 /// Provider ids this build ships (`onebridge/src/serve.rs` builds them). `openai-compat` is a
 /// crate, not a lane, so it is not here.
@@ -214,6 +217,7 @@ impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::NotFound(what) => Self::not_found(what),
+            StoreError::Conflict(message) => Self::new(409, "conflict", message),
             other => {
                 tracing::error!(error = %other, "store request failed");
                 Self::internal("internal server error")
@@ -282,6 +286,12 @@ struct Inner {
     sync_lock: AsyncMutex<()>,
     /// Every provider id in the last successful rebuild.
     live: Mutex<HashSet<String>>,
+    /// Last route health result, keyed by route id.
+    egress_health: Mutex<HashMap<String, egress::RouteHealth>>,
+    /// Network probe; tests attach a fake so no real exit IP is called.
+    egress_probe: Mutex<Option<Arc<dyn egress::EgressProbe>>>,
+    /// Tunnel runtime state, owned by the supervisor in `onebridge`.
+    tunnel_status: Mutex<Option<Arc<dyn egress::TunnelController>>>,
 }
 
 /// Cloneable handle shared by every handler.
@@ -327,6 +337,9 @@ impl Surface {
                 logins: Mutex::new(HashMap::new()),
                 sync_lock: AsyncMutex::new(()),
                 live: Mutex::new(HashSet::new()),
+                egress_health: Mutex::new(HashMap::new()),
+                egress_probe: Mutex::new(None),
+                tunnel_status: Mutex::new(None),
             }),
         };
         surface.rebuild().map_err(|error| error.message)?;
@@ -373,6 +386,9 @@ impl Surface {
                 logins: Mutex::new(HashMap::new()),
                 sync_lock: AsyncMutex::new(()),
                 live: Mutex::new(HashSet::new()),
+                egress_health: Mutex::new(HashMap::new()),
+                egress_probe: Mutex::new(None),
+                tunnel_status: Mutex::new(None),
             }),
         };
         surface
@@ -2042,7 +2058,7 @@ impl Surface {
             group: body.group.map(Some),
             priority: body.priority,
             plan: body.plan.map(Some),
-            proxy_url: body.proxy_url.map(Some),
+            proxy_url: body.proxy_url,
             meta_patch: (!meta_patch.is_empty()).then_some(Value::Object(meta_patch)),
             ..AccountPatch::default()
         };
@@ -2064,6 +2080,14 @@ impl Surface {
             }
         }
         self.inner.store.update_account(&account_id, patch)?;
+        if let Some(route) = body.egress_route {
+            if let Some(route_id) = &route {
+                self.inner.store.egress_route(route_id)?;
+            }
+            self.inner
+                .store
+                .set_account_egress_route(&account_id.0, route.as_deref())?;
+        }
         self.rebuild()?;
         let row = self
             .inner
@@ -5485,10 +5509,21 @@ struct PatchAccount {
     priority: Option<i32>,
     #[serde(default)]
     plan: Option<String>,
-    #[serde(default)]
-    proxy_url: Option<String>,
+    /// Missing = unchanged; `null` clears the legacy per-account proxy.
+    #[serde(default, deserialize_with = "double_option")]
+    proxy_url: Option<Option<String>>,
+    /// Missing = unchanged; `null` clears the account's route override.
+    #[serde(default, deserialize_with = "double_option")]
+    egress_route: Option<Option<String>>,
     #[serde(default)]
     status: Option<String>,
+}
+
+fn double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Default, Deserialize)]
@@ -5568,6 +5603,7 @@ fn account_json_full(
         "quota": buckets,
         "details": details,
         "proxy_url_set": row.proxy_url.is_some(),
+        "egress_route": row.egress_route,
         "secret_hint": row.secret_last4,
         "last_used_ms": row.last_used_at_ms,
         "created_at_ms": row.created_at_ms,
@@ -6686,12 +6722,12 @@ fn is_link_local(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn secret_hint(secret: &Secret) -> Option<String> {
+pub(crate) fn secret_hint(secret: &Secret) -> Option<String> {
     let text = secret.expose_str()?;
     Some(last4(text))
 }
 
-fn last4(text: &str) -> String {
+pub(crate) fn last4(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     chars[chars.len().saturating_sub(4)..].iter().collect()
 }
@@ -6726,7 +6762,7 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

@@ -34,6 +34,7 @@ use tower_http::{
 use tracing::Level;
 
 use crate::http_error::envelope;
+use crate::surface::egress;
 
 mod admin;
 mod auth;
@@ -290,6 +291,28 @@ pub fn app(state: AppState) -> Router {
 fn build(ctx: Ctx) -> Router {
     let admin_private = Router::new()
         .route("/api/admin/capabilities", get(handlers::capabilities))
+        .route(
+            "/api/admin/egress/routes",
+            get(egress::list_routes).post(egress::create_route),
+        )
+        .route(
+            "/api/admin/egress/routes/{id}",
+            axum::routing::patch(egress::patch_route).delete(egress::delete_route),
+        )
+        .route(
+            "/api/admin/egress/routes/{id}/test",
+            post(egress::test_route),
+        )
+        .route(
+            "/api/admin/egress/assignments",
+            get(egress::list_assignments),
+        )
+        .route(
+            "/api/admin/egress/assignments/{provider}",
+            put(egress::put_assignment),
+        )
+        .route("/api/admin/egress/tunnels", get(egress::list_tunnels))
+        .route("/api/admin/egress/tunnels/{id}", put(egress::put_tunnel))
         .route(
             "/api/admin/settings/{key}",
             get(handlers::get_setting).put(handlers::put_setting),
