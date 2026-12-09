@@ -360,3 +360,278 @@ async fn the_catalog_is_on_the_dashboard_before_any_account_exists() {
         upstream.requests()
     );
 }
+
+// --- Login with Command Code (v0.1.21 feature 1) ------------------------------------------
+
+const LOGIN_KEY: &str = "user_login_key_first_0001";
+const LOGIN_KEY_2: &str = "user_login_key_second_0002";
+const BAD_KEY: &str = "user_login_key_revoked_0003";
+
+fn login_fixtures() -> Vec<Fixture> {
+    vec![
+        // A revoked key answers 401 before body validation; a good key reaches it (400).
+        Fixture::new("POST", CHECK_PATH, 401)
+            .request_header("authorization", format!("Bearer {BAD_KEY}"))
+            .chunk(r#"{"error":{"message":"invalid api key"}}"#, 0),
+        Fixture::new("POST", CHECK_PATH, 400).chunk(
+            r#"{"error":{"code":"invalid_request","message":"messages is required"}}"#,
+            0,
+        ),
+        Fixture::new("GET", CATALOG_PATH, 200).chunk(CATALOG, 0),
+    ]
+}
+
+/// Captures every tracing line the server writes while the test runs on this thread.
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogBuffer {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+fn capture_logs() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+    let buffer = LogBuffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    (buffer, tracing::subscriber::set_default(subscriber))
+}
+
+fn param(url: &str, name: &str) -> String {
+    let query = url.split_once('?').unwrap().1;
+    let raw = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(&format!("{name}=")))
+        .unwrap();
+    raw.replace("%3A", ":").replace("%2F", "/")
+}
+
+/// Starts a sign-in from the (remote) dashboard, pastes the callback Command Code sends,
+/// and waits for the attempt to end. Returns the final status body.
+async fn sign_in(harness: &Harness, callback_query: impl Fn(&str) -> String) -> Value {
+    let (status, started) = send(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/api/admin/login/start",
+                &json!({"provider": "commandcode"}),
+            ),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["flow"], "redirect", "{started}");
+    let auth_url = started["auth_url"].as_str().unwrap().to_string();
+    assert!(
+        auth_url.starts_with("https://commandcode.ai/studio/auth/cli?"),
+        "{auth_url}"
+    );
+    let id = started["id"].as_str().unwrap().to_string();
+    let callback = param(&auth_url, "callback");
+    let state = param(&auth_url, "state");
+    let pasted = format!("{callback}?state={state}&{}", callback_query(&state));
+    let (status, body) = send(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                &format!("/api/admin/login/{id}/complete"),
+                &json!({"callback_url": pasted}),
+            ),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    assert!(!body.to_string().contains("user_login_key"), "{body}");
+    for _ in 0..200 {
+        let (_, state) = send(
+            &harness.router,
+            authorized(
+                request(Method::GET, &format!("/api/admin/login/{id}")),
+                ADMIN_KEY,
+            ),
+        )
+        .await;
+        if state["state"] != "pending" {
+            return state;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the login never finished");
+}
+
+async fn commandcode_accounts(harness: &Harness) -> Vec<Value> {
+    let (status, accounts) = send(
+        &harness.router,
+        authorized(
+            request(Method::GET, "/api/admin/accounts?provider=commandcode"),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{accounts}");
+    accounts.as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn capabilities_list_commandcode_as_a_login_provider() {
+    let upstream = FakeUpstream::start(Vec::new()).await.unwrap();
+    let harness = harness(provider(&upstream)).await;
+    let (status, caps) = send(
+        &harness.router,
+        authorized(request(Method::GET, "/api/admin/capabilities"), ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{caps}");
+    let providers: Vec<&str> = caps["login_providers"]
+        .as_array()
+        .expect("login_providers")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(providers.contains(&"commandcode"), "{caps}");
+}
+
+#[tokio::test]
+async fn a_command_code_login_is_verified_saved_and_a_second_login_of_the_same_user_replaces_the_key()
+ {
+    let upstream = FakeUpstream::start(login_fixtures()).await.unwrap();
+    let harness = harness(provider(&upstream)).await;
+    let (logs, _guard) = capture_logs();
+
+    let done = sign_in(&harness, |_| {
+        format!("apiKey={LOGIN_KEY}&userId=u_42&userName=badry&keyName=onebridge")
+    })
+    .await;
+    assert_eq!(done["state"], "done", "{done}");
+    let account_id = done["account_id"].as_str().unwrap().to_string();
+    let accounts = commandcode_accounts(&harness).await;
+    assert_eq!(accounts.len(), 1, "{accounts:?}");
+    assert_eq!(accounts[0]["id"], account_id.as_str());
+    // The key was checked with Command Code before it was saved.
+    let checked: Vec<String> = upstream
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == CHECK_PATH)
+        .filter_map(|request| request.headers.get("authorization").cloned())
+        .collect();
+    assert_eq!(checked, vec![format!("Bearer {LOGIN_KEY}")]);
+    // Saved sealed, usable, with the catalog as its first model set.
+    let saved = harness
+        .store
+        .load_account(&ob_core::AccountId(account_id.clone()))
+        .unwrap();
+    assert_eq!(saved.secret.expose(), LOGIN_KEY.as_bytes());
+    assert_eq!(saved.meta["models"].as_array().map(Vec::len), Some(2));
+
+    // The owner narrows the model set, then signs in again as the same Command Code user.
+    let (status, patched) = send(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::PATCH,
+                &format!("/api/admin/accounts/{account_id}"),
+                &json!({"models": ["deepseek/deepseek-v4-flash"]}),
+            ),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    let again = sign_in(&harness, |_| {
+        format!("apiKey={LOGIN_KEY_2}&userId=u_42&userName=badry&keyName=onebridge-2")
+    })
+    .await;
+    assert_eq!(again["state"], "done", "{again}");
+    assert_eq!(again["account_id"], account_id.as_str(), "same account");
+    let accounts = commandcode_accounts(&harness).await;
+    assert_eq!(accounts.len(), 1, "no duplicate row: {accounts:?}");
+    let saved = harness
+        .store
+        .load_account(&ob_core::AccountId(account_id.clone()))
+        .unwrap();
+    assert_eq!(
+        saved.secret.expose(),
+        LOGIN_KEY_2.as_bytes(),
+        "key replaced"
+    );
+    assert_eq!(
+        saved.meta["models"],
+        json!(["deepseek/deepseek-v4-flash"]),
+        "the owner's model selection survives a re-login"
+    );
+
+    // Neither key nor callback address reaches a log line or an event.
+    let events = harness
+        .store
+        .events_of_kind_since("login.state", 0, 100)
+        .unwrap();
+    assert!(!events.is_empty());
+    let events = format!("{events:?}");
+    let logs = logs.text();
+    assert!(
+        logs.contains("login"),
+        "the capture must see the login's log lines: {logs}"
+    );
+    for text in [&events, &logs] {
+        assert!(!text.contains(LOGIN_KEY), "{text}");
+        assert!(!text.contains(LOGIN_KEY_2), "{text}");
+        assert!(!text.contains("apiKey"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_login_whose_key_fails_the_check_saves_nothing_and_leaks_nothing() {
+    let upstream = FakeUpstream::start(login_fixtures()).await.unwrap();
+    let harness = harness(provider(&upstream)).await;
+    let (logs, _guard) = capture_logs();
+
+    let failed = sign_in(&harness, |_| format!("apiKey={BAD_KEY}&userId=u_7")).await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(failed["error"]["code"], "credential_rejected", "{failed}");
+    assert!(!failed.to_string().contains(BAD_KEY), "{failed}");
+    assert!(commandcode_accounts(&harness).await.is_empty());
+    let events = format!(
+        "{:?}",
+        harness
+            .store
+            .events_of_kind_since("login.state", 0, 100)
+            .unwrap()
+    );
+    assert!(!events.contains(BAD_KEY), "{events}");
+    assert!(!logs.text().contains(BAD_KEY), "{}", logs.text());
+}
+
+#[tokio::test]
+async fn a_denied_command_code_login_ends_failed_without_an_account() {
+    let upstream = FakeUpstream::start(login_fixtures()).await.unwrap();
+    let harness = harness(provider(&upstream)).await;
+    let denied = sign_in(&harness, |_| {
+        "error=access_denied&error_description=The%20user%20said%20no".to_string()
+    })
+    .await;
+    assert_eq!(denied["state"], "failed", "{denied}");
+    assert_eq!(denied["error"]["code"], "login_denied", "{denied}");
+    assert!(commandcode_accounts(&harness).await.is_empty());
+    assert!(
+        upstream.requests().is_empty(),
+        "a denied sign-in calls nothing"
+    );
+}
