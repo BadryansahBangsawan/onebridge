@@ -122,6 +122,8 @@ pub struct Router {
     gone: ArcSwap<HashSet<(String, String)>>,
     /// `(provider, model)` pairs the health sweep hides from the published lists and `auto/*`.
     hidden: ArcSwap<HashSet<(String, String)>>,
+    /// Models the owner removed (docs/specs/remove-model.md): refused even with passthrough.
+    removed: ArcSwap<HashSet<(String, String)>>,
     rotations: Rotations,
     /// `provider + group_name` → active account.
     sticky: Mutex<HashMap<String, StickyState>>,
@@ -190,6 +192,7 @@ impl Router {
             )),
             gone: ArcSwap::from_pointee(HashSet::new()),
             hidden: ArcSwap::from_pointee(HashSet::new()),
+            removed: ArcSwap::from_pointee(HashSet::new()),
             rotations: Rotations::default(),
             sticky: Mutex::new(HashMap::new()),
             provider_pauses: Mutex::new(HashMap::new()),
@@ -317,6 +320,12 @@ impl Router {
 
     /// Catalog models that failed the health sweep or have not passed it yet (PRD §5.6.2).
     /// They stay routable; only the published lists and `auto/*` candidates leave them out.
+    /// Models the owner removed: a request naming one is refused with 404 `model_not_found`,
+    /// passthrough or not (docs/specs/remove-model.md).
+    pub fn set_removed_models(&self, models: Vec<(String, String)>) {
+        self.removed.store(Arc::new(models.into_iter().collect()));
+    }
+
     pub fn set_hidden_models(&self, models: Vec<(String, String)>) {
         self.hidden.store(Arc::new(models.into_iter().collect()));
         // A hidden model must leave the `auto/*` chains now, not at the next minute tick.
@@ -991,7 +1000,13 @@ impl Router {
             .with_code("provider_not_available"));
         };
         let policy = self.config.policy_for(&target.provider);
-        if !policy.passthrough && !self.catalog.load().has(&target.provider, &target.model) {
+        let removed = self
+            .removed
+            .load()
+            .contains(&(target.provider.clone(), target.model.clone()));
+        if removed
+            || (!policy.passthrough && !self.catalog.load().has(&target.provider, &target.model))
+        {
             return Err(ChatError::new(
                 Kind::Unsupported,
                 format!("model `{}` is not in the provider catalog", target.model),

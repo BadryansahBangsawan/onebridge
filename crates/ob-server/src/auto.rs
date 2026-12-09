@@ -450,7 +450,7 @@ fn candidates(surface: &Surface, profile: &AutoProfile, stats: &[ModelStats]) ->
         .list_models(None)
         .unwrap_or_default()
         .into_iter()
-        .filter(|row| row.state != "gone" && row.listed)
+        .filter(|row| row.offered() && row.listed)
         .filter(|row| allowed(&row.provider))
         .filter(|row| {
             // The free lane has no account rows but is routable when it is live.

@@ -1083,3 +1083,121 @@ fn models_never_checked_are_hidden_by_migration_0010_until_they_pass() {
     assert!(row.listed, "one pass lists it again");
     store.close().expect("close");
 }
+
+/// docs/specs/remove-model.md: a removed model is a tombstone. It leaves the router catalog,
+/// drops its override, and no catalog sync brings it back, whether the upstream still offers it
+/// or not. Restore brings it back as `new` while the upstream offers it, else as `gone`.
+#[test]
+fn a_removed_model_stays_removed_through_syncs_until_restored() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let model = |id: &str| ob_core::Model {
+        id: id.to_string(),
+        display: None,
+        context: None,
+        caps: ob_core::Caps::default(),
+    };
+    store
+        .sync_models("free", &[model("kept"), model("offered"), model("dropped")])
+        .expect("sync");
+    store
+        .upsert_model_override(
+            "free",
+            "offered",
+            &serde_json::json!({"display": "Offered"}),
+        )
+        .expect("override");
+
+    assert!(store.remove_model("free", "offered").expect("remove"));
+    assert!(store.remove_model("free", "dropped").expect("remove"));
+    assert!(
+        !store
+            .remove_model("free", "unknown")
+            .expect("remove unknown")
+    );
+
+    // The upstream still offers `offered` and stops offering `dropped`, three syncs long.
+    for _ in 0..3 {
+        store
+            .sync_models("free", &[model("kept"), model("offered")])
+            .expect("sync");
+    }
+    let state = |id: &str| {
+        store
+            .list_models(Some("free"))
+            .expect("list")
+            .into_iter()
+            .find(|row| row.id == id)
+            .map(|row| (row.state, row.listed, row.overridden))
+    };
+    assert_eq!(
+        state("offered"),
+        Some(("removed".to_string(), false, false))
+    );
+    assert_eq!(
+        state("dropped"),
+        Some(("removed".to_string(), false, false))
+    );
+    let routed: Vec<String> = store
+        .router_models("free")
+        .expect("router")
+        .into_iter()
+        .map(|model| model.id)
+        .collect();
+    assert_eq!(routed, vec!["kept"]);
+
+    assert!(store.restore_model("free", "offered").expect("restore"));
+    assert!(store.restore_model("free", "dropped").expect("restore"));
+    assert!(!store.restore_model("free", "kept").expect("not removed"));
+    assert_eq!(state("offered").map(|s| s.0), Some("new".to_string()));
+    assert_eq!(state("dropped").map(|s| s.0), Some("gone".to_string()));
+}
+
+#[test]
+fn remove_gone_models_tombstones_only_gone_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let model = |id: &str| ob_core::Model {
+        id: id.to_string(),
+        display: None,
+        context: None,
+        caps: ob_core::Caps::default(),
+    };
+    store
+        .sync_models(
+            "commandcode",
+            &[model("live"), model("old-a"), model("old-b")],
+        )
+        .expect("sync");
+    store.sync_models("free", &[model("other")]).expect("sync");
+    for _ in 0..2 {
+        store
+            .sync_models("commandcode", &[model("live")])
+            .expect("sync");
+        store.sync_models("free", &[]).expect("sync");
+    }
+
+    assert_eq!(
+        store.remove_gone_models(Some("commandcode")).expect("bulk"),
+        2
+    );
+    let states: Vec<(String, String)> = store
+        .list_models(None)
+        .expect("list")
+        .into_iter()
+        .map(|row| (row.id, row.state))
+        .collect();
+    assert!(
+        states.contains(&("live".to_string(), "active".to_string())),
+        "{states:?}"
+    );
+    assert!(
+        states.contains(&("old-a".to_string(), "removed".to_string())),
+        "{states:?}"
+    );
+    assert!(
+        states.contains(&("other".to_string(), "gone".to_string())),
+        "{states:?}"
+    );
+    assert_eq!(store.remove_gone_models(None).expect("bulk all"), 1);
+}
