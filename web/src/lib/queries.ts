@@ -31,6 +31,12 @@ export const providersQuery = queryOptions({ queryKey: ["providers"], queryFn: a
 
 export const accountsQuery = queryOptions({ queryKey: ["accounts"], queryFn: () => api.accounts.list() });
 
+export const egressRoutesQuery = queryOptions({
+  queryKey: ["egress-routes"],
+  queryFn: api.egress.routes,
+  staleTime: 30_000,
+});
+
 export const modelsQuery = queryOptions({ queryKey: ["models"], queryFn: () => api.models.list() });
 
 /** One in-flight login attempt; refetches at the server's interval and immediately on login.state. */
