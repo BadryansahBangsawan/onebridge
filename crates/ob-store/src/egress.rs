@@ -406,7 +406,20 @@ impl Store {
         })
     }
 
-    /// One-time migration: legacy `egress` settings and per-account `proxy_url` values
+    /// Removes one provider's assignment when it came from the given source.
+    pub fn remove_egress_assignment(&self, provider: &str, source: &str) -> Result<()> {
+        let provider = provider.to_string();
+        let source = source.to_string();
+        self.write(move |conn| {
+            conn.execute(
+                "DELETE FROM egress_assignments WHERE provider = ?1 AND source = ?2",
+                params![provider, source],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Idempotent migration: legacy `egress` settings and per-account `proxy_url` values
     /// become routes and assignments on the first start. Rows are never renamed or dropped,
     /// and `accounts.proxy_url` stays readable by an older binary. A marker records the run,
     /// so a route the user edited or cleared later is not resurrected on the next start.
@@ -603,11 +616,26 @@ impl Store {
             .filter(|(_, route)| !route.is_empty())
             .collect();
         for row in rows {
-            let route_id = row
-                .egress_route
+            // Contract precedence: account override, then the account's own legacy proxy,
+            // then the provider assignment, then direct.
+            if let Some(route_id) = row.egress_route.as_deref() {
+                row.proxy_url = Some(routes.get(route_id).map_or_else(
+                    || MISSING_ROUTE_PROXY.to_string(),
+                    |route| route_proxy(route),
+                ));
+                continue;
+            }
+            if row
+                .proxy_url
                 .as_deref()
-                .or_else(|| assigned.get(row.provider.as_str()).copied());
-            let Some(route) = route_id.and_then(|id| routes.get(id)) else {
+                .is_some_and(|proxy| !proxy.trim().is_empty())
+            {
+                continue;
+            }
+            let Some(route) = assigned
+                .get(row.provider.as_str())
+                .and_then(|id| routes.get(id))
+            else {
                 continue;
             };
             // A route that cannot produce a proxy URL fails closed instead of leaving the

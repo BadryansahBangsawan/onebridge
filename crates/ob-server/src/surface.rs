@@ -4432,6 +4432,7 @@ impl Surface {
                             if let Some(map) = stored.as_object_mut() {
                                 map.remove(&provider);
                             }
+                            self.sync_legacy_egress(&provider, None)?;
                         }
                         Some(Value::String(url)) => {
                             let url = url.trim();
@@ -4449,6 +4450,7 @@ impl Surface {
                                 &Secret::new(url.as_bytes().to_vec()),
                             )?;
                             stored[&provider] = json!({});
+                            self.sync_legacy_egress(&provider, Some(url))?;
                         }
                         _ => {
                             return Err(ApiError::invalid(format!(
@@ -4458,6 +4460,7 @@ impl Surface {
                     }
                 }
                 self.inner.store.set_setting("egress", &stored)?;
+                self.rebuild()?;
                 Ok(())
             }
             "telegram" => {

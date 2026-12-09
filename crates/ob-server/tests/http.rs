@@ -7709,6 +7709,77 @@ async fn tunnels_validate_the_alias_and_ports_and_a_use_tunnel_exposes_a_route()
 }
 
 #[tokio::test]
+async fn the_legacy_egress_setting_updates_the_provider_assignment() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    let (status, route) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/egress/routes",
+        Some(&json!({"name": "Office", "proxy_url": "socks5h://127.0.0.1:1080"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+    let route_id = route["id"].as_str().expect("id").to_string();
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/assignments/fake",
+        Some(&json!({"route": route_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The old Settings form still edits the provider egress; the assignment must follow.
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/egress",
+        Some(&json!({"fake": {"proxy_url": "socks5h://127.0.0.1:1090"}})),
+    )
+    .await;
+    assert!(status.is_success(), "{value}");
+    let (_, assignments) =
+        admin_call(&harness, Method::GET, "/api/admin/egress/assignments", None).await;
+    let row = assignments
+        .as_array()
+        .expect("assignments")
+        .iter()
+        .find(|row| row["provider"] == "fake")
+        .expect("fake row");
+    assert_eq!(row["route"], "setting:fake", "{assignments}");
+
+    // Clearing it in the old form removes the assignment, so the provider goes direct.
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/egress",
+        Some(&json!({"fake": {"proxy_url": null}})),
+    )
+    .await;
+    assert!(status.is_success(), "{value}");
+    let (_, assignments) =
+        admin_call(&harness, Method::GET, "/api/admin/egress/assignments", None).await;
+    let row = assignments
+        .as_array()
+        .expect("assignments")
+        .iter()
+        .find(|row| row["provider"] == "fake")
+        .expect("fake row");
+    assert_eq!(row["route"], "direct", "{assignments}");
+    let (_, routes) = admin_call(&harness, Method::GET, "/api/admin/egress/routes", None).await;
+    assert!(
+        routes
+            .as_array()
+            .expect("routes")
+            .iter()
+            .all(|route| route["id"] != "setting:fake"),
+        "the cleared route is gone: {routes}"
+    );
+}
+
+#[tokio::test]
 async fn a_tunnel_route_cannot_lose_its_url() {
     let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
     let harness = build_harness(provider, HarnessOptions::default()).await;

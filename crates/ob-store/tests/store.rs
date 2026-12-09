@@ -1428,6 +1428,45 @@ fn environment_routes_are_read_only() {
 }
 
 #[test]
+fn an_accounts_own_proxy_beats_the_provider_assignment() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let route = store
+        .create_egress_route("Office", "proxy", Some("socks5h://127.0.0.1:1080"))
+        .expect("route");
+    store
+        .set_egress_assignment("freepi", &route.id, "setting")
+        .expect("assign");
+    let mut own = account("freepi", "own", None, "secret", serde_json::json!({}));
+    own.proxy_url = Some("http://127.0.0.1:8080".to_string());
+    let id = store.upsert_account(own).expect("account");
+    let proxy = |store: &Store| {
+        store
+            .load_accounts()
+            .expect("load")
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("account")
+            .proxy_url
+    };
+    assert_eq!(
+        proxy(&store).as_deref(),
+        Some("http://127.0.0.1:8080"),
+        "the account's own proxy wins over the provider assignment"
+    );
+
+    // Even an explicit direct assignment cannot override the account's own proxy.
+    store
+        .set_egress_assignment("freepi", "direct", "setting")
+        .expect("direct");
+    assert_eq!(
+        proxy(&store).as_deref(),
+        Some("http://127.0.0.1:8080"),
+        "precedence is account proxy, assignment, then direct"
+    );
+}
+
+#[test]
 fn an_env_route_disappears_when_its_variable_is_unset() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, _) = open_store(dir.path());

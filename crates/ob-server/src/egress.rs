@@ -348,6 +348,53 @@ impl Surface {
         Ok(Value::Array(out))
     }
 
+    /// Mirrors a write to the legacy `egress` settings form into the provider assignment,
+    /// so editing or clearing a proxy there takes effect without a restart. An env-owned
+    /// assignment wins and is left alone.
+    pub fn sync_legacy_egress(
+        &self,
+        provider: &str,
+        proxy_url: Option<&str>,
+    ) -> Result<(), ApiError> {
+        if self
+            .inner
+            .store
+            .egress_assignments()?
+            .iter()
+            .any(|row| row.provider == provider && row.source == "env")
+        {
+            return Ok(());
+        }
+        match proxy_url {
+            Some(url) => {
+                let id = self.inner.store.upsert_setting_egress(
+                    provider,
+                    &format!("{provider} (Settings)"),
+                    url,
+                )?;
+                self.inner
+                    .store
+                    .set_egress_assignment(provider, &id, "setting")?;
+            }
+            None => {
+                self.inner
+                    .store
+                    .remove_egress_assignment(provider, "setting")?;
+                match self
+                    .inner
+                    .store
+                    .delete_egress_route(&format!("setting:{provider}"))
+                {
+                    Ok(())
+                    | Err(ob_store::StoreError::Conflict(_) | ob_store::StoreError::NotFound(_)) => {
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn put_egress_assignment(&self, provider: &str, body: Value) -> Result<Value, ApiError> {
         #[derive(Deserialize)]
         struct Body {
