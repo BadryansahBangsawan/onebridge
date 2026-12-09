@@ -1519,6 +1519,33 @@ fn an_env_route_disappears_when_its_variable_is_unset() {
 }
 
 #[test]
+fn a_tunnel_route_cannot_be_deleted_while_a_tunnel_uses_it() {
+    use ob_store::{EgressTunnelRow, StoreError};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    store
+        .upsert_egress_tunnel(&EgressTunnelRow {
+            id: "work".to_string(),
+            mode: "use".to_string(),
+            enabled: false,
+            ssh_host: "peer".to_string(),
+            remote_port: None,
+            local_port: Some(20194),
+            route_id: None,
+        })
+        .expect("tunnel");
+    let route = store.sync_tunnel_route("work", 20194).expect("route");
+    assert!(
+        matches!(
+            store.delete_egress_route(&route),
+            Err(StoreError::Conflict(_))
+        ),
+        "a tunnel still points at its route"
+    );
+}
+
+#[test]
 fn a_route_without_a_url_fails_closed_instead_of_going_direct() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, _) = open_store(dir.path());

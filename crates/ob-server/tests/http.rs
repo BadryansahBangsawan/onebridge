@@ -7717,6 +7717,18 @@ async fn tunnels_validate_the_alias_and_ports_and_a_use_tunnel_exposes_a_route()
 
     let (_, tunnels) = admin_call(&harness, Method::GET, "/api/admin/egress/tunnels", None).await;
     assert_eq!(tunnels.as_array().expect("tunnels").len(), 2, "{tunnels}");
+
+    // Disabling with only `enabled` keeps the configured host and forwarded port.
+    let (status, disabled) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/tunnels/t2",
+        Some(&json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["ssh_host"], "bbserver", "{disabled}");
+    assert_eq!(disabled["remote_port"], 20192, "{disabled}");
 }
 
 #[tokio::test]

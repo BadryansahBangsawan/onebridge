@@ -469,16 +469,42 @@ impl Surface {
                 }
             },
         };
+        let ssh_host = if body.ssh_host.trim().is_empty() {
+            existing
+                .as_ref()
+                .map_or_else(String::new, |row| row.ssh_host.clone())
+        } else {
+            body.ssh_host
+        };
+        let mut tunnel = EgressTunnelRow {
+            id: id.to_string(),
+            mode: mode.clone(),
+            enabled: body.enabled,
+            ssh_host,
+            remote_port: body
+                .remote_port
+                .or(existing.as_ref().and_then(|row| row.remote_port)),
+            local_port: body
+                .local_port
+                .or(existing.as_ref().and_then(|row| row.local_port)),
+            route_id: existing.as_ref().and_then(|row| row.route_id.clone()),
+        };
+        // A body only moves the port of its own mode; the other side stays as stored.
+        if mode == "share" {
+            tunnel.local_port = existing.as_ref().and_then(|row| row.local_port);
+        } else {
+            tunnel.remote_port = existing.as_ref().and_then(|row| row.remote_port);
+        }
         if body.enabled {
-            if !valid_ssh_host(&body.ssh_host) {
+            if !valid_ssh_host(&tunnel.ssh_host) {
                 return Err(ApiError::invalid(
                     "ssh_host must be an ssh alias: no leading `-`, spaces or options",
                 ));
             }
             let (port, what) = if mode == "share" {
-                (body.remote_port, "remote_port")
+                (tunnel.remote_port, "remote_port")
             } else {
-                (body.local_port, "local_port")
+                (tunnel.local_port, "local_port")
             };
             let Some(port) = port else {
                 return Err(ApiError::invalid(format!("{what} is required")));
@@ -488,24 +514,6 @@ impl Surface {
                     "{what} must be between 1024 and 65535"
                 )));
             }
-        }
-        let mut tunnel = EgressTunnelRow {
-            id: id.to_string(),
-            mode: mode.clone(),
-            enabled: body.enabled,
-            ssh_host: body.ssh_host,
-            remote_port: body
-                .remote_port
-                .or(existing.as_ref().and_then(|row| row.remote_port)),
-            local_port: body
-                .local_port
-                .or(existing.as_ref().and_then(|row| row.local_port)),
-            route_id: existing.as_ref().and_then(|row| row.route_id.clone()),
-        };
-        if mode == "share" {
-            tunnel.remote_port = body.remote_port;
-        } else {
-            tunnel.local_port = body.local_port;
         }
         if mode == "use"
             && let Some(port) = tunnel.local_port

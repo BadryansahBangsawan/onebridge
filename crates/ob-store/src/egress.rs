@@ -308,6 +308,17 @@ impl Store {
                     "route is used by an account override".into(),
                 ));
             }
+            if conn
+                .query_row(
+                    "SELECT 1 FROM egress_tunnels WHERE route_id = ?1 LIMIT 1",
+                    [&id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some()
+            {
+                return Err(StoreError::Conflict("route is used by a tunnel".into()));
+            }
             conn.execute("DELETE FROM egress_routes WHERE id = ?1", [&id])?;
             Ok(())
         })
