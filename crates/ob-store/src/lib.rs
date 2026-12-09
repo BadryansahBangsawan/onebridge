@@ -1415,6 +1415,27 @@ impl Store {
         })
     }
 
+    /// Lists or hides a model that has never been checked (health `unknown`); a model with a
+    /// verdict keeps the listing that verdict gave it. For lanes that are never probed
+    /// (Antigravity), where the account's catalog is the only evidence before traffic.
+    pub fn set_unchecked_model_listed(
+        &self,
+        provider: &str,
+        model: &str,
+        listed: bool,
+    ) -> Result<()> {
+        let provider = provider.to_string();
+        let model = model.to_string();
+        self.write(move |conn| {
+            conn.execute(
+                "UPDATE models SET listed = ?3
+                 WHERE provider = ?1 AND id = ?2 AND health = 'unknown'",
+                params![provider, model, listed],
+            )?;
+            Ok(())
+        })
+    }
+
     /// `(provider, routed catalog id, account id)` of every successful request since
     /// `since_ms`: real traffic is proof of health, so those models need no probe.
     pub fn model_successes_since(

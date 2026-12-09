@@ -41,7 +41,8 @@ pub const STARTUP_DELAY: Duration = Duration::from_secs(60);
 
 /// Providers whose models are never probed. An unattended prompt every 2 h per model is the
 /// automated pattern that risks an Antigravity ban, so these get verdicts only from real
-/// traffic and the catalog (`gone`); a model with no recent traffic keeps its state.
+/// traffic and the catalog (`gone`); a model with no recent traffic keeps its verdict, and one
+/// never checked is listed while the provider has a usable account.
 const TRAFFIC_ONLY: &[&str] = &["antigravity"];
 
 /// Router gate rejections that say nothing about the upstream (docs/behavior/router.md).
@@ -104,7 +105,18 @@ pub async fn sweep(surface: &Surface, provider: Option<&str>) -> Result<Value, A
             continue;
         }
         // Ban risk: no prompt probes on this lane; no traffic means no verdict this round.
+        // The account's own catalog is the evidence until then, so a model never checked is
+        // listed while an account could serve it (live 2026-12-09: hidden-until-traffic left
+        // the lane out of every model list, so no client could pick it).
         if TRAFFIC_ONLY.contains(&row.provider.as_str()) {
+            if row.health == "unknown" {
+                let servable = usable.get(&row.provider).is_some_and(|ids| !ids.is_empty());
+                if row.listed != servable {
+                    surface
+                        .store()
+                        .set_unchecked_model_listed(&row.provider, &row.id, servable)?;
+                }
+            }
             continue;
         }
         // No usable account: nothing to probe with, so the model is not checked this round.

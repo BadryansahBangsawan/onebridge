@@ -6787,8 +6787,12 @@ async fn antigravity_polls_only_recently_used_accounts_and_one_catalog_account()
     assert_eq!(provider.polled("quota"), vec!["a1".to_string()]);
 }
 
+/// Live bbserver 2026-12-09: with no probe and "hidden until traffic", no Antigravity model
+/// ever reached `/v1/models`, so clients that pick from the list could not use the lane at
+/// all. The account's own catalog lists them while a usable account exists; they stay
+/// "not checked" and are never probed.
 #[tokio::test]
-async fn antigravity_models_are_never_probed_and_pass_on_real_traffic() {
+async fn antigravity_models_are_never_probed_and_listed_from_the_catalog() {
     let provider = Arc::new(TestProvider::with_model("antigravity", "model"));
     let harness = health_harness(
         Arc::clone(&provider),
@@ -6806,7 +6810,7 @@ async fn antigravity_models_are_never_probed_and_pass_on_real_traffic() {
         provider.chats()
     );
     assert!(
-        !listed_ids(&harness, "/v1/models")
+        listed_ids(&harness, "/v1/models")
             .await
             .contains(&"antigravity/model".to_string())
     );
@@ -6815,7 +6819,7 @@ async fn antigravity_models_are_never_probed_and_pass_on_real_traffic() {
         "unknown"
     );
 
-    // A hidden model still routes by id; that real request is what lists it.
+    // Real traffic is still what marks it healthy.
     let (status, body) = chat(&harness, chat_body("antigravity/model", false, false)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     wait_for_request(&harness).await;
@@ -6827,6 +6831,48 @@ async fn antigravity_models_are_never_probed_and_pass_on_real_traffic() {
             .await
             .contains(&"antigravity/model".to_string())
     );
+    assert_eq!(
+        admin_model(&harness, "antigravity/model").await["health"],
+        "healthy"
+    );
+}
+
+/// A catalog-listed Antigravity model that was never checked is listed only while an account
+/// could serve it: with every account paused the lane has nothing to offer.
+#[tokio::test]
+async fn unchecked_antigravity_models_hide_when_no_account_is_usable() {
+    let provider = Arc::new(TestProvider::with_model("antigravity", "model"));
+    let harness = health_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("antigravity", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    sweep(&harness).await;
+    assert!(
+        listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"antigravity/model".to_string())
+    );
+
+    let id = harness.store.list_accounts().unwrap()[0].id.clone();
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{}", id.0),
+        Some(&json!({"status": "paused"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    sweep(&harness).await;
+    assert!(
+        !listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"antigravity/model".to_string())
+    );
+    assert!(provider.chats().is_empty(), "{:?}", provider.chats());
 }
 
 #[tokio::test]
