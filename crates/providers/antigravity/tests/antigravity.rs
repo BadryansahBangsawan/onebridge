@@ -661,6 +661,56 @@ async fn catalog_skips_models_the_upstream_marks_disabled() {
     assert_eq!(ids, vec!["gemini-4-hydrogen-high"]);
 }
 
+/// Live bbserver 2026-12-09: the account's catalog lists `gemini-3-flash` and serves it, but
+/// the static alias rewrote it to `gemini-3.8-flash-high`, which Google answers with 404
+/// (dashboard "Antigravity does not serve this model"). A model the account's own catalog
+/// lists goes upstream as it is; the alias table is only for ids the catalog does not know.
+#[tokio::test]
+async fn a_model_the_account_catalog_lists_goes_upstream_unaliased() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![
+        Fixture::new("POST", "/v1internal:fetchAvailableModels", 200).chunk(
+            json!({"models": {
+                "gemini-3-flash": {"displayName": "Gemini 3 Flash",
+                    "quotaInfo": {"remainingFraction": 1}}
+            }})
+            .to_string(),
+            0,
+        ),
+        stream_fixture(),
+        stream_fixture(),
+    ])
+    .await
+    .unwrap();
+    let provider = make_provider(&upstream).await;
+    let account = make_account(&credential("tok", 3_600_000));
+    provider.models(&account).await.unwrap();
+
+    collect(
+        provider
+            .chat(&account, chat_request("gemini-3-flash"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let mut high = chat_request("gemini-3-flash");
+    high.reasoning_effort = Some("high".to_string());
+    collect(provider.chat(&account, high).await.unwrap()).await;
+
+    let chats: Vec<Value> = upstream
+        .requests()
+        .iter()
+        .filter(|request| request.path == STREAM)
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(chats.len(), 2);
+    assert_eq!(chats[0]["model"], "gemini-3-flash");
+    assert_eq!(chats[1]["model"], "gemini-3-flash");
+    assert_eq!(
+        chats[1]["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH",
+        "the effort still reaches upstream as the thinking level"
+    );
+}
+
 #[tokio::test]
 async fn quota_uses_model_fractions_then_weekly_fallback() {
     let upstream = ob_core::testkit::FakeUpstream::start(vec![
