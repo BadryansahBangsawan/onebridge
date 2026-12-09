@@ -834,8 +834,9 @@ describe("AccountsPage", () => {
       </QueryClientProvider>,
     );
 
-    await waitFor(() => expect(screen.getByText(/2 total · 1 ready/i)).toBeTruthy());
-    expect(screen.getByText(/1 need action/i)).toBeTruthy();
+    await waitFor(() => expect(screen.getByLabelText("Select Alpha")).toBeTruthy());
+    expect(screen.queryByText(/2 total · 1 ready/i)).toBeNull();
+    expect(screen.queryByText(/1 need action/i)).toBeNull();
 
     fireEvent.click(screen.getByLabelText("Select Alpha"));
     fireEvent.click(screen.getByRole("button", { name: "Priority" }));

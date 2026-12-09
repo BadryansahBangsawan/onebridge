@@ -24,7 +24,6 @@ import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
 import { Segmented } from "../../ui/Segmented";
 import { Empty, ErrorState, Skeleton } from "../../ui/States";
-import { LiveBadge } from "../shell/LiveBadge";
 import { useShell } from "../shell/ShellContext";
 import { logsApi } from "./api";
 import {
@@ -234,15 +233,6 @@ export function LogsPage() {
     });
   }
 
-  const headerBadge = live ? (
-    <LiveBadge className="h-[26px] px-2.5" />
-  ) : (
-    <span className="inline-flex h-[26px] items-center gap-1.5 rounded-full border border-line bg-panel-2 px-2.5 text-xs font-medium text-fg-3">
-      <span aria-hidden className="size-1.5 rounded-full bg-fg-4" />
-      Tail paused
-    </span>
-  );
-
   const headerActions = (
     <>
       <div className="hidden md:block">
@@ -282,7 +272,7 @@ export function LogsPage() {
 
   return (
     <Page>
-      <PageHeader title="Logs" badge={headerBadge} actions={headerActions} />
+      <PageHeader title="Logs" actions={headerActions} />
 
       <Reveal className="mb-4 flex flex-col gap-2.5">
         <div className="flex flex-wrap items-center gap-2">

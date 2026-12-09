@@ -28,7 +28,6 @@ import { SegmentBar } from "../../ui/SegmentBar";
 import { Segmented } from "../../ui/Segmented";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
 import { AddAccountDialog } from "../accounts/AddAccountDialog";
-import { LiveBadge } from "../shell/LiveBadge";
 import { useShell } from "../shell/ShellContext";
 import { AttentionCard } from "./AttentionCard";
 import type { OverviewV3, ProviderOverviewV3 } from "./api";
@@ -97,14 +96,9 @@ export function OverviewPage() {
     probeAccount.mutate(item.account_id);
   }
 
-  const healthyCount = o?.providers.filter((p) => p.health === "healthy").length ?? 0;
-  const totalProviders = o?.providers.length ?? 0;
-  const badgeLabel = totalProviders > 0 ? `Live · ${healthyCount} of ${totalProviders} healthy` : undefined;
-
   const header = (
     <PageHeader
       title="Overview"
-      badge={<LiveBadge label={badgeLabel} />}
       actions={
         <>
           <button
@@ -288,10 +282,7 @@ export function OverviewPage() {
             className="panel flex h-full min-w-0 flex-col p-[18px] sm:p-[22px]"
             aria-labelledby="traffic-title"
           >
-            <div className="mb-3 flex items-center justify-between gap-2 sm:hidden">
-              <LiveBadge
-                label={totalProviders > 0 ? `Live · ${healthyCount} of ${totalProviders}` : undefined}
-              />
+            <div className="mb-3 flex items-center justify-end gap-2 sm:hidden">
               <Segmented
                 options={RANGE_OPTIONS}
                 value={range}

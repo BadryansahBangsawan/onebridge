@@ -244,25 +244,8 @@ export function AccountsPage() {
     setAddingOpen(true);
   }
 
-  const readyCount = all.filter((a) => a.status === "active").length;
-  const needActionCount = all.filter(
-    (a) => a.status === "expired" || a.status === "quarantined" || a.status === "exhausted",
-  ).length;
   const selectedAccounts = all.filter((a) => selected.has(a.id));
   const hasPausedSelected = selectedAccounts.some((a) => a.status === "paused" || a.status === "quarantined");
-
-  const headerBadge =
-    accounts.data && all.length > 0 ? (
-      <span className="inline-flex h-6 items-center rounded-full border border-line-2 bg-panel px-2.5 text-xs text-fg-3 num">
-        {all.length} total · {readyCount} ready
-        {needActionCount > 0 ? (
-          <>
-            {" · "}
-            <span className="font-medium text-bad">{needActionCount} need action</span>
-          </>
-        ) : null}
-      </span>
-    ) : undefined;
 
   const providerOptions = [
     { value: "", label: "All", badge: all.length },
@@ -313,12 +296,7 @@ export function AccountsPage() {
 
   return (
     <Page>
-      <PageHeader
-        title="Accounts"
-        count={accounts.data ? all.length : undefined}
-        badge={headerBadge}
-        actions={headerActions}
-      />
+      <PageHeader title="Accounts" count={accounts.data ? all.length : undefined} actions={headerActions} />
 
       {accounts.isPending && (
         <div

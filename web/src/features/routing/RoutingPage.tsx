@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, ShieldCheck, Sparkles } from "lucide-react";
+import { Plus, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../lib/api";
 import { aliasesQuery, autoProfilesQuery, combosQuery, modelsQuery } from "../../lib/queries";
@@ -105,13 +105,6 @@ export function RoutingPage() {
     { value: "policy" as const, label: "Policy" },
   ];
 
-  const policyBadge = (
-    <span className="inline-flex h-7 items-center gap-1.5 rounded-full border border-ok/30 bg-ok/10 px-3 text-xs font-medium text-ok">
-      <ShieldCheck size={13} />
-      Failover only before first token
-    </span>
-  );
-
   const headerActions = (
     <>
       <Button variant="secondary" onClick={openNewAuto} className="hidden sm:inline-flex">
@@ -131,7 +124,7 @@ export function RoutingPage() {
 
   return (
     <Page>
-      <PageHeader title="Routing" badge={policyBadge} actions={headerActions} />
+      <PageHeader title="Routing" actions={headerActions} />
 
       {/* Desktop tabs + hint */}
       <div className="mb-4 hidden flex-wrap items-center justify-between gap-3 sm:flex">
