@@ -4252,6 +4252,70 @@ async fn a_bench_run_is_queued_and_its_result_is_listed() {
     assert_eq!(filtered.as_array().unwrap().len(), 1);
 }
 
+/// Live bbserver 2026-12-08/09: the nightly bench ran all five cases on Command Code models
+/// with no account and on rate-limited free-lane models, logged 45 "no accounts are
+/// configured" / "every account is cooling" failures and stored score-0 runs that say nothing
+/// about the model. An answer about the lane (no account, rate limit, quota) ends the run
+/// at once and stores nothing.
+#[tokio::test]
+async fn a_bench_run_stops_without_a_score_when_the_lane_cannot_answer() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Error(
+            ChatError::new(
+                Kind::RateLimit,
+                "every account is cooling down for this model",
+            )
+            .with_code("account_cooling"),
+        ),
+    );
+    let harness = build_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/bench/run",
+        Some(&json!({"model": "fake/model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{value}");
+
+    let mut skipped = false;
+    for _ in 0..200 {
+        if harness
+            .store
+            .recent_events(50)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "bench.skipped" || event.kind == "bench.finished")
+        {
+            skipped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(skipped, "the run ended");
+    let kinds: Vec<String> = harness
+        .store
+        .recent_events(50)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert!(kinds.contains(&"bench.skipped".to_string()), "{kinds:?}");
+    let (_, runs) = admin_call(&harness, Method::GET, "/api/admin/bench", None).await;
+    assert_eq!(runs.as_array().unwrap().len(), 0, "{runs}");
+    assert_eq!(provider.chats().len(), 1, "one case, then stop");
+}
+
 #[tokio::test]
 async fn the_peer_proxy_forwards_with_the_sealed_key_and_guards_ssrf() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

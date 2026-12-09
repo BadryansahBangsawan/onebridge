@@ -325,7 +325,8 @@ async fn run_models(surface: &Surface, models: Vec<JobModel>) -> Vec<BenchRunRow
     for model in models {
         let _guard = provider_lock(&model.provider).await;
         match run_one(surface, &model).await {
-            Ok(row) => finished.push(row),
+            Ok(Some(row)) => finished.push(row),
+            Ok(None) => {}
             Err(message) => {
                 tracing::warn!(provider = %model.provider, model = %model.model, %message, "bench run failed");
             }
@@ -334,7 +335,26 @@ async fn run_models(surface: &Surface, models: Vec<JobModel>) -> Vec<BenchRunRow
     finished
 }
 
-async fn run_one(surface: &Surface, model: &JobModel) -> Result<BenchRunRow, String> {
+/// An answer about the lane rather than the model: no account, a rate limit, a quota or a
+/// capacity refusal. A bench case that meets one says nothing about the model's quality.
+fn lane_refusal(error: &ob_core::ChatError) -> bool {
+    matches!(
+        error.kind,
+        ob_core::Kind::RateLimit
+            | ob_core::Kind::Quota
+            | ob_core::Kind::Capacity
+            | ob_core::Kind::Auth
+            | ob_core::Kind::Banned
+    ) || matches!(
+        error.code.as_deref(),
+        Some("no_active_account" | "account_cooling" | "account_busy" | "rpm_limit")
+    )
+}
+
+/// Runs every case on one model. `Ok(None)`: the lane refused (see [`lane_refusal`]), so the
+/// run stopped at that case and stored nothing (live bbserver 2026-12-09: score-0 runs for
+/// models whose provider had no account).
+async fn run_one(surface: &Surface, model: &JobModel) -> Result<Option<BenchRunRow>, String> {
     let started_ms = now_ms();
     let target = Target {
         provider: model.provider.clone(),
@@ -354,8 +374,27 @@ async fn run_one(surface: &Surface, model: &JobModel) -> Result<BenchRunRow, Str
                 generation_ms += duration.saturating_sub(ttft).max(1);
                 total_ttft = Some(total_ttft.map_or(ttft, |old| old.min(ttft)));
             }
-            Err(message) => {
-                tracing::warn!(model = %model.model, case = case.name, %message, "bench case failed");
+            Err(error) if lane_refusal(&error) => {
+                tracing::info!(
+                    provider = %model.provider,
+                    model = %model.model,
+                    case = case.name,
+                    error = %error.message,
+                    "bench skipped: the lane cannot answer"
+                );
+                surface.publish_event(
+                    "bench.skipped",
+                    format!(
+                        "bench skipped {}/{}: {}",
+                        model.provider, model.model, error.message
+                    ),
+                    json!({"provider": model.provider, "model": model.model,
+                           "code": error.code}),
+                );
+                return Ok(None);
+            }
+            Err(error) => {
+                tracing::warn!(model = %model.model, case = case.name, message = %error.message, "bench case failed");
                 scores.insert(case.name.to_string(), json!(0));
             }
         }
@@ -395,18 +434,16 @@ async fn run_one(surface: &Surface, model: &JobModel) -> Result<BenchRunRow, Str
         format!("bench finished for {}/{}", model.provider, model.model),
         summary,
     );
-    Ok(row)
+    Ok(Some(row))
 }
 
 async fn run_case(
     surface: &Surface,
     target: &Target,
     case: &Case,
-) -> Result<(u64, u64, u64, u64, u64), String> {
+) -> Result<(u64, u64, u64, u64, u64), ob_core::ChatError> {
     let request = case.request(&target.model);
-    let answer = route_once(surface, target, &AccountFilter::Any, request, RUN_TIMEOUT)
-        .await
-        .map_err(|error| error.message)?;
+    let answer = route_once(surface, target, &AccountFilter::Any, request, RUN_TIMEOUT).await?;
     let score = if (case.check)(&answer.content) {
         100
     } else {
