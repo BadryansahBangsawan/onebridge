@@ -24,6 +24,7 @@ Pages `/ui/` (Overview), `/ui/logs`, `/ui/usage` read the contract in `.briefs/m
 - Request/usage/overview query strings: `requests.list` includes only set filters, cursor and limit; `usage` always sends `days` (`lib/api.test.ts`).
 - Token totals exclude `cached` (already inside input) to avoid double counting (`lib/observe.test.ts`).
 - The Logs status chip shows the row's `http_status` (the HTTP status the client got); a server that does not send it gets the plain `ok`/error-code label, never a guessed code (`features/logs/RequestTable.test.ts`).
+- Beside a 4xx/5xx chip, the common error codes read as short words (round 8): `no_active_account` "no account", `account_cooling` "cooling", `account_busy` "busy", `upstream_error_reply` "upstr", `upstream_empty_stream` "empty", `upstream_first_byte_timeout` "timeout", `model_not_found` "no model"; other long codes are cut to 7 characters. The full code is in the tooltip and the detail panel.
 - Without a recorded timeline the request lifecycle lists only what the row carries (received, routed without a time, first token at TTFT, done at the duration); it never invents a step time or an endpoint (`features/logs/RequestDetail.test.ts`).
 
 ## Combos, aliases, system prompts, Settings, peers (M3)

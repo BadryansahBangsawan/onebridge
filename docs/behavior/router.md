@@ -4,7 +4,7 @@ The router resolves a model id to a provider, picks an account, admits the reque
 
 ## Contract for `ob-server`
 
-- `chat` returns only after the **commit point**: the first **content** event (a delta, reasoning or tool call). `Usage` or `Done` before any content is an empty answer (`upstream_empty_stream`) and fails over. All failover happens inside `chat`; errors before commit are `Err(ChatError)` and map to the JSON status via `ChatError::http_status()`. Send HTTP headers only after `chat` returns.
+- `chat` returns only after the **commit point**: the first **content** event (a delta, reasoning or tool call), or `Done(Length)`. `Usage` or any other `Done` before any content is an empty answer (`upstream_empty_stream`) and fails over. A length stop with no text is an answer: a thinking model spent the whole `max_tokens` on reasoning the upstream did not stream (round 8, test `failover.rs::a_length_stop_without_text_is_an_answer_not_an_empty_stream`). All failover happens inside `chat`; errors before commit are `Err(ChatError)` and map to the JSON status via `ChatError::http_status()`. Send HTTP headers only after `chat` returns.
 - `Routed.stream` replays `Start` then the commit event, then forwards the rest. A post-commit upstream error is forwarded as the last item and ends the stream; no account switch.
 - Dropping `Routed.stream` drops the provider stream (cancels the upstream) and releases the account's concurrency permit.
 - Local gate rejections are `Kind::RateLimit`, codes `rpm_limit` / `account_busy`, with `retry_after`; they never change account health.
