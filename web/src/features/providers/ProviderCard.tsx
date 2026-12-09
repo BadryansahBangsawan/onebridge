@@ -289,7 +289,7 @@ export function ProviderCard({
               >
                 <span>
                   {STRATEGY_LABEL[p.strategy]}
-                  {p.gates.rpm > 0 ? ` · ${p.gates.rpm} RPM` : ` · ${p.gates.concurrency} parallel`}
+                  {(p.gates.rpm ?? 0) > 0 ? ` · ${p.gates.rpm} RPM` : ` · ${p.gates.concurrency} parallel`}
                 </span>
                 <ChevronDown size={13} className="text-fg-3" />
               </button>

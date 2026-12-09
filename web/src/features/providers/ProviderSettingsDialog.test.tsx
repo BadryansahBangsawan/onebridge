@@ -102,6 +102,71 @@ describe("ProviderSettingsDialog", () => {
     });
   });
 
+  it("saves a provider with no RPM limit (rpm: null) after changing only the avatar", async () => {
+    const patches: Record<string, unknown>[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers/freecode" && init?.method === "PATCH") {
+          patches.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+          return jsonReply(200, makeProvider({ id: "freecode", display: "Free Code" }));
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const onClose = vi.fn();
+    renderDialog(
+      makeProvider({
+        id: "freecode",
+        display: "Free Code",
+        gates: { rpm: null, concurrency: 2, queue_wait_ms: 30000, min_interval_ms: 0 },
+      }),
+      onClose,
+    );
+
+    expect((screen.getByLabelText("Requests / minute") as HTMLInputElement).value).toBe("");
+    fireEvent.click(screen.getByRole("radio", { name: "Neko" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(patches).toHaveLength(1);
+    expect(patches[0]).toMatchObject({
+      profile: { avatar: "neko" },
+      gates: { rpm: null, concurrency: 2 },
+    });
+  });
+
+  it("sends rpm null when the RPM field is cleared or set to 0", async () => {
+    const patches: Record<string, unknown>[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers/nexa" && init?.method === "PATCH") {
+          patches.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+          return jsonReply(200, makeProvider({ id: "nexa" }));
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const onClose = vi.fn();
+    renderDialog(makeProvider({ id: "nexa" }), onClose);
+    fireEvent.change(screen.getByLabelText("Requests / minute"), { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(patches[0]).toMatchObject({ gates: { rpm: null } });
+
+    cleanup();
+    const onClose2 = vi.fn();
+    renderDialog(makeProvider({ id: "nexa" }), onClose2);
+    fireEvent.change(screen.getByLabelText("Requests / minute"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onClose2).toHaveBeenCalledTimes(1));
+    expect(patches[1]).toMatchObject({ gates: { rpm: null } });
+  });
+
   it("validates uploaded avatar type and size client-side and shows server 415/413 inline", async () => {
     let uploadStatus = 415;
     const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
