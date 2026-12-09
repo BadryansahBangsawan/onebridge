@@ -560,7 +560,7 @@ export function ModelsPage() {
                               {modelPrompt?.enabled && <Badge tone="info">PROMPT</Badge>}
                               {m.new && <Badge tone="ok">NEW</Badge>}
                               {m.gone && <Badge tone="bad">GONE</Badge>}
-                              {m.listed === false && !m.gone && (
+                              {m.listed === false && !m.gone && !m.removed && (
                                 <span title={healthText(m)}>
                                   <Badge tone="neutral">HIDDEN</Badge>
                                 </span>

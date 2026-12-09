@@ -535,13 +535,15 @@ describe("ModelsPage remove", () => {
   });
 
   it("lists removed models under the Removed filter and restores one", async () => {
-    const calls = stubCatalog([row("live"), row("trash", { removed: true })]);
+    const calls = stubCatalog([row("live"), row("trash", { removed: true, listed: false })]);
     renderModels();
     await screen.findByRole("region", { name: "Model catalog" });
     fireEvent.change(screen.getByLabelText("Model state"), { target: { value: "removed" } });
     const catalog = screen.getByRole("region", { name: "Model catalog" });
     expect(within(catalog).queryByText("live")).toBeNull();
     expect(within(catalog).getByText("trash")).toBeTruthy();
+    // The Removed status says it; a HIDDEN badge on top would repeat it.
+    expect(within(catalog).queryByText("HIDDEN")).toBeNull();
 
     fireEvent.click(within(catalog).getByRole("button", { name: "Restore trash" }));
     await waitFor(() =>
