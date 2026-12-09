@@ -7829,3 +7829,74 @@ async fn the_latency_split_takes_medians_of_the_last_commits() {
         })
     );
 }
+
+/// Review fix 6: a PATCH that answers 400 saves none of its fields, whichever field is wrong.
+#[tokio::test]
+async fn a_refused_provider_patch_saves_nothing() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let valid = json!({
+        "profile": {"avatar": "kitsune", "color": "#1A2B3C"},
+        "enabled": false,
+        "strategy": "lru",
+        "gates": {"rpm": 5},
+        "settings": {},
+        "display": "Renamed",
+    });
+    for (field, bad) in [
+        ("unknown_models", json!("bogus")),
+        ("unknown_models", json!("strict")),
+        ("strategy", json!("random")),
+        ("gates", json!([])),
+        ("settings", json!("x")),
+    ] {
+        let mut body = valid.clone();
+        body[field] = bad;
+        let (status, value) = admin_call(
+            &harness,
+            Method::PATCH,
+            "/api/admin/providers/fake",
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {value}");
+        for key in [
+            "profile", "enabled", "strategy", "gates", "settings", "display",
+        ] {
+            let stored = harness
+                .store
+                .setting(&format!("provider.fake.{key}"))
+                .unwrap();
+            assert_eq!(stored, None, "{body} saved provider.fake.{key}");
+        }
+    }
+}
+
+/// Review fix 6: a telegram PUT that answers 400 keeps the stored bot token untouched.
+#[tokio::test]
+async fn a_refused_telegram_put_saves_no_bot_token() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    for bad in [
+        json!({"events": {"weather": true}}),
+        json!({"quota_low_percent": 99}),
+    ] {
+        let mut body = bad.clone();
+        // Not a real token: a placeholder long enough to pass the non-empty check.
+        body["bot_token"] = json!("x".repeat(16));
+        let (status, value) = admin_call(
+            &harness,
+            Method::PUT,
+            "/api/admin/settings/telegram",
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        let (_, telegram) =
+            admin_call(&harness, Method::GET, "/api/admin/settings/telegram", None).await;
+        assert_eq!(
+            telegram["bot_token_set"], false,
+            "{bad} saved the token: {telegram}"
+        );
+    }
+}

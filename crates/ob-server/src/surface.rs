@@ -1499,16 +1499,9 @@ impl Surface {
     pub async fn patch_provider(&self, id: &str, body: Value) -> Result<Value, ApiError> {
         let body: PatchProvider = serde_json::from_value(body)
             .map_err(|error| ApiError::invalid(format!("invalid patch: {error}")))?;
-        if let Some(profile) = &body.profile {
-            // Checked and written before the other fields, so a refused profile changes
-            // nothing and an unknown provider gets no profile row.
-            if !self.provider_known(id) {
-                return Err(ApiError::not_found(id));
-            }
-            let next = self.patched_profile(id, profile)?;
-            self.inner
-                .store
-                .set_setting(&crate::profile::profile_key(id), &next)?;
+        // Every field is checked before anything is written, so a 400 saves nothing.
+        if !self.provider_known(id) {
+            return Err(ApiError::not_found(id));
         }
         let mode = match body.unknown_models.as_deref() {
             None => None,
@@ -1520,33 +1513,59 @@ impl Surface {
                 )));
             }
         };
+        let instance = lock(&self.inner.instances)
+            .iter()
+            .any(|entry| entry.provider.id() == id);
+        if mode.is_some() && !instance {
+            return Err(ApiError::invalid(
+                "unknown_models is only available for openai-compat providers",
+            ));
+        }
+        if body
+            .strategy
+            .as_deref()
+            .is_some_and(|strategy| parse_strategy(strategy).is_none())
+        {
+            return Err(ApiError::invalid(
+                "strategy must be rotate, lru, priority or fill-first",
+            ));
+        }
+        if body.gates.as_ref().is_some_and(|gates| !gates.is_object()) {
+            return Err(ApiError::invalid("gates must be an object"));
+        }
+        if body
+            .settings
+            .as_ref()
+            .is_some_and(|settings| !settings.is_object())
+        {
+            return Err(ApiError::invalid("settings must be an object"));
+        }
+        let profile = body
+            .profile
+            .as_ref()
+            .map(|profile| self.patched_profile(id, profile))
+            .transpose()?;
+        if let Some(profile) = &profile {
+            self.inner
+                .store
+                .set_setting(&crate::profile::profile_key(id), profile)?;
+        }
         if let Some(enabled) = body.enabled {
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.enabled"), &json!(enabled))?;
         }
         if let Some(strategy) = &body.strategy {
-            if parse_strategy(strategy).is_none() {
-                return Err(ApiError::invalid(
-                    "strategy must be rotate, lru, priority or fill-first",
-                ));
-            }
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.strategy"), &json!(strategy))?;
         }
         if let Some(gates) = &body.gates {
-            if !gates.is_object() {
-                return Err(ApiError::invalid("gates must be an object"));
-            }
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.gates"), gates)?;
         }
         if let Some(settings) = &body.settings {
-            if !settings.is_object() {
-                return Err(ApiError::invalid("settings must be an object"));
-            }
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.settings"), settings)?;
@@ -1631,12 +1650,6 @@ impl Surface {
             {
                 instances[index] = InstanceEntry { row, provider };
             }
-        } else if !self.provider_known(id) {
-            return Err(ApiError::not_found(id));
-        } else if mode.is_some() {
-            return Err(ApiError::invalid(
-                "unknown_models is only available for openai-compat providers",
-            ));
         }
         drop(instances);
         self.rebuild()?;
@@ -4644,14 +4657,11 @@ impl Surface {
                     };
                     stored["chat_id"] = json!(chat_id.trim());
                 }
-                if let Some(token) = body.get("bot_token").and_then(Value::as_str) {
-                    if token.trim().is_empty() {
-                        return Err(ApiError::invalid("bot_token must not be empty"));
-                    }
-                    self.inner.store.set_secret_setting(
-                        "telegram.bot_token",
-                        &Secret::new(token.trim().as_bytes().to_vec()),
-                    )?;
+                // Checked here, stored only after every other field passed, so a 400
+                // leaves the saved token as it was.
+                let token = body.get("bot_token").and_then(Value::as_str).map(str::trim);
+                if token.is_some_and(str::is_empty) {
+                    return Err(ApiError::invalid("bot_token must not be empty"));
                 }
                 if let Some(percent) = body.get("quota_low_percent") {
                     let Some(percent) = percent.as_f64() else {
@@ -4685,6 +4695,12 @@ impl Surface {
                         merged.insert(event.clone(), json!(on));
                     }
                     stored["events"] = Value::Object(merged);
+                }
+                if let Some(token) = token {
+                    self.inner.store.set_secret_setting(
+                        "telegram.bot_token",
+                        &Secret::new(token.as_bytes().to_vec()),
+                    )?;
                 }
                 self.inner.store.set_setting("telegram", &stored)?;
                 Ok(())
