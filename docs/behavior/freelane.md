@@ -61,3 +61,22 @@ The dashboard showed 21.4% success: almost every failure came from one "Test all
 - A frame carrying `choices[0].message` instead of `delta` (a gateway that ignores `stream: true`; Kilo forwards such upstreams) is an answer, not an empty stream: the stream and the whole-JSON paths read `delta ?? message`, and a field that is JSON null or not an object counts as absent (OFM `wires.mjs:74`). Tests `tests/kilo.rs::a_kilo_frame_with_message_instead_of_delta_is_not_an_empty_stream`, `::a_null_or_scalar_delta_falls_back_to_message`, `::a_json_completion_with_a_null_message_falls_back_to_delta`.
 - Usage that arrives before the content is held and emitted just before `Done`, so the content still answers; when usage arrives more than once the last frame wins. Tests `tests/kilo.rs::content_after_an_early_usage_frame_still_answers`, `::the_last_usage_frame_wins`.
 - With the router change in `docs/behavior/router.md` (round 5), one empty upstream answer no longer cools the model's only account, so the next request is not a 429 `account_cooling`. This was the live `stealth/tinsel-alpha` failure.
+
+## Mac egress through bbserver (2026-12-09)
+
+- From the Mac's home IP, Kilo held most chat responses 22–43 s before the first header. The same requests from bbserver got their headers in about 0.05 s (curl, HTTP/2). Owner choice: the Mac's free lane leaves through bbserver.
+- LaunchAgent `engineer.badry.free-egress-tunnel` (not in git) runs `~/apps/onebridge/free-egress-tunnel.sh`:
+  - the tunnel is `ssh -N -D 127.0.0.1:20183 bbserver`, with `ServerAliveInterval 10`, `ServerAliveCountMax 3` and `ExitOnForwardFailure=yes`;
+  - launchd keeps it running (`KeepAlive`, `ThrottleInterval` 5 s);
+  - log: `~/.onebridge/logs/free-egress-tunnel.log`.
+- The Mac's egress setting for `free` is `socks5h://127.0.0.1:20183` (`PUT /api/admin/settings/egress`, applied when OneBridge starts).
+- The client is built with `Proxy::all` (`ob-core/src/http.rs`). When the tunnel is down, free-lane requests fail; they never go out directly from the home IP.
+- Checked 2026-12-09:
+  - the exit IP through the tunnel is bbserver's;
+  - three dashboard tests of `kilo-auto/free` answered with a TTFT of 0.65–0.93 s;
+  - after the tunnel process was killed, launchd restarted it, and the next test answered in 1.06 s.
+- Open (2026-12-10): router ids (`openrouter/free`, `kilo-auto/free`) through the tunnel still sometimes wait 5–50 s for headers, while Kilo's `/models` answers in 0.6–0.8 s through the same tunnel.
+  - Two of three simultaneous pairs of `openrouter/free` calls: 47 s and 50 s through the tunnel, against 0.05 s straight from bbserver.
+  - A later set through the tunnel took 1.4–6 s.
+  - Cause not found.
+- OpenCode (2026-12-09): every anonymous free model still answers `429 FreeUsageLimitError` from both hosts, so its 12 models stay unchecked and unlisted. Reopening it needs an OpenCode Go subscription (an owner decision). OneBridge does not try to get past OpenCode's client check.
