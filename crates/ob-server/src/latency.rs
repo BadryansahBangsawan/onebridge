@@ -6,6 +6,11 @@
 //! committed event), `after_commit = route_ms − before − provider` (OneBridge between the
 //! provider's first event and the commit), and `ttft = route_ms`. The client → OneBridge hop is
 //! not measurable here.
+//!
+//! A failover commit (`attempts > 1`) spent part of its route time on failed earlier attempts,
+//! which `select_ms` and `upstream_ms` (serving attempt only) do not cover. It counts toward
+//! `ttft` and `provider` but not toward `before_provider` or `after_commit`, so failover time
+//! is never reported as OneBridge time; those two are null when every sample failed over.
 
 use std::collections::BTreeMap;
 
@@ -17,6 +22,8 @@ struct Sample {
     before: u64,
     provider: u64,
     after: u64,
+    /// Served by the first attempt: the only samples for `before` and `after`.
+    first_try: bool,
 }
 
 fn sample(event: &Event) -> Option<Sample> {
@@ -31,6 +38,7 @@ fn sample(event: &Event) -> Option<Sample> {
         before,
         provider,
         after: ttft.saturating_sub(before + provider),
+        first_try: field("attempts").unwrap_or(1) <= 1,
     })
 }
 
@@ -55,6 +63,15 @@ pub(crate) fn split(events: &[Event]) -> Value {
         .filter_map(|event| Some((event.provider.as_deref().unwrap_or(""), sample(event)?)))
         .collect();
     let pick = |f: fn(&Sample) -> u64| median(samples.iter().map(|(_, s)| f(s)).collect());
+    let first_try = |f: fn(&Sample) -> u64| {
+        median(
+            samples
+                .iter()
+                .filter(|(_, s)| s.first_try)
+                .map(|(_, s)| f(s))
+                .collect(),
+        )
+    };
     let mut groups: BTreeMap<&str, Vec<&Sample>> = BTreeMap::new();
     for (provider, sample) in &samples {
         groups.entry(provider).or_default().push(sample);
@@ -73,16 +90,59 @@ pub(crate) fn split(events: &[Event]) -> Value {
     json!({
         "n": samples.len(),
         "ttft_ms": pick(|s| s.ttft),
-        "before_provider_ms": pick(|s| s.before),
+        "before_provider_ms": first_try(|s| s.before),
         "provider_ms": pick(|s| s.provider),
-        "after_commit_ms": pick(|s| s.after),
+        "after_commit_ms": first_try(|s| s.after),
         "per_provider": per_provider,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::median;
+    use super::{median, split};
+    use ob_core::{Event, Level};
+    use serde_json::{Value, json};
+
+    fn commit(data: Value) -> Event {
+        Event {
+            ts_ms: 0,
+            level: Level::Info,
+            kind: "request.commit".into(),
+            provider: Some("gemini".into()),
+            account_id: None,
+            request_id: None,
+            message: String::new(),
+            data,
+        }
+    }
+
+    /// Review fix 4: a failover commit's route time includes the failed earlier attempts,
+    /// which `select_ms` and `upstream_ms` (serving attempt only) do not cover. That time is
+    /// not OneBridge's, so such commits count toward TTFT and provider time but never toward
+    /// the before/after OneBridge buckets.
+    #[test]
+    fn failed_attempts_are_not_counted_as_onebridge_time() {
+        let events = [
+            commit(
+                json!({"attempts": 1, "parse_ms": 1, "resolve_ms": 0, "select_ms": 1,
+                          "upstream_ms": 100, "route_ms": 104}),
+            ),
+            commit(
+                json!({"attempts": 3, "parse_ms": 1, "resolve_ms": 0, "select_ms": 1,
+                          "upstream_ms": 100, "route_ms": 9000}),
+            ),
+            commit(
+                json!({"attempts": 2, "parse_ms": 1, "resolve_ms": 0, "select_ms": 1,
+                          "upstream_ms": 100, "route_ms": 7000}),
+            ),
+        ];
+        let result = split(&events);
+        assert_eq!(result["n"], 3, "{result}");
+        assert_eq!(result["ttft_ms"], 7000, "{result}");
+        assert_eq!(result["provider_ms"], 100, "{result}");
+        assert_eq!(result["before_provider_ms"], 2, "{result}");
+        assert_eq!(result["after_commit_ms"], 2, "{result}");
+    }
 
     #[test]
     fn median_of_odd_even_and_empty_lists() {
