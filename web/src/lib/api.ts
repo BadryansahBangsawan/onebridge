@@ -193,6 +193,8 @@ export interface Model {
   gone: boolean;
   /** The owner removed it: out of `/v1/models` and routing until restored. */
   removed?: boolean;
+  /** Passes the stable rule; in `stable` listing mode only these reach `/v1/models`. */
+  stable?: boolean;
   last_seen_ms: number;
   /** Health sweep state; only `listed` models reach `/v1/models` and `auto/*`. */
   health?: "unknown" | "healthy" | "unhealthy";

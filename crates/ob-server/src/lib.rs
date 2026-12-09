@@ -48,6 +48,7 @@ pub mod mcp;
 pub mod media;
 mod openai;
 pub mod peers;
+pub(crate) mod stable;
 pub mod surface;
 mod ui;
 
@@ -343,6 +344,8 @@ fn build(ctx: Ctx) -> Router {
         )
         .route("/api/admin/models", get(admin::list_models))
         .route("/api/admin/models/sync", post(admin::sync_models))
+        .route("/api/admin/models/remove", post(admin::remove_models))
+        .route("/api/admin/models/restore", post(admin::restore_models))
         .route(
             "/api/admin/models/remove-gone",
             post(admin::remove_gone_models),

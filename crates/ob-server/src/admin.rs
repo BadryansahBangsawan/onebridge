@@ -273,6 +273,60 @@ pub(crate) async fn restore_model(
     empty(restored)
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct BulkModelsBody {
+    models: Vec<BulkModel>,
+}
+
+#[derive(serde::Deserialize)]
+struct BulkModel {
+    provider: String,
+    model_id: String,
+}
+
+impl BulkModelsBody {
+    fn pairs(self) -> Vec<(String, String)> {
+        self.models
+            .into_iter()
+            .map(|model| (model.provider, model.model_id))
+            .collect()
+    }
+}
+
+pub(crate) async fn remove_models(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<BulkModelsBody>,
+) -> Response {
+    result(ctx.surface.remove_models(body.pairs()), false)
+}
+
+pub(crate) async fn restore_models(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<BulkModelsBody>,
+) -> Response {
+    let models = body.pairs();
+    let providers: std::collections::BTreeSet<String> = models
+        .iter()
+        .map(|(provider, _)| provider.clone())
+        .collect();
+    let restored = ctx.surface.restore_models(models);
+    if restored
+        .as_ref()
+        .is_ok_and(|value| value["restored"].as_u64() > Some(0))
+    {
+        // Restored models are unchecked; check their providers now, one after another.
+        let surface = ctx.surface.clone();
+        tokio::spawn(async move {
+            for provider in providers {
+                if let Err(error) = crate::health::sweep(&surface, Some(&provider)).await {
+                    tracing::warn!(error = %error.message, "model health sweep after a restore failed");
+                }
+            }
+        });
+    }
+    result(restored, false)
+}
+
 pub(crate) async fn remove_gone_models(
     State(ctx): State<Ctx>,
     AdminJson(body): AdminJson<SyncBody>,

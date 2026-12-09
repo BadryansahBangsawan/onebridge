@@ -66,6 +66,29 @@ export interface ImportResult {
   skipped: SkippedImport[];
 }
 
+/** Which models `/v1/models` lists (docs/specs/stable-models.md). */
+export type ModelListingMode = "stable" | "all";
+
+type ModelRef = Pick<Model, "provider" | "upstream_id">;
+
+/** The server takes at most this many models per bulk call. */
+const BULK_MODELS_MAX = 500;
+
+/** Sends `models` in calls of at most 500 and adds up the counts the server returns. */
+async function inBatches(
+  models: ModelRef[],
+  send: (batch: { provider: string; model_id: string }[]) => Promise<number>,
+): Promise<number> {
+  let total = 0;
+  for (let start = 0; start < models.length; start += BULK_MODELS_MAX) {
+    const batch = models
+      .slice(start, start + BULK_MODELS_MAX)
+      .map((m) => ({ provider: m.provider, model_id: m.upstream_id }));
+    total += await send(batch);
+  }
+  return total;
+}
+
 export type TelegramSettingsWithQuota = TelegramSettings & {
   quota_low_percent?: number;
 };
@@ -83,6 +106,23 @@ export const adminExtras = {
       request<void>("DELETE", `/api/admin/models/${enc(provider)}/${enc(modelId)}`),
     restore: (provider: string, modelId: string) =>
       request<void>("POST", `/api/admin/models/${enc(provider)}/${enc(modelId)}/restore`),
+    /** Removes the given models; returns how many the server changed. */
+    removeMany: (models: ModelRef[]) =>
+      inBatches(models, async (batch) => {
+        const res = await request<{ removed: number }>("POST", "/api/admin/models/remove", { models: batch });
+        return res.removed;
+      }),
+    /** Restores the given removed models; returns how many the server changed. */
+    restoreMany: (models: ModelRef[]) =>
+      inBatches(models, async (batch) => {
+        const res = await request<{ restored: number }>("POST", "/api/admin/models/restore", {
+          models: batch,
+        });
+        return res.restored;
+      }),
+    listing: () => request<{ mode: ModelListingMode }>("GET", "/api/admin/settings/model-listing"),
+    setListing: (mode: ModelListingMode) =>
+      request<void>("PUT", "/api/admin/settings/model-listing", { mode }),
     /** Removes every `gone` model of one provider, or of all when `provider` is empty. */
     removeGone: (provider?: string) =>
       request<{ removed: number }>("POST", "/api/admin/models/remove-gone", provider ? { provider } : {}),
