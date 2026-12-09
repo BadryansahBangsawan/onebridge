@@ -4,7 +4,7 @@ use std::time::Duration;
 use ob_server::surface::egress::TunnelController;
 use ob_store::{EgressTunnelRow, MasterKey, MasterKeySource, Store};
 
-use super::{Supervisor, TunnelConfig, backoff};
+use super::{Supervisor, TunnelConfig, backoff, stale_sshd_pids};
 
 fn store(dir: &Path) -> Store {
     let key = MasterKey::load_or_create(MasterKeySource::File(&dir.join("master.key")))
@@ -21,7 +21,7 @@ fn fake_ssh(dir: &Path) -> std::path::PathBuf {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  *-N*) echo 'debug1: Entering interactive session.' >&2; sleep 0.2; exit 0;;\n  *) exit 0;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  *'ss -ltnpH'*) echo 'LISTEN 0 128 127.0.0.1:20192 0.0.0.0:* users:((\"nginx\",pid=1111,fd=6))'; echo 'LISTEN 0 128 127.0.0.1:20192 0.0.0.0:* users:((\"sshd\",pid=2222,fd=4))'; exit 0;;\n  *-N*) echo 'debug1: Entering interactive session.' >&2; sleep 0.2; exit 0;;\n  *) exit 0;;\nesac\n",
             log.display()
         ),
     )
@@ -98,22 +98,26 @@ async fn a_share_tunnel_clears_the_stale_port_then_reconnects_after_a_drop() {
     );
 
     supervisor.tick().await.expect("tick");
-    wait_for("the first connect", || args_log(dir.path()).len() >= 2).await;
+    wait_for("the first connect", || args_log(dir.path()).len() >= 3).await;
     let args = args_log(dir.path());
     assert!(
         args[0].contains("sudo ss -ltnpH \"sport = :20192\""),
-        "the share reconnect clears the remote listener first: {}",
+        "the share reconnect lists the remote listener first: {}",
         args[0]
     );
     assert!(
-        args[1].contains("-N") && args[1].contains("-R 127.0.0.1:20192"),
-        "second invocation is the tunnel: {}",
-        args[1]
+        args[1].ends_with(" kill 2222") && !args[1].contains("1111"),
+        "only the stale sshd listener is killed, never another service on the port: {args:?}"
     );
     assert!(
-        args[1].contains("-o IPQoS=lowdelay"),
+        args[2].contains("-N") && args[2].contains("-R 127.0.0.1:20192"),
+        "third invocation is the tunnel: {}",
+        args[2]
+    );
+    assert!(
+        args[2].contains("-o IPQoS=lowdelay"),
         "IPQoS is tried: {}",
-        args[1]
+        args[2]
     );
     wait_for("connected", || {
         supervisor
@@ -133,10 +137,10 @@ async fn a_share_tunnel_clears_the_stale_port_then_reconnects_after_a_drop() {
     // The first retry is ~10 ms away; the next tick clears again and reconnects.
     tokio::time::sleep(Duration::from_millis(40)).await;
     supervisor.tick().await.expect("tick");
-    wait_for("the reconnect", || args_log(dir.path()).len() >= 4).await;
+    wait_for("the reconnect", || args_log(dir.path()).len() >= 6).await;
     let args = args_log(dir.path());
     assert!(
-        args[2].contains("sudo ss") && args[3].contains("-N"),
+        args[3].contains("sudo ss") && args[4].ends_with(" kill 2222") && args[5].contains("-N"),
         "every reconnect clears the stale port again: {args:?}"
     );
     wait_for("connected again", || {
@@ -214,4 +218,18 @@ async fn a_use_tunnel_connects_with_a_local_socks_forward() {
         "the flag is off when configured off: {}",
         args[0]
     );
+}
+
+#[test]
+fn only_sshd_listeners_are_stale() {
+    let output = "LISTEN 0 128 127.0.0.1:20192 0.0.0.0:* users:((\"nginx\",pid=1111,fd=6))\n\
+                  LISTEN 0 128 127.0.0.1:20192 0.0.0.0:* users:((\"sshd\",pid=2222,fd=4))\n\
+                  LISTEN 0 128 127.0.0.1:20192 0.0.0.0:* users:((\"sshd\",pid=2222,fd=5))\n\
+                  LISTEN 0 128 127.0.0.1:20192 0.0.0.0:* users:((\"sshd\",pid=0,fd=4))\n";
+    assert_eq!(
+        stale_sshd_pids(output),
+        vec![2222],
+        "only positive sshd pids, deduplicated, never another process"
+    );
+    assert!(stale_sshd_pids("").is_empty());
 }

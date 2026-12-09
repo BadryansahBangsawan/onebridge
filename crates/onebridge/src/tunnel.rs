@@ -266,32 +266,55 @@ impl Supervisor {
         Ok(child)
     }
 
-    /// The remote half of the old shell script, as one command string built only from a
-    /// validated alias and an integer port.
+    /// The remote half of the old shell script, without its danger: list the listener on the
+    /// port, keep only the PIDs owned by `sshd` (the stale half of an old `-R` session), then
+    /// kill exactly those. A live service that happens to hold the port (nginx, 9router,
+    /// another OneBridge) is never touched. Both commands are built only from a validated
+    /// alias and integers.
     async fn clear_stale_remote(&self, host: &str, port: u16) -> Result<(), String> {
+        let listing = self
+            .remote(host, &format!("sudo ss -ltnpH \"sport = :{port}\""))
+            .await?;
+        let pids = stale_sshd_pids(&listing);
+        if pids.is_empty() {
+            return Ok(());
+        }
         let command = format!(
-            "for p in $(sudo ss -ltnpH \"sport = :{port}\" | grep -oE \"pid=[0-9]+\" | cut -d= -f2); do kill \"$p\"; done"
+            "kill {}",
+            pids.iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
         );
-        let mut child = Command::new(&self.config.ssh_bin)
+        self.remote(host, &command).await?;
+        Ok(())
+    }
+
+    /// Runs one read-only command over the peer connection and returns its stdout.
+    async fn remote(&self, host: &str, command: &str) -> Result<String, String> {
+        let child = Command::new(&self.config.ssh_bin)
             .args([
                 "-o",
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=10",
                 host,
-                &command,
+                command,
             ])
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| format!("clearing the stale remote port failed: {error}"))?;
-        match tokio::time::timeout(CLEAR_TIMEOUT, child.wait()).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) => Err(format!("clearing the stale remote port failed: {error}")),
-            Err(_) => Err("clearing the stale remote port timed out".into()),
-        }
+        let output = match tokio::time::timeout(CLEAR_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                return Err(format!("clearing the stale remote port failed: {error}"));
+            }
+            Err(_) => return Err("clearing the stale remote port timed out".into()),
+        };
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     fn with<T>(&self, tunnel: &EgressTunnelRow, f: impl FnOnce(&mut Runtime) -> T) -> T {
@@ -330,6 +353,25 @@ enum Action {
     Running,
     Wait,
     Restart,
+}
+
+/// PIDs in `ss -ltnp` output whose process is `sshd`. Only the stale half of an old `ssh -R`
+/// session may be killed; any other listener on the port belongs to a live service.
+fn stale_sshd_pids(ss_output: &str) -> Vec<u32> {
+    let mut pids: Vec<u32> = Vec::new();
+    for line in ss_output.lines() {
+        let Some(rest) = line.split("\"sshd\",pid=").nth(1) else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(pid) = digits.parse::<u32>()
+            && pid > 0
+            && !pids.contains(&pid)
+        {
+            pids.push(pid);
+        }
+    }
+    pids
 }
 
 fn signature(tunnel: &EgressTunnelRow) -> String {
