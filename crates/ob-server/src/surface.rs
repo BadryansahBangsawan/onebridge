@@ -31,6 +31,9 @@ use tracing::warn;
 
 use crate::{EventBus, media::MediaStore};
 
+#[path = "egress.rs"]
+pub mod egress;
+
 const LOGIN_INTERVAL_MS: u64 = 2000;
 /// Provider ids this build ships (`onebridge/src/serve.rs` builds them). `openai-compat` is a
 /// crate, not a lane, so it is not here.
@@ -214,6 +217,7 @@ impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::NotFound(what) => Self::not_found(what),
+            StoreError::Conflict(message) => Self::new(409, "conflict", message),
             other => {
                 tracing::error!(error = %other, "store request failed");
                 Self::internal("internal server error")
@@ -286,6 +290,12 @@ struct Inner {
     sync_lock: AsyncMutex<()>,
     /// Every provider id in the last successful rebuild.
     live: Mutex<HashSet<String>>,
+    /// Last route health result, keyed by route id.
+    egress_health: Mutex<HashMap<String, egress::RouteHealth>>,
+    /// Network probe; tests attach a fake so no real exit IP is called.
+    egress_probe: Mutex<Option<Arc<dyn egress::EgressProbe>>>,
+    /// Tunnel runtime state, owned by the supervisor in `onebridge`.
+    tunnel_status: Mutex<Option<Arc<dyn egress::TunnelController>>>,
 }
 
 /// Cloneable handle shared by every handler.
@@ -331,6 +341,9 @@ impl Surface {
                 logins: Mutex::new(HashMap::new()),
                 sync_lock: AsyncMutex::new(()),
                 live: Mutex::new(HashSet::new()),
+                egress_health: Mutex::new(HashMap::new()),
+                egress_probe: Mutex::new(None),
+                tunnel_status: Mutex::new(None),
             }),
         };
         surface.rebuild().map_err(|error| error.message)?;
@@ -377,6 +390,9 @@ impl Surface {
                 logins: Mutex::new(HashMap::new()),
                 sync_lock: AsyncMutex::new(()),
                 live: Mutex::new(HashSet::new()),
+                egress_health: Mutex::new(HashMap::new()),
+                egress_probe: Mutex::new(None),
+                tunnel_status: Mutex::new(None),
             }),
         };
         surface
@@ -2075,6 +2091,19 @@ impl Surface {
         }))
     }
 
+    /// The proxy a provider call must use before an account row exists: an explicit value
+    /// from the request wins, otherwise the provider's assigned route (which may be the
+    /// `direct` sentinel). `None` leaves the provider's own fallback in place.
+    fn effective_proxy(&self, provider: &str, account_proxy: Option<&str>) -> Option<String> {
+        if let Some(proxy) = account_proxy
+            .map(str::trim)
+            .filter(|proxy| !proxy.is_empty())
+        {
+            return Some(proxy.to_string());
+        }
+        self.inner.store.provider_egress(provider).ok().flatten()
+    }
+
     /// Shared verification for every account add (PRD §5.6.3): the provider must accept the
     /// credential from this instance's egress before anything is stored.
     async fn verify_and_upsert(
@@ -2094,7 +2123,7 @@ impl Surface {
             plan: verify.plan.clone(),
             priority: verify.priority.unwrap_or(0),
             status: AccountStatus::Active,
-            proxy_url: verify.proxy_url.clone(),
+            proxy_url: self.effective_proxy(&verify.provider, verify.proxy_url.as_deref()),
             secret: verify.secret.clone(),
             meta: verify.meta.clone(),
         };
@@ -2254,12 +2283,13 @@ impl Surface {
             }
             meta_patch.insert("auto_ad".to_string(), json!(auto_ad));
         }
+        let proxy_touched = body.proxy_url.is_some();
         let mut patch = AccountPatch {
             label: body.label.map(Some),
             group: body.group.map(Some),
             priority: body.priority,
             plan: body.plan.map(Some),
-            proxy_url: body.proxy_url.map(Some),
+            proxy_url: body.proxy_url,
             meta_patch: (!meta_patch.is_empty()).then_some(Value::Object(meta_patch)),
             ..AccountPatch::default()
         };
@@ -2281,6 +2311,30 @@ impl Surface {
             }
         }
         self.inner.store.update_account(&account_id, patch)?;
+        if let Some(route) = body.egress_route {
+            if let Some(route_id) = &route {
+                self.inner.store.egress_route(route_id)?;
+            }
+            self.inner
+                .store
+                .set_account_egress_route(&account_id.0, route.as_deref())?;
+        } else if proxy_touched
+            && self
+                .inner
+                .store
+                .list_accounts()?
+                .into_iter()
+                .find(|row| row.id == account_id)
+                .and_then(|row| row.egress_route)
+                .is_some_and(|route| route.starts_with("account-url:"))
+        {
+            // The one-time migration turned a legacy proxy into an account override. That
+            // override would keep winning over the column patched above, so a proxy edit or
+            // clear drops it; a route the user chose through the API is left alone.
+            self.inner
+                .store
+                .set_account_egress_route(&account_id.0, None)?;
+        }
         self.rebuild()?;
         let row = self
             .inner
@@ -2752,7 +2806,12 @@ impl Surface {
                             );
                             return;
                         }
-                        if let Err(error) = loginer.verify(&credential, proxy.as_deref()).await {
+                        // Relogin verifies from the same egress the account already uses:
+                        // the request's proxy, else the account's resolved route.
+                        let verify_proxy = proxy.clone().or_else(|| account.proxy_url.clone());
+                        if let Err(error) =
+                            loginer.verify(&credential, verify_proxy.as_deref()).await
+                        {
                             self.finish_login(
                                 &id,
                                 "failed",
@@ -2922,7 +2981,10 @@ impl Surface {
                         }
                         return;
                     }
-                    if let Err(error) = loginer.verify(&credential, proxy.as_deref()).await {
+                    // The new account will route through the provider assignment, so the
+                    // credential is verified on that egress, not from the host's own IP.
+                    let verify_proxy = self.effective_proxy(&provider_id, proxy.as_deref());
+                    if let Err(error) = loginer.verify(&credential, verify_proxy.as_deref()).await {
                         self.finish_login(
                             &id,
                             "failed",
@@ -4809,6 +4871,7 @@ impl Surface {
                             if let Some(map) = stored.as_object_mut() {
                                 map.remove(&provider);
                             }
+                            self.sync_legacy_egress(&provider, None)?;
                         }
                         Some(Value::String(url)) => {
                             let url = url.trim();
@@ -4826,6 +4889,7 @@ impl Surface {
                                 &Secret::new(url.as_bytes().to_vec()),
                             )?;
                             stored[&provider] = json!({});
+                            self.sync_legacy_egress(&provider, Some(url))?;
                         }
                         _ => {
                             return Err(ApiError::invalid(format!(
@@ -4835,6 +4899,7 @@ impl Surface {
                     }
                 }
                 self.inner.store.set_setting("egress", &stored)?;
+                self.rebuild()?;
                 Ok(())
             }
             "telegram" => {
@@ -5939,10 +6004,21 @@ struct PatchAccount {
     priority: Option<i32>,
     #[serde(default)]
     plan: Option<String>,
-    #[serde(default)]
-    proxy_url: Option<String>,
+    /// Missing = unchanged; `null` clears the legacy per-account proxy.
+    #[serde(default, deserialize_with = "double_option")]
+    proxy_url: Option<Option<String>>,
+    /// Missing = unchanged; `null` clears the account's route override.
+    #[serde(default, deserialize_with = "double_option")]
+    egress_route: Option<Option<String>>,
     #[serde(default)]
     status: Option<String>,
+}
+
+fn double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Default, Deserialize)]
@@ -6022,6 +6098,7 @@ fn account_json_full(
         "quota": buckets,
         "details": details,
         "proxy_url_set": row.proxy_url.is_some(),
+        "egress_route": row.egress_route,
         "secret_hint": row.secret_last4,
         "last_used_ms": row.last_used_at_ms,
         "created_at_ms": row.created_at_ms,
@@ -7148,12 +7225,12 @@ fn is_link_local(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn secret_hint(secret: &Secret) -> Option<String> {
+pub(crate) fn secret_hint(secret: &Secret) -> Option<String> {
     let text = secret.expose_str()?;
     Some(last4(text))
 }
 
-fn last4(text: &str) -> String {
+pub(crate) fn last4(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     chars[chars.len().saturating_sub(4)..].iter().collect()
 }
@@ -7188,7 +7265,7 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

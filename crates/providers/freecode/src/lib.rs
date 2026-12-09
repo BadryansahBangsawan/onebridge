@@ -225,7 +225,7 @@ pub(crate) struct RequestSpec {
 pub struct FreecodeProvider {
     cfg: FreecodeConfig,
     sink: Arc<dyn CredentialSink>,
-    clients: Mutex<HashMap<Option<String>, Client>>,
+    clients: Mutex<HashMap<String, Client>>,
     gates: Mutex<HashMap<AccountId, Arc<Gate>>>,
     nonces: NonceCache,
     catalog: Catalog,
@@ -263,17 +263,25 @@ impl FreecodeProvider {
     }
 
     fn client(&self, proxy: Option<&str>) -> Result<Client, ChatError> {
-        let proxy = proxy
-            .map(str::to_string)
-            .or_else(|| self.cfg.http.proxy.clone());
-        if let Some(client) = lock(&self.clients).get(&proxy) {
+        // `direct` clears the provider-wide proxy; a missing value still uses it.
+        let proxy = if proxy == Some("direct") {
+            None
+        } else {
+            proxy
+                .map(str::to_string)
+                .or_else(|| self.cfg.http.proxy.clone())
+        };
+        let key = ob_core::http::cache_key(proxy.as_deref());
+        if let Some(client) = lock(&self.clients).get(&key) {
             return Ok(client.clone());
         }
         let mut opts = self.cfg.http.clone();
-        opts.proxy = proxy.clone();
+        opts.proxy = proxy;
         let client = ob_core::http::client(&opts)
             .map_err(|error| ChatError::new(Kind::Upstream, format!("http client: {error}")))?;
-        lock(&self.clients).insert(proxy, client.clone());
+        let mut clients = lock(&self.clients);
+        ob_core::http::prune_stale_clients(&mut clients);
+        clients.insert(key, client.clone());
         Ok(client)
     }
 

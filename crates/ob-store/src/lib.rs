@@ -21,10 +21,14 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 mod db;
+mod egress;
 mod error;
 mod key;
 mod writer;
 
+pub use egress::{
+    EgressAssignmentRow, EgressRouteRow, EgressTunnelRow, EgressUsageRow, MISSING_ROUTE_PROXY,
+};
 pub use error::StoreError;
 use key::Sealer;
 
@@ -53,6 +57,8 @@ pub struct AccountRow {
     pub status: AccountStatus,
     pub status_reason: Option<String>,
     pub proxy_url: Option<String>,
+    /// Per-account egress route override; `None` uses the provider's assignment.
+    pub egress_route: Option<String>,
     pub meta: serde_json::Value,
     pub last_used_at_ms: Option<i64>,
     pub created_at_ms: i64,
@@ -579,7 +585,13 @@ impl Store {
 
     /// All enabled accounts with unsealed secrets, for the router snapshot.
     pub fn load_accounts(&self) -> Result<Vec<Account>> {
-        let raw = self.query_accounts("WHERE disabled = 0")?;
+        let mut raw = self.query_accounts("WHERE disabled = 0")?;
+        // Resolve each account's effective egress now, so a route or override edit applies to
+        // the next request without a restart. `proxy_url` keeps the legacy value when no
+        // route or assignment exists.
+        let routes = self.egress_routes()?;
+        let assignments = self.egress_assignments()?;
+        self.resolve_account_egress(&mut raw, &routes, &assignments);
         raw.into_iter()
             .map(|row| row.into_account(&self.inner.sealer))
             .collect()
@@ -1092,19 +1104,31 @@ impl Store {
     /// need the secret even when the router would not route to it.
     pub fn load_account(&self, id: &AccountId) -> Result<Account> {
         let id = id.0.clone();
-        self.inner.readers.with(|conn| {
-            let raw = conn
-                .query_row(
-                    "SELECT id, provider, name, label, group_name, plan, priority, disabled,
-                            status, status_reason, proxy_url, meta, last_used_at, secret, created_at
+        self.inner
+            .readers
+            .with(|conn| {
+                let raw = conn
+                    .query_row(
+                        "SELECT id, provider, name, label, group_name, plan, priority, disabled,
+                            status, status_reason, proxy_url, egress_route, meta,
+                            last_used_at, secret, created_at
                      FROM accounts WHERE id = ?1",
-                    [&id],
-                    RawAccount::from_row,
-                )
-                .optional()?
-                .ok_or_else(|| StoreError::NotFound(id.clone()))?;
-            raw.into_account(&self.inner.sealer)
-        })
+                        [&id],
+                        RawAccount::from_row,
+                    )
+                    .optional()?
+                    .ok_or_else(|| StoreError::NotFound(id.clone()))?;
+                Ok(vec![raw])
+            })?
+            .into_iter()
+            .map(|mut raw| {
+                let routes = self.egress_routes()?;
+                let assignments = self.egress_assignments()?;
+                self.resolve_account_egress(std::slice::from_mut(&mut raw), &routes, &assignments);
+                raw.into_account(&self.inner.sealer)
+            })
+            .next()
+            .unwrap_or_else(|| Err(StoreError::NotFound(id)))
     }
 
     /// Replace an account's quota buckets (PRD §5.11). One transaction, so the dashboard
@@ -3298,7 +3322,8 @@ impl Store {
     fn query_accounts(&self, where_clause: &str) -> Result<Vec<RawAccount>> {
         let sql = format!(
             "SELECT id, provider, name, label, group_name, plan, priority, disabled, status,
-                    status_reason, proxy_url, meta, last_used_at, secret, created_at
+                    status_reason, proxy_url, egress_route, meta, last_used_at, secret,
+                    created_at
              FROM accounts {where_clause} ORDER BY priority DESC, provider, name"
         );
         self.inner.readers.with(|conn| {
@@ -3405,6 +3430,7 @@ struct RawAccount {
     status: String,
     status_reason: Option<String>,
     proxy_url: Option<String>,
+    egress_route: Option<String>,
     meta: String,
     last_used_at: Option<i64>,
     secret: Vec<u8>,
@@ -3425,10 +3451,11 @@ impl RawAccount {
             status: row.get(8)?,
             status_reason: row.get(9)?,
             proxy_url: row.get(10)?,
-            meta: row.get(11)?,
-            last_used_at: row.get(12)?,
-            secret: row.get(13)?,
-            created_at: row.get(14)?,
+            egress_route: row.get(11)?,
+            meta: row.get(12)?,
+            last_used_at: row.get(13)?,
+            secret: row.get(14)?,
+            created_at: row.get(15)?,
         })
     }
 
@@ -3455,6 +3482,7 @@ impl RawAccount {
             status: status_from_str(&self.status),
             status_reason: self.status_reason,
             proxy_url: self.proxy_url,
+            egress_route: self.egress_route,
             meta,
             last_used_at_ms: self.last_used_at,
             created_at_ms: self.created_at,

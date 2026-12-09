@@ -39,15 +39,57 @@ impl Default for HttpOpts {
     }
 }
 
+/// Connections created after a tunnel reconnect must be fresh: a provider keys its client
+/// cache with [`connection_epoch`], so bumping it drops every idle socket on the old tunnel.
+static CONNECTION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn connection_epoch() -> u64 {
+    CONNECTION_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Invalidates every cached client pool. Called when a supervised tunnel reconnects.
+pub fn bump_connection_epoch() -> u64 {
+    CONNECTION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// Cache key for a provider's client map: epoch + effective proxy.
+pub fn cache_key(proxy: Option<&str>) -> String {
+    format!("{}:{}", connection_epoch(), proxy.unwrap_or("direct"))
+}
+
+/// Drops cached clients built for an older connection epoch. Called on a cache miss just
+/// before the new client is inserted, so a hit never pays for it; a tunnel that flaps does
+/// not grow the map forever.
+pub fn prune_stale_clients<V>(clients: &mut std::collections::HashMap<String, V>) {
+    let prefix = format!("{}:", connection_epoch());
+    clients.retain(|key, _| key.starts_with(&prefix));
+}
+
+/// The account's resolved egress. `direct` is a sentinel written by the store when a direct
+/// route is assigned; it must never be treated as a proxy URL or fall back to a default.
+pub fn proxy_from_account(proxy: Option<&str>) -> Option<&str> {
+    match proxy {
+        Some("direct") => None,
+        Some(url) if !url.trim().is_empty() => Some(url),
+        _ => None,
+    }
+}
+
 /// Builds a pooled client (HTTP/2 when the server offers it, keep-alive, TCP_NODELAY).
 /// Fails when the proxy URL is invalid; never falls back to a direct connection.
 pub fn client(opts: &HttpOpts) -> Result<reqwest::Client, reqwest::Error> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(opts.connect_timeout)
         .tcp_nodelay(true)
-        // Keep-alive is on by default; pin the idle window so a warm connection survives
-        // the gap between requests without lingering forever.
-        .pool_idle_timeout(Duration::from_secs(90));
+        // A warm connection must outlive a thinking pause (usually far under 90 s, but a
+        // long tool call can exceed it). Keep the pool for 5 minutes and prove it is alive
+        // with TCP and HTTP/2 keep-alives while idle.
+        .pool_idle_timeout(Duration::from_secs(300))
+        .pool_max_idle_per_host(8)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true);
 
     if let Some(user_agent) = &opts.user_agent {
         builder = builder.user_agent(user_agent);
@@ -368,6 +410,78 @@ mod tests {
         );
         assert_eq!(redact_url("https://x.test/a"), "https://x.test/a");
         assert_eq!(redact_url("not a url?token=abc"), "not a url?[redacted]");
+    }
+
+    #[test]
+    fn stale_epoch_clients_are_evicted_from_a_provider_cache() {
+        use std::collections::HashMap;
+
+        let mut cache: HashMap<String, u8> = HashMap::new();
+        let stale = crate::http::cache_key(Some("socks5h://127.0.0.1:1080"));
+        crate::http::bump_connection_epoch();
+        let fresh = crate::http::cache_key(Some("socks5h://127.0.0.1:1080"));
+        assert_ne!(stale, fresh, "a new epoch gets a new cache key");
+        cache.insert(stale.clone(), 1);
+        cache.insert(fresh.clone(), 2);
+
+        crate::http::prune_stale_clients(&mut cache);
+        assert_eq!(
+            cache.into_keys().collect::<Vec<_>>(),
+            vec![fresh],
+            "only the current epoch's client survives"
+        );
+    }
+
+    /// A pooled connection survives a pause longer than the old 90 s idle window. The
+    /// virtual clock keeps the test instant; the short counter proves reuse, not a retry.
+    #[tokio::test]
+    async fn a_connection_is_reused_after_a_pause_longer_than_the_old_idle_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let accepts = std::sync::Arc::new(AtomicUsize::new(0));
+        let accepted = std::sync::Arc::clone(&accepts);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                accepted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    loop {
+                        let mut buf = [0u8; 1024];
+                        let Ok(read) = socket.read(&mut buf).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let client = client(&HttpOpts::default()).unwrap();
+        let first = client.get(format!("{base}/one")).send().await.unwrap();
+        assert_eq!(first.text().await.unwrap(), "ok");
+
+        // Jump the pool's idle timer past the old 90 s window without waiting for it.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(120)).await;
+        tokio::time::resume();
+        tokio::task::yield_now().await;
+        let second = client.get(format!("{base}/two")).send().await.unwrap();
+        assert_eq!(second.text().await.unwrap(), "ok");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "120 s idle must reuse the warm connection instead of paying a new handshake"
+        );
     }
 
     #[test]

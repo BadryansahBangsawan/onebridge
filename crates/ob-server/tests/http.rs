@@ -95,6 +95,8 @@ struct TestProvider {
     chats: Mutex<Vec<(String, String)>>,
     /// `(call, account name)` for every `models()` and `quota()` call.
     polls: Mutex<Vec<(&'static str, String)>>,
+    /// The proxy URL of every account a credential verification saw.
+    verifications: Mutex<Vec<Option<String>>>,
 }
 
 impl TestProvider {
@@ -127,11 +129,16 @@ impl TestProvider {
             retained: Mutex::new(None),
             chats: Mutex::new(Vec::new()),
             polls: Mutex::new(Vec::new()),
+            verifications: Mutex::new(Vec::new()),
         }
     }
 
     fn chats(&self) -> Vec<(String, String)> {
         self.chats.lock().unwrap().clone()
+    }
+
+    fn verified_proxies(&self) -> Vec<Option<String>> {
+        self.verifications.lock().unwrap().clone()
     }
 
     fn polled(&self, call: &str) -> Vec<String> {
@@ -295,7 +302,11 @@ impl Provider for TestProvider {
         }
     }
 
-    async fn check_credential(&self, _account: &Account) -> Result<(), ChatError> {
+    async fn check_credential(&self, account: &Account) -> Result<(), ChatError> {
+        self.verifications
+            .lock()
+            .unwrap()
+            .push(account.proxy_url.clone());
         self.check_result.lock().unwrap().clone().unwrap_or(Ok(()))
     }
 
@@ -8088,4 +8099,661 @@ async fn a_refused_telegram_put_saves_no_bot_token() {
             "{bad} saved the token: {telegram}"
         );
     }
+}
+
+// --- egress routes, assignments and tunnels (v0.1.21) -------------------------------------
+
+struct FakeEgressProbe;
+
+impl ob_server::surface::egress::EgressProbe for FakeEgressProbe {
+    fn check<'a>(
+        &'a self,
+        _route: &'a ob_store::EgressRouteRow,
+    ) -> BoxFuture<'a, Result<ob_server::surface::egress::ProbeOutcome, String>> {
+        Box::pin(async {
+            Ok(ob_server::surface::egress::ProbeOutcome {
+                exit_ip: "203.0.113.7".to_string(),
+                handshake_ms: 42,
+            })
+        })
+    }
+}
+
+struct FakeTunnels;
+
+impl ob_server::surface::egress::TunnelController for FakeTunnels {
+    fn status(&self, id: &str) -> Option<ob_server::surface::egress::TunnelRuntime> {
+        (id == "t1").then(|| ob_server::surface::egress::TunnelRuntime {
+            state: "connected".to_string(),
+            since_ms: Some(1),
+            ..Default::default()
+        })
+    }
+
+    fn poke(&self) {}
+}
+
+#[tokio::test]
+async fn egress_routes_are_crud_and_secrets_never_reach_json() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    harness
+        .surface
+        .attach_egress_probe(Arc::new(FakeEgressProbe));
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/egress/routes",
+        Some(&json!({
+            "name": "Office",
+            "proxy_url": "socks5h://owner:supersecret@127.0.0.1:1080",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let id = value["id"].as_str().expect("route id").to_string();
+    assert_eq!(value["kind"], "proxy");
+    assert_eq!(value["proxy_url_hint"], "1080");
+    let text = value.to_string();
+    assert!(
+        !text.contains("supersecret") && !text.contains("socks5h://"),
+        "a route never echoes its proxy URL: {text}"
+    );
+
+    let (status, list) = admin_call(&harness, Method::GET, "/api/admin/egress/routes", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(
+        list.as_array()
+            .expect("routes")
+            .iter()
+            .any(|route| route["id"] == "direct" && route["kind"] == "direct"),
+        "the direct route always exists: {list}"
+    );
+
+    let (status, tested) = admin_call(
+        &harness,
+        Method::POST,
+        &format!("/api/admin/egress/routes/{id}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tested}");
+    assert_eq!(tested["status"], "ok");
+    assert_eq!(tested["exit_ip_hint"], "203.0.x.x");
+    assert_eq!(tested["handshake_ms"], 42);
+    assert!(tested["checked_at"].as_i64().is_some());
+
+    // Assigning the route makes it in use: deletion answers 409.
+    let (status, assigned) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/assignments/fake",
+        Some(&json!({"route": id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{assigned}");
+    assert_eq!(assigned["route"], id);
+    assert_eq!(assigned["source"], "setting");
+    assert_eq!(assigned["provider"], "fake");
+
+    let (status, error) = admin_call(
+        &harness,
+        Method::DELETE,
+        &format!("/api/admin/egress/routes/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert!(error["error"]["message"].is_string(), "{error}");
+
+    let (status, error) = admin_call(
+        &harness,
+        Method::DELETE,
+        "/api/admin/egress/routes/direct",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+
+    let (status, unused) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/egress/routes",
+        Some(&json!({"name": "Unused", "proxy_url": "http://127.0.0.1:9"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{unused}");
+    let unused_id = unused["id"].as_str().expect("id");
+    let (status, _) = admin_call(
+        &harness,
+        Method::DELETE,
+        &format!("/api/admin/egress/routes/{unused_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, renamed) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/egress/routes/{unused_id}"),
+        Some(&json!({"name": "Renamed"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{renamed}");
+}
+
+#[tokio::test]
+async fn an_egress_assignment_applies_to_the_next_request_and_an_override_clears() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "one", 0, None)],
+            ..Default::default()
+        },
+    )
+    .await;
+    let account_id = harness.store.list_accounts().expect("accounts")[0]
+        .id
+        .0
+        .clone();
+
+    let (status, route) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/egress/routes",
+        Some(&json!({"name": "Office", "proxy_url": "socks5h://127.0.0.1:1080"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+    let route_id = route["id"].as_str().expect("id").to_string();
+
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/assignments/fake",
+        Some(&json!({"route": route_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let effective = harness
+        .store
+        .load_accounts()
+        .expect("load")
+        .into_iter()
+        .find(|row| row.id.0 == account_id)
+        .expect("account")
+        .proxy_url;
+    assert_eq!(
+        effective.as_deref(),
+        Some("socks5h://127.0.0.1:1080"),
+        "the assignment is visible to the next request without a restart"
+    );
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{account_id}"),
+        Some(&json!({"egress_route": route_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["egress_route"], route_id);
+
+    let (_, assignments) =
+        admin_call(&harness, Method::GET, "/api/admin/egress/assignments", None).await;
+    let row = assignments
+        .as_array()
+        .expect("assignments")
+        .iter()
+        .find(|row| row["provider"] == "fake")
+        .expect("fake row");
+    assert_eq!(row["overrides"][0]["account_id"], account_id);
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{account_id}"),
+        Some(&json!({"egress_route": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(value["egress_route"].is_null(), "{value}");
+    let effective = harness
+        .store
+        .load_accounts()
+        .expect("load")
+        .into_iter()
+        .find(|row| row.id.0 == account_id)
+        .expect("account")
+        .proxy_url;
+    assert_eq!(
+        effective.as_deref(),
+        Some("socks5h://127.0.0.1:1080"),
+        "clearing the override falls back to the provider assignment"
+    );
+}
+
+#[tokio::test]
+async fn patching_proxy_url_to_null_clears_the_stored_proxy() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let mut legacy = account("fake", "legacy", 0, None);
+    legacy.proxy_url = Some("http://user:secret@127.0.0.1:8080".to_string());
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![legacy],
+            ..Default::default()
+        },
+    )
+    .await;
+    let account_id = harness.store.list_accounts().expect("accounts")[0]
+        .id
+        .0
+        .clone();
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{account_id}"),
+        Some(&json!({"proxy_url": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["proxy_url_set"], false, "{value}");
+    let stored = harness.store.list_accounts().expect("accounts")[0].clone();
+    assert_eq!(
+        stored.proxy_url, None,
+        "null used to mean unchanged; it now clears"
+    );
+}
+
+#[tokio::test]
+async fn tunnels_validate_the_alias_and_ports_and_a_use_tunnel_exposes_a_route() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    harness
+        .surface
+        .attach_tunnel_controller(Arc::new(FakeTunnels));
+
+    let (status, tunnel) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/tunnels/t1",
+        Some(&json!({"enabled": true, "ssh_host": "bbserver", "local_port": 20191})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tunnel}");
+    assert_eq!(tunnel["mode"], "use");
+    assert_eq!(tunnel["state"], "connected");
+    assert_eq!(tunnel["route_id"], "tunnel:t1");
+
+    let (_, routes) = admin_call(&harness, Method::GET, "/api/admin/egress/routes", None).await;
+    let exposed = routes
+        .as_array()
+        .expect("routes")
+        .iter()
+        .find(|route| route["id"] == "tunnel:t1")
+        .expect("the use tunnel exposes a route");
+    assert_eq!(exposed["kind"], "tunnel");
+    assert!(
+        !routes.to_string().contains("socks5h://"),
+        "the exposed route never prints its proxy URL: {routes}"
+    );
+
+    let (status, share) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/tunnels/t2",
+        Some(&json!({"enabled": true, "ssh_host": "bbserver", "remote_port": 20192})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{share}");
+    assert_eq!(share["mode"], "share");
+
+    let (status, error) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/tunnels/inject",
+        Some(&json!({
+            "enabled": true,
+            "ssh_host": "-oProxyCommand=touch /tmp/pwned",
+            "local_port": 20193,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+
+    let (status, error) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/tunnels/low",
+        Some(&json!({"enabled": true, "ssh_host": "bbserver", "local_port": 80})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+
+    let (_, tunnels) = admin_call(&harness, Method::GET, "/api/admin/egress/tunnels", None).await;
+    assert_eq!(tunnels.as_array().expect("tunnels").len(), 2, "{tunnels}");
+
+    // Disabling with only `enabled` keeps the configured host and forwarded port.
+    let (status, disabled) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/tunnels/t2",
+        Some(&json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["ssh_host"], "bbserver", "{disabled}");
+    assert_eq!(disabled["remote_port"], 20192, "{disabled}");
+}
+
+#[tokio::test]
+async fn the_legacy_egress_setting_updates_the_provider_assignment() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    let (status, route) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/egress/routes",
+        Some(&json!({"name": "Office", "proxy_url": "socks5h://127.0.0.1:1080"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+    let route_id = route["id"].as_str().expect("id").to_string();
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/assignments/fake",
+        Some(&json!({"route": route_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The old Settings form still edits the provider egress; the assignment must follow.
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/egress",
+        Some(&json!({"fake": {"proxy_url": "socks5h://127.0.0.1:1090"}})),
+    )
+    .await;
+    assert!(status.is_success(), "{value}");
+    let (_, assignments) =
+        admin_call(&harness, Method::GET, "/api/admin/egress/assignments", None).await;
+    let row = assignments
+        .as_array()
+        .expect("assignments")
+        .iter()
+        .find(|row| row["provider"] == "fake")
+        .expect("fake row");
+    assert_eq!(row["route"], "setting:fake", "{assignments}");
+
+    // Clearing it in the old form removes the assignment, so the provider goes direct.
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/egress",
+        Some(&json!({"fake": {"proxy_url": null}})),
+    )
+    .await;
+    assert!(status.is_success(), "{value}");
+    let (_, assignments) =
+        admin_call(&harness, Method::GET, "/api/admin/egress/assignments", None).await;
+    let row = assignments
+        .as_array()
+        .expect("assignments")
+        .iter()
+        .find(|row| row["provider"] == "fake")
+        .expect("fake row");
+    assert_eq!(row["route"], "direct", "{assignments}");
+    let (_, routes) = admin_call(&harness, Method::GET, "/api/admin/egress/routes", None).await;
+    assert!(
+        routes
+            .as_array()
+            .expect("routes")
+            .iter()
+            .all(|route| route["id"] != "setting:fake"),
+        "the cleared route is gone: {routes}"
+    );
+}
+
+#[tokio::test]
+async fn a_route_edit_reaches_the_live_router_without_a_restart() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "one", 0, None)],
+            ..Default::default()
+        },
+    )
+    .await;
+    let account_id = harness.store.list_accounts().expect("accounts")[0]
+        .id
+        .clone();
+    let live_proxy = |harness: &Harness| harness.surface.router().account_proxy(&account_id);
+
+    let (status, route) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/egress/routes",
+        Some(&json!({"name": "Office", "proxy_url": "socks5h://127.0.0.1:1080"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+    let route_id = route["id"].as_str().expect("id").to_string();
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/assignments/fake",
+        Some(&json!({"route": route_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        live_proxy(&harness).as_deref(),
+        Some("socks5h://127.0.0.1:1080")
+    );
+
+    // Rotating the route URL must reach the live router, not only the store.
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/egress/routes/{route_id}"),
+        Some(&json!({"proxy_url": "socks5h://127.0.0.1:1090"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        live_proxy(&harness).as_deref(),
+        Some("socks5h://127.0.0.1:1090"),
+        "a route edit applies to the next request"
+    );
+
+    // Moving a use tunnel's local port rewrites its route; the router must follow.
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/tunnels/t1",
+        Some(&json!({"enabled": true, "ssh_host": "bbserver", "local_port": 20194})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/assignments/fake",
+        Some(&json!({"route": "tunnel:t1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        live_proxy(&harness).as_deref(),
+        Some("socks5h://127.0.0.1:20194")
+    );
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/tunnels/t1",
+        Some(&json!({"enabled": true, "ssh_host": "bbserver", "local_port": 20195})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        live_proxy(&harness).as_deref(),
+        Some("socks5h://127.0.0.1:20195"),
+        "a moved tunnel port applies to the next request"
+    );
+}
+
+#[tokio::test]
+async fn patching_an_account_proxy_after_migration_changes_the_effective_egress() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let mut legacy = account("fake", "legacy", 0, None);
+    legacy.proxy_url = Some("http://127.0.0.1:8080".to_string());
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![legacy],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    harness.store.migrate_legacy_egress().expect("migrate");
+    let account_id = harness.store.list_accounts().expect("accounts")[0]
+        .id
+        .0
+        .clone();
+    let effective = |harness: &Harness| {
+        harness
+            .store
+            .load_accounts()
+            .expect("accounts")
+            .into_iter()
+            .find(|row| row.id.0 == account_id)
+            .expect("account")
+            .proxy_url
+    };
+    assert_eq!(
+        effective(&harness).as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{account_id}"),
+        Some(&json!({"proxy_url": "http://127.0.0.1:9090"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        effective(&harness).as_deref(),
+        Some("http://127.0.0.1:9090"),
+        "a patched proxy must beat the override the migration created"
+    );
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{account_id}"),
+        Some(&json!({"proxy_url": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        effective(&harness),
+        None,
+        "clearing the proxy also drops the migrated override"
+    );
+}
+
+#[tokio::test]
+async fn adding_an_account_verifies_through_the_assigned_route() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let harness = build_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            importers: vec![("fake".to_string(), Arc::new(EmailImporter))],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, route) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/egress/routes",
+        Some(&json!({"name": "Office", "proxy_url": "socks5h://127.0.0.1:1080"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+    let route_id = route["id"].as_str().expect("id").to_string();
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/assignments/fake",
+        Some(&json!({"route": route_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "fake", "name": "through-route", "secret": "sk-route"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert!(
+        provider
+            .verified_proxies()
+            .contains(&Some("socks5h://127.0.0.1:1080".to_string())),
+        "the credential is verified on the provider's assigned route: {:?}",
+        provider.verified_proxies()
+    );
+}
+
+#[tokio::test]
+async fn a_tunnel_route_cannot_lose_its_url() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    let (status, tunnel) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/tunnels/t1",
+        Some(&json!({"enabled": true, "ssh_host": "bbserver", "local_port": 20194})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tunnel}");
+    let route_id = tunnel["route_id"].as_str().expect("route id");
+
+    let (status, error) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/egress/routes/{route_id}"),
+        Some(&json!({"proxy_url": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+
+    let (_, routes) = admin_call(&harness, Method::GET, "/api/admin/egress/routes", None).await;
+    let exposed = routes
+        .as_array()
+        .expect("routes")
+        .iter()
+        .find(|route| route["id"] == route_id)
+        .expect("tunnel route");
+    assert_eq!(exposed["kind"], "tunnel");
+    assert!(
+        exposed["proxy_url_hint"].is_string(),
+        "the tunnel route keeps its URL: {exposed}"
+    );
 }

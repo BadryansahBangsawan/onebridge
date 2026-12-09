@@ -217,6 +217,16 @@ impl Router {
     // Snapshots pushed in by `onebridge`
     // -----------------------------------------------------------------------------------------
 
+    /// The proxy URL the live snapshot holds for one account; the resolved egress a request
+    /// will use right now.
+    pub fn account_proxy(&self, id: &AccountId) -> Option<String> {
+        self.accounts
+            .load()
+            .by_id
+            .get(id)
+            .and_then(|runtime| runtime.account().proxy_url.clone())
+    }
+
     /// Replace the account list. Runtime gates of accounts that still exist (cooldowns, quota
     /// tokens, TTFT EWMA) survive; the store stays the source of truth for status and fields.
     pub fn set_accounts(&self, accounts: Vec<Account>) {
