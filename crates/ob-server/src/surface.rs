@@ -2706,6 +2706,27 @@ impl Surface {
                     // Command Code: the same check, model seeding and dedupe as a pasted key
                     // (`verify_and_upsert`), keyed by the Command Code user id.
                     if provider_id == "commandcode" {
+                        // A key pasted earlier under this name belongs to an unknown user; it
+                        // is not overwritten and no second row is made.
+                        if self
+                            .inner
+                            .store
+                            .account_name_conflict(&provider_id, &name, Some(&credential.identity))
+                            .unwrap_or(false)
+                        {
+                            self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some((
+                                    "account_name_taken".into(),
+                                    format!(
+                                        "an account named `{name}` already holds another Command Code key; to replace that key, sign in again from that account, or choose another label"
+                                    ),
+                                )),
+                            );
+                            return;
+                        }
                         self.note_login_identity(&id, &credential.identity, false);
                         let outcome = self
                             .verify_and_upsert(AccountVerify {

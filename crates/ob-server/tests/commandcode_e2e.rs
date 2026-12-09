@@ -802,3 +802,30 @@ async fn a_re_login_as_a_user_another_account_holds_is_refused() {
         "unchanged"
     );
 }
+
+/// Review finding 3: a first login whose label is the name of a key pasted earlier ends
+/// with a clear code and no second row, not a generic internal_error.
+#[tokio::test]
+async fn a_first_login_named_like_a_pasted_account_fails_clearly_without_a_duplicate() {
+    let upstream = FakeUpstream::start(login_fixtures()).await.unwrap();
+    let harness = harness(provider(&upstream)).await;
+    let pasted = paste_key(&harness, "cc", "user_pasted_bare_key_0012").await;
+    let clash = sign_in_with(
+        &harness,
+        json!({"provider": "commandcode", "label": "cc"}),
+        |_| format!("apiKey={LOGIN_KEY}&userId=u_42"),
+    )
+    .await;
+    assert_eq!(clash["state"], "failed", "{clash}");
+    assert_eq!(clash["error"]["code"], "account_name_taken", "{clash}");
+    assert!(
+        clash["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("sign in again from that account"),
+        "{clash}"
+    );
+    let accounts = commandcode_accounts(&harness).await;
+    assert_eq!(accounts.len(), 1, "{accounts:?}");
+    assert_eq!(accounts[0]["id"], pasted.as_str());
+}
