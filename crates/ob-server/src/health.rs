@@ -94,7 +94,7 @@ pub async fn sweep(surface: &Surface, provider: Option<&str>) -> Result<Value, A
     let mut todo: HashMap<String, Vec<String>> = HashMap::new();
     let mut passed = 0usize;
     for row in surface.store().list_models(provider)? {
-        if row.state == "gone" || !live.contains(&row.provider) {
+        if !row.offered() || !live.contains(&row.provider) {
             continue;
         }
         if proven.contains(&(row.provider.clone(), row.id.clone())) {

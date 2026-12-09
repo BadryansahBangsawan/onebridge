@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, Play, X } from "lucide-react";
+import { Check, Copy, Play, RotateCcw, Trash2, X } from "lucide-react";
 import { useState } from "react";
 import type { ModelWithOverride } from "../../lib/adminExtras";
 import {
@@ -48,6 +48,9 @@ export function ModelInspector({
   testing,
   onRunTest,
   onClose,
+  onRemove,
+  onRestore,
+  restoring = false,
 }: {
   model: ModelWithOverride | null;
   providerDisplay: string;
@@ -65,6 +68,10 @@ export function ModelInspector({
   testing: boolean;
   onRunTest: (modelId: string, opts?: { account_id?: string; prompt?: string }) => void;
   onClose?: () => void;
+  /** Opens the page's remove confirmation for this model. */
+  onRemove?: () => void;
+  onRestore?: () => void;
+  restoring?: boolean;
 }) {
   const qc = useQueryClient();
   const { state: copyState, copy } = useCopy();
@@ -423,6 +430,30 @@ export function ModelInspector({
           </div>
         )}
       </motion.div>
+
+      {model.removed
+        ? onRestore && (
+            <div className="flex items-center justify-between gap-3 rounded-xl bg-panel-2 px-3 py-2.5">
+              <p className="min-w-0 text-xs text-fg-2">Removed. Not listed and not routed.</p>
+              <Button size="sm" onClick={onRestore} disabled={restoring} busy={restoring}>
+                <RotateCcw size={13} />
+                {restoring ? "Restoring…" : "Restore"}
+              </Button>
+            </div>
+          )
+        : onRemove && (
+            <div className="flex justify-end">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={onRemove}
+                className="text-fg-3 hover:bg-bad/10 hover:text-bad"
+              >
+                <Trash2 size={13} />
+                Remove model
+              </Button>
+            </div>
+          )}
     </section>
   );
 }

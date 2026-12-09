@@ -249,6 +249,40 @@ pub(crate) async fn delete_model_override(
     empty(ctx.surface.delete_model_override(&provider, &model))
 }
 
+pub(crate) async fn remove_model(
+    State(ctx): State<Ctx>,
+    Path((provider, model)): Path<(String, String)>,
+) -> Response {
+    empty(ctx.surface.remove_model(&provider, &model))
+}
+
+pub(crate) async fn restore_model(
+    State(ctx): State<Ctx>,
+    Path((provider, model)): Path<(String, String)>,
+) -> Response {
+    let restored = ctx.surface.restore_model(&provider, &model);
+    if restored.is_ok() {
+        // A restored model is unchecked; check it now instead of at the next sweep.
+        let surface = ctx.surface.clone();
+        tokio::spawn(async move {
+            if let Err(error) = crate::health::sweep(&surface, Some(&provider)).await {
+                tracing::warn!(error = %error.message, "model health sweep after a restore failed");
+            }
+        });
+    }
+    empty(restored)
+}
+
+pub(crate) async fn remove_gone_models(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<SyncBody>,
+) -> Response {
+    result(
+        ctx.surface.remove_gone_models(body.provider.as_deref()),
+        false,
+    )
+}
+
 pub(crate) async fn sync_models(
     State(ctx): State<Ctx>,
     AdminJson(body): AdminJson<SyncBody>,

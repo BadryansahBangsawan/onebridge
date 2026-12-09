@@ -740,6 +740,7 @@ impl Surface {
         router.set_combos(combos);
         router.set_gone_models(self.gone_models()?);
         router.set_hidden_models(self.hidden_models()?);
+        router.set_removed_models(self.removed_models()?);
         crate::auto::push_into_router(&self.inner.store, router)?;
         Ok(())
     }
@@ -756,7 +757,7 @@ impl Surface {
             .store
             .list_models(None)?
             .into_iter()
-            .filter(|row| row.state == "gone")
+            .filter(|row| !row.offered())
             .map(|row| (row.provider, row.id))
             .collect())
     }
@@ -768,7 +769,7 @@ impl Surface {
             .store
             .list_models(None)?
             .into_iter()
-            .filter(|row| row.state != "gone" && !row.listed)
+            .filter(|row| row.offered() && !row.listed)
             .map(|row| (row.provider, row.id))
             .collect())
     }
@@ -777,7 +778,19 @@ impl Surface {
         let router = self.router();
         router.set_gone_models(self.gone_models()?);
         router.set_hidden_models(self.hidden_models()?);
+        router.set_removed_models(self.removed_models()?);
         Ok(())
+    }
+
+    fn removed_models(&self) -> Result<Vec<(String, String)>, ApiError> {
+        Ok(self
+            .inner
+            .store
+            .list_models(None)?
+            .into_iter()
+            .filter(|row| row.state == "removed")
+            .map(|row| (row.provider, row.id))
+            .collect())
     }
 
     /// Pushes the `gone` and hidden sets after a health sweep.
@@ -1222,7 +1235,7 @@ impl Surface {
         }
         let model_count = models
             .iter()
-            .filter(|row| row.provider == id && row.state != "gone")
+            .filter(|row| row.provider == id && row.offered())
             .count();
         let mut stats_24h = stats.cloned().unwrap_or_else(|| {
             json!({
@@ -2833,6 +2846,58 @@ impl Surface {
         let catalog = self.inner.store.router_models(provider)?;
         self.router().set_catalog(provider, catalog);
         self.refresh_gone_models()?;
+        Ok(())
+    }
+
+    /// Removes a model (docs/specs/remove-model.md): it leaves the router catalog and the public
+    /// lists at once, and no catalog sync brings it back until it is restored.
+    pub fn remove_model(&self, provider: &str, model: &str) -> Result<(), ApiError> {
+        if !self.provider_known(provider) || !self.inner.store.remove_model(provider, model)? {
+            return Err(ApiError::not_found(format!("{provider}/{model}")));
+        }
+        self.router()
+            .set_catalog(provider, self.inner.store.router_models(provider)?);
+        self.refresh_gone_models()?;
+        self.publish_event(
+            "model.removed",
+            format!("model {provider}/{model} removed"),
+            json!({"provider": provider, "model": model}),
+        );
+        Ok(())
+    }
+
+    /// Removes every `gone` model, of one provider or all. Returns `{removed}`.
+    pub fn remove_gone_models(&self, provider: Option<&str>) -> Result<Value, ApiError> {
+        if provider.is_some_and(|provider| !self.provider_known(provider)) {
+            return Err(ApiError::not_found(provider.unwrap_or_default()));
+        }
+        let removed = self.inner.store.remove_gone_models(provider)?;
+        // Gone models were already out of the router catalog; only the sets move.
+        self.refresh_gone_models()?;
+        if removed > 0 {
+            self.publish_event(
+                "model.removed",
+                format!("{removed} gone model(s) removed"),
+                json!({"provider": provider, "removed": removed}),
+            );
+        }
+        Ok(json!({"removed": removed}))
+    }
+
+    /// Restores a removed model: `new` (hidden until a health check passes) while the upstream
+    /// still offers it, else `gone`.
+    pub fn restore_model(&self, provider: &str, model: &str) -> Result<(), ApiError> {
+        if !self.provider_known(provider) || !self.inner.store.restore_model(provider, model)? {
+            return Err(ApiError::not_found(format!("{provider}/{model}")));
+        }
+        self.router()
+            .set_catalog(provider, self.inner.store.router_models(provider)?);
+        self.refresh_gone_models()?;
+        self.publish_event(
+            "model.restored",
+            format!("model {provider}/{model} restored"),
+            json!({"provider": provider, "model": model}),
+        );
         Ok(())
     }
 
@@ -4665,7 +4730,7 @@ impl Surface {
             .list_models(Some(provider))
             .ok()?
             .into_iter()
-            .filter(|row| row.state != "gone")
+            .filter(ob_store::ModelRow::offered)
             .collect();
         let pick = |test: &dyn Fn(&ob_store::ModelRow) -> bool| {
             models
@@ -5451,12 +5516,13 @@ pub fn model_json(row: &ob_store::ModelRow) -> Value {
         "status": model_status(row),
         "new": row.state == "new",
         "gone": row.state == "gone",
+        "removed": row.state == "removed",
         "overridden": row.overridden,
         "last_seen_ms": row.last_seen_at_ms,
         "health": row.health,
         "health_reason": row.health_reason,
         "health_checked_ms": row.health_checked_at_ms,
-        "listed": row.listed && row.state != "gone",
+        "listed": row.listed && row.offered(),
     })
 }
 
@@ -5481,7 +5547,7 @@ pub fn caps_json(caps: &ob_core::Caps) -> Value {
 }
 
 fn model_status(row: &ob_store::ModelRow) -> &'static str {
-    if row.state == "gone" { "down" } else { "ok" }
+    if row.offered() { "ok" } else { "down" }
 }
 
 /// Readiness numbers behind one provider's health. The admin JSON and `provider.health`

@@ -155,7 +155,7 @@ fn select_models(
     let mut selected: Vec<JobModel> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for row in rows {
-        if row.state == "gone" {
+        if !row.offered() {
             continue;
         }
         if provider.is_some_and(|provider| provider != row.provider) {

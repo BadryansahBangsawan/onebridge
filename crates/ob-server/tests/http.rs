@@ -7032,3 +7032,144 @@ async fn a_headless_host_signs_in_from_any_browser_with_a_pasted_address() {
     assert_eq!(accounts.as_array().unwrap().len(), 1);
     assert_eq!(accounts[0]["name"], "remote");
 }
+
+/// docs/specs/remove-model.md: removing a model takes it out of `/v1/models` and routing
+/// (404 `model_not_found`), a catalog sync does not bring it back, and restore makes it `new`.
+#[tokio::test]
+async fn a_removed_model_leaves_lists_and_routing_until_restored() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    sweep(&harness).await;
+    let listed = |value: &Value| {
+        value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == "fake/model")
+    };
+    let req = authorized(request(Method::GET, "/v1/models"), &harness.token);
+    let (_, _, body) = call(&harness.router, req).await;
+    assert!(listed(&serde_json::from_slice(&body).unwrap()));
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::DELETE,
+        "/api/admin/models/fake/model",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    let (status, _) = admin_call(
+        &harness,
+        Method::DELETE,
+        "/api/admin/models/fake/nope",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let req = authorized(request(Method::GET, "/v1/models"), &harness.token);
+    let (_, _, body) = call(&harness.router, req).await;
+    assert!(!listed(&serde_json::from_slice(&body).unwrap()));
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("model_not_found"), "{body}");
+
+    // The upstream still offers it: a sync keeps the tombstone.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/models/sync",
+        Some(&json!({"provider": "fake"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (_, models) = admin_call(&harness, Method::GET, "/api/admin/models", None).await;
+    let row = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["upstream_id"] == "model")
+        .cloned()
+        .unwrap();
+    assert_eq!(row["removed"], true, "{row}");
+    assert_eq!(row["listed"], false, "{row}");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/models/fake/model/restore",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    let (_, models) = admin_call(&harness, Method::GET, "/api/admin/models", None).await;
+    let row = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["upstream_id"] == "model")
+        .cloned()
+        .unwrap();
+    assert_eq!(row["removed"], false, "{row}");
+    assert_eq!(row["new"], true, "{row}");
+    sweep(&harness).await;
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn remove_gone_clears_the_models_the_upstream_dropped() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let old = |id: &str| ob_core::Model {
+        id: id.to_string(),
+        display: None,
+        context: None,
+        caps: ob_core::Caps::default(),
+    };
+    let current = old("model");
+    harness
+        .store
+        .sync_models("fake", &[current.clone(), old("old-a"), old("old-b")])
+        .unwrap();
+    for _ in 0..2 {
+        harness
+            .store
+            .sync_models("fake", std::slice::from_ref(&current))
+            .unwrap();
+    }
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/models/remove-gone",
+        Some(&json!({"provider": "fake"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["removed"], 2, "{value}");
+    let (_, models) = admin_call(&harness, Method::GET, "/api/admin/models", None).await;
+    let removed: Vec<&str> = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["removed"] == true)
+        .filter_map(|row| row["upstream_id"].as_str())
+        .collect();
+    assert_eq!(removed, vec!["old-a", "old-b"], "{models}");
+}

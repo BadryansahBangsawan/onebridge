@@ -62,6 +62,28 @@ describe("adminExtras", () => {
     );
   });
 
+  it("removes, restores and bulk-removes gone models by provider and upstream id", async () => {
+    const spy = mockFetch(204);
+    await adminExtras.models.remove("commandcode", "thinkingmachines/inkling-2-small");
+    expect(spy).toHaveBeenLastCalledWith(
+      "/api/admin/models/commandcode/thinkingmachines%2Finkling-2-small",
+      expect.objectContaining({ method: "DELETE" }),
+    );
+    await adminExtras.models.restore("commandcode", "thinkingmachines/inkling-2-small");
+    expect(spy).toHaveBeenLastCalledWith(
+      "/api/admin/models/commandcode/thinkingmachines%2Finkling-2-small/restore",
+      expect.objectContaining({ method: "POST" }),
+    );
+    spy.mockRestore();
+    const bulk = mockFetch(200, { removed: 111 });
+    const res = await adminExtras.models.removeGone("commandcode");
+    expect(res.removed).toBe(111);
+    expect(bulk).toHaveBeenLastCalledWith(
+      "/api/admin/models/remove-gone",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ provider: "commandcode" }) }),
+    );
+  });
+
   it("POSTs key rotate and returns the new key and one-time token", async () => {
     const spy = mockFetch(200, {
       key: {

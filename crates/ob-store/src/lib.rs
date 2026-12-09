@@ -177,7 +177,7 @@ pub struct ModelRow {
     pub display: Option<String>,
     pub context: Option<u32>,
     pub caps: Caps,
-    /// `new`, `active` or `gone`.
+    /// `new`, `active`, `gone`, or `removed` (the owner removed it; a tombstone no sync undoes).
     pub state: String,
     pub first_seen_at_ms: i64,
     pub last_seen_at_ms: i64,
@@ -193,6 +193,14 @@ pub struct ModelRow {
     pub health_fails: u32,
     /// Shown in the public model lists. The dashboard lists every row either way.
     pub listed: bool,
+}
+
+impl ModelRow {
+    /// Offered to clients and the router: neither `gone` from the upstream catalog nor
+    /// `removed` by the owner.
+    pub fn offered(&self) -> bool {
+        self.state != "gone" && self.state != "removed"
+    }
 }
 
 /// One health-sweep verdict for a model (PRD §5.6.2). A model that was not checked (rate
@@ -1265,7 +1273,8 @@ impl Store {
                 }
                 let missed = missed.saturating_add(1);
                 let mut next = state.as_str();
-                if missed >= 2 && state != "gone" {
+                // A removed model keeps its tombstone; only the miss count moves.
+                if missed >= 2 && state != "gone" && state != "removed" {
                     next = "gone";
                     outcome.removed += 1;
                     // The catalog dropped it: a hard answer, hidden at once; it needs a
@@ -1567,12 +1576,74 @@ impl Store {
         })
     }
 
-    /// Catalog as the router publishes it: models that are not `gone`.
+    /// Removes a model (docs/specs/remove-model.md): state `removed`, unlisted, its override and
+    /// every account's selection of it dropped. Returns whether the model exists; removing a
+    /// removed model again is a no-op that still returns `true`.
+    pub fn remove_model(&self, provider: &str, model: &str) -> Result<bool> {
+        let provider = provider.to_string();
+        let model = model.to_string();
+        self.write(move |conn| {
+            let found = conn.execute(
+                "UPDATE models SET state = 'removed', listed = 0 WHERE provider = ?1 AND id = ?2",
+                params![provider, model],
+            )? > 0;
+            if found {
+                drop_model_links(conn, &provider, &model)?;
+            }
+            Ok(found)
+        })
+    }
+
+    /// Removes every `gone` model, of one provider or all. Returns how many were removed.
+    pub fn remove_gone_models(&self, provider: Option<&str>) -> Result<usize> {
+        let provider = provider.map(str::to_string);
+        self.write(move |conn| {
+            let gone: Vec<(String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT provider, id FROM models
+                     WHERE state = 'gone' AND (?1 IS NULL OR provider = ?1)",
+                )?;
+                let rows = stmt.query_map(params![provider], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (provider, model) in &gone {
+                conn.execute(
+                    "UPDATE models SET state = 'removed', listed = 0
+                     WHERE provider = ?1 AND id = ?2",
+                    params![provider, model],
+                )?;
+                drop_model_links(conn, provider, model)?;
+            }
+            Ok(gone.len())
+        })
+    }
+
+    /// Restores a removed model: `new` (unchecked, so hidden until a health check passes) when
+    /// the last catalog sync still offered it, else `gone`. Returns whether it was removed.
+    pub fn restore_model(&self, provider: &str, model: &str) -> Result<bool> {
+        let provider = provider.to_string();
+        let model = model.to_string();
+        self.write(move |conn| {
+            Ok(conn.execute(
+                "UPDATE models SET
+                     state = CASE WHEN missed_syncs = 0 THEN 'new' ELSE 'gone' END,
+                     health = CASE WHEN missed_syncs = 0 THEN 'unknown' ELSE 'unhealthy' END,
+                     health_reason = CASE WHEN missed_syncs = 0 THEN NULL ELSE 'gone' END,
+                     health_fails = 0, listed = 0
+                 WHERE provider = ?1 AND id = ?2 AND state = 'removed'",
+                params![provider, model],
+            )? > 0)
+        })
+    }
+
+    /// Catalog as the router publishes it: models that are neither `gone` nor `removed`.
     pub fn router_models(&self, provider: &str) -> Result<Vec<Model>> {
         Ok(self
             .list_models(Some(provider))?
             .into_iter()
-            .filter(|row| row.state != "gone")
+            .filter(ModelRow::offered)
             .map(|row| Model {
                 id: row.id,
                 display: row.display,
@@ -3443,4 +3514,18 @@ fn hint(secret: &Option<Secret>) -> String {
     let text = String::from_utf8_lossy(secret.expose());
     let chars: Vec<char> = text.chars().collect();
     chars[chars.len().saturating_sub(4)..].iter().collect()
+}
+
+/// A removed model's override and every account's selection of it.
+fn drop_model_links(conn: &Connection, provider: &str, model: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM model_overrides WHERE provider = ?1 AND id = ?2",
+        params![provider, model],
+    )?;
+    conn.execute(
+        "DELETE FROM account_models
+         WHERE model = ?2 AND account_id IN (SELECT id FROM accounts WHERE provider = ?1)",
+        params![provider, model],
+    )?;
+    Ok(())
 }

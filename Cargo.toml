@@ -12,7 +12,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.1.18"
+version = "0.1.19"
 license = "LicenseRef-Proprietary"
 publish = false
 rust-version = "1.100"

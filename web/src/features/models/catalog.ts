@@ -4,13 +4,23 @@ import type { Tone } from "../../ui/Pill";
 
 export type Capability = "tools" | "vision" | "reasoning";
 
+/** `""` is every model the owner kept; `removed` is the restore list (docs/specs/remove-model.md). */
+export type StateFilter = "" | "gone" | "removed";
+
 export interface ModelView {
   search: string;
   provider: string;
   capability: "" | Capability;
+  state: StateFilter;
 }
 
-export const EMPTY_MODEL_VIEW: ModelView = { search: "", provider: "", capability: "" };
+export const EMPTY_MODEL_VIEW: ModelView = { search: "", provider: "", capability: "", state: "" };
+
+export function matchesState(m: Model, state: StateFilter): boolean {
+  if (state === "removed") return m.removed === true;
+  if (m.removed) return false;
+  return state !== "gone" || m.gone;
+}
 
 export function providerTabs(models: Model[]): { provider: string; count: number }[] {
   const map = new Map<string, number>();
@@ -28,6 +38,7 @@ export function filterModels(models: Model[], view: ModelView): Model[] {
   const q = view.search.trim().toLowerCase();
   return models.filter(
     (m) =>
+      matchesState(m, view.state) &&
       (!view.provider || m.provider === view.provider) &&
       (!view.capability || matchesCapability(m, view.capability)) &&
       (!q ||
@@ -69,6 +80,7 @@ const STATE: Record<Model["status"], { label: string; tone: Tone }> = {
  * health sweep keeps out of `/v1/models` is not "Ready": it reads by its last check.
  */
 export function modelState(m: Model): { label: string; tone: Tone } {
+  if (m.removed) return { label: "Removed", tone: "neutral" };
   if (m.gone) return { label: "Gone", tone: "bad" };
   if (m.status !== "ok" || m.listed !== false) return STATE[m.status];
   return m.health === "unhealthy"
