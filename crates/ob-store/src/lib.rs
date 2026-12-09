@@ -218,6 +218,11 @@ pub enum ModelHealth {
 /// Consecutive failed sweeps that hide a listed model.
 pub const HIDE_AFTER_FAILS: u32 = 2;
 
+/// How many of the newest events the latency split reads at most, so a provider filter that
+/// matches few rows never walks the whole events table (review fix 5). A rare provider may
+/// then show fewer samples than asked for.
+pub const TIMED_COMMIT_SCAN: u32 = 20_000;
+
 /// One manual model override (PRD §5.6.2). The presence of the row is what `overridden`
 /// reports; a NULL display/context or a null cap value clears that field.
 #[derive(Clone, Debug, Default)]
@@ -2374,13 +2379,16 @@ impl Store {
         let limit = i64::from(limit.min(1000));
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
+                // The inner scan walks the `events_ts` index backwards (the rowid `id` is part
+                // of it) and stops after `TIMED_COMMIT_SCAN` rows.
                 "SELECT ts, level, kind, provider, account_id, request_id, message, data
-                 FROM events
+                 FROM (SELECT * FROM events ORDER BY ts DESC, id DESC LIMIT ?3)
                  WHERE kind = 'request.commit' AND data LIKE '%\"route_ms\"%'
                    AND (?1 IS NULL OR provider = ?1)
                  ORDER BY ts DESC, id DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![provider, limit], |row| {
+            let scan = i64::from(TIMED_COMMIT_SCAN);
+            let rows = stmt.query_map(params![provider, limit, scan], |row| {
                 let level: String = row.get(1)?;
                 let data: String = row.get(7)?;
                 Ok(Event {
