@@ -107,6 +107,8 @@ export function AccountsPage() {
   const managing = managingId ? (all.find((a) => a.id === managingId) ?? null) : null;
   const kindFor = (providerId: string): string | undefined =>
     providers.data ? (providerKindFor(providerId, providers.data) ?? "") : undefined;
+  const profileFor = (providerId: string) =>
+    providers.data?.find((p) => p.id === providerId)?.profile ?? null;
   const filtered = filterAccounts(all, view);
   const current = paginate(filtered, page, ACCOUNTS_PAGE_SIZE);
   const tabs = providerCounts(all);
@@ -508,6 +510,7 @@ export function AccountsPage() {
                     <AccountCard
                       account={a}
                       providerKind={kindFor(a.provider)}
+                      providerProfile={profileFor(a.provider)}
                       now={now}
                       selected={selected.has(a.id)}
                       onSelect={(next) => toggle(a.id, next)}

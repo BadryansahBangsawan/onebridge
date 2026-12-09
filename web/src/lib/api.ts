@@ -11,6 +11,8 @@ export interface Capabilities {
   api_base: string;
   /** Short host label (from ONEBRIDGE_HOST_NAME or OS hostname), e.g. "mac" / "bbserver". */
   host_name?: string;
+  /** Provider kinds that support interactive login flows on this host (e.g. "commandcode"). */
+  login_providers?: string[];
 }
 
 export type Scope =
@@ -55,6 +57,28 @@ export interface ProviderStats24h {
   ttft_p50_ms: number | null;
 }
 
+export type AvatarTemplateId =
+  | "neko"
+  | "kitsune"
+  | "usagi"
+  | "kuma"
+  | "kero"
+  | "robo"
+  | "hantu"
+  | "slime"
+  | "tako"
+  | "fukuro"
+  | "kumo"
+  | "saboten";
+
+export type AvatarKind = "letter" | AvatarTemplateId | "upload";
+
+export interface ProviderProfile {
+  avatar: AvatarKind;
+  color: string | null;
+  image_url: string | null;
+}
+
 export interface Provider {
   id: string;
   kind: string;
@@ -75,6 +99,7 @@ export interface Provider {
   removable: boolean;
   /** 24-hour request stats (excluding benchmark traffic). */
   stats_24h?: ProviderStats24h;
+  profile?: ProviderProfile;
 }
 
 export interface NewProvider {
@@ -95,6 +120,7 @@ export interface ProviderPatch {
   gates?: Partial<Gates>;
   settings?: Record<string, unknown>;
   display?: string;
+  profile?: { avatar: AvatarKind; color: string | null };
 }
 
 export type AccountStatus =
@@ -138,6 +164,8 @@ export interface Account {
   secret_hint: string;
   /** Mac only: the provider leaves this account alone while the agy CLI uses it. */
   linked_to_agy?: boolean;
+  /** Optional per-account egress route override id; null/absent uses the provider's route. */
+  egress_route?: string | null;
   last_used_ms?: number;
   created_at_ms: number;
 }
@@ -170,6 +198,8 @@ export interface AccountPatch {
   models?: string[];
   /** FreePi only: per-account ad reporting toggle (provider setting stays the default). */
   auto_ad?: boolean;
+  /** Optional per-account egress route override id; null clears to provider default. */
+  egress_route?: string | null;
 }
 
 /** A capability as the provider reported it; `unknown` is never treated as support. */
@@ -638,6 +668,24 @@ export interface NewPeer {
   cf_client_secret?: string;
 }
 
+export interface EgressRouteUsage {
+  provider: string;
+  accounts: number;
+}
+
+export interface EgressRoute {
+  id: string;
+  name: string;
+  kind: "direct" | "tunnel" | "proxy";
+  status: "ok" | "down" | "unknown";
+  exit_ip_hint: string | null;
+  handshake_ms: number | null;
+  checked_at: number | null;
+  error: string | null;
+  proxy_url_hint: string | null;
+  used_by: EgressRouteUsage[];
+}
+
 export interface PeerTest {
   ok: boolean;
   latency_ms?: number;
@@ -722,9 +770,17 @@ export async function request<T>(
   opts: { local?: boolean } = {},
 ): Promise<T> {
   const target = opts.local ? path : adminPath(path);
-  const init: RequestInit = { method, credentials: "same-origin", headers: { accept: "application/json" } };
+  const init: RequestInit = {
+    method,
+    credentials: "same-origin",
+    headers: { accept: "application/json", "x-requested-with": "onebridge" },
+  };
   if (body !== undefined) {
-    init.headers = { accept: "application/json", "content-type": "application/json" };
+    init.headers = {
+      accept: "application/json",
+      "content-type": "application/json",
+      "x-requested-with": "onebridge",
+    };
     init.body = JSON.stringify(body);
   }
   let res: Response;
@@ -803,6 +859,9 @@ export const api = {
     probe: (id: string) => request<Account>("POST", `/api/admin/accounts/${enc(id)}/probe`),
     rotate: (id: string) => request<Account>("POST", `/api/admin/accounts/${enc(id)}/rotate`),
     resetSession: (id: string) => request<void>("POST", `/api/admin/accounts/${enc(id)}/reset-session`),
+  },
+  egress: {
+    routes: () => request<EgressRoute[]>("GET", "/api/admin/egress/routes"),
   },
   loginFlows: {
     start: (body: {

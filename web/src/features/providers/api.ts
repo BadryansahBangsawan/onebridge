@@ -1,4 +1,6 @@
 import {
+  ApiError,
+  adminPath,
   type Gates,
   type NewProvider,
   type Provider,
@@ -45,10 +47,48 @@ export interface TestConnectionResponse {
   error: string | null;
 }
 
+export async function uploadProviderAvatar(id: string, file: File): Promise<ProviderV3> {
+  const target = adminPath(`/api/admin/providers/${encodeURIComponent(id)}/avatar`);
+  let res: Response;
+  try {
+    res = await fetch(target, {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: {
+        accept: "application/json",
+        "content-type": file.type || "application/octet-stream",
+        "x-requested-with": "onebridge",
+      },
+      body: file,
+    });
+  } catch {
+    throw new ApiError(0, "network", "Can't reach OneBridge. Check that the service is running.");
+  }
+  const text = await res.text();
+  let json: unknown;
+  try {
+    json = text ? JSON.parse(text) : undefined;
+  } catch {
+    json = undefined;
+  }
+  if (res.ok) return json as ProviderV3;
+  const retry = Number(res.headers.get("retry-after"));
+  const envelope = (json as { error?: { message?: string; code?: string } } | undefined)?.error;
+  throw new ApiError(
+    res.status,
+    envelope?.code ?? `http_${res.status}`,
+    envelope?.message ?? `OneBridge answered ${res.status} ${res.statusText}`.trim(),
+    Number.isFinite(retry) && retry > 0 ? retry : null,
+  );
+}
+
 export const providersApi = {
   create: (body: NewProviderV3) => request<ProviderV3>("POST", "/api/admin/providers", body),
   update: (id: string, patch: ProviderPatchV3) =>
     request<ProviderV3>("PATCH", `/api/admin/providers/${encodeURIComponent(id)}`, patch),
+  uploadAvatar: uploadProviderAvatar,
+  deleteAvatar: (id: string) =>
+    request<ProviderV3>("DELETE", `/api/admin/providers/${encodeURIComponent(id)}/avatar`),
   testConnection: (body: NewProviderV3) =>
     request<TestConnectionResponse>("POST", "/api/admin/providers/test-connection", body),
 };

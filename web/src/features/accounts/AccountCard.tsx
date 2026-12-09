@@ -1,5 +1,5 @@
 import { AlertTriangle, Check, Clock, MoreHorizontal } from "lucide-react";
-import type { Account } from "../../lib/api";
+import type { Account, ProviderProfile } from "../../lib/api";
 import {
   accountSecondary,
   accountTitle,
@@ -40,6 +40,7 @@ function shortQuotaLabel(bucket: string, group?: string): string {
 export function AccountCard({
   account,
   providerKind,
+  providerProfile,
   selected,
   onSelect,
   onManage,
@@ -53,6 +54,7 @@ export function AccountCard({
 }: {
   account: Account;
   providerKind?: string;
+  providerProfile?: ProviderProfile | null;
   selected: boolean;
   onSelect: (next: boolean) => void;
   onManage: () => void;
@@ -116,7 +118,7 @@ export function AccountCard({
         }`}
       >
         <div className="flex items-center gap-3">
-          <ProviderLogo kind={a.provider} name={accountTitle(a)} size={36} />
+          <ProviderLogo kind={a.provider} name={accountTitle(a)} profile={providerProfile} size={36} />
           <div className="min-w-0 flex-1">
             <p className="truncate text-[14.5px] leading-tight font-semibold text-fg">{accountTitle(a)}</p>
             <p className="mt-0.5 truncate text-xs text-fg-3">{accountSecondary(a)}</p>
