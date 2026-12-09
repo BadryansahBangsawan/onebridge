@@ -994,6 +994,19 @@ struct FreepiSessionReset {
     provider_proxy: Option<String>,
 }
 
+impl FreepiSessionReset {
+    /// `direct` is the store's sentinel, not a URL: a reset for a direct account must not
+    /// hand it to reqwest (which would retry it as `http://direct`) nor fall back to the
+    /// provider proxy. Only an explicit proxy or, with no account value, the provider one.
+    fn proxy(&self, account: &Account) -> Option<String> {
+        match account.proxy_url.as_deref() {
+            Some("direct") => None,
+            Some(url) if !url.trim().is_empty() => Some(url.trim().to_string()),
+            _ => self.provider_proxy.clone(),
+        }
+    }
+}
+
 impl SessionReset for FreepiSessionReset {
     fn reset<'a>(
         &'a self,
@@ -1001,10 +1014,7 @@ impl SessionReset for FreepiSessionReset {
     ) -> BoxFuture<'a, std::result::Result<(), ChatError>> {
         Box::pin(async move {
             let opts = ob_core::http::HttpOpts {
-                proxy: account
-                    .proxy_url
-                    .clone()
-                    .or_else(|| self.provider_proxy.clone()),
+                proxy: self.proxy(account),
                 ..ob_core::http::HttpOpts::default()
             };
             let client = ob_core::http::client(&opts).map_err(ob_core::http::from_reqwest_error)?;
@@ -1553,6 +1563,49 @@ mod tests {
             AntigravityImport
                 .inspect("antigravity", &Secret::new(b"{}".to_vec()))
                 .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod freepi_reset_tests {
+    use super::FreepiSessionReset;
+    use ob_core::{Account, AccountId, AccountStatus, Secret};
+
+    fn account(proxy: Option<&str>) -> Account {
+        Account {
+            id: AccountId("acc_test".to_string()),
+            provider: "freepi".to_string(),
+            name: "one".to_string(),
+            label: None,
+            group: None,
+            plan: None,
+            priority: 0,
+            status: AccountStatus::Active,
+            proxy_url: proxy.map(str::to_string),
+            secret: Secret::new(b"x".to_vec()),
+            meta: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn a_direct_account_never_sends_the_sentinel_as_a_proxy() {
+        let reset = FreepiSessionReset {
+            base_url: "http://127.0.0.1:1".to_string(),
+            provider_proxy: Some("http://127.0.0.1:8080".to_string()),
+        };
+        assert_eq!(
+            reset.proxy(&account(Some("direct"))),
+            None,
+            "direct means no proxy, not the provider's"
+        );
+        assert_eq!(
+            reset.proxy(&account(Some("socks5h://127.0.0.1:1080"))),
+            Some("socks5h://127.0.0.1:1080".to_string())
+        );
+        assert_eq!(
+            reset.proxy(&account(None)),
+            Some("http://127.0.0.1:8080".to_string())
         );
     }
 }
