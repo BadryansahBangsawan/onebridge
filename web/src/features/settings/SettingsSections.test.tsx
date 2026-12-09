@@ -590,4 +590,81 @@ describe("Settings sections", () => {
     expect(await screen.findAllByRole("heading", { name: "This host" })).toHaveLength(1);
     expect(screen.getAllByRole("heading", { name: "Import from old bridges" })).toHaveLength(1);
   });
+
+  it("offers Add tunnel when empty, shows share takeover warning, handles 400 keeping input, and PUTs share-20183", async () => {
+    let tunnels: Array<Record<string, unknown>> = [];
+    const putCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    let failFirst = true;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+
+      if (url.endsWith("/api/admin/egress/tunnels/share-20183") && method === "PUT") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        putCalls.push({ url, body });
+        if (failFirst) {
+          failFirst = false;
+          return json({ error: { code: "bad_request", message: "SSH host not allowed" } }, 400);
+        }
+        const created = {
+          id: "share-20183",
+          mode: "share",
+          enabled: body.enabled,
+          ssh_host: body.ssh_host,
+          remote_port: body.remote_port,
+          local_port: null,
+          state: "off",
+          since: null,
+          last_drop: null,
+          rtt_ms: null,
+          error: null,
+          route_id: null,
+        };
+        tunnels = [created];
+        return json(created);
+      }
+      if (url.includes("/api/admin/egress/tunnels") && method === "GET") return json(tunnels);
+      if (url.includes("/api/admin/egress/routes") && method === "GET") return json([]);
+      if (url.includes("/api/admin/egress/assignments") && method === "GET") return json([]);
+      if (url.includes("/api/admin/providers")) return json([]);
+      return json([]);
+    });
+
+    wrap(<EgressRoutesSection />);
+
+    const tunnelSection = await screen.findByRole("region", { name: "Device tunnel" });
+    expect(await within(tunnelSection).findByText("No device tunnels configured on this host.")).toBeTruthy();
+
+    fireEvent.click(within(tunnelSection).getByRole("button", { name: /Add tunnel/i }));
+    const dialog = screen.getByRole("dialog", { name: "Add tunnel" });
+
+    // Share mode is default and displays the port-takeover warning.
+    expect(within(dialog).getByText(/takes it over/i)).toBeTruthy();
+
+    fireEvent.change(within(dialog).getByLabelText("SSH host"), { target: { value: "bbserver" } });
+    fireEvent.change(within(dialog).getByLabelText("Remote port"), { target: { value: "20183" } });
+
+    // First submit returns 400 -> error shown inline, inputs kept.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(await within(dialog).findByRole("alert")).toBeTruthy();
+    expect(within(dialog).getByRole("alert").textContent).toMatch(/SSH host not allowed/);
+    expect((within(dialog).getByLabelText("SSH host") as HTMLInputElement).value).toBe("bbserver");
+    expect((within(dialog).getByLabelText("Remote port") as HTMLInputElement).value).toBe("20183");
+
+    // Second submit succeeds -> sends exact body and refetches the tunnel list.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(within(tunnelSection).getByText(/bbserver · port 20183/)).toBeTruthy());
+
+    expect(putCalls).toHaveLength(2);
+    expect(putCalls[1]?.body).toEqual({
+      enabled: false,
+      ssh_host: "bbserver",
+      remote_port: 20183,
+    });
+    // Header Add tunnel button is available once tunnels exist.
+    expect(within(tunnelSection).getByRole("button", { name: /Add tunnel/i })).toBeTruthy();
+  });
 });
