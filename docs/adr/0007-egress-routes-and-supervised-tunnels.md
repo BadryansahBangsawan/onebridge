@@ -36,4 +36,5 @@ The exit IP matters per provider and per host. On bbserver Antigravity starts on
 - The dashboard's Settings → Network tab shows routes with health and exit IP, which route each provider uses, and the tunnels; changes apply to the next request.
 - A `share` tunnel clears a stale `sshd` listener on its remote port before connecting, so it takes over a port another forward holds. The LaunchAgent tunnels must be retired before a supervised tunnel uses the same port.
 - Tunnels are not started automatically after an upgrade; the owner enables each one.
+- Rollout (2026-12-10, v0.1.21): on the Mac, `share-20181` and `use-20183` replaced the two LaunchAgents, which were booted out before each tunnel was enabled.
 - Credentials are verified through the route the account will use, so a login from a host does not leak that host's IP to an upstream that expects another.
