@@ -174,10 +174,8 @@ impl Store {
                 let mut stmt = conn.prepare(
                     "SELECT provider, route_id FROM egress_assignments WHERE source = 'env'",
                 )?;
-                let rows = stmt
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             };
             for (provider, route_id) in assignments {
                 if keep.contains(&provider) {
@@ -191,10 +189,8 @@ impl Store {
             }
             let routes: Vec<String> = {
                 let mut stmt = conn.prepare("SELECT id FROM egress_routes WHERE source = 'env'")?;
-                let rows = stmt
-                    .query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
+                stmt.query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
             };
             for id in routes {
                 let provider = id.strip_prefix("env:").unwrap_or("").to_string();
