@@ -285,6 +285,8 @@ export interface LoginPoll {
   state: LoginState;
   target_peer?: string | null;
   account_id?: string | null;
+  identity?: string | null;
+  identity_bound?: boolean;
   error?: { code: string; message: string } | null;
 }
 

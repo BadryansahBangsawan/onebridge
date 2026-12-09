@@ -1100,6 +1100,15 @@ function formatRedirectError(err: unknown): string {
     if (code === "credential_rejected") {
       return "Command Code rejected that API key. Try signing in again or paste an API key instead.";
     }
+    if (code === "account_name_taken") {
+      return "An account with this name already exists. Use Log in again from that account's menu instead.";
+    }
+    if (code === "identity_mismatch") {
+      return "This account belongs to another Command Code user. Sign in with the same user and try again.";
+    }
+    if (code === "identity_in_use") {
+      return "Another account already holds this Command Code user.";
+    }
     if (code.includes("state") || /state/i.test(err.message)) {
       return "That address is from an older sign-in attempt. Open the current sign-in link and paste the new address.";
     }
@@ -1128,12 +1137,16 @@ function SessionStep({
 }) {
   const [now, setNow] = useState(() => Date.now());
   const [cancelling, setCancelling] = useState(false);
-  const [donePeer, setDonePeer] = useState<string | null | undefined>(undefined);
+  const [doneInfo, setDoneInfo] = useState<{
+    peer: string | null;
+    identity: string | null;
+    identityBound: boolean;
+  } | null>(null);
   const finished = useRef(false);
   const isCommandCode = start.provider === "commandcode";
   const poll = useQuery({
     ...loginPollQuery(start.id, start.interval_ms),
-    enabled: !cancelling && donePeer === undefined,
+    enabled: !cancelling && doneInfo === null,
   });
   const state = poll.data?.state ?? "pending";
 
@@ -1150,7 +1163,11 @@ function SessionStep({
       const peer = poll.data?.target_peer ?? start.target_peer ?? null;
       if (isCommandCode) {
         onInvalidate();
-        setDonePeer(peer);
+        setDoneInfo({
+          peer,
+          identity: poll.data?.identity ?? null,
+          identityBound: Boolean(poll.data?.identity_bound),
+        });
       } else {
         onDone(peer);
       }
@@ -1177,11 +1194,15 @@ function SessionStep({
                       ? "Sign-in already completed"
                       : errCode === "credential_rejected"
                         ? "API key rejected"
-                        : errCode === "peer_unreachable"
-                          ? `Could not reach ${targetHostName}`
-                          : errCode === "peer_rejected"
-                            ? `${targetHostName} rejected the credentials`
-                            : "Sign-in failed";
+                        : errCode === "account_name_taken"
+                          ? "Account name already taken"
+                          : errCode === "identity_in_use"
+                            ? "User already connected"
+                            : errCode === "peer_unreachable"
+                              ? `Could not reach ${targetHostName}`
+                              : errCode === "peer_rejected"
+                                ? `${targetHostName} rejected the credentials`
+                                : "Sign-in failed";
       const mismatchSuffix = "Nothing was changed — sign in with the same account and try again.";
       const detail =
         errCode === "identity_mismatch"
@@ -1203,11 +1224,15 @@ function SessionStep({
                       ? "This sign-in was already completed. Start again if you need a new attempt."
                       : errCode === "credential_rejected"
                         ? "Command Code rejected the key. Try again or paste an API key instead."
-                        : errCode === "peer_unreachable"
-                          ? `Check that ${targetHostName} is online in Settings → Peers and try again.`
-                          : errCode === "peer_rejected"
-                            ? "Try setting a Proxy URL under Proxy and egress, then start again."
-                            : "Start again to get a new code or link."));
+                        : errCode === "account_name_taken"
+                          ? "A pasted-key account already has this name. Use Log in again from that account's menu instead."
+                          : errCode === "identity_in_use"
+                            ? "Another account on OneBridge already holds this Command Code user."
+                            : errCode === "peer_unreachable"
+                              ? `Check that ${targetHostName} is online in Settings → Peers and try again.`
+                              : errCode === "peer_rejected"
+                                ? "Try setting a Proxy URL under Proxy and egress, then start again."
+                                : "Start again to get a new code or link."));
       onEnd({ state, title, detail, openProxy: errCode === "peer_rejected" });
     }
   }, [
@@ -1216,6 +1241,8 @@ function SessionStep({
     poll.data?.error?.code,
     poll.data?.error?.message,
     poll.data?.target_peer,
+    poll.data?.identity,
+    poll.data?.identity_bound,
     start.target_peer,
     targetHostName,
     reloginLabel,
@@ -1242,7 +1269,7 @@ function SessionStep({
     }
   });
 
-  if (donePeer !== undefined) {
+  if (doneInfo !== null) {
     return (
       <div className="flex flex-col gap-4">
         <div
@@ -1253,6 +1280,11 @@ function SessionStep({
             <Check size={16} />
             <h3 className="text-[15px] font-semibold">Account added</h3>
           </div>
+          {reloginLabel && doneInfo.identityBound && doneInfo.identity && (
+            <p className="text-[13px] font-medium text-fg">
+              Now signed in as <span className="font-semibold">{doneInfo.identity}</span>.
+            </p>
+          )}
           <p className="text-[13px] leading-relaxed text-fg-2">
             Command Code is ready on <span className="font-semibold text-fg">{targetHostName}</span>. If this
             user already had an account on OneBridge, its existing API key was replaced.
@@ -1261,7 +1293,7 @@ function SessionStep({
         <div className="flex justify-end">
           <Button
             variant="primary"
-            onClick={() => onDone(donePeer)}
+            onClick={() => onDone(doneInfo.peer)}
             className="h-10 rounded-[12px] px-4 text-sm"
           >
             Done
