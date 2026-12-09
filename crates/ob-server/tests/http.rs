@@ -7892,6 +7892,68 @@ async fn a_route_edit_reaches_the_live_router_without_a_restart() {
 }
 
 #[tokio::test]
+async fn patching_an_account_proxy_after_migration_changes_the_effective_egress() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let mut legacy = account("fake", "legacy", 0, None);
+    legacy.proxy_url = Some("http://127.0.0.1:8080".to_string());
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![legacy],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    harness.store.migrate_legacy_egress().expect("migrate");
+    let account_id = harness.store.list_accounts().expect("accounts")[0]
+        .id
+        .0
+        .clone();
+    let effective = |harness: &Harness| {
+        harness
+            .store
+            .load_accounts()
+            .expect("accounts")
+            .into_iter()
+            .find(|row| row.id.0 == account_id)
+            .expect("account")
+            .proxy_url
+    };
+    assert_eq!(
+        effective(&harness).as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{account_id}"),
+        Some(&json!({"proxy_url": "http://127.0.0.1:9090"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        effective(&harness).as_deref(),
+        Some("http://127.0.0.1:9090"),
+        "a patched proxy must beat the override the migration created"
+    );
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{account_id}"),
+        Some(&json!({"proxy_url": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        effective(&harness),
+        None,
+        "clearing the proxy also drops the migrated override"
+    );
+}
+
+#[tokio::test]
 async fn adding_an_account_verifies_through_the_assigned_route() {
     let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
     let harness = build_harness(

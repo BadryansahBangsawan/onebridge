@@ -2066,6 +2066,7 @@ impl Surface {
             }
             meta_patch.insert("auto_ad".to_string(), json!(auto_ad));
         }
+        let proxy_touched = body.proxy_url.is_some();
         let mut patch = AccountPatch {
             label: body.label.map(Some),
             group: body.group.map(Some),
@@ -2100,6 +2101,22 @@ impl Surface {
             self.inner
                 .store
                 .set_account_egress_route(&account_id.0, route.as_deref())?;
+        } else if proxy_touched
+            && self
+                .inner
+                .store
+                .list_accounts()?
+                .into_iter()
+                .find(|row| row.id == account_id)
+                .and_then(|row| row.egress_route)
+                .is_some_and(|route| route.starts_with("account-url:"))
+        {
+            // The one-time migration turned a legacy proxy into an account override. That
+            // override would keep winning over the column patched above, so a proxy edit or
+            // clear drops it; a route the user chose through the API is left alone.
+            self.inner
+                .store
+                .set_account_egress_route(&account_id.0, None)?;
         }
         self.rebuild()?;
         let row = self
