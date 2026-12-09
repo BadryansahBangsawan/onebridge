@@ -499,4 +499,47 @@ describe("ProvidersPage", () => {
     expect(screen.getByRole("link", { name: "Models" }).getAttribute("href")).toBe("/models");
     expect(screen.getByRole("button", { name: /Custom bridge/i })).toBeTruthy();
   });
+
+  it("renders provider avatars on custom and built-in cards and opens Configure when clicked", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/providers") {
+          return jsonReply(200, [
+            makeProvider({
+              id: "gemini",
+              kind: "gemini",
+              display: "Gemini Web",
+              profile: { avatar: "neko", color: "#FFB86B", image_url: null },
+            }),
+            {
+              ...makeProvider({
+                id: "nexa",
+                kind: "openai-compat",
+                display: "Nexa",
+                removable: true,
+                models: 14,
+                profile: { avatar: "kitsune", color: "#FF7A45", image_url: null },
+              }),
+              base_url: "https://api.nexa.dev/v1",
+            },
+          ]);
+        }
+        return jsonReply(200, []);
+      }),
+    );
+
+    const { container } = renderProviders();
+    await waitFor(() => expect(screen.getByText("Nexa")).toBeTruthy());
+
+    expect(container.querySelector('svg[data-avatar="neko"]')).toBeTruthy();
+    expect(container.querySelector('svg[data-avatar="kitsune"]')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Configure Nexa avatar" }));
+    expect(await screen.findByRole("heading", { name: "Configure Nexa" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Configure Gemini Web avatar" }));
+    expect(await screen.findByRole("heading", { name: "Configure Gemini Web" })).toBeTruthy();
+  });
 });

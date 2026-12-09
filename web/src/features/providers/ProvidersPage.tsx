@@ -124,14 +124,6 @@ export function ProvidersPage() {
   const customProviders = list.filter((p) => p.removable || p.kind === "openai-compat");
   const builtinProviders = list.filter((p) => !p.removable && p.kind !== "openai-compat");
 
-  const badge =
-    list.length > 0 ? (
-      <span className="inline-flex h-6 items-center rounded-full border border-line-2 bg-panel px-2.5 text-xs text-fg-3 num">
-        {builtinProviders.length} built-in
-        {customProviders.length > 0 ? ` · ${customProviders.length} custom` : ""}
-      </span>
-    ) : undefined;
-
   const headerActions = (
     <>
       <Link
@@ -183,7 +175,7 @@ export function ProvidersPage() {
 
   return (
     <Page>
-      <PageHeader title="Providers" badge={badge} actions={headerActions} />
+      <PageHeader title="Providers" actions={headerActions} />
 
       {providers.isPending && (
         <div

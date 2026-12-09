@@ -187,7 +187,7 @@ describe("RoutingPage", () => {
     );
 
     await waitFor(() => expect(screen.getAllByText("combo:coding-free").length).toBeGreaterThan(0));
-    expect(screen.getByText(/Failover only before first token/i)).toBeTruthy();
+    expect(screen.queryByText(/Failover only before first token/i)).toBeNull();
     expect(screen.getAllByText("GONE").length).toBeGreaterThan(0);
     expect(screen.getAllByText("auto/coding").length).toBeGreaterThan(0);
     expect(screen.getAllByText("92").length).toBeGreaterThan(0);

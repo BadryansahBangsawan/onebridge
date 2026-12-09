@@ -285,6 +285,72 @@ describe("AccountActionsDialog", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onRelogin).toHaveBeenCalledWith(gem);
   });
+
+  it("changes per-account egress route via PATCH /api/admin/accounts/{id} and sends null for Provider default", async () => {
+    const acc: Account = { ...makeAccount("a-route", "RouteAcc", "gemini"), egress_route: "mac-tunnel" };
+    const patches: Record<string, unknown>[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/egress/routes") {
+          return jsonReply(200, [
+            {
+              id: "direct",
+              name: "Direct",
+              kind: "direct",
+              status: "ok",
+              exit_ip_hint: "1.2.3.x",
+              handshake_ms: 42,
+              checked_at: 1700000000000,
+              error: null,
+              proxy_url_hint: null,
+              used_by: [],
+            },
+            {
+              id: "mac-tunnel",
+              name: "Mac tunnel",
+              kind: "tunnel",
+              status: "ok",
+              exit_ip_hint: "5.6.7.x",
+              handshake_ms: 110,
+              checked_at: 1700000000000,
+              error: null,
+              proxy_url_hint: null,
+              used_by: [],
+            },
+          ]);
+        }
+        if (path === "/api/admin/accounts/a-route" && init?.method === "PATCH") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          patches.push(body);
+          return jsonReply(200, { ...acc, egress_route: body.egress_route as string | null });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog account={acc} onClose={() => {}} onDelete={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    const select = (await screen.findByLabelText("Route")) as HTMLSelectElement;
+    await waitFor(() => expect(screen.getByRole("option", { name: "Mac tunnel" })).toBeTruthy());
+    expect(select.value).toBe("mac-tunnel");
+
+    // Switch to Direct.
+    fireEvent.change(select, { target: { value: "direct" } });
+    await waitFor(() => expect(patches[0]).toEqual({ egress_route: "direct" }));
+
+    // Switch to Provider default -> sends null.
+    fireEvent.change(select, { target: { value: "" } });
+    await waitFor(() => expect(patches[1]).toEqual({ egress_route: null }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/provider default/i));
+  });
 });
 
 describe("AccountCard", () => {
@@ -768,8 +834,9 @@ describe("AccountsPage", () => {
       </QueryClientProvider>,
     );
 
-    await waitFor(() => expect(screen.getByText(/2 total · 1 ready/i)).toBeTruthy());
-    expect(screen.getByText(/1 need action/i)).toBeTruthy();
+    await waitFor(() => expect(screen.getByLabelText("Select Alpha")).toBeTruthy());
+    expect(screen.queryByText(/2 total · 1 ready/i)).toBeNull();
+    expect(screen.queryByText(/1 need action/i)).toBeNull();
 
     fireEvent.click(screen.getByLabelText("Select Alpha"));
     fireEvent.click(screen.getByRole("button", { name: "Priority" }));

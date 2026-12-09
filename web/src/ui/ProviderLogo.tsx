@@ -5,7 +5,8 @@ import freepiLogo from "../assets/logos/freepi.png";
 import geminiLogo from "../assets/logos/gemini.png";
 import kiloLogo from "../assets/logos/kilo.png";
 import opencodeLogo from "../assets/logos/opencode.png";
-import { initials, kindColor } from "../lib/entities";
+import { ProviderAvatar } from "../components/ProviderAvatar";
+import type { ProviderProfile } from "../lib/api";
 
 const FRAMED_LOGO: Record<string, { src: string; insetClass: string }> = {
   gemini: { src: geminiLogo, insetClass: "size-[64%]" },
@@ -18,9 +19,27 @@ const FULL_LOGO: Record<string, string> = {
   freecode: freecodeLogo,
 };
 
-/** Brand tile matching Pairdraw v2 logos, with initials fallback for custom providers. */
-export function ProviderLogo({ kind, name, size = 36 }: { kind: string; name: string; size?: number }) {
+/** Brand tile matching Pairdraw v2 logos, with ProviderAvatar templates/uploads/initials for custom or profiled providers. */
+export function ProviderLogo({
+  kind,
+  name,
+  profile,
+  size = 36,
+}: {
+  kind: string;
+  name: string;
+  profile?: ProviderProfile | null;
+  size?: number;
+}) {
   const radius = Math.max(7, Math.round(size * 0.27));
+  const hasExplicitProfile = Boolean(
+    profile && (profile.avatar !== "letter" || (profile.avatar === "letter" && profile.color)),
+  );
+  const isBuiltinBrand = kind === "free" || kind in FRAMED_LOGO || kind in FULL_LOGO;
+
+  if (!isBuiltinBrand || hasExplicitProfile) {
+    return <ProviderAvatar name={name} kind={kind} profile={profile} size={size} />;
+  }
 
   if (kind === "free") {
     const mini = Math.max(14, Math.round(size * 0.72));
@@ -69,19 +88,5 @@ export function ProviderLogo({ kind, name, size = 36 }: { kind: string; name: st
     );
   }
 
-  return (
-    <span
-      aria-hidden
-      className="grid shrink-0 place-items-center border border-line-2 bg-raise font-semibold"
-      style={{
-        width: size,
-        height: size,
-        borderRadius: radius,
-        color: kindColor(kind),
-        fontSize: Math.round(size * 0.4),
-      }}
-    >
-      {initials(name)}
-    </span>
-  );
+  return <ProviderAvatar name={name} kind={kind} profile={profile} size={size} />;
 }
