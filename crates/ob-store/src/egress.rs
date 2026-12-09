@@ -616,7 +616,7 @@ impl Store {
     // --- resolution -------------------------------------------------------------------
 
     /// Rewrites each account's in-memory `proxy_url` to the effective proxy for routing:
-    /// account override, then provider assignment, then the stored legacy URL. A `direct`
+    /// account override, then the account's own proxy, then the provider assignment. A `direct`
     /// route becomes the `direct` sentinel so a provider never falls back to its own egress.
     pub(crate) fn resolve_account_egress(
         &self,
