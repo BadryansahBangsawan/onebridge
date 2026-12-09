@@ -26,7 +26,9 @@ mod error;
 mod key;
 mod writer;
 
-pub use egress::{EgressAssignmentRow, EgressRouteRow, EgressTunnelRow, EgressUsageRow};
+pub use egress::{
+    EgressAssignmentRow, EgressRouteRow, EgressTunnelRow, EgressUsageRow, MISSING_ROUTE_PROXY,
+};
 pub use error::StoreError;
 use key::Sealer;
 

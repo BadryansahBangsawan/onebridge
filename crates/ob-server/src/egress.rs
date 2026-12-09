@@ -287,10 +287,9 @@ impl Surface {
                 Some(Some(valid_proxy_url(&url)?))
             }
             Some(None) => {
-                if route.kind == "proxy" {
-                    return Err(ApiError::invalid("a proxy route needs a proxy URL"));
-                }
-                Some(None)
+                // No route kind can run without its URL; clearing one would silently send
+                // the accounts on it direct.
+                return Err(ApiError::invalid("a route needs a proxy URL"));
             }
             None => None,
         };

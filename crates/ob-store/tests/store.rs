@@ -1426,3 +1426,45 @@ fn environment_routes_are_read_only() {
         Err(StoreError::Conflict(_))
     ));
 }
+
+#[test]
+fn a_route_without_a_url_fails_closed_instead_of_going_direct() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let route = store
+        .create_egress_route("Tunnel", "tunnel", Some("socks5h://127.0.0.1:20194"))
+        .expect("route");
+    store
+        .set_egress_assignment("freepi", &route.id, "setting")
+        .expect("assign");
+    let id = store
+        .upsert_account(account(
+            "freepi",
+            "one",
+            None,
+            "secret",
+            serde_json::json!({}),
+        ))
+        .expect("account");
+    let proxy = |store: &Store| {
+        store
+            .load_accounts()
+            .expect("load")
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("account")
+            .proxy_url
+    };
+    assert_eq!(proxy(&store).as_deref(), Some("socks5h://127.0.0.1:20194"));
+
+    // A route that lost its URL (cleared, or a row that will not unseal) must not fall
+    // through to a direct connection: the account fails the request instead.
+    store
+        .update_egress_route(&route.id, None, Some(None))
+        .expect("clear url");
+    assert_eq!(
+        proxy(&store).as_deref(),
+        Some(ob_store::MISSING_ROUTE_PROXY),
+        "an unusable route must fail closed, never go direct"
+    );
+}

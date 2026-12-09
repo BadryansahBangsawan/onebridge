@@ -7707,3 +7707,41 @@ async fn tunnels_validate_the_alias_and_ports_and_a_use_tunnel_exposes_a_route()
     let (_, tunnels) = admin_call(&harness, Method::GET, "/api/admin/egress/tunnels", None).await;
     assert_eq!(tunnels.as_array().expect("tunnels").len(), 2, "{tunnels}");
 }
+
+#[tokio::test]
+async fn a_tunnel_route_cannot_lose_its_url() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    let (status, tunnel) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/tunnels/t1",
+        Some(&json!({"enabled": true, "ssh_host": "bbserver", "local_port": 20194})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tunnel}");
+    let route_id = tunnel["route_id"].as_str().expect("route id");
+
+    let (status, error) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/egress/routes/{route_id}"),
+        Some(&json!({"proxy_url": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+
+    let (_, routes) = admin_call(&harness, Method::GET, "/api/admin/egress/routes", None).await;
+    let exposed = routes
+        .as_array()
+        .expect("routes")
+        .iter()
+        .find(|route| route["id"] == route_id)
+        .expect("tunnel route");
+    assert_eq!(exposed["kind"], "tunnel");
+    assert!(
+        exposed["proxy_url_hint"].is_string(),
+        "the tunnel route keeps its URL: {exposed}"
+    );
+}

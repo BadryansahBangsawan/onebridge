@@ -15,6 +15,10 @@ use crate::{Result, Store, StoreError, db, random_text};
 /// Settings key recording that the one-time legacy egress migration ran.
 const MIGRATED_KEY: &str = "egress.migrated";
 
+/// Effective proxy of a non-direct route that has no usable URL. It is not a valid proxy
+/// scheme, so a provider fails the request instead of silently going direct.
+pub const MISSING_ROUTE_PROXY: &str = "egress-missing://route";
+
 /// One egress route with its unsealed URL. The URL never leaves the process as JSON; the
 /// server exposes only a hint.
 #[derive(Clone)]
@@ -551,11 +555,9 @@ impl Store {
             let Some(route) = route_id.and_then(|id| routes.get(id)) else {
                 continue;
             };
-            if route.kind == "direct" {
-                row.proxy_url = Some("direct".to_string());
-            } else if let Some(url) = &route.proxy_url {
-                row.proxy_url = Some(url.clone());
-            }
+            // A route that cannot produce a proxy URL fails closed instead of leaving the
+            // account's old value (or None) in place, which would send the request direct.
+            row.proxy_url = Some(route_proxy(route));
         }
     }
 
@@ -590,6 +592,18 @@ impl Store {
             Ok(())
         })
     }
+}
+
+/// The effective proxy for a route: `direct` for a direct route, its URL otherwise, and a
+/// fail-closed value when a non-direct route lost its URL.
+fn route_proxy(route: &EgressRouteRow) -> String {
+    if route.kind == "direct" {
+        return "direct".to_string();
+    }
+    route
+        .proxy_url
+        .clone()
+        .unwrap_or_else(|| MISSING_ROUTE_PROXY.to_string())
 }
 
 fn short_hash(value: &str) -> String {
