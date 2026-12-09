@@ -6169,6 +6169,97 @@ async fn patching_account_priority_is_accepted_and_stored() {
     assert_eq!(account["priority"], 7, "{account}");
 }
 
+/// v0.1.21 feature 2: the seeded alias `deepseek-4.1-flash-10-17 -> free` (migration 0003)
+/// must not rewrite an id FreeCode advertises in its own catalog; the provider maps it to
+/// its upstream id itself. Before the fix the admin test resolved it to `freecode/free`,
+/// which the catalog hides, and failed with "model `free` is not in the provider catalog".
+#[tokio::test]
+async fn model_test_of_an_advertised_freecode_alias_reaches_the_provider() {
+    let provider = Arc::new(TestProvider::with_model(
+        "freecode",
+        "deepseek-4.1-flash-10-17",
+    ));
+    let harness = build_harness(
+        provider.clone(),
+        HarnessOptions {
+            accounts: vec![account("freecode", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/models/test",
+        Some(&json!({"model": "freecode/deepseek-4.1-flash-10-17"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(
+        provider
+            .last_request()
+            .expect("the provider was called")
+            .model,
+        "deepseek-4.1-flash-10-17"
+    );
+}
+
+/// The same FreeCode id must work in every spelling, also in strict mode where the router
+/// refuses ids the catalog does not list: bare and prefixed on `/v1` (chat and admin test)
+/// and on `/p/freecode/v1`. The seeded alias pointed the bare id at the hidden `free`.
+#[tokio::test]
+async fn an_advertised_freecode_alias_works_bare_prefixed_and_per_provider_in_strict_mode() {
+    let provider = Arc::new(TestProvider::with_model(
+        "freecode",
+        "deepseek-4.1-flash-10-17",
+    ));
+    let harness = build_harness(
+        provider.clone(),
+        HarnessOptions {
+            accounts: vec![account("freecode", "a", 0, None)],
+            settings: vec![("provider.freecode.mode", json!("strict"))],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    for model in [
+        "deepseek-4.1-flash-10-17",
+        "freecode/deepseek-4.1-flash-10-17",
+    ] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::POST,
+            "/api/admin/models/test",
+            Some(&json!({"model": model})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{model}: {value}");
+        assert_eq!(value["ok"], true, "{model}: {value}");
+        let (status, body) = chat(&harness, chat_body(model, false, false)).await;
+        assert_eq!(status, StatusCode::OK, "{model}: {body}");
+        assert_eq!(
+            provider.last_request().unwrap().model,
+            "deepseek-4.1-flash-10-17",
+            "{model}"
+        );
+    }
+    let req = authorized(
+        json_request(
+            Method::POST,
+            "/p/freecode/v1/chat/completions",
+            &chat_body("deepseek-4.1-flash-10-17", false, false),
+        ),
+        &harness.token,
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        provider.last_request().unwrap().model,
+        "deepseek-4.1-flash-10-17"
+    );
+}
+
 #[tokio::test]
 async fn model_test_honours_account_and_prompt_and_reports_throughput() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));

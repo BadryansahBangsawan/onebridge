@@ -251,6 +251,10 @@ pub struct LoginEntry {
     pub target_peer: Option<String>,
     /// Re-login target: the finished credential replaces this account's credential.
     pub target_account_id: Option<String>,
+    /// The upstream user the finished login saved (Command Code `userId`).
+    pub identity: Option<String>,
+    /// A re-login attached `identity` to an account that had none before.
+    pub identity_bound: bool,
 }
 
 struct InstanceEntry {
@@ -1959,7 +1963,15 @@ impl Surface {
             )
         })?;
         let mut meta = verify.meta;
-        if is_commandcode && !secret_has_models(&verify.secret) {
+        let kept_models = if is_commandcode && meta.get("models").is_none_or(Value::is_null) {
+            self.models_of_identity(&verify.provider, verify.identity.as_deref())
+        } else {
+            None
+        };
+        if let Some(models) = kept_models {
+            // Same upstream user signing in again: the new key keeps the owner's selection.
+            meta["models"] = models;
+        } else if is_commandcode && !secret_has_models(&verify.secret) {
             meta["models"] = json!(
                 models
                     .iter()
@@ -1992,6 +2004,45 @@ impl Surface {
         self.rebuild()?;
         let _ = self.sync_catalog(Some(&verify.provider)).await;
         Ok((id, updated))
+    }
+
+    /// The model selection of the account that already holds `identity`, if any.
+    fn models_of_identity(&self, provider: &str, identity: Option<&str>) -> Option<Value> {
+        let id = self.account_with_identity(provider, identity?)?;
+        self.inner
+            .store
+            .list_accounts()
+            .ok()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .and_then(|row| row.meta.get("models").filter(|m| !m.is_null()).cloned())
+    }
+
+    /// The account of `provider` that already holds the upstream user `identity`.
+    fn account_with_identity(&self, provider: &str, identity: &str) -> Option<AccountId> {
+        self.inner
+            .store
+            .list_accounts()
+            .ok()?
+            .into_iter()
+            .filter(|row| row.provider == provider)
+            .find(|row| {
+                self.inner
+                    .store
+                    .account_identity(&row.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|known| known == identity)
+            })
+            .map(|row| row.id)
+    }
+
+    /// Records which upstream user a login saved, for `GET /api/admin/login/{id}`.
+    fn note_login_identity(&self, id: &str, identity: &str, bound: bool) {
+        if let Some(entry) = lock(&self.inner.logins).get_mut(id) {
+            entry.identity = Some(identity.to_string());
+            entry.identity_bound = bound;
+        }
     }
 
     pub async fn patch_account(&self, id: &str, body: Value) -> Result<Value, ApiError> {
@@ -2181,6 +2232,16 @@ impl Surface {
     // Admin: login flows (PRD §5.6.3)
     // -------------------------------------------------------------------------------------
 
+    /// Providers that add accounts through a login flow (`/api/admin/capabilities`).
+    pub fn login_providers(&self) -> Vec<String> {
+        self.inner
+            .builtin
+            .iter()
+            .filter(|builtin| builtin.provider.login().is_some())
+            .map(|builtin| builtin.provider.id().to_string())
+            .collect()
+    }
+
     pub async fn start_login(&self, body: Value, allow_browser: bool) -> Result<Value, ApiError> {
         let body: StartLogin = serde_json::from_value(body)
             .map_err(|error| ApiError::invalid(format!("invalid login: {error}")))?;
@@ -2305,6 +2366,8 @@ impl Surface {
                     proxy_url: body.proxy_url.clone(),
                     target_peer: target_peer.clone(),
                     target_account_id: target_account.clone(),
+                    identity: None,
+                    identity_bound: false,
                 },
             );
         }
@@ -2341,8 +2404,10 @@ impl Surface {
     /// Finishes a paste-back login (`flow: redirect`) with the address the browser landed on.
     /// The attempt then completes through the usual poll, so verify and save stay one path.
     pub async fn complete_login(&self, id: &str, body: Value) -> Result<(), ApiError> {
+        // `callback_url` is the Command Code name for the same pasted address.
         let pasted = body
             .get("redirect_url")
+            .or_else(|| body.get("callback_url"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|text| !text.is_empty())
@@ -2479,7 +2544,7 @@ impl Surface {
                             .account_identity(&account_id)
                             .ok()
                             .flatten();
-                        if let Some(known) = known
+                        if let Some(known) = &known
                             && !known
                                 .trim()
                                 .eq_ignore_ascii_case(credential.identity.trim())
@@ -2498,6 +2563,29 @@ impl Surface {
                             );
                             return;
                         }
+                        // An account saved without an upstream user (a pasted key) is bound
+                        // to the user who signed in; the finished state names that user. A
+                        // user another account already holds is refused: one row per user.
+                        let binds = known.is_none();
+                        if binds
+                            && let Some(other) =
+                                self.account_with_identity(&provider_id, &credential.identity)
+                            && other != account_id
+                        {
+                            self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some((
+                                    "identity_in_use".into(),
+                                    format!(
+                                        "{} is already signed in on account `{}`; sign in again from that account instead",
+                                        credential.identity, other.0
+                                    ),
+                                )),
+                            );
+                            return;
+                        }
                         if let Err(error) = loginer.verify(&credential, proxy.as_deref()).await {
                             self.finish_login(
                                 &id,
@@ -2507,10 +2595,70 @@ impl Surface {
                             );
                             return;
                         }
+                        // A re-login replaces the key, not the owner's model selection: the
+                        // provider keeps the rest of its stored secret (Command Code JSON with
+                        // models, aliases and plan) and the account's `meta.models` stays.
+                        let secret = provider.relogin_secret(&account.secret, &credential.secret);
+                        let mut meta = credential.meta.clone();
+                        if let (Some(models), Value::Object(map)) = (
+                            account.meta.get("models").filter(|m| !m.is_null()),
+                            &mut meta,
+                        ) {
+                            map.entry("models").or_insert_with(|| models.clone());
+                        }
+                        // A Command Code account with no model selection anywhere would
+                        // serve nothing: seed it from the catalog like a pasted key.
+                        if provider_id == "commandcode"
+                            && meta.get("models").is_none_or(Value::is_null)
+                            && !secret_has_models(&secret)
+                        {
+                            let probe = Account {
+                                secret: secret.clone(),
+                                meta: meta.clone(),
+                                ..account.clone()
+                            };
+                            let catalog =
+                                tokio::time::timeout(PROBE_TIMEOUT, provider.catalog(&probe)).await;
+                            match catalog {
+                                Ok(Ok(models)) => {
+                                    meta["models"] = json!(
+                                        models
+                                            .iter()
+                                            .map(|model| json!({"name": model.id}))
+                                            .collect::<Vec<_>>()
+                                    );
+                                }
+                                Ok(Err(error)) => {
+                                    self.finish_login(
+                                        &id,
+                                        "failed",
+                                        None,
+                                        Some((
+                                            "credential_rejected".into(),
+                                            format!("the model list could not be read: {error}"),
+                                        )),
+                                    );
+                                    return;
+                                }
+                                Err(_) => {
+                                    self.finish_login(
+                                        &id,
+                                        "failed",
+                                        None,
+                                        Some((
+                                            "credential_rejected".into(),
+                                            "the upstream did not answer in time".into(),
+                                        )),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        self.note_login_identity(&id, &credential.identity, binds);
                         if let Err(error) = self.inner.store.replace_account_credential(
                             &account_id,
-                            &credential.secret,
-                            &credential.meta,
+                            &secret,
+                            &meta,
                             Some(credential.identity.as_str()),
                         ) {
                             self.finish_login(
@@ -2552,6 +2700,59 @@ impl Surface {
                             Err((code, message)) => {
                                 self.finish_login(&id, "failed", None, Some((code, message)))
                             }
+                        }
+                        return;
+                    }
+                    // Command Code: the same check, model seeding and dedupe as a pasted key
+                    // (`verify_and_upsert`), keyed by the Command Code user id.
+                    if provider_id == "commandcode" {
+                        // A key pasted earlier under this name belongs to an unknown user; it
+                        // is not overwritten and no second row is made.
+                        if self
+                            .inner
+                            .store
+                            .account_name_conflict(&provider_id, &name, Some(&credential.identity))
+                            .unwrap_or(false)
+                        {
+                            self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some((
+                                    "account_name_taken".into(),
+                                    format!(
+                                        "an account named `{name}` already holds another Command Code key; to replace that key, sign in again from that account, or choose another label"
+                                    ),
+                                )),
+                            );
+                            return;
+                        }
+                        self.note_login_identity(&id, &credential.identity, false);
+                        let outcome = self
+                            .verify_and_upsert(AccountVerify {
+                                provider: provider_id.clone(),
+                                name,
+                                label,
+                                group,
+                                plan: None,
+                                priority: None,
+                                proxy_url: proxy,
+                                secret: credential.secret,
+                                identity: Some(credential.identity),
+                                meta: credential.meta,
+                                timeout: PROBE_TIMEOUT,
+                            })
+                            .await;
+                        match outcome {
+                            Ok((account_id, _)) => {
+                                self.finish_login(&id, "done", Some(account_id.0), None)
+                            }
+                            Err(error) => self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some((error.code, error.message)),
+                            ),
                         }
                         return;
                     }
@@ -2760,6 +2961,10 @@ impl Surface {
         }
         if let Some((code, message)) = &entry.error {
             out["error"] = json!({"code": code, "message": message});
+        }
+        if let Some(identity) = &entry.identity {
+            out["identity"] = json!(identity);
+            out["identity_bound"] = json!(entry.identity_bound);
         }
         Ok(out)
     }
