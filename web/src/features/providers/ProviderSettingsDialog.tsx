@@ -66,19 +66,19 @@ export function ProviderSettingsDialog({
 }) {
   const qc = useQueryClient();
   const open = provider !== null;
-  const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
 
   // Reset discard guard when provider changes or dialog closes.
   const providerId = provider?.id ?? null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset dialog-level dirty state when target provider changes
   useEffect(() => {
-    setDirty(false);
+    dirtyRef.current = false;
     setConfirmDiscard(false);
   }, [providerId]);
 
   function requestClose() {
-    if (dirty) {
+    if (dirtyRef.current) {
       setConfirmDiscard(true);
       return;
     }
@@ -101,7 +101,7 @@ export function ProviderSettingsDialog({
             provider={provider}
             onClose={onClose}
             onRequestClose={requestClose}
-            onDirtyChange={setDirty}
+            dirtyRef={dirtyRef}
             qc={qc}
           />
         )}
@@ -119,7 +119,7 @@ export function ProviderSettingsDialog({
         confirmLabel="Discard"
         danger
         onConfirm={async () => {
-          setDirty(false);
+          dirtyRef.current = false;
           setConfirmDiscard(false);
           onClose();
         }}
@@ -132,13 +132,13 @@ function SettingsForm({
   provider,
   onClose,
   onRequestClose,
-  onDirtyChange,
+  dirtyRef,
   qc,
 }: {
   provider: Provider;
   onClose: () => void;
   onRequestClose: () => void;
-  onDirtyChange: (dirty: boolean) => void;
+  dirtyRef: { current: boolean };
   qc: QueryClient;
 }) {
   const p3 = provider as ProviderV3;
@@ -213,9 +213,7 @@ function SettingsForm({
     (provider.kind === "freepi" && autoAdOn !== autoAd) ||
     (isAgy && agyTouched && agyReserve !== initialAgyReserve);
 
-  useEffect(() => {
-    onDirtyChange(isDirty);
-  }, [isDirty, onDirtyChange]);
+  dirtyRef.current = isDirty;
 
   const save = useMutation({
     mutationFn: async () => {
@@ -260,7 +258,7 @@ function SettingsForm({
       }
     },
     onSuccess: () => {
-      onDirtyChange(false);
+      dirtyRef.current = false;
       void qc.invalidateQueries({ queryKey: ["providers"] });
       if (isAgy) void qc.invalidateQueries({ queryKey: ["settings", "agy"] });
       onClose();
