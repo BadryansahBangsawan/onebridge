@@ -1143,6 +1143,39 @@ impl Provider for GeminiProvider {
         Some(self)
     }
 
+    /// Catalogs differ per account (tier). An account whose known catalog lacks a model that
+    /// a sibling's catalog has cannot serve it, so the router does not queue a request on it
+    /// only to get a catalog miss back (v0.1.21: with the siblings cooling, that wait ended in
+    /// 429 `account_cooling` after 22.7 s on average on bbserver). Without a known catalog, or
+    /// when no account has the model, the account stays a candidate and the upstream answer
+    /// (404 `model_not_found`) is unchanged.
+    fn account_supports_model(&self, account: &Account, model: &str) -> bool {
+        let (wanted, _) = parse_model_request(model);
+        if wanted.is_empty() {
+            return true;
+        }
+        let accounts = self
+            .inner
+            .accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // `None` while the catalog is unknown, else whether it lists the model.
+        let lists = |state: &AccountState| -> Option<bool> {
+            let catalog = state.catalog.read().unwrap_or_else(|e| e.into_inner());
+            let (_, models) = catalog.as_ref().filter(|(_, models)| !models.is_empty())?;
+            Some(models.iter().any(|info| info.matches(&wanted)))
+        };
+        let Some(state) = accounts.get(&account.id) else {
+            return true;
+        };
+        if lists(state) != Some(false) {
+            return true;
+        }
+        !accounts
+            .iter()
+            .any(|(id, other)| id != &account.id && lists(other) == Some(true))
+    }
+
     /// A paused, disabled or deleted account must never be rotated: two rotators on one
     /// cookie jar (an imported gsb account while gemini-stealth-bridge still runs) log the
     /// account out.
