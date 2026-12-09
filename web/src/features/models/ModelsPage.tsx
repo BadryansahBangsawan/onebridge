@@ -1,8 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Boxes, FilterX, Gauge, Play, RefreshCw, Search } from "lucide-react";
+import { Boxes, FilterX, Gauge, Play, RefreshCw, RotateCcw, Search, Trash2 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import type { ModelWithOverride } from "../../lib/adminExtras";
-import { api, type SystemPrompt } from "../../lib/api";
+import { adminExtras, type ModelWithOverride } from "../../lib/adminExtras";
+import { api, type Model, type SystemPrompt } from "../../lib/api";
 import { CAP_LABEL, capLabels, formatContext, formatMs, kindLabel } from "../../lib/entities";
 import {
   accountsQuery,
@@ -15,6 +15,7 @@ import {
   usageQuery,
 } from "../../lib/queries";
 import { Button } from "../../ui/Button";
+import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Dialog } from "../../ui/Dialog";
 import { AnimatePresence, easeOutExpo, motion, Reveal } from "../../ui/motion";
 import { Page } from "../../ui/Page";
@@ -33,8 +34,10 @@ import {
   filterModels,
   healthText,
   type ModelView,
+  matchesState,
   modelState,
   providerTabs,
+  type StateFilter,
   syncSummary,
 } from "./catalog";
 import { type InspectorMode, ModelInspector } from "./ModelInspector";
@@ -72,12 +75,28 @@ export function ModelsPage() {
   const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>({});
   const [testingModel, setTestingModel] = useState<string | null>(null);
   const [testErrors, setTestErrors] = useState<Record<string, unknown>>({});
+  const [removing, setRemoving] = useState<Model | null>(null);
+  const [removingGone, setRemovingGone] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const sync = useMutation({
     mutationFn: () => api.models.sync(),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["models"] });
       void qc.invalidateQueries({ queryKey: ["providers"] });
+    },
+  });
+
+  function refreshCatalog() {
+    void qc.invalidateQueries({ queryKey: ["models"] });
+    void qc.invalidateQueries({ queryKey: ["providers"] });
+  }
+
+  const restore = useMutation({
+    mutationFn: (m: Model) => adminExtras.models.restore(m.provider, m.upstream_id),
+    onSuccess: (_, m) => {
+      setNotice(`Restored ${m.id}. It is listed again once its health check passes.`);
+      refreshCatalog();
     },
   });
 
@@ -114,10 +133,15 @@ export function ModelsPage() {
   const all = models.data ?? [];
   const filtered = filterModels(all, view);
   const current = paginate(filtered, page, MODELS_PAGE_SIZE);
-  const tabs = providerTabs(all);
+  const scoped = useMemo(() => all.filter((m) => matchesState(m, view.state)), [all, view.state]);
+  const tabs = providerTabs(scoped);
 
-  const newCount = useMemo(() => all.filter((m) => m.new).length, [all]);
-  const goneCount = useMemo(() => all.filter((m) => m.gone).length, [all]);
+  const kept = useMemo(() => all.filter((m) => !m.removed), [all]);
+  const newCount = useMemo(() => kept.filter((m) => m.new).length, [kept]);
+  const goneCount = useMemo(() => kept.filter((m) => m.gone).length, [kept]);
+  const removedCount = all.length - kept.length;
+  // What "Remove all gone" removes: the server takes a provider, not the search or capability.
+  const goneInScope = kept.filter((m) => m.gone && (!view.provider || m.provider === view.provider)).length;
 
   const providerById = useMemo(() => new Map((providers.data ?? []).map((p) => [p.id, p])), [providers.data]);
   const providerDisplay = (id: string) => {
@@ -166,7 +190,7 @@ export function ModelsPage() {
   }, [accounts.data, selectedModel]);
 
   const filterOptions = [
-    { value: "", label: "All", badge: all.length },
+    { value: "", label: "All", badge: scoped.length },
     ...tabs.map((t) => ({
       value: t.provider,
       label: providerDisplay(t.provider),
@@ -189,9 +213,10 @@ export function ModelsPage() {
 
   const catalogBadgeParts = models.data
     ? [
-        `${all.length} synced`,
+        `${kept.length} synced`,
         newCount > 0 ? `${newCount} new` : null,
         goneCount > 0 ? `${goneCount} gone` : null,
+        removedCount > 0 ? `${removedCount} removed` : null,
       ].filter(Boolean)
     : [];
 
@@ -333,6 +358,22 @@ export function ModelsPage() {
               <option value="vision">Vision</option>
               <option value="reasoning">Reasoning</option>
             </select>
+            <label className="sr-only" htmlFor="model-state">
+              Model state
+            </label>
+            <select
+              id="model-state"
+              value={view.state}
+              onChange={(e) => {
+                setView((v) => ({ ...v, state: e.target.value as StateFilter }));
+                setPage(1);
+              }}
+              className="h-[38px] self-start rounded-xl border border-line bg-panel pl-3.5 pr-8 text-[13px] focus:border-lime/50 focus:outline-none"
+            >
+              <option value="">All models</option>
+              <option value="gone">Gone ({goneCount})</option>
+              <option value="removed">Removed ({removedCount})</option>
+            </select>
           </div>
         )}
       </Reveal>
@@ -351,6 +392,34 @@ export function ModelsPage() {
         <p role="status" className="mb-4 rounded-xl bg-ok/10 px-3 py-2 text-[13px] text-ok">
           Queued {benchQueued} benchmark {benchQueued === 1 ? "run" : "runs"}. Scores appear as runs finish.
         </p>
+      )}
+      {notice && (
+        <p role="status" className="mb-4 rounded-xl bg-ok/10 px-3 py-2 text-[13px] text-ok">
+          {notice}
+        </p>
+      )}
+      {restore.isError && (
+        <p role="alert" className="mb-4 rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+          Restore failed. {errorText(restore.error)}
+        </p>
+      )}
+      {view.state !== "removed" && goneInScope > 0 && (
+        <div className="mb-4 flex flex-col gap-2 rounded-xl border border-line bg-panel-2/45 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-[13px] text-fg-2">
+            <span className="font-semibold text-fg num">{goneInScope}</span>{" "}
+            {goneInScope === 1 ? "model is" : "models are"} gone: the upstream no longer offers{" "}
+            {goneInScope === 1 ? "it" : "them"}.
+          </p>
+          <Button
+            variant="danger"
+            size="sm"
+            onClick={() => setRemovingGone(true)}
+            className="self-start sm:self-auto"
+          >
+            <Trash2 size={13} />
+            Remove all gone ({goneInScope})
+          </Button>
+        </div>
       )}
 
       {models.isPending && (
@@ -384,7 +453,27 @@ export function ModelsPage() {
       )}
 
       {all.length > 0 &&
-        (filtered.length === 0 ? (
+        (filtered.length === 0 && view.state === "removed" && scoped.length === 0 ? (
+          <section className="panel">
+            <Empty
+              icon={<RotateCcw size={20} />}
+              title="Nothing removed"
+              action={
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setView((v) => ({ ...v, state: "" }));
+                    setPage(1);
+                  }}
+                >
+                  Show all models
+                </Button>
+              }
+            >
+              Models you remove land here, ready to restore.
+            </Empty>
+          </section>
+        ) : filtered.length === 0 ? (
           <section className="panel">
             <Empty
               icon={<FilterX size={20} />}
@@ -446,7 +535,7 @@ export function ModelsPage() {
                         active
                           ? "border-line bg-panel-2/70 md:border-lime/45 md:bg-lime/[0.05]"
                           : "border-line bg-panel-2/45 hover:border-line-2 hover:bg-panel-2"
-                      } ${m.gone ? "opacity-60" : ""}`}
+                      } ${m.gone || m.removed ? "opacity-60" : ""}`}
                     >
                       <button
                         type="button"
@@ -541,22 +630,35 @@ export function ModelsPage() {
                       </button>
 
                       <div className="flex shrink-0 items-center justify-end">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            runTest(m.id);
-                            if (window.innerWidth < 1280) setMobileSheet(true);
-                          }}
-                          disabled={isTesting}
-                          className={`inline-flex h-[30px] items-center gap-1.5 rounded-[9px] px-2.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
-                            active
-                              ? "bg-raise text-fg hover:bg-line-2 md:bg-lime md:text-ink md:hover:bg-lime-hover"
-                              : "border border-line-2 bg-panel text-fg-2 hover:bg-raise hover:text-fg"
-                          }`}
-                        >
-                          <Play size={11} />
-                          {isTesting ? "…" : "Test"}
-                        </button>
+                        {m.removed ? (
+                          <button
+                            type="button"
+                            onClick={() => restore.mutate(m)}
+                            disabled={restore.isPending}
+                            aria-label={`Restore ${m.display || m.upstream_id}`}
+                            className="inline-flex h-[30px] items-center gap-1.5 rounded-[9px] border border-line-2 bg-panel px-2.5 text-xs font-semibold text-fg-2 transition-colors hover:bg-raise hover:text-fg disabled:opacity-50"
+                          >
+                            <RotateCcw size={11} />
+                            {restore.isPending && restore.variables?.id === m.id ? "…" : "Restore"}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              runTest(m.id);
+                              if (window.innerWidth < 1280) setMobileSheet(true);
+                            }}
+                            disabled={isTesting}
+                            className={`inline-flex h-[30px] items-center gap-1.5 rounded-[9px] px-2.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                              active
+                                ? "bg-raise text-fg hover:bg-line-2 md:bg-lime md:text-ink md:hover:bg-lime-hover"
+                                : "border border-line-2 bg-panel text-fg-2 hover:bg-raise hover:text-fg"
+                            }`}
+                          >
+                            <Play size={11} />
+                            {isTesting ? "…" : "Test"}
+                          </button>
+                        )}
                       </div>
                     </motion.li>
                   );
@@ -600,6 +702,9 @@ export function ModelsPage() {
                     testing={testingModel === selectedModel.id}
                     onRunTest={runTest}
                     onClose={() => setInspectorDismissed(true)}
+                    onRemove={() => setRemoving(selectedModel)}
+                    onRestore={() => restore.mutate(selectedModel)}
+                    restoring={restore.isPending}
                   />
                 </motion.div>
               )}
@@ -640,9 +745,56 @@ export function ModelsPage() {
             testError={testErrors[selectedModel.id] ?? null}
             testing={testingModel === selectedModel.id}
             onRunTest={runTest}
+            onRemove={() => {
+              // One modal at a time: the sheet closes before the confirmation opens.
+              setMobileSheet(false);
+              setRemoving(selectedModel);
+            }}
+            onRestore={() => restore.mutate(selectedModel)}
+            restoring={restore.isPending}
           />
         )}
       </Dialog>
+
+      <ConfirmDialog
+        open={removing !== null}
+        onClose={() => setRemoving(null)}
+        title="Remove model?"
+        body={
+          <>
+            <span className="font-mono text-[12.5px] font-semibold break-all text-fg num">
+              {removing?.id}
+            </span>{" "}
+            leaves <span className="font-mono text-[12.5px]">/v1/models</span> and routing. A catalog sync
+            will not bring it back; restore it from the Removed filter.
+          </>
+        }
+        confirmLabel="Remove model"
+        onConfirm={async () => {
+          if (!removing) return;
+          await adminExtras.models.remove(removing.provider, removing.upstream_id);
+          setNotice(`Removed ${removing.id}. Restore it from the Removed filter.`);
+          refreshCatalog();
+        }}
+      />
+
+      <ConfirmDialog
+        open={removingGone}
+        onClose={() => setRemovingGone(false)}
+        title={`Remove ${goneInScope} gone ${goneInScope === 1 ? "model" : "models"}?`}
+        body={
+          <>
+            The upstream no longer offers {goneInScope === 1 ? "it" : "them"}. Removed models leave this list,
+            and a catalog sync will not bring them back. You can restore any of them from the Removed filter.
+          </>
+        }
+        confirmLabel={`Remove ${goneInScope} ${goneInScope === 1 ? "model" : "models"}`}
+        onConfirm={async () => {
+          const res = await adminExtras.models.removeGone(view.provider || undefined);
+          setNotice(`Removed ${res.removed} gone ${res.removed === 1 ? "model" : "models"}.`);
+          refreshCatalog();
+        }}
+      />
     </Page>
   );
 }

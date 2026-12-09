@@ -432,3 +432,123 @@ describe("ModelsPage", () => {
     await waitFor(() => expect(within(catalog).queryByText("Overridden")).toBeNull());
   });
 });
+
+// docs/specs/remove-model.md
+describe("ModelsPage remove", () => {
+  type Row = Model & { removed?: boolean };
+  const row = (upstream: string, extra: Partial<Row> = {}): Row => ({
+    id: `prov-a/${upstream}`,
+    provider: "prov-a",
+    upstream_id: upstream,
+    display: upstream,
+    context: 128_000,
+    caps: null,
+    status: "ok",
+    new: false,
+    gone: false,
+    removed: false,
+    last_seen_ms: 1_700_000_000_000,
+    listed: true,
+    ...extra,
+  });
+
+  function stubCatalog(initial: Row[]) {
+    let rows = initial;
+    const calls: { method: string; url: string; body?: string }[] = [];
+    const json = (data: unknown, status = 200) =>
+      status === 204
+        ? new Response(null, { status: 204 })
+        : new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.startsWith("/api/admin/models/") && method !== "GET") {
+        calls.push({ method, url, body: init?.body ? String(init.body) : undefined });
+        if (url.endsWith("/remove-gone")) {
+          const gone = rows.filter((m) => m.gone && !m.removed).length;
+          rows = rows.map((m) => (m.gone ? { ...m, removed: true, gone: false, listed: false } : m));
+          return json({ removed: gone });
+        }
+        const upstream = decodeURIComponent(url.split("/")[5] ?? "");
+        if (url.endsWith("/restore")) {
+          rows = rows.map((m) => (m.upstream_id === upstream ? { ...m, removed: false, new: true } : m));
+        } else if (method === "DELETE") {
+          rows = rows.map((m) =>
+            m.upstream_id === upstream ? { ...m, removed: true, gone: false, listed: false } : m,
+          );
+        }
+        return json(null, 204);
+      }
+      if (url.includes("/api/admin/models")) return json(rows);
+      if (url.includes("/api/admin/providers")) return json(PROVIDERS);
+      if (url.includes("/api/admin/accounts")) return json(ACCOUNTS);
+      if (url.includes("/api/admin/usage"))
+        return json({ totals: {}, daily: [], by_provider: [], by_model: [] });
+      return json([]);
+    });
+    return calls;
+  }
+
+  it("removes the inspected model after a confirmation that names it, and leaves it out of the list", async () => {
+    const calls = stubCatalog([
+      row("live"),
+      row("thinkingmachines/inkling"),
+      row("trash", { removed: true }),
+    ]);
+    renderModels();
+    const catalog = await screen.findByRole("region", { name: "Model catalog" });
+    expect(within(catalog).queryByText("trash")).toBeNull();
+
+    fireEvent.click(within(catalog).getByText("thinkingmachines/inkling"));
+    const inspector = screen.getByRole("region", { name: "Inspect prov-a/thinkingmachines/inkling" });
+    fireEvent.click(within(inspector).getByRole("button", { name: "Remove model" }));
+    let dialog = await screen.findByRole("dialog", { name: "Remove model?" });
+    expect(within(dialog).getByText("prov-a/thinkingmachines/inkling")).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(calls).toHaveLength(0);
+
+    fireEvent.click(within(inspector).getByRole("button", { name: "Remove model" }));
+    dialog = await screen.findByRole("dialog", { name: "Remove model?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove model" }));
+    await waitFor(() =>
+      expect(calls).toEqual([
+        { method: "DELETE", url: "/api/admin/models/prov-a/thinkingmachines%2Finkling", body: undefined },
+      ]),
+    );
+    await waitFor(() => expect(within(catalog).queryByText("thinkingmachines/inkling")).toBeNull());
+    expect(within(catalog).getByText("live")).toBeTruthy();
+  });
+
+  it("removes every gone model in one confirmed step", async () => {
+    const calls = stubCatalog([row("live"), row("old-a", { gone: true }), row("old-b", { gone: true })]);
+    renderModels();
+    const catalog = await screen.findByRole("region", { name: "Model catalog" });
+    fireEvent.click(await screen.findByRole("button", { name: "Remove all gone (2)" }));
+    const dialog = await screen.findByRole("dialog", { name: "Remove 2 gone models?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove 2 models" }));
+    await waitFor(() =>
+      expect(calls).toEqual([{ method: "POST", url: "/api/admin/models/remove-gone", body: "{}" }]),
+    );
+    await waitFor(() => expect(within(catalog).queryByText("old-a")).toBeNull());
+    expect(screen.queryByRole("button", { name: /Remove all gone/ })).toBeNull();
+  });
+
+  it("lists removed models under the Removed filter and restores one", async () => {
+    const calls = stubCatalog([row("live"), row("trash", { removed: true })]);
+    renderModels();
+    await screen.findByRole("region", { name: "Model catalog" });
+    fireEvent.change(screen.getByLabelText("Model state"), { target: { value: "removed" } });
+    const catalog = screen.getByRole("region", { name: "Model catalog" });
+    expect(within(catalog).queryByText("live")).toBeNull();
+    expect(within(catalog).getByText("trash")).toBeTruthy();
+
+    fireEvent.click(within(catalog).getByRole("button", { name: "Restore trash" }));
+    await waitFor(() =>
+      expect(calls).toEqual([
+        { method: "POST", url: "/api/admin/models/prov-a/trash/restore", body: undefined },
+      ]),
+    );
+    expect(await screen.findByText("Nothing removed")).toBeTruthy();
+  });
+});

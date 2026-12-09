@@ -191,6 +191,8 @@ export interface Model {
   status: "ok" | "limited" | "down" | "unknown";
   new: boolean;
   gone: boolean;
+  /** The owner removed it: out of `/v1/models` and routing until restored. */
+  removed?: boolean;
   last_seen_ms: number;
   /** Health sweep state; only `listed` models reach `/v1/models` and `auto/*`. */
   health?: "unknown" | "healthy" | "unhealthy";

@@ -78,6 +78,14 @@ export const adminExtras = {
       request<ModelWithOverride>("PATCH", `/api/admin/models/${enc(provider)}/${enc(modelId)}`, body),
     resetOverride: (provider: string, modelId: string) =>
       request<void>("DELETE", `/api/admin/models/${enc(provider)}/${enc(modelId)}/override`),
+    /** Tombstones the model: out of `/v1/models` and routing, and no sync brings it back. */
+    remove: (provider: string, modelId: string) =>
+      request<void>("DELETE", `/api/admin/models/${enc(provider)}/${enc(modelId)}`),
+    restore: (provider: string, modelId: string) =>
+      request<void>("POST", `/api/admin/models/${enc(provider)}/${enc(modelId)}/restore`),
+    /** Removes every `gone` model of one provider, or of all when `provider` is empty. */
+    removeGone: (provider?: string) =>
+      request<{ removed: number }>("POST", "/api/admin/models/remove-gone", provider ? { provider } : {}),
   },
   keys: {
     rotate: (id: string) => request<CreatedKey>("POST", `/api/admin/keys/${enc(id)}/rotate`),
