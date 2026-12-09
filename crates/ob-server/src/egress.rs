@@ -296,6 +296,9 @@ impl Surface {
         self.inner
             .store
             .update_egress_route(id, name.as_deref(), proxy)?;
+        // The router snapshot holds the resolved proxy; a URL edit must reach the next
+        // request without waiting for an unrelated rebuild.
+        self.rebuild()?;
         let route = self.inner.store.egress_route(id)?;
         let health = lock(&self.inner.egress_health).get(id).cloned();
         self.route_json(&route, health.as_ref())
@@ -510,6 +513,8 @@ impl Surface {
             tunnel.route_id = Some(self.inner.store.sync_tunnel_route(id, port)?);
         }
         self.inner.store.upsert_egress_tunnel(&tunnel)?;
+        // A use tunnel rewrites its route URL; the router must see the new local port.
+        self.rebuild()?;
         if let Some(controller) = lock(&self.inner.tunnel_status).clone() {
             controller.poke();
         }

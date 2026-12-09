@@ -7791,6 +7791,95 @@ async fn the_legacy_egress_setting_updates_the_provider_assignment() {
 }
 
 #[tokio::test]
+async fn a_route_edit_reaches_the_live_router_without_a_restart() {
+    let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "one", 0, None)],
+            ..Default::default()
+        },
+    )
+    .await;
+    let account_id = harness.store.list_accounts().expect("accounts")[0]
+        .id
+        .clone();
+    let live_proxy = |harness: &Harness| harness.surface.router().account_proxy(&account_id);
+
+    let (status, route) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/egress/routes",
+        Some(&json!({"name": "Office", "proxy_url": "socks5h://127.0.0.1:1080"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{route}");
+    let route_id = route["id"].as_str().expect("id").to_string();
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/assignments/fake",
+        Some(&json!({"route": route_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        live_proxy(&harness).as_deref(),
+        Some("socks5h://127.0.0.1:1080")
+    );
+
+    // Rotating the route URL must reach the live router, not only the store.
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/egress/routes/{route_id}"),
+        Some(&json!({"proxy_url": "socks5h://127.0.0.1:1090"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        live_proxy(&harness).as_deref(),
+        Some("socks5h://127.0.0.1:1090"),
+        "a route edit applies to the next request"
+    );
+
+    // Moving a use tunnel's local port rewrites its route; the router must follow.
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/tunnels/t1",
+        Some(&json!({"enabled": true, "ssh_host": "bbserver", "local_port": 20194})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/assignments/fake",
+        Some(&json!({"route": "tunnel:t1"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        live_proxy(&harness).as_deref(),
+        Some("socks5h://127.0.0.1:20194")
+    );
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/egress/tunnels/t1",
+        Some(&json!({"enabled": true, "ssh_host": "bbserver", "local_port": 20195})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        live_proxy(&harness).as_deref(),
+        Some("socks5h://127.0.0.1:20195"),
+        "a moved tunnel port applies to the next request"
+    );
+}
+
+#[tokio::test]
 async fn adding_an_account_verifies_through_the_assigned_route() {
     let provider = Arc::new(TestProvider::with_model("fake", "fake/a"));
     let harness = build_harness(
