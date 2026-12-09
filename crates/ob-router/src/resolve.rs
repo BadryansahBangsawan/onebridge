@@ -93,6 +93,24 @@ fn resolve_at(
             if depth < MAX_ALIAS_DEPTH
                 && let Some(target) = aliases.models.get(model_id)
             {
+                // Same rule as the prefixed form below: when the alias's provider lists this
+                // very id, serve it there as-is (the bare and `freecode/` spellings of
+                // `deepseek-4.1-flash-10-17` must reach the same model).
+                if let Some((target_provider, _)) = target.split_once('/')
+                    && !model_id.contains('/')
+                {
+                    let provider = aliases
+                        .prefixes
+                        .get(target_provider)
+                        .cloned()
+                        .unwrap_or_else(|| target_provider.to_string());
+                    if in_catalog(&provider, model_id) {
+                        return Ok(Target {
+                            provider,
+                            model: model_id.to_string(),
+                        });
+                    }
+                }
                 return resolve_at(
                     &Entry::V1,
                     target,
