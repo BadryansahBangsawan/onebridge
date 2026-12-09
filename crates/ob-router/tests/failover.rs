@@ -480,6 +480,37 @@ async fn an_empty_stream_does_not_cool_the_only_account_for_the_model() {
     assert_eq!(routed.attempts, 1);
     assert_eq!(ids(&provider.called_accounts()), vec!["a", "a"]);
 }
+/// Live bbserver 2026-12-09: a thinking model (Antigravity `gemini-4-hydrogen-high`) spent the
+/// dashboard test's 16-token cap on hidden thoughts and stopped with `MAX_TOKENS` and no text.
+/// That is the upstream honouring the client's cap, not an empty stream: failing over would
+/// spend every other account's quota on the same capped answer and still end in a 502.
+#[tokio::test]
+async fn a_length_stop_without_text_is_an_answer_not_an_empty_stream() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script(
+        "a",
+        vec![
+            start(),
+            Ok(ChatEvent::Usage(Usage {
+                input: 84,
+                output: 0,
+                cached: 0,
+                reasoning: 16,
+            })),
+            Ok(ChatEvent::Done(FinishReason::Length)),
+        ],
+    );
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    assert_eq!(routed.attempts, 1);
+    assert_eq!(ids(&provider.called_accounts()), vec!["a"]);
+}
+
 #[tokio::test]
 async fn an_answer_with_only_usage_and_done_is_empty_and_fails_over() {
     let provider = Arc::new(Scripted::new("fake"));

@@ -3353,7 +3353,9 @@ impl Surface {
 
     pub fn overview_json(&self) -> Result<Value, ApiError> {
         let now = now_ms();
-        let today_start = now - now.rem_euclid(86_400_000);
+        // The dashboard shows these as "last 24h": a rolling window, not a UTC calendar day
+        // (live 2026-12-09: from UTC midnight, the WIT morning's requests were missing).
+        let today_start = now - 86_400_000;
         let today_models = self
             .inner
             .store
@@ -3377,7 +3379,7 @@ impl Surface {
             0.0
         };
         let failovers = self.inner.store.failovers_since(today_start)?;
-        // Yesterday's same slice of the day, so a partial day is compared fairly.
+        // The 24 h before that, for the delta.
         let yesterday_models = self.inner.store.usage_models(
             today_start - 86_400_000,
             now - 86_400_000,

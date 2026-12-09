@@ -36,6 +36,7 @@ pub async fn fetch_available(
         for (id, entry) in models {
             if !model::discoverable(id)
                 || entry.get("isInternal").and_then(Value::as_bool) == Some(true)
+                || entry.get("disabled").and_then(Value::as_bool) == Some(true)
             {
                 continue;
             }

@@ -4252,6 +4252,70 @@ async fn a_bench_run_is_queued_and_its_result_is_listed() {
     assert_eq!(filtered.as_array().unwrap().len(), 1);
 }
 
+/// Live bbserver 2026-12-08/09: the nightly bench ran all five cases on Command Code models
+/// with no account and on rate-limited free-lane models, logged 45 "no accounts are
+/// configured" / "every account is cooling" failures and stored score-0 runs that say nothing
+/// about the model. An answer about the lane (no account, rate limit, quota) ends the run
+/// at once and stores nothing.
+#[tokio::test]
+async fn a_bench_run_stops_without_a_score_when_the_lane_cannot_answer() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Error(
+            ChatError::new(
+                Kind::RateLimit,
+                "every account is cooling down for this model",
+            )
+            .with_code("account_cooling"),
+        ),
+    );
+    let harness = build_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/bench/run",
+        Some(&json!({"model": "fake/model"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{value}");
+
+    let mut skipped = false;
+    for _ in 0..200 {
+        if harness
+            .store
+            .recent_events(50)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "bench.skipped" || event.kind == "bench.finished")
+        {
+            skipped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(skipped, "the run ended");
+    let kinds: Vec<String> = harness
+        .store
+        .recent_events(50)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert!(kinds.contains(&"bench.skipped".to_string()), "{kinds:?}");
+    let (_, runs) = admin_call(&harness, Method::GET, "/api/admin/bench", None).await;
+    assert_eq!(runs.as_array().unwrap().len(), 0, "{runs}");
+    assert_eq!(provider.chats().len(), 1, "one case, then stop");
+}
+
 #[tokio::test]
 async fn the_peer_proxy_forwards_with_the_sealed_key_and_guards_ssrf() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5343,17 +5407,17 @@ async fn failovers_only_filters_request_rows() {
     assert_eq!(value["items"].as_array().unwrap().len(), 2);
 }
 
+/// The dashboard labels these "last 24h". Live bbserver 2026-12-09 13:55 WIT: they counted from
+/// UTC midnight (09:00 WIT), so the morning's requests vanished and the tile read 0 (-100%).
 #[tokio::test]
-async fn overview_kpis_cover_today_and_the_same_slice_yesterday() {
+async fn overview_kpis_cover_the_last_24h_and_the_24h_before() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     let harness = build_harness(provider, HarnessOptions::default()).await;
     let now = now_ms();
     let day = 86_400_000i64;
-    let today_start = now - now.rem_euclid(day);
-    // Halfway through today, so the rows are never in the neighbouring day.
-    let offset = (now - today_start) / 2;
-    let today_ts = today_start + offset;
-    let yesterday_ts = today_start - day + offset;
+    // One second before the last UTC midnight: inside the last 24 h, outside a UTC "today".
+    let today_ts = now - now.rem_euclid(day) - 1_000;
+    let yesterday_ts = now - day - day / 2;
 
     let mut rows = Vec::new();
     for index in 0..4 {
@@ -5389,7 +5453,6 @@ async fn overview_kpis_cover_today_and_the_same_slice_yesterday() {
     assert_eq!(kpis["errors_today"], 1, "{kpis}");
     assert_eq!(kpis["ttft_p50_ms"], 100, "{kpis}");
     assert_eq!(kpis["failovers_today"], 2, "{kpis}");
-    // The existing today block is unchanged.
     assert_eq!(overview["today"]["requests"], 4);
 }
 
@@ -6787,8 +6850,12 @@ async fn antigravity_polls_only_recently_used_accounts_and_one_catalog_account()
     assert_eq!(provider.polled("quota"), vec!["a1".to_string()]);
 }
 
+/// Live bbserver 2026-12-09: with no probe and "hidden until traffic", no Antigravity model
+/// ever reached `/v1/models`, so clients that pick from the list could not use the lane at
+/// all. The account's own catalog lists them while a usable account exists; they stay
+/// "not checked" and are never probed.
 #[tokio::test]
-async fn antigravity_models_are_never_probed_and_pass_on_real_traffic() {
+async fn antigravity_models_are_never_probed_and_listed_from_the_catalog() {
     let provider = Arc::new(TestProvider::with_model("antigravity", "model"));
     let harness = health_harness(
         Arc::clone(&provider),
@@ -6806,7 +6873,7 @@ async fn antigravity_models_are_never_probed_and_pass_on_real_traffic() {
         provider.chats()
     );
     assert!(
-        !listed_ids(&harness, "/v1/models")
+        listed_ids(&harness, "/v1/models")
             .await
             .contains(&"antigravity/model".to_string())
     );
@@ -6815,7 +6882,7 @@ async fn antigravity_models_are_never_probed_and_pass_on_real_traffic() {
         "unknown"
     );
 
-    // A hidden model still routes by id; that real request is what lists it.
+    // Real traffic is still what marks it healthy.
     let (status, body) = chat(&harness, chat_body("antigravity/model", false, false)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     wait_for_request(&harness).await;
@@ -6827,6 +6894,48 @@ async fn antigravity_models_are_never_probed_and_pass_on_real_traffic() {
             .await
             .contains(&"antigravity/model".to_string())
     );
+    assert_eq!(
+        admin_model(&harness, "antigravity/model").await["health"],
+        "healthy"
+    );
+}
+
+/// A catalog-listed Antigravity model that was never checked is listed only while an account
+/// could serve it: with every account paused the lane has nothing to offer.
+#[tokio::test]
+async fn unchecked_antigravity_models_hide_when_no_account_is_usable() {
+    let provider = Arc::new(TestProvider::with_model("antigravity", "model"));
+    let harness = health_harness(
+        Arc::clone(&provider),
+        HarnessOptions {
+            accounts: vec![account("antigravity", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    sweep(&harness).await;
+    assert!(
+        listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"antigravity/model".to_string())
+    );
+
+    let id = harness.store.list_accounts().unwrap()[0].id.clone();
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        &format!("/api/admin/accounts/{}", id.0),
+        Some(&json!({"status": "paused"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    sweep(&harness).await;
+    assert!(
+        !listed_ids(&harness, "/v1/models")
+            .await
+            .contains(&"antigravity/model".to_string())
+    );
+    assert!(provider.chats().is_empty(), "{:?}", provider.chats());
 }
 
 #[tokio::test]

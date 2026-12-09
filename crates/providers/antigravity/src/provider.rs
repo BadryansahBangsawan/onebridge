@@ -105,6 +105,9 @@ pub struct AntigravityProvider {
     project_cache: Mutex<HashMap<AccountId, (String, Instant, bool)>>,
     quota_cache: Mutex<HashMap<AccountId, (Quota, Instant)>>,
     model_misses: Mutex<HashMap<(AccountId, String), i64>>,
+    /// Model ids each account's last catalog listed: these go upstream as they are, ahead of
+    /// the static alias table (live 2026-12-09: `gemini-3-flash` was rewritten to a 404 id).
+    catalogs: Mutex<HashMap<AccountId, HashSet<String>>>,
     pub(crate) login: login::LoginStore,
 }
 
@@ -127,6 +130,7 @@ impl AntigravityProvider {
             project_cache: Mutex::new(HashMap::new()),
             quota_cache: Mutex::new(HashMap::new()),
             model_misses: Mutex::new(HashMap::new()),
+            catalogs: Mutex::new(HashMap::new()),
             login: Default::default(),
         };
         // Building the provider client now proves the egress URL is valid.
@@ -643,6 +647,22 @@ impl AntigravityProvider {
             );
     }
 
+    /// The upstream id for `requested`: as it is when this account's catalog lists it, else
+    /// the static alias and reasoning-tier rules.
+    fn upstream_model(&self, account: &Account, requested: &str, effort: Option<&str>) -> String {
+        let key = requested.trim().to_ascii_lowercase();
+        let listed = self
+            .catalogs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&account.id)
+            .is_some_and(|ids| ids.contains(&key));
+        if listed {
+            return key;
+        }
+        translate::upstream_model(requested, effort)
+    }
+
     fn chat_url(&self, stream: bool) -> String {
         if stream {
             format!(
@@ -816,6 +836,19 @@ impl Provider for AntigravityProvider {
                         ),
                     );
             }
+            if account.id.0 != "pending" {
+                self.catalogs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(
+                        account.id.clone(),
+                        available
+                            .models
+                            .iter()
+                            .map(|model| model.id.clone())
+                            .collect(),
+                    );
+            }
             Ok(available
                 .models
                 .into_iter()
@@ -835,7 +868,7 @@ impl Provider for AntigravityProvider {
                 .project_with_refresh(account, &mut credential, &client)
                 .await?;
             let upstream_model =
-                translate::upstream_model(&req.model, req.reasoning_effort.as_deref());
+                self.upstream_model(account, &req.model, req.reasoning_effort.as_deref());
             if self.blocked(account, &upstream_model) {
                 return Err(ChatError::new(
                     Kind::BadRequest,
@@ -993,6 +1026,10 @@ impl Provider for AntigravityProvider {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|(id, _), _| live.contains(id));
+        self.catalogs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id, _| live.contains(id));
     }
 
     fn login(&self) -> Option<&dyn ob_core::provider::Loginer> {

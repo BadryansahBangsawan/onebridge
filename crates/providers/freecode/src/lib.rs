@@ -829,8 +829,8 @@ impl Provider for FreecodeProvider {
 /// rejects (`invalid_grant`/`access_denied`/`device_revoked`, mapped in
 /// [`FreecodeProvider::refresh`]) proves the stored credential is dead. A 401
 /// or 403 here cools the account down instead, matching `freecode-bridge`,
-/// which never discards credentials on an API error. The upstream code and
-/// status are kept for diagnosis.
+/// which never discards credentials on an API error, except a refusal that says
+/// the device was signed out. The upstream code and status are kept for diagnosis.
 fn api_error(status: u16, body: &[u8], retry_after: Option<Duration>) -> ChatError {
     let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let nested = parsed.get("error").and_then(Value::as_object);
@@ -850,6 +850,13 @@ fn api_error(status: u16, body: &[u8], retry_after: Option<Duration>) -> ChatErr
         })
         .unwrap_or_else(|| status_text(status).to_string());
 
+    // The one refusal that says in words the credential is dead (live Mac 2026-12-08): only a
+    // new sign-in helps, so it expires the account instead of cooling it.
+    if matches!(status, 401 | 403) && message.to_ascii_lowercase().contains("signed out") {
+        return ChatError::new(Kind::Auth, message)
+            .with_status(status)
+            .with_code("device_signed_out");
+    }
     let kind = match code.as_deref() {
         Some("overloaded_error") => Kind::Capacity,
         Some("rate_limit_error") => Kind::RateLimit,

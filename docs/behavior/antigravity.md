@@ -70,6 +70,7 @@ Open: the raw appeal link has no owner-only channel yet (`ChatError` has no fiel
 
 **bbserver setup (2026-12-09, outside git).**
 - Egress through the home IP: the Mac LaunchAgent `engineer.badry.agy-egress-tunnel` keeps `ssh -N -R 127.0.0.1:20181 bbserver` open. That is a SOCKS proxy on bbserver's loopback whose traffic leaves through the Mac. The exit IP was checked to be the Mac's IP. Log: `~/.onebridge/logs/agy-egress-tunnel.log` on the Mac.
+  - Round 8 (2026-12-09): the tunnel had restarted 77 times in 15 h. 61 of the failures were `remote port forwarding failed for listen port 20181`: a dropped connection kept its sshd session, and the port, on bbserver for up to 6 min (sshd `ClientAliveInterval 120` × 3), so every new tunnel was refused until it timed out. The LaunchAgent now runs `~/apps/onebridge/agy-egress-tunnel.sh` (not in git): it first kills whatever sshd session still holds 20181 on bbserver (launchd starts it only when the old tunnel is gone, so that session is stale), then runs the same `ssh -R` with `ServerAliveInterval 10`, `ServerAliveCountMax 3`, `ExitOnForwardFailure=yes`; `ThrottleInterval` is 5 s. Checked by holding the port with a second tunnel and reloading the agent: the stale session was closed and the new tunnel carried traffic. The Mac must stay on and online for this lane to work.
 - `~/apps/onebridge/onebridge.env` on bbserver: `antigravity` added to `ONEBRIDGE_PROVIDERS`, `ONEBRIDGE_EGRESS_ANTIGRAVITY=socks5h://127.0.0.1:20181`, and `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET` copied from the Mac LaunchAgent. Backup `onebridge.env.bak-20261209-agy`.
 - When the Mac sleeps or the tunnel drops, Antigravity requests on bbserver fail on egress; they never go out directly.
 - Do not use the same Google account in the agy CLI and in OneBridge at once.
@@ -124,3 +125,14 @@ In short, Google can link the pooled accounts to one person and one tool. OneBri
 4. Do not run the agy CLI and OneBridge on the same account; do not clear `linked_to_agy` by hand.
 5. After a lane pause, check the account in the browser (appeal or verification) before turning the lane back on. After a `TOS_VIOLATION`, assume the pool is under review: wait days, not minutes, and consider retiring the lane.
 6. Stay well under the free quota (the reserve) and do not use the lane to work around a limit Google set.
+
+## Round 8: usable on bbserver (2026-12-09)
+
+Live checks on bbserver with one account showed the lane could not be used from a client, although direct upstream calls worked (hydrogen-high, gemini-3-flash, gemini-3.8-flash-tiered, gemini-3.1/3.5-flash-lite all answered 200 with the catalog id sent verbatim).
+
+- **Catalog ids go upstream as listed.** The static alias table turned `gemini-3-flash` into `gemini-3.8-flash-high`, which the upstream answers with 404. The provider now remembers each account's catalog (`models()`), and a requested id that account lists is sent unchanged; the alias rules apply only to ids it does not list. Effort still sets `thinkingLevel`. Test `a_model_the_account_catalog_lists_goes_upstream_unaliased`.
+- **Disabled catalog entries are skipped** (`"disabled": true`, for example the `*-disabled` Claude ids). Test `catalog_skips_models_the_upstream_marks_disabled`.
+- **The models are listed.** See `docs/behavior/server.md`, "Model health sweep": never-checked Antigravity models are listed while an account can serve them.
+- **The dashboard Test works on thinking models.** Its 16-token cap ended in `MAX_TOKENS` before any text, which the router treated as an empty stream and failed over. A length stop is now an answer (`docs/behavior/router.md`).
+- Not changed: omp's `9router/ag/...` entries route through 9router, which is off and has no Antigravity connection. A client that wants this lane must call OneBridge (`/v1` with `antigravity/<model>`, or `/p/antigravity/v1`).
+

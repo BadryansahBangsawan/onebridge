@@ -278,6 +278,34 @@ async fn a_403_api_error_does_not_expire_the_account() {
     assert_eq!(upstream.requests().len(), 1, "a 403 is not a token refresh");
 }
 
+/// Live Mac 2026-12-08/09: every request answered 403 `api_error` "This device was signed
+/// out of your account. Sign in again to continue." Cooling the account down hid that: the
+/// card read Healthy while 29 requests in a row failed. Upstream says in words that only a new
+/// sign-in helps, so this one 403 expires the account (a generic 403 still only cools it).
+#[tokio::test]
+async fn a_403_saying_the_device_was_signed_out_expires_the_account() {
+    let body = r#"{"type":"error","error":{"type":"api_error","message":"This device was signed out of your account. Sign in again to continue."}}"#;
+    let upstream = FakeUpstream::start(vec![
+        ob_core::testkit::Fixture::new("POST", "/api/workspace/inference/v1/messages", 403)
+            .header("content-type", "application/json")
+            .chunk(body, 0),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), RecordingSink::new());
+    let acc = account("a1", "old-token", "refresh-1", FRESH);
+
+    let error = provider
+        .chat(&acc, contract_request("free"))
+        .await
+        .err()
+        .expect("a signed-out device is refused");
+    assert_eq!(error.kind, Kind::Auth, "{error:?}");
+    assert_eq!(error.code.as_deref(), Some("device_signed_out"));
+    assert_eq!(error.upstream_status, Some(403));
+    assert_eq!(upstream.requests().len(), 1, "a 403 is not a token refresh");
+}
+
 /// A 401 refreshes once; when the retry is still 401 with a generic `api_error` body,
 /// the refresh has nothing left to cure and the account must only cool down.
 #[tokio::test]

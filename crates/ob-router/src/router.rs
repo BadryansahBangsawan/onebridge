@@ -2321,6 +2321,9 @@ fn upstream_empty_stream() -> ChatError {
 /// Poll until the first event that actually answers: `Reasoning`, `Delta` or a tool call.
 /// `Start`, `Usage` and `Done` alone are not an answer: an upstream that ends (or reports
 /// usage) without content is an empty stream, and the router must fail over (PRD §5.8).
+/// The exception is `Done(Length)`: the upstream stopped at the client's own token cap (a
+/// thinking model can spend a small cap on hidden thoughts), and another account would give
+/// the same capped answer.
 /// Wait for the commit event. The first-byte budget (PRD §5.9) runs from the provider call's
 /// return and restarts at every upstream progress the provider reports: a provider that holds
 /// answer text back (Gemini's apology and tool gates) is producing an answer, not stalled.
@@ -2358,7 +2361,10 @@ async fn first_commit(mut stream: EventStream) -> Result<(Vec<ChatEvent>, EventS
             Ok(event) => {
                 let answered = matches!(
                     event,
-                    ChatEvent::Reasoning(_) | ChatEvent::Delta(_) | ChatEvent::ToolCall { .. }
+                    ChatEvent::Reasoning(_)
+                        | ChatEvent::Delta(_)
+                        | ChatEvent::ToolCall { .. }
+                        | ChatEvent::Done(ob_core::FinishReason::Length)
                 );
                 let done = matches!(event, ChatEvent::Done(_));
                 prefix.push(event);
