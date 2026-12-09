@@ -572,6 +572,18 @@ mod tests {
     }
 
     #[test]
+    fn an_escape_at_the_very_end_of_a_value_is_decoded() {
+        assert_eq!(urldecode("my%20key"), "my key");
+        assert_eq!(urldecode("key%20"), "key ");
+        assert_eq!(urldecode("%41"), "A");
+        assert_eq!(urldecode("50%"), "50%");
+        assert_eq!(urldecode("5%2"), "5%2");
+        let params = parse_query("keyName=OneBridge%20&userName=bad%2Fry");
+        assert_eq!(params["keyName"], "OneBridge ");
+        assert_eq!(params["userName"], "bad/ry");
+    }
+
+    #[test]
     fn state_compare_needs_the_exact_value() {
         assert!(states_match("abc", Some(&"abc".to_string())));
         assert!(!states_match("abc", Some(&"abd".to_string())));
