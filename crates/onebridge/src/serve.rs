@@ -139,7 +139,26 @@ fn apply_stored_egress(config: &mut Config, store: &Store) {
     }
 }
 
+/// Expand-only migration at start: env/config egress rows (read-only), then the legacy
+/// `egress` settings and per-account proxies. Idempotent; the old settings and columns stay.
+fn prepare_egress(store: &Store, config: &Config) {
+    for (provider, value) in &config.egress {
+        if value.origin == crate::config::Origin::Settings {
+            continue;
+        }
+        if let Err(error) = store.sync_env_egress(provider, &value.value) {
+            tracing::warn!(provider, error = %error, "syncing an environment egress route failed");
+        }
+    }
+    match store.migrate_legacy_egress() {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(count, "migrated legacy egress settings"),
+        Err(error) => tracing::warn!(error = %error, "migrating legacy egress failed"),
+    }
+}
+
 async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
+    prepare_egress(&store, &config);
     let bind = config.bind_addr().context("start: http bind")?;
     let events = EventBus::new(store.clone(), EVENT_CAPACITY);
     let cf_access = match (&config.cf_access_aud.value, &config.cf_access_team.value) {
@@ -260,6 +279,21 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     .await
     .map_err(anyhow::Error::msg)
     .context("start: providers")?;
+    // Egress routes are a first-class object now; the supervisor owns every enabled tunnel.
+    let supervisor =
+        crate::tunnel::Supervisor::new(store.clone(), crate::tunnel::TunnelConfig::default());
+    surface.attach_tunnel_controller(supervisor.clone());
+    tokio::spawn(Arc::clone(&supervisor).run());
+    // Health of every route every 60 s, on top of the explicit Test button.
+    {
+        let surface = surface.clone();
+        tokio::spawn(async move {
+            loop {
+                surface.check_all_egress().await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+    }
     // One install before the first request: the media, agy and peer tools.
     crate::mcp_hooks::install(surface.clone(), Arc::clone(&media), gemini);
     // Score the auto profiles before the first request, not a minute later (PRD §5.16).
