@@ -562,6 +562,63 @@ async fn a_stalled_first_byte_times_out_and_fails_over() {
     assert_eq!(routed.attempts, 2);
 }
 
+fn p95_stats(ms: f64) -> Vec<ModelStats> {
+    vec![ModelStats {
+        provider: "fake".to_string(),
+        model: "m".to_string(),
+        success_rate: None,
+        ttft_p50_ms: None,
+        ttft_p95_ms: Some(ms),
+        bench_score: None,
+    }]
+}
+
+/// Live bbserver 2026-12-08: a FreePi `deepseek-v4.1-flash` attempt sent no response headers
+/// and was cut only by the provider's fixed 30 s header timeout; the next account answered in
+/// 4 s, so the client waited 34 s although the model's p95 was 7.6 s. The measured first-byte
+/// budget (2 × p95) runs from the start of the attempt, the provider call included.
+#[tokio::test(start_paused = true)]
+async fn a_provider_call_that_holds_its_headers_fails_over_at_the_measured_budget() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.delay("a", Duration::from_secs(30));
+    provider.ok("a");
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+    // 2 × 6 s = 12 s.
+    router.set_model_stats(p95_stats(6_000.0));
+
+    let started = tokio::time::Instant::now();
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 2);
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(12) && waited < Duration::from_secs(13),
+        "waited {waited:?}"
+    );
+}
+
+/// Without a measurement the provider's own header timeout still decides: a slow but
+/// answering call is not cut short.
+#[tokio::test(start_paused = true)]
+async fn an_unmeasured_model_keeps_a_slow_provider_call() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.delay("a", Duration::from_secs(25));
+    provider.ok("a");
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "a");
+    assert_eq!(routed.attempts, 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn client_and_capacity_errors_do_not_switch_accounts() {
     for kind in [Kind::Capacity, Kind::BadRequest, Kind::Unsupported] {

@@ -1028,7 +1028,17 @@ impl Router {
 
             let started = Instant::now();
             let stages = Stages::new(started);
-            let called = stages.scope(provider.chat(&account, request.clone())).await;
+            // A measured budget covers the whole attempt, the provider call included: an
+            // upstream that holds its headers is cut at 2 × p95, not at the provider's fixed
+            // header timeout (live bbserver 2026-12-08: 30 s on FreePi, p95 7.6 s).
+            let measured = self.measured_first_byte(&target.provider, &target.model);
+            let call = stages.scope(provider.chat(&account, request.clone()));
+            let called = match measured {
+                Some(budget) => within_first_byte(&stages, started + budget, budget, call)
+                    .await
+                    .unwrap_or_else(|| Err(first_byte_timeout())),
+                None => call.await,
+            };
             stages.record("call_ms");
             let stream = match called {
                 Ok(stream) => stream,
@@ -1054,8 +1064,11 @@ impl Router {
                 }
             };
 
-            let first_byte = self.first_byte_timeout(&target.provider, &target.model);
-            let commit = first_commit_within(&stages, first_byte, stream).await;
+            let (deadline, first_byte) = match measured {
+                Some(budget) => (started + budget, budget),
+                None => (Instant::now() + DEFAULT_FIRST_BYTE, DEFAULT_FIRST_BYTE),
+            };
+            let commit = first_commit_within(&stages, deadline, first_byte, stream).await;
             match commit {
                 Ok((prefix, rest)) => {
                     *budget = budget.saturating_sub(1);
@@ -1115,7 +1128,14 @@ impl Router {
 
     /// PRD §5.9: the first byte may take twice the model's p95 TTFT from the request log,
     /// clamped to 10–60 s. Without a measurement the M0 header budget (30 s) applies.
+    #[cfg(test)]
     fn first_byte_timeout(&self, provider: &str, model: &str) -> Duration {
+        self.measured_first_byte(provider, model)
+            .unwrap_or(DEFAULT_FIRST_BYTE)
+    }
+
+    /// Twice the model's p95 TTFT, clamped to 10–60 s; `None` without a measurement.
+    fn measured_first_byte(&self, provider: &str, model: &str) -> Option<Duration> {
         let stats = self.model_stats.load();
         stats
             .iter()
@@ -1128,7 +1148,6 @@ impl Router {
             .map(|ms| {
                 Duration::from_secs_f64(2.0 * ms / 1000.0).clamp(MIN_FIRST_BYTE, MAX_FIRST_BYTE)
             })
-            .unwrap_or(DEFAULT_FIRST_BYTE)
     }
 
     fn provider(&self, id: &str) -> Option<Arc<dyn Provider>> {
@@ -2324,34 +2343,48 @@ fn upstream_empty_stream() -> ChatError {
 /// The exception is `Done(Length)`: the upstream stopped at the client's own token cap (a
 /// thinking model can spend a small cap on hidden thoughts), and another account would give
 /// the same capped answer.
-/// Wait for the commit event. The first-byte budget (PRD §5.9) runs from the provider call's
-/// return and restarts at every upstream progress the provider reports: a provider that holds
-/// answer text back (Gemini's apology and tool gates) is producing an answer, not stalled.
-/// Only a budget with no commit and no progress cancels the attempt.
+/// Wait for the commit event until `deadline`: the start of the attempt plus the measured
+/// budget, or the provider call's return plus the default budget without a measurement. The
+/// deadline moves to `budget` after every upstream progress the provider reports: a provider
+/// that holds answer text back (Gemini's apology and tool gates) is producing an answer, not
+/// stalled. Only a budget with no commit and no progress cancels the attempt.
 async fn first_commit_within(
     stages: &Arc<Stages>,
+    deadline: Instant,
     budget: Duration,
     stream: EventStream,
 ) -> Result<(Vec<ChatEvent>, EventStream), ChatError> {
-    let commit = stages.scope(first_commit(stream));
-    tokio::pin!(commit);
-    let mut deadline = Instant::now() + budget;
+    within_first_byte(stages, deadline, budget, stages.scope(first_commit(stream)))
+        .await
+        .unwrap_or_else(|| Err(first_byte_timeout()))
+}
+
+/// Runs `future` until `deadline`, moved to `budget` after each upstream progress; `None` when
+/// it ran out with no progress (the future is dropped, which cancels the upstream request).
+async fn within_first_byte<F: std::future::Future>(
+    stages: &Arc<Stages>,
+    mut deadline: Instant,
+    budget: Duration,
+    future: F,
+) -> Option<F::Output> {
+    tokio::pin!(future);
     loop {
-        match tokio::time::timeout_at(deadline, &mut commit).await {
-            Ok(result) => return result,
+        match tokio::time::timeout_at(deadline, &mut future).await {
+            Ok(output) => return Some(output),
             Err(_) => match stages.last_progress() {
                 Some(at) if at + budget > Instant::now() => deadline = at + budget,
-                // The upstream stalled after its headers: cancel it and fail over.
-                _ => {
-                    return Err(ChatError::new(
-                        Kind::Upstream,
-                        "upstream produced no answer within the first-byte budget",
-                    )
-                    .with_code("upstream_first_byte_timeout"));
-                }
+                _ => return None,
             },
         }
     }
+}
+
+fn first_byte_timeout() -> ChatError {
+    ChatError::new(
+        Kind::Upstream,
+        "upstream produced no answer within the first-byte budget",
+    )
+    .with_code("upstream_first_byte_timeout")
 }
 
 async fn first_commit(mut stream: EventStream) -> Result<(Vec<ChatEvent>, EventStream), ChatError> {
