@@ -1201,3 +1201,56 @@ fn remove_gone_models_tombstones_only_gone_rows() {
     );
     assert_eq!(store.remove_gone_models(None).expect("bulk all"), 1);
 }
+
+/// Review fix 5: the latency query reads only the newest `TIMED_COMMIT_SCAN` events, so a
+/// provider filter that matches few rows never walks the whole events table.
+#[test]
+fn timed_commits_are_read_from_a_bounded_window_of_newest_events() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    store.close().expect("close");
+    let now = now_ms();
+    let mut conn = rusqlite::Connection::open(&db).expect("open db");
+    let tx = conn.transaction().expect("tx");
+    tx.execute(
+        "INSERT INTO events (ts, level, kind, provider, message, data)
+         VALUES (?1, 'info', 'request.commit', 'rare', '', '{\"route_ms\": 5, \"upstream_ms\": 4}')",
+        [now - 1_000_000],
+    )
+    .expect("old commit");
+    let newer = i64::from(ob_store::TIMED_COMMIT_SCAN) - 1;
+    for index in 0..newer {
+        tx.execute(
+            "INSERT INTO events (ts, level, kind, provider, message, data)
+             VALUES (?1, 'info', 'request.commit', 'busy', '', '{\"route_ms\": 1}')",
+            [now - 500_000 + index],
+        )
+        .expect("noise");
+    }
+    tx.commit().expect("commit");
+    drop(conn);
+
+    let (store, db) = open_store(dir.path());
+    let inside = store.recent_timed_commits(Some("rare"), 50).expect("query");
+    assert_eq!(
+        inside.len(),
+        1,
+        "the commit is the oldest row of the window"
+    );
+    store.close().expect("close");
+
+    let conn = rusqlite::Connection::open(&db).expect("open db");
+    conn.execute(
+        "INSERT INTO events (ts, level, kind, provider, message, data)
+         VALUES (?1, 'info', 'test', NULL, '', '{}')",
+        [now],
+    )
+    .expect("one more");
+    drop(conn);
+    let (store, _) = open_store(dir.path());
+    let outside = store.recent_timed_commits(Some("rare"), 50).expect("query");
+    assert!(
+        outside.is_empty(),
+        "one newer event pushes it out of the window"
+    );
+}

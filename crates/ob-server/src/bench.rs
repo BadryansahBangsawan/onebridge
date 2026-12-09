@@ -236,6 +236,15 @@ impl Job for NightlyJob {
             .surface
             .store()
             .set_setting("bench.last_night", &json!(day));
+        // `enabled` is missing on settings written before the switch existed: still on.
+        if settings.get("enabled").and_then(Value::as_bool) == Some(false) {
+            self.surface.publish_event(
+                "bench.skipped",
+                "nightly benchmark skipped: turned off in Settings".to_string(),
+                json!({"reason": "disabled"}),
+            );
+            return Ok(());
+        }
 
         let budgets = nightly_budgets(&settings);
         let mut models = match select_models(&self.surface, None, None, true) {
@@ -637,5 +646,58 @@ mod tests {
         assert_eq!(local_minute, 90);
         assert_eq!(utc_minute, 16 * 60 + 30);
         assert!(local_minute >= parse_hour("02:00") - 60);
+    }
+
+    fn surface_with_bench(bench: Value) -> (tempfile::TempDir, Surface, Arc<crate::EventBus>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = ob_store::MasterKey::load_or_create(ob_store::MasterKeySource::File(
+            &dir.path().join("master.key"),
+        ))
+        .expect("master key");
+        let store = ob_store::Store::open(&dir.path().join("onebridge.db"), key).expect("store");
+        store.set_setting("bench", &bench).expect("bench setting");
+        let events = Arc::new(crate::EventBus::new(store.clone(), 64));
+        let surface = Surface::for_test(
+            store,
+            Arc::clone(&events),
+            ob_router::RouterConfig::default(),
+        );
+        (dir, surface, events)
+    }
+
+    fn skipped(events: &mut tokio::sync::broadcast::Receiver<ob_core::Event>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.kind == "bench.skipped" {
+                out.push(event.data);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn a_disabled_bench_skips_the_night_once_and_records_it() {
+        let (_dir, surface, bus) = surface_with_bench(json!({"hour": "00:00", "enabled": false}));
+        let mut events = bus.subscribe();
+        let job = NightlyJob::new(surface.clone());
+        job.run().await.expect("job");
+        job.run().await.expect("job");
+        assert_eq!(skipped(&mut events), vec![json!({"reason": "disabled"})]);
+        assert!(
+            surface
+                .store()
+                .setting("bench.last_night")
+                .expect("setting")
+                .is_some(),
+            "the skipped night is marked so the 15-minute wake does not repeat it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bench_without_the_flag_runs_as_before() {
+        let (_dir, surface, bus) = surface_with_bench(json!({"hour": "00:00"}));
+        let mut events = bus.subscribe();
+        NightlyJob::new(surface.clone()).run().await.expect("job");
+        assert!(skipped(&mut events).is_empty());
     }
 }

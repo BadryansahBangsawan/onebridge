@@ -44,10 +44,12 @@ mod handlers;
 pub mod health;
 mod http_error;
 mod jwt;
+mod latency;
 pub mod mcp;
 pub mod media;
 mod openai;
 pub mod peers;
+mod profile;
 pub(crate) mod stable;
 pub mod surface;
 mod ui;
@@ -307,13 +309,21 @@ fn build(ctx: Ctx) -> Router {
         )
         .route(
             "/api/admin/providers/{id}",
-            axum::routing::patch(admin::patch_provider).delete(admin::delete_provider),
+            get(admin::get_provider)
+                .patch(admin::patch_provider)
+                .delete(admin::delete_provider),
         )
         .route(
             "/api/admin/providers/test-connection",
             post(admin::test_connection),
         )
         .route("/api/admin/providers/{id}/test", post(admin::test_provider))
+        .route(
+            "/api/admin/providers/{id}/avatar",
+            get(admin::get_avatar)
+                .put(admin::put_avatar)
+                .delete(admin::delete_avatar),
+        )
         .route("/api/admin/test-all", post(admin::test_all))
         .route(
             "/api/admin/accounts",
@@ -367,6 +377,7 @@ fn build(ctx: Ctx) -> Router {
         .route("/api/admin/requests/facets", get(admin::request_facets))
         .route("/api/admin/requests/{id}", get(admin::request_detail))
         .route("/api/admin/usage", get(admin::usage))
+        .route("/api/admin/stats/latency", get(admin::latency))
         .route("/api/admin/overview", get(admin::overview))
         .route("/api/admin/doctor", post(admin::doctor))
         .route("/api/admin/combos", get(admin::list_combos))

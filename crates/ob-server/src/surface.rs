@@ -1296,6 +1296,15 @@ impl Surface {
             "settings": settings,
             "removable": removable,
             "stats_24h": stats_24h,
+            "profile": crate::profile::json(
+                id,
+                self.inner
+                    .store
+                    .setting(&crate::profile::profile_key(id))
+                    .ok()
+                    .flatten()
+                    .as_ref(),
+            ),
         })
     }
 
@@ -1494,6 +1503,10 @@ impl Surface {
     pub async fn patch_provider(&self, id: &str, body: Value) -> Result<Value, ApiError> {
         let body: PatchProvider = serde_json::from_value(body)
             .map_err(|error| ApiError::invalid(format!("invalid patch: {error}")))?;
+        // Every field is checked before anything is written, so a 400 saves nothing.
+        if !self.provider_known(id) {
+            return Err(ApiError::not_found(id));
+        }
         let mode = match body.unknown_models.as_deref() {
             None => None,
             Some("passthrough") => Some("passthrough".to_string()),
@@ -1504,33 +1517,59 @@ impl Surface {
                 )));
             }
         };
+        let instance = lock(&self.inner.instances)
+            .iter()
+            .any(|entry| entry.provider.id() == id);
+        if mode.is_some() && !instance {
+            return Err(ApiError::invalid(
+                "unknown_models is only available for openai-compat providers",
+            ));
+        }
+        if body
+            .strategy
+            .as_deref()
+            .is_some_and(|strategy| parse_strategy(strategy).is_none())
+        {
+            return Err(ApiError::invalid(
+                "strategy must be rotate, lru, priority or fill-first",
+            ));
+        }
+        if body.gates.as_ref().is_some_and(|gates| !gates.is_object()) {
+            return Err(ApiError::invalid("gates must be an object"));
+        }
+        if body
+            .settings
+            .as_ref()
+            .is_some_and(|settings| !settings.is_object())
+        {
+            return Err(ApiError::invalid("settings must be an object"));
+        }
+        let profile = body
+            .profile
+            .as_ref()
+            .map(|profile| self.patched_profile(id, profile))
+            .transpose()?;
+        if let Some(profile) = &profile {
+            self.inner
+                .store
+                .set_setting(&crate::profile::profile_key(id), profile)?;
+        }
         if let Some(enabled) = body.enabled {
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.enabled"), &json!(enabled))?;
         }
         if let Some(strategy) = &body.strategy {
-            if parse_strategy(strategy).is_none() {
-                return Err(ApiError::invalid(
-                    "strategy must be rotate, lru, priority or fill-first",
-                ));
-            }
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.strategy"), &json!(strategy))?;
         }
         if let Some(gates) = &body.gates {
-            if !gates.is_object() {
-                return Err(ApiError::invalid("gates must be an object"));
-            }
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.gates"), gates)?;
         }
         if let Some(settings) = &body.settings {
-            if !settings.is_object() {
-                return Err(ApiError::invalid("settings must be an object"));
-            }
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.settings"), settings)?;
@@ -1615,25 +1654,10 @@ impl Surface {
             {
                 instances[index] = InstanceEntry { row, provider };
             }
-        } else if !self.provider_known(id) {
-            return Err(ApiError::not_found(id));
-        } else if mode.is_some() {
-            return Err(ApiError::invalid(
-                "unknown_models is only available for openai-compat providers",
-            ));
         }
         drop(instances);
         self.rebuild()?;
-        let object = self
-            .providers_json()?
-            .as_array()
-            .and_then(|providers| {
-                providers
-                    .iter()
-                    .find(|provider| provider["id"] == id)
-                    .cloned()
-            })
-            .ok_or_else(|| ApiError::not_found(id))?;
+        let object = self.provider_object(id)?;
         self.emit(
             Level::Info,
             "provider.health",
@@ -1648,6 +1672,145 @@ impl Surface {
         Ok(object)
     }
 
+    /// The v0.1.21 latency split over the newest timed `request.commit` events.
+    pub fn latency_split(&self, last: u32, provider: Option<&str>) -> Result<Value, ApiError> {
+        let events = self.inner.store.recent_timed_commits(provider, last)?;
+        Ok(crate::latency::split(&events))
+    }
+
+    /// One provider's admin JSON, as the list shows it.
+    pub fn provider_object(&self, id: &str) -> Result<Value, ApiError> {
+        self.providers_json()?
+            .as_array()
+            .and_then(|providers| {
+                providers
+                    .iter()
+                    .find(|provider| provider["id"] == id)
+                    .cloned()
+            })
+            .ok_or_else(|| ApiError::not_found(id))
+    }
+
+    fn stored_profile(&self, id: &str) -> Value {
+        self.inner
+            .store
+            .setting(&crate::profile::profile_key(id))
+            .ok()
+            .flatten()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
+    }
+
+    /// The stored profile with a PATCH `profile` applied. A field left out keeps its value;
+    /// `color: null` clears the colour.
+    fn patched_profile(&self, id: &str, patch: &Value) -> Result<Value, ApiError> {
+        let Value::Object(patch) = patch else {
+            return Err(ApiError::invalid("profile must be an object"));
+        };
+        let mut next = self.stored_profile(id);
+        if let Some(avatar) = patch.get("avatar") {
+            let Some(avatar) = avatar
+                .as_str()
+                .filter(|avatar| crate::profile::valid_avatar(avatar))
+            else {
+                return Err(ApiError::invalid(format!(
+                    "avatar must be letter, upload or one of: {}",
+                    crate::profile::TEMPLATES.join(", ")
+                )));
+            };
+            if avatar == "upload" && next.get("image").is_none() {
+                return Err(ApiError::invalid(
+                    "avatar `upload` needs an uploaded image first",
+                ));
+            }
+            next["avatar"] = json!(avatar);
+        }
+        match patch.get("color") {
+            None => {}
+            Some(Value::Null) => {
+                if let Some(map) = next.as_object_mut() {
+                    map.remove("color");
+                }
+            }
+            Some(Value::String(color)) if crate::profile::valid_color(color) => {
+                next["color"] = json!(color);
+            }
+            Some(_) => return Err(ApiError::invalid("color must be #RRGGBB or null")),
+        }
+        Ok(next)
+    }
+
+    /// Stores an uploaded avatar after checking its size and its magic bytes (PNG, JPEG or
+    /// WebP; SVG and everything else are refused), and makes it the provider's avatar.
+    pub fn set_avatar_image(&self, id: &str, bytes: &[u8]) -> Result<Value, ApiError> {
+        if !self.provider_known(id) {
+            return Err(ApiError::not_found(id));
+        }
+        if bytes.len() > crate::profile::MAX_IMAGE_BYTES {
+            return Err(ApiError::new(
+                413,
+                "avatar_too_large",
+                "the avatar must be at most 256 KB",
+            ));
+        }
+        let Some(mime) = crate::profile::sniff(bytes) else {
+            return Err(ApiError::new(
+                415,
+                "unsupported_image",
+                "the avatar must be a PNG, JPEG or WebP image",
+            ));
+        };
+        self.inner.store.set_setting(
+            &crate::profile::image_key(id),
+            &json!({"mime": mime, "data": crate::profile::encode(bytes)}),
+        )?;
+        let mut profile = self.stored_profile(id);
+        profile["avatar"] = json!("upload");
+        profile["image"] = json!({"mime": mime, "hash": crate::profile::short_hash(bytes)});
+        self.inner
+            .store
+            .set_setting(&crate::profile::profile_key(id), &profile)?;
+        self.provider_object(id)
+    }
+
+    /// Drops the uploaded avatar; the provider shows its letter again.
+    pub fn delete_avatar_image(&self, id: &str) -> Result<Value, ApiError> {
+        if !self.provider_known(id) {
+            return Err(ApiError::not_found(id));
+        }
+        let mut profile = self.stored_profile(id);
+        if let Some(map) = profile.as_object_mut() {
+            map.remove("image");
+        }
+        profile["avatar"] = json!("letter");
+        self.inner
+            .store
+            .set_setting(&crate::profile::profile_key(id), &profile)?;
+        self.inner
+            .store
+            .delete_setting(&crate::profile::image_key(id))?;
+        self.provider_object(id)
+    }
+
+    /// The uploaded avatar as `(content type, bytes)`; the type is the one sniffed at upload.
+    pub fn avatar_image(&self, id: &str) -> Result<(&'static str, Vec<u8>), ApiError> {
+        let stored = self
+            .inner
+            .store
+            .setting(&crate::profile::image_key(id))?
+            .ok_or_else(|| ApiError::not_found(format!("avatar of {id}")))?;
+        let bytes = stored
+            .get("data")
+            .and_then(Value::as_str)
+            .and_then(crate::profile::decode)
+            .ok_or_else(|| ApiError::internal("stored avatar is unreadable"))?;
+        // Sniffed again rather than read from the row: the served type always matches the
+        // bytes, whatever the row says.
+        let mime = crate::profile::sniff(&bytes)
+            .ok_or_else(|| ApiError::internal("stored avatar is not an image"))?;
+        Ok((mime, bytes))
+    }
+
     pub fn delete_provider(&self, id: &str) -> Result<(), ApiError> {
         let removable = lock(&self.inner.instances)
             .iter()
@@ -1660,6 +1823,13 @@ impl Surface {
             ));
         }
         self.inner.store.delete_provider_instance(id)?;
+        // A later instance with the same id starts with the letter, not this one's image.
+        self.inner
+            .store
+            .delete_setting(&crate::profile::profile_key(id))?;
+        self.inner
+            .store
+            .delete_setting(&crate::profile::image_key(id))?;
         lock(&self.inner.instances).retain(|entry| entry.provider.id() != id);
         self.rebuild()?;
         Ok(())
@@ -4362,6 +4532,8 @@ impl Surface {
                 Ok(json!({
                     "nightly_budget": stored.get("nightly_budget").cloned().unwrap_or_else(|| json!({})),
                     "hour": stored.get("hour").cloned().unwrap_or_else(|| json!("02:00")),
+                    // Missing on settings written before the switch: the nightly run is on.
+                    "enabled": stored.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                 }))
             }
             "egress" => {
@@ -4423,6 +4595,7 @@ impl Surface {
                         .get("quota_low_percent")
                         .and_then(Value::as_f64)
                         .unwrap_or(10.0),
+                    "events": telegram_events(&stored),
                 }))
             }
             "r2" => {
@@ -4515,7 +4688,27 @@ impl Surface {
                 self.refresh_unstable_models()
             }
             "bench" => {
-                let hour = body.get("hour").and_then(Value::as_str).unwrap_or("02:00");
+                // A field left out keeps its stored value, so the on/off switch and the
+                // hour/budget form can save separately.
+                let stored = self
+                    .inner
+                    .store
+                    .setting("bench")
+                    .ok()
+                    .flatten()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                let enabled = match body.get("enabled") {
+                    None => stored.get("enabled").and_then(Value::as_bool),
+                    Some(Value::Bool(enabled)) => Some(*enabled),
+                    Some(_) => return Err(ApiError::invalid("enabled must be a bool")),
+                };
+                let stored_hour = stored.get("hour").and_then(Value::as_str);
+                let hour = body
+                    .get("hour")
+                    .and_then(Value::as_str)
+                    .or(stored_hour)
+                    .unwrap_or("02:00");
                 let valid_hour = hour
                     .split_once(':')
                     .map(|(h, m)| {
@@ -4539,12 +4732,19 @@ impl Surface {
                             budgets.insert(provider.clone(), json!(budget));
                         }
                     }
-                    None | Some(Value::Null) => {}
+                    None => {
+                        if let Some(Value::Object(map)) = stored.get("nightly_budget") {
+                            budgets = map.clone();
+                        }
+                    }
+                    Some(Value::Null) => {}
                     Some(_) => return Err(ApiError::invalid("nightly_budget must be an object")),
                 }
-                self.inner
-                    .store
-                    .set_setting("bench", &json!({"nightly_budget": budgets, "hour": hour}))?;
+                let mut next = json!({"nightly_budget": budgets, "hour": hour});
+                if let Some(enabled) = enabled {
+                    next["enabled"] = json!(enabled);
+                }
+                self.inner.store.set_setting("bench", &next)?;
                 Ok(())
             }
             "retention" => {
@@ -4662,14 +4862,11 @@ impl Surface {
                     };
                     stored["chat_id"] = json!(chat_id.trim());
                 }
-                if let Some(token) = body.get("bot_token").and_then(Value::as_str) {
-                    if token.trim().is_empty() {
-                        return Err(ApiError::invalid("bot_token must not be empty"));
-                    }
-                    self.inner.store.set_secret_setting(
-                        "telegram.bot_token",
-                        &Secret::new(token.trim().as_bytes().to_vec()),
-                    )?;
+                // Checked here, stored only after every other field passed, so a 400
+                // leaves the saved token as it was.
+                let token = body.get("bot_token").and_then(Value::as_str).map(str::trim);
+                if token.is_some_and(str::is_empty) {
+                    return Err(ApiError::invalid("bot_token must not be empty"));
                 }
                 if let Some(percent) = body.get("quota_low_percent") {
                     let Some(percent) = percent.as_f64() else {
@@ -4679,6 +4876,36 @@ impl Surface {
                         return Err(ApiError::invalid("quota_low_percent must be 1..50"));
                     }
                     stored["quota_low_percent"] = json!(percent);
+                }
+                if let Some(events) = body.get("events") {
+                    let Value::Object(events) = events else {
+                        return Err(ApiError::invalid("events must be an object"));
+                    };
+                    let mut merged = stored
+                        .get("events")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (event, value) in events {
+                        if !TELEGRAM_EVENTS.contains(&event.as_str()) {
+                            return Err(ApiError::invalid(format!(
+                                "unknown telegram event `{event}`"
+                            )));
+                        }
+                        let Some(on) = value.as_bool() else {
+                            return Err(ApiError::invalid(format!(
+                                "events.{event} must be a bool"
+                            )));
+                        };
+                        merged.insert(event.clone(), json!(on));
+                    }
+                    stored["events"] = Value::Object(merged);
+                }
+                if let Some(token) = token {
+                    self.inner.store.set_secret_setting(
+                        "telegram.bot_token",
+                        &Secret::new(token.as_bytes().to_vec()),
+                    )?;
                 }
                 self.inner.store.set_setting("telegram", &stored)?;
                 Ok(())
@@ -5214,6 +5441,29 @@ impl Surface {
     }
 }
 
+/// The Telegram triggers the owner can switch off one by one (`telegram.events`).
+const TELEGRAM_EVENTS: [&str; 5] = [
+    "quota_low",
+    "provider_down",
+    "pool_eta",
+    "new_models",
+    "backup_failed",
+];
+
+/// Every trigger's flag; a missing one is on, as the notifier reads it.
+fn telegram_events(stored: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for event in TELEGRAM_EVENTS {
+        let on = stored
+            .get("events")
+            .and_then(|events| events.get(event))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        out.insert(event.to_string(), json!(on));
+    }
+    Value::Object(out)
+}
+
 struct CatalogSyncJob {
     surface: Surface,
 }
@@ -5581,6 +5831,9 @@ struct PatchProvider {
     /// `passthrough` or `strict`; openai-compat instances only.
     #[serde(default)]
     unknown_models: Option<String>,
+    /// `{avatar, color}` (v0.1.21 provider profile).
+    #[serde(default)]
+    profile: Option<Value>,
 }
 
 #[derive(Default, Deserialize)]

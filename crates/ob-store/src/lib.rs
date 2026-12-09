@@ -218,6 +218,11 @@ pub enum ModelHealth {
 /// Consecutive failed sweeps that hide a listed model.
 pub const HIDE_AFTER_FAILS: u32 = 2;
 
+/// How many of the newest events the latency split reads at most, so a provider filter that
+/// matches few rows never walks the whole events table (review fix 5). A rare provider may
+/// then show fewer samples than asked for.
+pub const TIMED_COMMIT_SCAN: u32 = 20_000;
+
 /// One manual model override (PRD §5.6.2). The presence of the row is what `overridden`
 /// reports; a NULL display/context or a null cap value clears that field.
 #[derive(Clone, Debug, Default)]
@@ -1045,6 +1050,11 @@ impl Store {
             )?;
             Ok(())
         })
+    }
+
+    /// Removes a plain setting (a provider's profile and avatar when the provider goes).
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        self.delete_secret_setting(key)
     }
 
     /// Removes a sealed setting (the dashboard clearing an egress proxy).
@@ -2340,6 +2350,45 @@ impl Store {
                  FROM events WHERE kind = ?1 AND ts >= ?2 ORDER BY ts DESC, id DESC LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![kind, since_ms, limit], |row| {
+                let level: String = row.get(1)?;
+                let data: String = row.get(7)?;
+                Ok(Event {
+                    ts_ms: row.get(0)?,
+                    level: writer::level_from_str(&level),
+                    kind: row.get(2)?,
+                    provider: row.get(3)?,
+                    account_id: row.get::<_, Option<String>>(4)?.map(AccountId),
+                    request_id: row.get(5)?,
+                    message: row.get(6)?,
+                    data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// The newest `request.commit` events that carry stage timings (`route_ms`), optionally
+    /// for one provider, newest first. Commits without timings (`/v1/responses`) are skipped
+    /// in SQL so `limit` counts samples.
+    pub fn recent_timed_commits(&self, provider: Option<&str>, limit: u32) -> Result<Vec<Event>> {
+        let provider = provider.map(str::to_string);
+        let limit = i64::from(limit.min(1000));
+        self.inner.readers.with(|conn| {
+            let mut stmt = conn.prepare(
+                // The inner scan walks the `events_ts` index backwards (the rowid `id` is part
+                // of it) and stops after `TIMED_COMMIT_SCAN` rows.
+                "SELECT ts, level, kind, provider, account_id, request_id, message, data
+                 FROM (SELECT * FROM events ORDER BY ts DESC, id DESC LIMIT ?3)
+                 WHERE kind = 'request.commit' AND data LIKE '%\"route_ms\"%'
+                   AND (?1 IS NULL OR provider = ?1)
+                 ORDER BY ts DESC, id DESC LIMIT ?2",
+            )?;
+            let scan = i64::from(TIMED_COMMIT_SCAN);
+            let rows = stmt.query_map(params![provider, limit, scan], |row| {
                 let level: String = row.get(1)?;
                 let data: String = row.get(7)?;
                 Ok(Event {

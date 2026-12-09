@@ -2260,3 +2260,55 @@ async fn video_poll_posts_the_cid_source_path_and_downloads_the_video() {
         "asynchronous video poll did not send /app/<cid without c_>"
     );
 }
+
+/// The catalog fixture without its "Lite" entry: an account on a tier that lacks the model.
+fn models_fixture_without_lite_at(req_id: i64) -> Fixture {
+    let mut payload = models_payload();
+    payload[15]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| entry[1] != "Lite");
+    Fixture::new("POST", batch_path("otAQ7b", req_id), 200).chunk(batch_body("otAQ7b", &payload), 0)
+}
+
+/// v0.1.21 (spec feature 6): an account whose known catalog lacks a model that a sibling's
+/// catalog has is not a candidate for it. Before, a request for that model queued behind the
+/// account's other traffic (up to the 30 s queue wait) only to be refused as a catalog miss,
+/// and with the siblings cooling it then answered 429 `account_cooling` (bbserver: 22.7 s
+/// average). A model no account's catalog has, or an account whose catalog is not known yet,
+/// stays a candidate so the upstream answer (404 `model_not_found`) is unchanged.
+#[tokio::test]
+async fn an_account_whose_catalog_lacks_a_siblings_model_does_not_support_it() {
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        models_fixture_without_lite_at(200_000),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    let full = account_with("acct-full", cookie_for("full"));
+    let lacking = account_with("acct-lacking", cookie_for("lacking"));
+    let unknown = account_with("acct-unknown", cookie_for("unknown"));
+    let lite = |account: &Account| provider.account_supports_model(account, "gemini-lite");
+    assert!(
+        lite(&full) && lite(&lacking),
+        "nothing is known before a catalog"
+    );
+
+    let full_models = provider.models(&full).await.unwrap();
+    let lacking_models = provider.models(&lacking).await.unwrap();
+    assert!(full_models.len() > lacking_models.len());
+
+    assert!(lite(&full));
+    assert!(
+        !lite(&lacking),
+        "the sibling has Lite, this account does not"
+    );
+    assert!(lite(&unknown), "no catalog yet: still a candidate");
+    assert!(provider.account_supports_model(&lacking, "gemini-lite@think=low") == lite(&lacking));
+    assert!(provider.account_supports_model(&lacking, "gemini-4-hydrogen"));
+    // No account has it: the upstream keeps answering 404 model_not_found.
+    assert!(provider.account_supports_model(&lacking, "gemini-does-not-exist"));
+    assert!(provider.account_supports_model(&lacking, ""));
+}

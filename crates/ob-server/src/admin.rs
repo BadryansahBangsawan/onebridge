@@ -63,6 +63,10 @@ pub(crate) async fn list_providers(State(ctx): State<Ctx>) -> Response {
     result(ctx.surface.providers_json(), false)
 }
 
+pub(crate) async fn get_provider(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
+    result(ctx.surface.provider_object(&id), false)
+}
+
 pub(crate) async fn add_provider(
     State(ctx): State<Ctx>,
     AdminJson(body): AdminJson<Value>,
@@ -114,6 +118,39 @@ pub(crate) async fn test_all(
     AdminJson(body): AdminJson<TestAllBody>,
 ) -> Response {
     result(ctx.surface.test_all(body.providers).await, false)
+}
+
+pub(crate) async fn put_avatar(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    result(ctx.surface.set_avatar_image(&id, &body), false)
+}
+
+pub(crate) async fn delete_avatar(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
+    result(ctx.surface.delete_avatar_image(&id), false)
+}
+
+/// The uploaded avatar. The type is fixed from the sniffed bytes and `nosniff` stops a
+/// browser from reading it as anything else; the sandbox CSP keeps a direct visit inert.
+pub(crate) async fn get_avatar(State(ctx): State<Ctx>, Path(id): Path<String>) -> Response {
+    match ctx.surface.avatar_image(&id) {
+        Ok((mime, bytes)) => (
+            [
+                (axum::http::header::CONTENT_TYPE, mime),
+                (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (axum::http::header::CACHE_CONTROL, "private, max-age=86400"),
+                (
+                    axum::http::header::CONTENT_SECURITY_POLICY,
+                    "default-src 'none'; sandbox",
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(error) => failure(error),
+    }
 }
 
 // --- accounts -----------------------------------------------------------------------------
@@ -446,6 +483,27 @@ pub(crate) async fn usage(State(ctx): State<Ctx>, Query(query): Query<UsageQuery
     result(
         ctx.surface
             .usage_json(days, query.provider.as_deref(), query.key.as_deref()),
+        false,
+    )
+}
+
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct LatencyQuery {
+    #[serde(default)]
+    last: Option<u32>,
+    #[serde(default)]
+    provider: Option<String>,
+}
+
+/// `GET /api/admin/stats/latency`: median split of the last `last` (default 50, 1..=1000)
+/// timed commits, optionally for one provider.
+pub(crate) async fn latency(State(ctx): State<Ctx>, Query(query): Query<LatencyQuery>) -> Response {
+    let last = query.last.unwrap_or(50);
+    if !(1..=1000).contains(&last) {
+        return failure(ApiError::invalid("last must be 1..1000"));
+    }
+    result(
+        ctx.surface.latency_split(last, query.provider.as_deref()),
         false,
     )
 }

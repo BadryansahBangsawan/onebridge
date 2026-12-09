@@ -569,3 +569,84 @@ async fn an_antigravity_lane_pause_alerts_once() {
     assert!(sent[0].1.contains("primary"), "{}", sent[0].1);
     assert!(fixture.state.sent_at("lane:paused:antigravity").is_some());
 }
+
+/// v0.1.21: each trigger obeys its own `telegram.events` flag; a missing flag stays on.
+#[tokio::test]
+async fn each_trigger_obeys_its_event_flag_and_a_missing_flag_stays_on() {
+    let fixture = fixture();
+    fixture
+        .store
+        .save_quota(
+            &fixture.account,
+            &Quota {
+                buckets: vec![QuotaBucket {
+                    bucket: "5h".to_string(),
+                    group: None,
+                    remaining: 0.05,
+                    total: None,
+                    reset_at_ms: None,
+                    synthetic: false,
+                }],
+            },
+        )
+        .expect("quota");
+    let event = |kind: &str, data: serde_json::Value| Event {
+        ts_ms: now_ms(),
+        level: Level::Warn,
+        kind: kind.to_string(),
+        provider: Some("freepi".to_string()),
+        account_id: None,
+        request_id: None,
+        message: "backup: failed".to_string(),
+        data,
+    };
+    let triggers = [
+        event("provider.health", json!({"id": "freepi", "health": "down"})),
+        event(
+            "provider.pool_eta",
+            json!({"provider": "freepi", "eta_ms": now_ms() + 600_000}),
+        ),
+        event(
+            "catalog.changed",
+            json!({"provider": "freepi", "added": 1, "removed": 0}),
+        ),
+        event("job.failed", json!({"job": "backup"})),
+    ];
+
+    // Every flag off: nothing is sent, the quota scan included.
+    fixture
+        .store
+        .set_setting(
+            "telegram",
+            &json!({"enabled": true, "chat_id": "42", "events": {
+                "quota_low": false, "provider_down": false, "pool_eta": false,
+                "new_models": false, "backup_failed": false,
+            }}),
+        )
+        .expect("setting");
+    let quiet = notifier(&fixture);
+    quiet.scan_quotas().await;
+    for trigger in &triggers {
+        quiet.handle(trigger).await;
+    }
+    assert!(fixture.api.sent().is_empty(), "{:?}", fixture.api.sent());
+
+    // An `events` object without the flags keeps today's behaviour: every trigger sends.
+    fixture
+        .store
+        .set_setting(
+            "telegram",
+            &json!({"enabled": true, "chat_id": "42", "events": {}}),
+        )
+        .expect("setting");
+    let fresh = Fixture {
+        state: Arc::new(MemoryNotificationState::new()),
+        ..fixture
+    };
+    let loud = notifier(&fresh);
+    loud.scan_quotas().await;
+    for trigger in &triggers {
+        loud.handle(trigger).await;
+    }
+    assert_eq!(fresh.api.sent().len(), 5, "{:?}", fresh.api.sent());
+}

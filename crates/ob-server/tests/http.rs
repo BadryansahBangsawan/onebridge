@@ -7460,3 +7460,534 @@ async fn bulk_remove_and_restore_count_only_the_models_they_change() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
     }
 }
+
+/// v0.1.21: Settings keep one Telegram flag per event and a Benchmark on/off switch. A
+/// missing flag reads as on, a partial update keeps the other flags, and the bench hour or
+/// budget update keeps the switch.
+#[tokio::test]
+async fn telegram_event_flags_and_the_bench_switch_round_trip() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let all_on = json!({
+        "quota_low": true, "provider_down": true, "pool_eta": true,
+        "new_models": true, "backup_failed": true,
+    });
+
+    let (_, telegram) =
+        admin_call(&harness, Method::GET, "/api/admin/settings/telegram", None).await;
+    assert_eq!(telegram["events"], all_on, "{telegram}");
+    let (_, bench) = admin_call(&harness, Method::GET, "/api/admin/settings/bench", None).await;
+    assert_eq!(bench["enabled"], true, "{bench}");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/telegram",
+        Some(&json!({"events": {"pool_eta": false}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/telegram",
+        Some(&json!({"events": {"new_models": false}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    let (_, telegram) =
+        admin_call(&harness, Method::GET, "/api/admin/settings/telegram", None).await;
+    let mut expected = all_on.clone();
+    expected["pool_eta"] = json!(false);
+    expected["new_models"] = json!(false);
+    assert_eq!(telegram["events"], expected, "{telegram}");
+
+    for body in [
+        json!({"events": {"pool_eta": "no"}}),
+        json!({"events": {"weather": true}}),
+        json!({"events": []}),
+    ] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::PUT,
+            "/api/admin/settings/telegram",
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {value}");
+    }
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/bench",
+        Some(&json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/bench",
+        Some(&json!({"hour": "03:30"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, bench) = admin_call(&harness, Method::GET, "/api/admin/settings/bench", None).await;
+    assert_eq!(bench["enabled"], false, "{bench}");
+    assert_eq!(bench["hour"], "03:30", "{bench}");
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/bench",
+        Some(&json!({"enabled": "off"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// --- v0.1.21 provider profile ---------------------------------------------------------------
+
+const PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+fn avatar_upload(path: &str, content_type: &str, body: Vec<u8>) -> Request<Body> {
+    let mut req = request(Method::PUT, path);
+    req.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_str(content_type).unwrap(),
+    );
+    req.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        header::HeaderValue::from_str(&body.len().to_string()).unwrap(),
+    );
+    *req.body_mut() = Body::from(body);
+    req
+}
+
+async fn provider_profile(harness: &Harness, id: &str) -> Value {
+    let (status, providers) = admin_call(harness, Method::GET, "/api/admin/providers", None).await;
+    assert_eq!(status, StatusCode::OK);
+    provider_row(&providers, id)["profile"].clone()
+}
+
+#[tokio::test]
+async fn a_provider_profile_has_a_template_avatar_and_a_colour() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    assert_eq!(
+        provider_profile(&harness, "fake").await,
+        json!({"avatar": "letter", "color": null, "image_url": null})
+    );
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/providers/fake",
+        Some(&json!({"profile": {"avatar": "kitsune", "color": "#1A2B3C"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        value["profile"],
+        json!({"avatar": "kitsune", "color": "#1A2B3C", "image_url": null})
+    );
+    assert_eq!(provider_profile(&harness, "fake").await, value["profile"]);
+    let (status, one) = admin_call(&harness, Method::GET, "/api/admin/providers/fake", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one["profile"], value["profile"]);
+
+    for profile in [
+        json!({"avatar": "dragon"}),
+        json!({"avatar": "neko", "color": "red"}),
+        json!({"avatar": "neko", "color": "#12345"}),
+        json!({"avatar": "neko", "color": "#12345G"}),
+        // "upload" needs an uploaded image first.
+        json!({"avatar": "upload"}),
+    ] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::PATCH,
+            "/api/admin/providers/fake",
+            Some(&json!({ "profile": profile })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{profile} -> {value}");
+    }
+    assert_eq!(
+        provider_profile(&harness, "fake").await["avatar"],
+        "kitsune",
+        "a refused patch changes nothing"
+    );
+
+    // A null colour clears it.
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/providers/fake",
+        Some(&json!({"profile": {"avatar": "neko", "color": null}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["profile"]["color"], Value::Null);
+
+    let (status, _) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/providers/nobody",
+        Some(&json!({"profile": {"avatar": "neko"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_uploaded_avatar_is_checked_by_magic_bytes_and_served_safely() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let path = "/api/admin/providers/fake/avatar";
+
+    // Nothing uploaded yet.
+    let (status, _, _) = call(&harness.router, request(Method::GET, path)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // SVG (even labelled as PNG), HTML and GIF are refused by their bytes.
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>".to_vec();
+    for (content_type, body) in [
+        ("image/png", svg.clone()),
+        ("image/svg+xml", svg),
+        (
+            "image/png",
+            b"<html><script>alert(1)</script></html>".to_vec(),
+        ),
+        ("image/png", b"GIF89a\x01\x00\x01\x00".to_vec()),
+        ("text/plain", PNG_1X1.to_vec()),
+        ("image/png", Vec::new()),
+    ] {
+        let (status, _, body) =
+            call(&harness.router, avatar_upload(path, content_type, body)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{content_type}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    // Over 256 KB.
+    let mut big = PNG_1X1.to_vec();
+    big.resize(256 * 1024 + 1, 0);
+    let (status, _, body) = call(&harness.router, avatar_upload(path, "image/png", big)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert!(error["error"]["code"].is_string(), "{error}");
+    assert_eq!(
+        provider_profile(&harness, "fake").await["image_url"],
+        Value::Null
+    );
+
+    // A real PNG, even labelled as JPEG, is stored and served as PNG.
+    let (status, _, body) = call(
+        &harness.router,
+        avatar_upload(path, "image/jpeg", PNG_1X1.to_vec()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["id"], "fake");
+    assert_eq!(value["profile"]["avatar"], "upload");
+    let url = value["profile"]["image_url"].as_str().unwrap().to_string();
+    assert!(
+        url.starts_with("/api/admin/providers/fake/avatar?v="),
+        "{url}"
+    );
+
+    let (status, headers, body) = call(&harness.router, request(Method::GET, &url)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, PNG_1X1);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=86400");
+
+    // A different image changes the version, so the browser refetches.
+    let mut webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ".to_vec();
+    webp.extend_from_slice(&[0u8; 24]);
+    let (status, _, body) = call(
+        &harness.router,
+        avatar_upload(path, "image/webp", webp.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let second = value["profile"]["image_url"].as_str().unwrap().to_string();
+    assert_ne!(second, url);
+    let (_, headers, body) = call(&harness.router, request(Method::GET, path)).await;
+    assert_eq!(body, webp);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/webp");
+
+    // A JPEG works too.
+    let jpeg = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00".to_vec();
+    let (status, _, _) = call(&harness.router, avatar_upload(path, "image/jpeg", jpeg)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, headers, _) = call(&harness.router, request(Method::GET, path)).await;
+    assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+
+    // An unknown provider has no avatar to set.
+    let (status, _, _) = call(
+        &harness.router,
+        avatar_upload(
+            "/api/admin/providers/nobody/avatar",
+            "image/png",
+            PNG_1X1.to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Delete: back to the letter, the image is gone.
+    let (status, value) = admin_call(&harness, Method::DELETE, path, None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["profile"]["avatar"], "letter");
+    assert_eq!(value["profile"]["image_url"], Value::Null);
+    let (status, _, _) = call(&harness.router, request(Method::GET, path)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_openai_compat_instance_has_a_profile_and_loses_it_when_deleted() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let create = json!({
+        "id": "nexa",
+        "display": "Nexa",
+        "base_url": "https://nexa.example/v1",
+        "auth": "bearer",
+        // A placeholder, not a credential: the fake factory never calls out.
+        "secret": "x".repeat(16),
+        "model_source": "static",
+        "models": ["inst-model"],
+    });
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers",
+        Some(&create),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(value["profile"]["avatar"], "letter");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/providers/nexa",
+        Some(&json!({"profile": {"avatar": "robo", "color": "#00aa00"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["profile"]["avatar"], "robo");
+    let (status, _, _) = call(
+        &harness.router,
+        avatar_upload(
+            "/api/admin/providers/nexa/avatar",
+            "image/png",
+            PNG_1X1.to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = admin_call(&harness, Method::DELETE, "/api/admin/providers/nexa", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // A new instance with the same id starts clean.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers",
+        Some(&create),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(
+        value["profile"],
+        json!({"avatar": "letter", "color": null, "image_url": null})
+    );
+}
+
+// --- v0.1.21 latency split ------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_latency_split_takes_medians_of_the_last_commits() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let now = now_ms();
+    let commit = |age: i64, provider: &str, data: Value| Event {
+        ts_ms: now - age,
+        level: Level::Info,
+        kind: "request.commit".to_string(),
+        provider: Some(provider.to_string()),
+        account_id: None,
+        request_id: Some(format!("req-{age}")),
+        message: "committed after 1 attempt(s)".to_string(),
+        data,
+    };
+    let timed = |parse: u64, resolve: u64, select: u64, upstream: u64, route: u64| {
+        json!({"attempts": 1, "parse_ms": parse, "resolve_ms": resolve, "select_ms": select,
+               "upstream_ms": upstream, "route_ms": route})
+    };
+    for event in [
+        // Oldest first. before = parse + resolve + select; after = route - before - upstream.
+        commit(5000, "fake", timed(1, 0, 2, 100, 105)),
+        commit(4000, "fake", timed(0, 1, 1, 300, 304)),
+        commit(3000, "fake", timed(2, 0, 0, 200, 210)),
+        commit(2000, "other", timed(0, 0, 10, 1000, 1013)),
+        // /v1/responses commits carry no stage timings and are not samples.
+        commit(1000, "fake", json!({"attempts": 1})),
+    ] {
+        harness.store.append_event(event);
+    }
+    harness
+        .store
+        .set_setting("test.flush", &json!(true))
+        .unwrap();
+
+    let (status, split) = admin_call(&harness, Method::GET, "/api/admin/stats/latency", None).await;
+    assert_eq!(status, StatusCode::OK, "{split}");
+    assert_eq!(
+        split,
+        json!({
+            "n": 4,
+            "ttft_ms": 257,
+            "before_provider_ms": 2,
+            "provider_ms": 250,
+            "after_commit_ms": 2,
+            "per_provider": [
+                {"provider": "fake", "n": 3, "ttft_ms": 210, "provider_ms": 200},
+                {"provider": "other", "n": 1, "ttft_ms": 1013, "provider_ms": 1000},
+            ],
+        })
+    );
+
+    let (_, split) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/stats/latency?last=50&provider=fake",
+        None,
+    )
+    .await;
+    assert_eq!(split["n"], 3, "{split}");
+    assert_eq!(split["ttft_ms"], 210);
+    assert_eq!(split["before_provider_ms"], 2);
+    assert_eq!(split["provider_ms"], 200);
+    assert_eq!(split["after_commit_ms"], 2);
+
+    let (_, split) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/stats/latency?last=2",
+        None,
+    )
+    .await;
+    assert_eq!(split["n"], 2, "{split}");
+    assert_eq!(split["ttft_ms"], 611, "the two newest: 210 and 1013");
+
+    let (status, _) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/stats/latency?last=0",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, split) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/stats/latency?provider=nobody",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        split,
+        json!({
+            "n": 0, "ttft_ms": null, "before_provider_ms": null, "provider_ms": null,
+            "after_commit_ms": null, "per_provider": [],
+        })
+    );
+}
+
+/// Review fix 6: a PATCH that answers 400 saves none of its fields, whichever field is wrong.
+#[tokio::test]
+async fn a_refused_provider_patch_saves_nothing() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let valid = json!({
+        "profile": {"avatar": "kitsune", "color": "#1A2B3C"},
+        "enabled": false,
+        "strategy": "lru",
+        "gates": {"rpm": 5},
+        "settings": {},
+        "display": "Renamed",
+    });
+    for (field, bad) in [
+        ("unknown_models", json!("bogus")),
+        ("unknown_models", json!("strict")),
+        ("strategy", json!("random")),
+        ("gates", json!([])),
+        ("settings", json!("x")),
+    ] {
+        let mut body = valid.clone();
+        body[field] = bad;
+        let (status, value) = admin_call(
+            &harness,
+            Method::PATCH,
+            "/api/admin/providers/fake",
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {value}");
+        for key in [
+            "profile", "enabled", "strategy", "gates", "settings", "display",
+        ] {
+            let stored = harness
+                .store
+                .setting(&format!("provider.fake.{key}"))
+                .unwrap();
+            assert_eq!(stored, None, "{body} saved provider.fake.{key}");
+        }
+    }
+}
+
+/// Review fix 6: a telegram PUT that answers 400 keeps the stored bot token untouched.
+#[tokio::test]
+async fn a_refused_telegram_put_saves_no_bot_token() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    for bad in [
+        json!({"events": {"weather": true}}),
+        json!({"quota_low_percent": 99}),
+    ] {
+        let mut body = bad.clone();
+        // Not a real token: a placeholder long enough to pass the non-empty check.
+        body["bot_token"] = json!("x".repeat(16));
+        let (status, value) = admin_call(
+            &harness,
+            Method::PUT,
+            "/api/admin/settings/telegram",
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        let (_, telegram) =
+            admin_call(&harness, Method::GET, "/api/admin/settings/telegram", None).await;
+        assert_eq!(
+            telegram["bot_token_set"], false,
+            "{bad} saved the token: {telegram}"
+        );
+    }
+}

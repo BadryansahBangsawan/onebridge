@@ -279,15 +279,32 @@ impl Notifier {
     }
 
     fn message_for(&self, event: &Event) -> Option<(String, String)> {
-        match event.kind.as_str() {
-            "account.status" => self.account_message(event),
-            "catalog.changed" => self.catalog_message(event),
-            "provider.health" => self.provider_health_message(event),
-            "provider.pool_eta" => self.pool_eta_message(event),
-            "job.failed" => self.job_failed_message(event),
-            "provider.lane_paused" => self.lane_paused_message(event),
-            _ => None,
+        let (flag, message) = match event.kind.as_str() {
+            "account.status" => (None, self.account_message(event)),
+            "catalog.changed" => (Some("new_models"), self.catalog_message(event)),
+            // Built even when the flag is off: it keeps the last health per provider, so
+            // turning the flag on later does not alert on a provider that was already down.
+            "provider.health" => (Some("provider_down"), self.provider_health_message(event)),
+            "provider.pool_eta" => (Some("pool_eta"), self.pool_eta_message(event)),
+            "job.failed" => (Some("backup_failed"), self.job_failed_message(event)),
+            "provider.lane_paused" => (None, self.lane_paused_message(event)),
+            _ => return None,
+        };
+        match flag {
+            Some(flag) if !self.event_enabled(flag) => None,
+            _ => message,
         }
+    }
+
+    /// `telegram.events.<flag>` from the dashboard; a missing flag is on, so a setting
+    /// written before the toggles existed keeps sending every alert.
+    fn event_enabled(&self, flag: &str) -> bool {
+        self.store
+            .setting("telegram")
+            .ok()
+            .flatten()
+            .and_then(|value| value.get("events")?.get(flag)?.as_bool())
+            .unwrap_or(true)
     }
 
     fn account_message(&self, event: &Event) -> Option<(String, String)> {
@@ -454,7 +471,7 @@ impl Notifier {
     /// A quota bucket at or under the configured percentage. Reads the store snapshot, so it
     /// works today even though no provider emits quota events.
     pub async fn scan_quotas(&self) {
-        if self.settings().is_none() {
+        if self.settings().is_none() || !self.event_enabled("quota_low") {
             return;
         }
         let threshold = self

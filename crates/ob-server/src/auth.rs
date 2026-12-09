@@ -405,7 +405,19 @@ pub(crate) async fn guard(req: Request<Body>, next: Next) -> Response {
         );
     }
 
-    if requires_json(&req) && !is_json_content_type(req.headers()) {
+    if is_avatar_upload(&req) {
+        // The one raw-body admin route. An image type is not CORS-safelisted, so a
+        // cross-origin page still cannot send it without a preflight; the bytes themselves
+        // are checked by magic number in the handler.
+        if !is_avatar_content_type(req.headers()) {
+            return http_error::envelope(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "the avatar must be image/png, image/jpeg or image/webp",
+                "invalid_request_error",
+                "unsupported_content_type",
+            );
+        }
+    } else if requires_json(&req) && !is_json_content_type(req.headers()) {
         return http_error::envelope(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "request body must be application/json",
@@ -415,6 +427,29 @@ pub(crate) async fn guard(req: Request<Body>, next: Next) -> Response {
     }
 
     next.run(req).await
+}
+
+/// `PUT /api/admin/providers/{id}/avatar`.
+fn is_avatar_upload(req: &Request<Body>) -> bool {
+    req.method() == axum::http::Method::PUT
+        && req
+            .uri()
+            .path()
+            .strip_prefix("/api/admin/providers/")
+            .and_then(|rest| rest.strip_suffix("/avatar"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+fn is_avatar_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| {
+            ["image/png", "image/jpeg", "image/webp"]
+                .iter()
+                .any(|allowed| mime.trim().eq_ignore_ascii_case(allowed))
+        })
 }
 
 fn requires_json(req: &Request<Body>) -> bool {
