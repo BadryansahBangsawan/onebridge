@@ -142,13 +142,22 @@ fn apply_stored_egress(config: &mut Config, store: &Store) {
 /// Expand-only migration at start: env/config egress rows (read-only), then the legacy
 /// `egress` settings and per-account proxies. Idempotent; the old settings and columns stay.
 fn prepare_egress(store: &Store, config: &Config) {
+    let mut keep: Vec<String> = Vec::new();
     for (provider, value) in &config.egress {
         if value.origin == crate::config::Origin::Settings {
             continue;
         }
+        keep.push(provider.clone());
         if let Err(error) = store.sync_env_egress(provider, &value.value) {
             tracing::warn!(provider, error = %error, "syncing an environment egress route failed");
         }
+    }
+    // An env var that is gone no longer owns its provider: drop the row so the provider
+    // falls back to its setting or direct instead of keeping a proxy nobody configured.
+    match store.remove_stale_env_egress(&keep) {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(count, "removed stale environment egress rows"),
+        Err(error) => tracing::warn!(error = %error, "removing stale environment egress failed"),
     }
     match store.migrate_legacy_egress() {
         Ok(0) => {}

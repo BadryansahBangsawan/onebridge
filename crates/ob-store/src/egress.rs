@@ -163,6 +163,65 @@ impl Store {
         Ok(id)
     }
 
+    /// Drops env-owned rows for providers whose variable is no longer set at start, so the
+    /// provider falls back to its setting or direct. A route still named by an account
+    /// override is kept; only its env assignment goes.
+    pub fn remove_stale_env_egress(&self, keep: &[String]) -> Result<usize> {
+        let keep: Vec<String> = keep.to_vec();
+        self.write(move |conn| {
+            let mut removed = 0usize;
+            let assignments: Vec<(String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT provider, route_id FROM egress_assignments WHERE source = 'env'",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            for (provider, route_id) in assignments {
+                if keep.contains(&provider) {
+                    continue;
+                }
+                removed += conn.execute(
+                    "DELETE FROM egress_assignments
+                     WHERE provider = ?1 AND route_id = ?2 AND source = 'env'",
+                    params![provider, route_id],
+                )?;
+            }
+            let routes: Vec<String> = {
+                let mut stmt = conn.prepare("SELECT id FROM egress_routes WHERE source = 'env'")?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            for id in routes {
+                let provider = id.strip_prefix("env:").unwrap_or("").to_string();
+                if keep.contains(&provider) {
+                    continue;
+                }
+                let referenced: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM egress_assignments WHERE route_id = ?1
+                         UNION ALL SELECT 1 FROM accounts WHERE egress_route = ?1
+                         UNION ALL SELECT 1 FROM egress_tunnels WHERE route_id = ?1
+                         LIMIT 1",
+                        [&id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if referenced.is_none() {
+                    removed += conn.execute(
+                        "DELETE FROM egress_routes WHERE id = ?1 AND source = 'env'",
+                        [&id],
+                    )?;
+                }
+            }
+            Ok(removed)
+        })
+    }
+
     pub fn update_egress_route(
         &self,
         id: &str,

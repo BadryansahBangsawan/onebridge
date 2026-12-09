@@ -1428,6 +1428,58 @@ fn environment_routes_are_read_only() {
 }
 
 #[test]
+fn an_env_route_disappears_when_its_variable_is_unset() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let referenced = store
+        .sync_env_egress("antigravity", "socks5h://127.0.0.1:9050")
+        .expect("env route");
+    let stale = store
+        .sync_env_egress("freepi", "socks5h://127.0.0.1:9051")
+        .expect("stale env route");
+    let kept = store
+        .sync_env_egress("gemini", "socks5h://127.0.0.1:9052")
+        .expect("kept env route");
+    let account_id = store
+        .upsert_account(account(
+            "freecode",
+            "one",
+            None,
+            "secret",
+            serde_json::json!({}),
+        ))
+        .expect("account");
+    store
+        .set_account_egress_route(&account_id.0, Some(&referenced))
+        .expect("override to the env route");
+
+    let removed = store
+        .remove_stale_env_egress(&["gemini".to_string()])
+        .expect("purge");
+    assert!(
+        removed >= 3,
+        "both unset providers go: two assignments and the unreferenced route"
+    );
+    assert!(
+        store.egress_route(&kept).is_ok(),
+        "a provider still set keeps its env route"
+    );
+    assert!(
+        store
+            .egress_assignments()
+            .expect("assignments")
+            .iter()
+            .all(|row| row.provider != "antigravity" && row.provider != "freepi"),
+        "an unset provider falls back to its setting or direct"
+    );
+    assert!(store.egress_route(&stale).is_err(), "the stale route goes");
+    assert!(
+        store.egress_route(&referenced).is_ok(),
+        "a route still named by an account override cannot be deleted"
+    );
+}
+
+#[test]
 fn a_route_without_a_url_fails_closed_instead_of_going_direct() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (store, _) = open_store(dir.path());
