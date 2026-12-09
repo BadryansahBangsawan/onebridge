@@ -879,6 +879,26 @@ pub fn has_tool_marker(text: &str) -> bool {
     false
 }
 
+/// v0.1.21: whether buffered tool-turn text may start streaming before the 2000-byte gate.
+///
+/// True once there is a non-empty safe prefix (more than 320 bytes of prose, not opening with
+/// a bracket, fence or thought marker, no tool marker) and nothing so far mentions tools or
+/// functions. Every tool marker and every refusal pattern of [`is_tool_protocol_refusal`]
+/// needs `tool` or `function` in the text, so such a prefix is neither an envelope nor a
+/// refusal; an envelope that starts later is still held by the 140-byte tail and the marker
+/// check. Text that opens with whitespace waits, because the final answer is trimmed and the
+/// streamed offsets would no longer line up with it.
+pub fn opens_as_prose(text: &str) -> bool {
+    if text.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("tool") || lower.contains("function") {
+        return false;
+    }
+    !safe_streamable_prefix(text).is_empty()
+}
+
 /// `SafeStreamablePrefix`: hold back the tail of long prose while tools are active so a tool
 /// envelope can still be parsed without having leaked into the client.
 pub fn safe_streamable_prefix(text: &str) -> &str {

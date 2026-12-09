@@ -682,15 +682,18 @@ impl Events {
         }
     }
 
-    /// Forward the safe prefix of buffered text. Before the 2000-byte gate is released,
-    /// nothing is emitted; after it, the last 140 bytes are always held back so a tool
-    /// envelope or refusal that starts late is not split into a public answer.
+    /// Forward the safe prefix of buffered text. The gate opens after 2000 bytes without a
+    /// tool marker or refusal, or earlier once the text so far never mentions tools (see
+    /// [`toolbridge::opens_as_prose`]). After it opens, the last 140 bytes are always held
+    /// back so a tool envelope or refusal that starts late is not split into a public answer.
     fn emit_gate(&mut self) {
         if self.tools.as_ref().is_some_and(Contract::enabled) {
             if !self.gate_released {
-                if self.gate_buffer.len() > 2000
-                    && !toolbridge::has_tool_marker(&self.gate_buffer)
-                    && !toolbridge::is_tool_protocol_refusal(&self.gate_buffer)
+                let clean = !toolbridge::has_tool_marker(&self.gate_buffer)
+                    && !toolbridge::is_tool_protocol_refusal(&self.gate_buffer);
+                if clean
+                    && (self.gate_buffer.len() > 2000
+                        || toolbridge::opens_as_prose(&self.gate_buffer))
                 {
                     self.gate_released = true;
                 } else {
@@ -702,7 +705,12 @@ impl Events {
             {
                 return;
             }
-            let safe = toolbridge::safe_streamable_prefix(&self.gate_buffer);
+            let mut safe = toolbridge::safe_streamable_prefix(&self.gate_buffer);
+            // Any code fence may hold a call list (`[{"name", "arguments"}]` needs no tool
+            // word), so nothing from a fence on is streamed before the turn ends.
+            if let Some(fence) = safe.find("```") {
+                safe = &safe[..fence];
+            }
             if safe.len() > self.gate_emitted {
                 let suffix = safe[self.gate_emitted..].to_string();
                 self.gate_emitted = safe.len();
@@ -1813,5 +1821,213 @@ mod tests {
             events.last(),
             Some(&ChatEvent::Done(FinishReason::ToolCalls))
         );
+    }
+
+    /// Cumulative text frames as the upstream sends them; the last one is `done`.
+    fn cumulative_frames(parts: &[&str]) -> Vec<String> {
+        let mut text = String::new();
+        parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                text.push_str(part);
+                format!(
+                    "{}\n",
+                    line(&inner(
+                        "954c0abcba24364",
+                        "4 Hydrogen",
+                        &text,
+                        "",
+                        index + 1 == parts.len()
+                    ))
+                )
+            })
+            .collect()
+    }
+
+    fn prose(sentences: usize) -> String {
+        "The river runs past the old mill and the bakery on the corner. ".repeat(sentences)
+    }
+
+    /// v0.1.21 (spec feature 6): with tools on, a plain answer starts streaming before the
+    /// turn ends instead of waiting for 2000 bytes or the end.
+    #[tokio::test]
+    async fn a_plain_answer_with_tools_on_streams_before_the_end() {
+        let parts = [prose(4), prose(4), prose(4), "The end.".to_string()];
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        let mut frames = cumulative_frames(&parts).into_iter();
+        let (tx, rx) = futures::channel::mpsc::unbounded::<Result<Bytes, ChatError>>();
+        let mut stream = events(
+            Box::pin(rx),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            Some(tool_contract()),
+            false,
+            None,
+            None,
+            true,
+            None,
+            None,
+        );
+        // Everything but the final frame: about 750 bytes of prose, no tool talk.
+        for _ in 0..3 {
+            tx.unbounded_send(Ok(Bytes::from(frames.next().unwrap())))
+                .unwrap();
+        }
+        let mut early = String::new();
+        loop {
+            match tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
+                Ok(Some(Ok(ChatEvent::Delta(text)))) => early.push_str(&text),
+                Ok(Some(Ok(_))) => {}
+                Ok(other) => panic!("stream ended early: {other:?}"),
+                Err(_) => break,
+            }
+        }
+        assert!(
+            !early.is_empty(),
+            "no text was released before the final frame"
+        );
+        tx.unbounded_send(Ok(Bytes::from(frames.next().unwrap())))
+            .unwrap();
+        drop(tx);
+        let rest: Vec<ChatEvent> = collect(stream)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let mut whole = early;
+        for event in &rest {
+            if let ChatEvent::Delta(text) = event {
+                whole.push_str(text);
+            }
+        }
+        assert_eq!(whole, parts.concat().trim());
+        assert_eq!(rest.last(), Some(&ChatEvent::Done(FinishReason::Stop)));
+    }
+
+    /// An envelope that starts after prose was already released still never leaks: the
+    /// 140-byte tail hold-back covers a marker split across frames.
+    #[tokio::test]
+    async fn a_tool_envelope_that_starts_late_never_leaks_as_text() {
+        let opening = prose(8);
+        let parts = [
+            opening.as_str(),
+            "Reading it now.\n```js",
+            "on\n{\"tool_calls\":[{\"name\":\"read_file\",\"arguments\":{\"path\":\"/tmp/a\"}}]}\n```",
+        ];
+        let events = collect(events(
+            body(cumulative_frames(&parts)),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            Some(tool_contract()),
+            false,
+            None,
+            None,
+            true,
+            None,
+            None,
+        ))
+        .await;
+        let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::Delta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !text.contains("```") && !text.contains("tool_calls") && !text.contains('{'),
+            "envelope leaked: {text:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ChatEvent::ToolCall { name: Some(name), .. } if name == "read_file")),
+            "{events:?}"
+        );
+        assert_eq!(
+            events.last(),
+            Some(&ChatEvent::Done(FinishReason::ToolCalls))
+        );
+    }
+
+    /// A plain code fence holding a call list carries no tool word; it must not stream either.
+    #[tokio::test]
+    async fn a_plain_fenced_call_list_that_starts_late_never_leaks_as_text() {
+        let opening = prose(8);
+        let path = "/tmp/".to_string() + &"long-directory-name/".repeat(12) + "a";
+        let call = format!(r#"[{{"name":"read_file","arguments":{{"path":"{path}"}}}}]"#);
+        let parts = [
+            opening.as_str(),
+            "Reading it now.\n``",
+            &format!("`\n{call}"),
+            "\n```",
+        ];
+        let events = collect(events(
+            body(cumulative_frames(&parts)),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            Some(tool_contract()),
+            false,
+            None,
+            None,
+            true,
+            None,
+            None,
+        ))
+        .await;
+        let events: Vec<ChatEvent> = events.into_iter().map(Result::unwrap).collect();
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                ChatEvent::Delta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !text.contains('`') && !text.contains("read_file") && !text.contains('['),
+            "call list leaked: {text:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ChatEvent::ToolCall { name: Some(name), .. } if name == "read_file")),
+            "{events:?}"
+        );
+    }
+
+    /// A refusal of the tool protocol talks about tools from its first words, so it is never
+    /// released early and still fails before any text reaches the client.
+    #[tokio::test]
+    async fn a_tool_refusal_is_not_released_early() {
+        let refusal = format!(
+            "I am sorry, but I have reached the limit of tool calls for this turn. {}",
+            prose(6)
+        );
+        let events = collect(events(
+            body(cumulative_frames(&[refusal.as_str(), " Bye."])),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            Some(tool_contract()),
+            false,
+            None,
+            None,
+            true,
+            None,
+            None,
+        ))
+        .await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(ChatEvent::Delta(_)))),
+            "{events:?}"
+        );
+        assert!(events.iter().any(Result::is_err), "{events:?}");
     }
 }
