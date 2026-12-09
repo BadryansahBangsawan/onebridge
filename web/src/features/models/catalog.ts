@@ -4,8 +4,11 @@ import type { Tone } from "../../ui/Pill";
 
 export type Capability = "tools" | "vision" | "reasoning";
 
-/** `""` is every model the owner kept; `removed` is the restore list (docs/specs/remove-model.md). */
-export type StateFilter = "" | "gone" | "removed";
+/**
+ * `""` is every model the owner kept; `stable` is what clients see in stable listing mode
+ * (docs/specs/stable-models.md); `removed` is the restore list (docs/specs/remove-model.md).
+ */
+export type StateFilter = "" | "stable" | "gone" | "removed";
 
 export interface ModelView {
   search: string;
@@ -19,6 +22,7 @@ export const EMPTY_MODEL_VIEW: ModelView = { search: "", provider: "", capabilit
 export function matchesState(m: Model, state: StateFilter): boolean {
   if (state === "removed") return m.removed === true;
   if (m.removed) return false;
+  if (state === "stable") return m.stable === true;
   return state !== "gone" || m.gone;
 }
 

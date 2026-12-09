@@ -6422,6 +6422,8 @@ async fn two_failed_sweeps_in_a_row_hide_a_listed_model() {
         Arc::clone(&provider),
         HarnessOptions {
             accounts: vec![account("fake", "a", 0, None)],
+            // The sweep's own rule; `stable` mode hides the model after the first failure.
+            settings: vec![("model-listing", json!({"mode": "all"}))],
             ..HarnessOptions::default()
         },
     )
@@ -7172,4 +7174,198 @@ async fn remove_gone_clears_the_models_the_upstream_dropped() {
         .filter_map(|row| row["upstream_id"].as_str())
         .collect();
     assert_eq!(removed, vec!["old-a", "old-b"], "{models}");
+}
+
+/// `count` request rows for `fake/<model>` in the last hour, `failed` of them errors.
+fn log_traffic(harness: &Harness, model: &str, count: usize, failed: usize, ttft_ms: u32) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    for index in 0..count {
+        let status = if index < failed { 502 } else { 200 };
+        harness.store.log_request(RequestLog {
+            id: format!("{model}-{index}"),
+            ts_ms: now - 60_000,
+            key_id: None,
+            model: format!("fake/{model}"),
+            served_model: None,
+            routed_model: Some(model.to_string()),
+            provider: Some("fake".to_string()),
+            account_id: None,
+            prompt_id: None,
+            prompt_version: None,
+            status,
+            error_code: (status >= 400).then(|| "upstream_error".to_string()),
+            ttft_ms: Some(ttft_ms),
+            duration_ms: ttft_ms + 100,
+            tokens_in: 5,
+            tokens_out: 4,
+            tokens_cached: 0,
+            tokens_reasoning: 0,
+            failovers: 0,
+        });
+    }
+}
+
+/// docs/specs/stable-models.md §1–2: in `stable` mode (the default) `/v1/models` lists a
+/// model only while its last health check passed and, with at least 5 requests in 24 h, its
+/// success rate is at least 90% and its TTFT p50 at most 10 s; `all` restores today's list.
+#[tokio::test]
+async fn stable_only_listing_hides_models_that_fail_health_or_real_traffic() {
+    let provider = Arc::new(TestProvider::with_models(
+        "fake",
+        &["good", "lossy", "slow", "quiet", "edge", "flaky"],
+    ));
+    let harness = build_harness(
+        provider.clone(),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    sweep(&harness).await;
+    // One failed sweep: still listed by today's rule (hidden after two), but not stable.
+    provider.behave_model(
+        "flaky",
+        Behaviour::Error(ChatError::new(Kind::Upstream, "boom").with_status(502)),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    sweep(&harness).await;
+    provider.model_behaviours.lock().unwrap().clear();
+
+    log_traffic(&harness, "good", 5, 0, 800);
+    log_traffic(&harness, "lossy", 5, 1, 800); // 80% success
+    log_traffic(&harness, "slow", 5, 0, 12_000); // p50 12 s
+    log_traffic(&harness, "quiet", 4, 4, 800); // under the 5-request minimum
+    log_traffic(&harness, "edge", 10, 1, 10_000); // exactly 90% and 10 s
+    harness
+        .store
+        .set_setting("test.flush", &json!(true))
+        .unwrap();
+    harness.surface.push_auto_stats();
+
+    let mut listed = listed_ids(&harness, "/v1/models").await;
+    listed.retain(|id| id.starts_with("fake/"));
+    listed.sort();
+    assert_eq!(listed, vec!["fake/edge", "fake/good", "fake/quiet"]);
+    for (id, stable) in [
+        ("fake/good", true),
+        ("fake/lossy", false),
+        ("fake/slow", false),
+        ("fake/quiet", true),
+        ("fake/edge", true),
+        ("fake/flaky", false),
+    ] {
+        assert_eq!(admin_model(&harness, id).await["stable"], stable, "{id}");
+    }
+    // An unstable model is still routed when a client names it.
+    let (status, body) = chat(&harness, chat_body("fake/lossy", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, value) = admin_call(
+        &harness,
+        Method::GET,
+        "/api/admin/settings/model-listing",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, json!({"mode": "stable"}));
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/model-listing",
+        Some(&json!({"mode": "everything"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    let (status, value) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/settings/model-listing",
+        Some(&json!({"mode": "all"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{value}");
+    let mut listed = listed_ids(&harness, "/v1/models").await;
+    listed.retain(|id| id.starts_with("fake/"));
+    assert_eq!(listed.len(), 6, "{listed:?}");
+    let listed = listed_ids(&harness, "/p/fake/v1/models").await;
+    assert_eq!(listed.len(), 6, "{listed:?}");
+}
+
+/// docs/specs/stable-models.md §4–5: bulk remove and restore change only the models they can,
+/// in one call of at most 500.
+#[tokio::test]
+async fn bulk_remove_and_restore_count_only_the_models_they_change() {
+    let provider = Arc::new(TestProvider::with_models("fake", &["a", "b", "c"]));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "acc", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    sweep(&harness).await;
+    let entry = |provider: &str, model: &str| json!({"provider": provider, "model_id": model});
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/models/remove",
+        Some(&json!({"models": [
+            entry("fake", "a"),
+            entry("fake", "b"),
+            entry("fake", "nope"),
+            entry("ghost", "x"),
+        ]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, json!({"removed": 2}));
+    let (_, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/models/remove",
+        Some(&json!({"models": [entry("fake", "a")]})),
+    )
+    .await;
+    assert_eq!(
+        value,
+        json!({"removed": 0}),
+        "removing a removed model again changes nothing"
+    );
+    let mut listed = listed_ids(&harness, "/v1/models").await;
+    listed.retain(|id| id.starts_with("fake/"));
+    assert_eq!(listed, vec!["fake/c"]);
+    assert_eq!(admin_model(&harness, "fake/a").await["removed"], true);
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/models/restore",
+        Some(&json!({"models": [entry("fake", "a"), entry("fake", "c")]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, json!({"restored": 1}), "c was never removed");
+    assert_eq!(admin_model(&harness, "fake/a").await["removed"], false);
+    assert_eq!(admin_model(&harness, "fake/b").await["removed"], true);
+
+    for body in [
+        json!({"models": []}),
+        json!({"models": (0..501).map(|i| entry("fake", &format!("m{i}"))).collect::<Vec<_>>()}),
+    ] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::POST,
+            "/api/admin/models/remove",
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    }
 }

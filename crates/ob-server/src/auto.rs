@@ -365,6 +365,9 @@ impl Surface {
             }
             Err(error) => tracing::warn!(%error.message, "auto stats refresh failed"),
         }
+        if let Err(error) = self.refresh_unstable_models() {
+            tracing::warn!(%error.message, "stable model refresh failed");
+        }
     }
 }
 

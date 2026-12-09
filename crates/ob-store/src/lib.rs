@@ -1620,21 +1620,51 @@ impl Store {
         })
     }
 
+    /// Removes several models in one transaction (docs/specs/stable-models.md §4). A model that
+    /// does not exist or is already removed is skipped. Returns how many were removed.
+    pub fn remove_models(&self, models: &[(String, String)]) -> Result<usize> {
+        let models = models.to_vec();
+        self.write(move |conn| {
+            let mut removed = 0;
+            for (provider, model) in &models {
+                let changed = conn.execute(
+                    "UPDATE models SET state = 'removed', listed = 0
+                     WHERE provider = ?1 AND id = ?2 AND state <> 'removed'",
+                    params![provider, model],
+                )?;
+                if changed > 0 {
+                    drop_model_links(conn, provider, model)?;
+                    removed += 1;
+                }
+            }
+            Ok(removed)
+        })
+    }
+
     /// Restores a removed model: `new` (unchecked, so hidden until a health check passes) when
     /// the last catalog sync still offered it, else `gone`. Returns whether it was removed.
     pub fn restore_model(&self, provider: &str, model: &str) -> Result<bool> {
-        let provider = provider.to_string();
-        let model = model.to_string();
+        Ok(self.restore_models(&[(provider.to_string(), model.to_string())])? > 0)
+    }
+
+    /// [`Store::restore_model`] for several models in one transaction. A model that is not
+    /// removed is skipped. Returns how many were restored.
+    pub fn restore_models(&self, models: &[(String, String)]) -> Result<usize> {
+        let models = models.to_vec();
         self.write(move |conn| {
-            Ok(conn.execute(
-                "UPDATE models SET
-                     state = CASE WHEN missed_syncs = 0 THEN 'new' ELSE 'gone' END,
-                     health = CASE WHEN missed_syncs = 0 THEN 'unknown' ELSE 'unhealthy' END,
-                     health_reason = CASE WHEN missed_syncs = 0 THEN NULL ELSE 'gone' END,
-                     health_fails = 0, listed = 0
-                 WHERE provider = ?1 AND id = ?2 AND state = 'removed'",
-                params![provider, model],
-            )? > 0)
+            let mut restored = 0;
+            for (provider, model) in &models {
+                restored += conn.execute(
+                    "UPDATE models SET
+                         state = CASE WHEN missed_syncs = 0 THEN 'new' ELSE 'gone' END,
+                         health = CASE WHEN missed_syncs = 0 THEN 'unknown' ELSE 'unhealthy' END,
+                         health_reason = CASE WHEN missed_syncs = 0 THEN NULL ELSE 'gone' END,
+                         health_fails = 0, listed = 0
+                     WHERE provider = ?1 AND id = ?2 AND state = 'removed'",
+                    params![provider, model],
+                )?;
+            }
+            Ok(restored)
         })
     }
 

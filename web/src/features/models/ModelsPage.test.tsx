@@ -554,3 +554,172 @@ describe("ModelsPage remove", () => {
     expect(await screen.findByText("Nothing removed")).toBeTruthy();
   });
 });
+
+describe("ModelsPage stable listing and bulk select", () => {
+  type Row = Model & { removed?: boolean; stable?: boolean };
+  const row = (upstream: string, extra: Partial<Row> = {}): Row => ({
+    id: `prov-a/${upstream}`,
+    provider: "prov-a",
+    upstream_id: upstream,
+    display: upstream,
+    context: 128_000,
+    caps: null,
+    status: "ok",
+    new: false,
+    gone: false,
+    removed: false,
+    stable: false,
+    last_seen_ms: 1_700_000_000_000,
+    listed: true,
+    ...extra,
+  });
+
+  function stubCatalog(initial: Row[], mode: "stable" | "all" = "stable") {
+    let rows = initial;
+    let listing = mode;
+    const calls: { method: string; url: string; body?: unknown }[] = [];
+    const json = (data: unknown, status = 200) =>
+      status === 204
+        ? new Response(null, { status: 204 })
+        : new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (url.endsWith("/api/admin/settings/model-listing")) {
+        if (method === "PUT") {
+          calls.push({ method, url, body });
+          listing = body.mode;
+          return json(null, 204);
+        }
+        return json({ mode: listing });
+      }
+      if (url.endsWith("/api/admin/models/remove") || url.endsWith("/api/admin/models/restore")) {
+        calls.push({ method, url, body });
+        const ids = new Set((body.models as { model_id: string }[]).map((m) => m.model_id));
+        const removing = url.endsWith("/remove");
+        rows = rows.map((m) => (ids.has(m.upstream_id) ? { ...m, removed: removing, listed: false } : m));
+        return json(removing ? { removed: ids.size } : { restored: ids.size });
+      }
+      if (url.includes("/api/admin/models")) return json(rows);
+      if (url.includes("/api/admin/providers")) return json(PROVIDERS);
+      if (url.includes("/api/admin/accounts")) return json(ACCOUNTS);
+      if (url.includes("/api/admin/usage"))
+        return json({ totals: {}, daily: [], by_provider: [], by_model: [] });
+      return json([]);
+    });
+    return calls;
+  }
+
+  it("removes the checked models after one confirmation that names the count", async () => {
+    const calls = stubCatalog([row("alpha"), row("beta"), row("gamma")]);
+    renderModels();
+    const catalog = await screen.findByRole("region", { name: "Model catalog" });
+    fireEvent.click(within(catalog).getByRole("checkbox", { name: "Select prov-a/alpha" }));
+    fireEvent.click(within(catalog).getByRole("checkbox", { name: "Select prov-a/beta" }));
+    expect(within(catalog).getByText("2 selected")).toBeTruthy();
+
+    fireEvent.click(within(catalog).getByRole("button", { name: "Remove selected" }));
+    let dialog = await screen.findByRole("dialog", { name: "Remove 2 models?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(calls).toHaveLength(0);
+
+    fireEvent.click(within(catalog).getByRole("button", { name: "Remove selected" }));
+    dialog = await screen.findByRole("dialog", { name: "Remove 2 models?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove 2 models" }));
+    await waitFor(() =>
+      expect(calls).toEqual([
+        {
+          method: "POST",
+          url: "/api/admin/models/remove",
+          body: {
+            models: [
+              { provider: "prov-a", model_id: "alpha" },
+              { provider: "prov-a", model_id: "beta" },
+            ],
+          },
+        },
+      ]),
+    );
+    await waitFor(() => expect(within(catalog).queryByText("alpha")).toBeNull());
+    expect(within(catalog).queryByText("beta")).toBeNull();
+    expect(within(catalog).getByText("gamma")).toBeTruthy();
+    expect(within(catalog).queryByText("2 selected")).toBeNull();
+    expect(screen.getByText("Removed 2 models. Restore them from the Removed filter.")).toBeTruthy();
+  });
+
+  it("selects every model in the current filter, not only the visible page", async () => {
+    stubCatalog(Array.from({ length: 12 }, (_, i) => row(`m-${String(i).padStart(2, "0")}`)));
+    renderModels();
+    const catalog = await screen.findByRole("region", { name: "Model catalog" });
+    fireEvent.click(within(catalog).getByRole("checkbox", { name: "Select all 12 models in this view" }));
+    expect(within(catalog).getByText("12 selected")).toBeTruthy();
+    fireEvent.click(within(catalog).getByRole("button", { name: "Clear selection" }));
+    expect(within(catalog).queryByText("12 selected")).toBeNull();
+  });
+
+  it("restores the checked models from the Removed filter", async () => {
+    const calls = stubCatalog([
+      row("alpha"),
+      row("old-a", { removed: true }),
+      row("old-b", { removed: true }),
+    ]);
+    renderModels();
+    await screen.findByRole("region", { name: "Model catalog" });
+    fireEvent.change(screen.getByLabelText("Model state"), { target: { value: "removed" } });
+    const catalog = await screen.findByRole("region", { name: "Model catalog" });
+    fireEvent.click(within(catalog).getByRole("checkbox", { name: "Select all 2 models in this view" }));
+    expect(within(catalog).queryByRole("button", { name: "Remove selected" })).toBeNull();
+    fireEvent.click(within(catalog).getByRole("button", { name: "Restore selected" }));
+    await waitFor(() =>
+      expect(calls).toEqual([
+        {
+          method: "POST",
+          url: "/api/admin/models/restore",
+          body: {
+            models: [
+              { provider: "prov-a", model_id: "old-a" },
+              { provider: "prov-a", model_id: "old-b" },
+            ],
+          },
+        },
+      ]),
+    );
+    expect(
+      await screen.findByText("Restored 2 models. They are listed again once their health check passes."),
+    ).toBeTruthy();
+  });
+
+  it("marks stable models, filters by them and switches what clients see", async () => {
+    const calls = stubCatalog([row("steady", { stable: true }), row("shaky")]);
+    renderModels();
+    const catalog = await screen.findByRole("region", { name: "Model catalog" });
+    const steady = within(catalog).getByText("steady").closest("li") as HTMLElement;
+    const shaky = within(catalog).getByText("shaky").closest("li") as HTMLElement;
+    expect(within(steady).getByText("STABLE")).toBeTruthy();
+    expect(within(shaky).queryByText("STABLE")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Model state"), { target: { value: "stable" } });
+    await waitFor(() => expect(within(catalog).queryByText("shaky")).toBeNull());
+    expect(within(catalog).getByText("steady")).toBeTruthy();
+
+    const clients = screen.getByRole("tablist", { name: "Models clients see" });
+    await waitFor(() =>
+      expect(within(clients).getByRole("tab", { name: "Stable only" }).getAttribute("aria-selected")).toBe(
+        "true",
+      ),
+    );
+    fireEvent.click(within(clients).getByRole("tab", { name: "All working" }));
+    await waitFor(() =>
+      expect(calls).toEqual([
+        { method: "PUT", url: "/api/admin/settings/model-listing", body: { mode: "all" } },
+      ]),
+    );
+    await waitFor(() =>
+      expect(within(clients).getByRole("tab", { name: "All working" }).getAttribute("aria-selected")).toBe(
+        "true",
+      ),
+    );
+  });
+});

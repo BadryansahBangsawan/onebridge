@@ -741,6 +741,7 @@ impl Surface {
         router.set_gone_models(self.gone_models()?);
         router.set_hidden_models(self.hidden_models()?);
         router.set_removed_models(self.removed_models()?);
+        router.set_unstable_models(self.unstable_models()?);
         crate::auto::push_into_router(&self.inner.store, router)?;
         Ok(())
     }
@@ -779,6 +780,29 @@ impl Surface {
         router.set_gone_models(self.gone_models()?);
         router.set_hidden_models(self.hidden_models()?);
         router.set_removed_models(self.removed_models()?);
+        router.set_unstable_models(self.unstable_models()?);
+        Ok(())
+    }
+
+    /// Listed models `/v1/models` leaves out in `stable` mode; none in `all` mode
+    /// (docs/specs/stable-models.md).
+    fn unstable_models(&self) -> Result<Vec<(String, String)>, ApiError> {
+        if crate::stable::ListingMode::load(&self.inner.store) == crate::stable::ListingMode::All {
+            return Ok(Vec::new());
+        }
+        let rows = self.inner.store.list_models(None)?;
+        let stable = crate::stable::stable_models(&self.inner.store, &rows, now_ms())?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| row.offered() && row.listed)
+            .map(|row| (row.provider, row.id))
+            .filter(|key| !stable.contains(key))
+            .collect())
+    }
+
+    /// Re-judges the stable rule on the latest traffic (the minute stats job calls this).
+    pub(crate) fn refresh_unstable_models(&self) -> Result<(), ApiError> {
+        self.router().set_unstable_models(self.unstable_models()?);
         Ok(())
     }
 
@@ -2765,7 +2789,17 @@ impl Surface {
 
     pub fn models_json(&self, provider: Option<&str>) -> Result<Value, ApiError> {
         let rows = self.inner.store.list_models(provider)?;
-        Ok(Value::Array(rows.iter().map(model_json).collect()))
+        let stable = crate::stable::stable_models(&self.inner.store, &rows, now_ms())?;
+        Ok(Value::Array(
+            rows.iter()
+                .map(|row| {
+                    model_json(
+                        row,
+                        stable.contains(&(row.provider.clone(), row.id.clone())),
+                    )
+                })
+                .collect(),
+        ))
     }
 
     /// Manual override (PRD §5.6.2): validate, save, and push the effective catalog into the
@@ -2835,7 +2869,9 @@ impl Surface {
             .into_iter()
             .find(|row| row.id == model)
             .ok_or_else(|| ApiError::not_found(model))?;
-        Ok(model_json(&row))
+        let stable =
+            crate::stable::stable_models(&self.inner.store, std::slice::from_ref(&row), now_ms())?;
+        Ok(model_json(&row, !stable.is_empty()))
     }
 
     pub fn delete_model_override(&self, provider: &str, model: &str) -> Result<(), ApiError> {
@@ -2864,6 +2900,66 @@ impl Surface {
             json!({"provider": provider, "model": model}),
         );
         Ok(())
+    }
+
+    /// Removes several models in one transaction (docs/specs/stable-models.md §4–5).
+    /// Unknown, unknown-provider and already-removed entries are skipped. Returns `{removed}`.
+    pub fn remove_models(&self, models: Vec<(String, String)>) -> Result<Value, ApiError> {
+        let models = self.bulk_models(models)?;
+        let removed = self.inner.store.remove_models(&models)?;
+        self.reload_catalogs(&models)?;
+        if removed > 0 {
+            self.publish_event(
+                "model.removed",
+                format!("{removed} model(s) removed"),
+                json!({"removed": removed}),
+            );
+        }
+        Ok(json!({"removed": removed}))
+    }
+
+    /// Restores several removed models in one transaction; entries that are not removed are
+    /// skipped. Returns `{restored}`.
+    pub fn restore_models(&self, models: Vec<(String, String)>) -> Result<Value, ApiError> {
+        let models = self.bulk_models(models)?;
+        let restored = self.inner.store.restore_models(&models)?;
+        self.reload_catalogs(&models)?;
+        if restored > 0 {
+            self.publish_event(
+                "model.restored",
+                format!("{restored} model(s) restored"),
+                json!({"restored": restored}),
+            );
+        }
+        Ok(json!({"restored": restored}))
+    }
+
+    fn bulk_models(
+        &self,
+        models: Vec<(String, String)>,
+    ) -> Result<Vec<(String, String)>, ApiError> {
+        if models.is_empty() || models.len() > BULK_MODELS_MAX {
+            return Err(ApiError::invalid(format!(
+                "send between 1 and {BULK_MODELS_MAX} models"
+            )));
+        }
+        Ok(models
+            .into_iter()
+            .filter(|(provider, _)| self.provider_known(provider))
+            .collect())
+    }
+
+    /// Republishes the catalog of every provider in `models`, then the model sets.
+    fn reload_catalogs(&self, models: &[(String, String)]) -> Result<(), ApiError> {
+        let providers: std::collections::BTreeSet<&str> = models
+            .iter()
+            .map(|(provider, _)| provider.as_str())
+            .collect();
+        for provider in providers {
+            self.router()
+                .set_catalog(provider, self.inner.store.router_models(provider)?);
+        }
+        self.refresh_gone_models()
     }
 
     /// Removes every `gone` model, of one provider or all. Returns `{removed}`.
@@ -4026,7 +4122,7 @@ impl Surface {
     pub fn settings_section(&self, key: &str) -> Option<Result<Value, ApiError>> {
         if !matches!(
             key,
-            "retention" | "egress" | "telegram" | "r2" | "agy" | "bench"
+            "retention" | "egress" | "telegram" | "r2" | "agy" | "bench" | "model-listing"
         ) {
             return None;
         }
@@ -4035,6 +4131,7 @@ impl Surface {
 
     fn settings_section_value(&self, key: &str) -> Result<Value, ApiError> {
         match key {
+            "model-listing" => Ok(crate::stable::ListingMode::load(&self.inner.store).json()),
             "retention" => {
                 let stored = self
                     .inner
@@ -4192,7 +4289,7 @@ impl Surface {
     pub fn put_settings_section(&self, key: &str, body: Value) -> Option<Result<(), ApiError>> {
         if !matches!(
             key,
-            "retention" | "egress" | "telegram" | "r2" | "agy" | "bench"
+            "retention" | "egress" | "telegram" | "r2" | "agy" | "bench" | "model-listing"
         ) {
             return None;
         }
@@ -4201,6 +4298,17 @@ impl Surface {
 
     fn put_settings_section_value(&self, key: &str, body: Value) -> Result<(), ApiError> {
         match key {
+            "model-listing" => {
+                let mode = body
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .and_then(crate::stable::ListingMode::parse)
+                    .ok_or_else(|| ApiError::invalid("mode must be `stable` or `all`"))?;
+                self.inner
+                    .store
+                    .set_setting(crate::stable::SETTING, &mode.json())?;
+                self.refresh_unstable_models()
+            }
             "bench" => {
                 let hour = body.get("hour").and_then(Value::as_str).unwrap_or("02:00");
                 let valid_hour = hour
@@ -5503,9 +5611,13 @@ fn public_details(meta: &Value) -> Value {
     Value::Object(out)
 }
 
+/// Bulk remove and restore take at most this many models per call
+/// (docs/specs/stable-models.md §5).
+pub const BULK_MODELS_MAX: usize = 500;
+
 /// One catalog row as the dashboard shows it; the effective values already include an
 /// override, and `overridden` says whether one exists.
-pub fn model_json(row: &ob_store::ModelRow) -> Value {
+pub fn model_json(row: &ob_store::ModelRow, stable: bool) -> Value {
     json!({
         "id": format!("{}/{}", row.provider, row.id),
         "provider": row.provider,
@@ -5523,6 +5635,7 @@ pub fn model_json(row: &ob_store::ModelRow) -> Value {
         "health_reason": row.health_reason,
         "health_checked_ms": row.health_checked_at_ms,
         "listed": row.listed && row.offered(),
+        "stable": stable,
     })
 }
 

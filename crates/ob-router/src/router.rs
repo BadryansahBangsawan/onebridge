@@ -122,6 +122,9 @@ pub struct Router {
     gone: ArcSwap<HashSet<(String, String)>>,
     /// `(provider, model)` pairs the health sweep hides from the published lists and `auto/*`.
     hidden: ArcSwap<HashSet<(String, String)>>,
+    /// Listed models that fail the stable rule (docs/specs/stable-models.md): left out of
+    /// [`Router::listed_catalog`] only, never out of routing or `auto/*`.
+    unstable: ArcSwap<HashSet<(String, String)>>,
     /// Models the owner removed (docs/specs/remove-model.md): refused even with passthrough.
     removed: ArcSwap<HashSet<(String, String)>>,
     rotations: Rotations,
@@ -192,6 +195,7 @@ impl Router {
             )),
             gone: ArcSwap::from_pointee(HashSet::new()),
             hidden: ArcSwap::from_pointee(HashSet::new()),
+            unstable: ArcSwap::from_pointee(HashSet::new()),
             removed: ArcSwap::from_pointee(HashSet::new()),
             rotations: Rotations::default(),
             sticky: Mutex::new(HashMap::new()),
@@ -332,7 +336,13 @@ impl Router {
         self.refresh_auto_candidates();
     }
 
-    /// [`Router::catalog`] without the hidden models: what `/v1/models` publishes.
+    /// Models `/v1/models` leaves out while the host lists stable models only; empty when it
+    /// lists every working model.
+    pub fn set_unstable_models(&self, models: Vec<(String, String)>) {
+        self.unstable.store(Arc::new(models.into_iter().collect()));
+    }
+
+    /// [`Router::catalog`] without the hidden and unstable models: what `/v1/models` publishes.
     ///
     /// A provider lists its models only while an account could serve it: active, cooling,
     /// degraded or exhausted (a 429 with a reset is still an answer), and not leased to agy.
@@ -340,6 +350,7 @@ impl Router {
     /// client that picked one got 502 `no_active_account`.
     pub fn listed_catalog(&self) -> Vec<CatalogEntry> {
         let hidden = self.hidden.load();
+        let unstable = self.unstable.load();
         let snapshot = self.accounts.load();
         let serving: HashSet<&str> = snapshot
             .accounts
@@ -365,7 +376,10 @@ impl Router {
                     || entry.provider == AUTO_PROVIDER
                     || serving.contains(entry.provider.as_str())
             })
-            .filter(|entry| !hidden.contains(&(entry.provider.clone(), entry.model.id.clone())))
+            .filter(|entry| {
+                let key = (entry.provider.clone(), entry.model.id.clone());
+                !hidden.contains(&key) && !unstable.contains(&key)
+            })
             .collect()
     }
 

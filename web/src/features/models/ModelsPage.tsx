@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Boxes, FilterX, Gauge, Play, RefreshCw, RotateCcw, Search, Trash2 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { adminExtras, type ModelWithOverride } from "../../lib/adminExtras";
+import { adminExtras, type ModelListingMode, type ModelWithOverride } from "../../lib/adminExtras";
 import { api, type Model, type SystemPrompt } from "../../lib/api";
 import { CAP_LABEL, capLabels, formatContext, formatMs, kindLabel } from "../../lib/entities";
 import {
@@ -24,7 +24,7 @@ import { Pager } from "../../ui/Pager";
 import type { Tone } from "../../ui/Pill";
 import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
-import { Segmented } from "../../ui/Segmented";
+import { Segmented, type SegmentOption } from "../../ui/Segmented";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
 import { paginate } from "../accounts/filter";
 import { type ModelTestResult, modelsApi } from "./api";
@@ -52,6 +52,11 @@ const TONE_DOT: Record<Tone, string> = {
 
 const MODELS_PAGE_SIZE = 10;
 
+const LISTING_OPTIONS: SegmentOption<ModelListingMode>[] = [
+  { value: "stable", label: "Stable only" },
+  { value: "all", label: "All working" },
+];
+
 export function ModelsPage() {
   const models = useQuery(modelsQuery);
   const providers = useQuery(providersQuery);
@@ -78,6 +83,17 @@ export function ModelsPage() {
   const [removing, setRemoving] = useState<Model | null>(null);
   const [removingGone, setRemovingGone] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [checked, setChecked] = useState<ReadonlySet<string>>(() => new Set());
+  const [removingChecked, setRemovingChecked] = useState(false);
+  const listing = useQuery({ queryKey: ["model-listing"], queryFn: adminExtras.models.listing });
+
+  const setListing = useMutation({
+    mutationFn: adminExtras.models.setListing,
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["model-listing"] });
+      refreshCatalog();
+    },
+  });
 
   const sync = useMutation({
     mutationFn: () => api.models.sync(),
@@ -96,6 +112,19 @@ export function ModelsPage() {
     mutationFn: (m: Model) => adminExtras.models.restore(m.provider, m.upstream_id),
     onSuccess: (_, m) => {
       setNotice(`Restored ${m.id}. It is listed again once its health check passes.`);
+      refreshCatalog();
+    },
+  });
+
+  const restoreChecked = useMutation({
+    mutationFn: (rows: Model[]) => adminExtras.models.restoreMany(rows),
+    onSuccess: (restored) => {
+      setNotice(
+        restored === 1
+          ? "Restored 1 model. It is listed again once its health check passes."
+          : `Restored ${restored} models. They are listed again once their health check passes.`,
+      );
+      setChecked(new Set());
       refreshCatalog();
     },
   });
@@ -140,6 +169,11 @@ export function ModelsPage() {
   const newCount = useMemo(() => kept.filter((m) => m.new).length, [kept]);
   const goneCount = useMemo(() => kept.filter((m) => m.gone).length, [kept]);
   const removedCount = all.length - kept.length;
+  const stableCount = useMemo(() => kept.filter((m) => m.stable).length, [kept]);
+  // The selection survives a filter change, but every action uses only what the view shows.
+  const checkedInView = filtered.filter((m) => checked.has(m.id));
+  const allChecked = filtered.length > 0 && checkedInView.length === filtered.length;
+  const checkedCount = checkedInView.length;
   // What "Remove all gone" removes: the server takes a provider, not the search or capability.
   const goneInScope = kept.filter((m) => m.gone && (!view.provider || m.provider === view.provider)).length;
 
@@ -202,6 +236,19 @@ export function ModelsPage() {
     setView((v) => ({ ...v, provider: val }));
     setPage(1);
     setInspectorDismissed(false);
+  }
+
+  function toggleChecked(id: string) {
+    setChecked((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleAllChecked() {
+    setChecked(allChecked ? new Set() : new Set(filtered.map((m) => m.id)));
   }
 
   function runTest(modelId: string, opts?: { account_id?: string; prompt?: string }) {
@@ -371,12 +418,31 @@ export function ModelsPage() {
               className="h-[38px] self-start rounded-xl border border-line bg-panel pl-3.5 pr-8 text-[13px] focus:border-lime/50 focus:outline-none"
             >
               <option value="">All models</option>
+              <option value="stable">Stable ({stableCount})</option>
               <option value="gone">Gone ({goneCount})</option>
               <option value="removed">Removed ({removedCount})</option>
             </select>
           </div>
         )}
       </Reveal>
+
+      {all.length > 0 && (
+        <div className="mb-4 flex flex-wrap items-center gap-2.5">
+          <span className="text-[13px] text-fg-2">Clients see</span>
+          <Segmented
+            size="sm"
+            ariaLabel="Models clients see"
+            options={LISTING_OPTIONS}
+            value={listing.data?.mode ?? "stable"}
+            onChange={(mode) => setListing.mutate(mode)}
+          />
+          {setListing.isError && (
+            <span role="alert" className="text-[12.5px] text-bad">
+              Not saved. {errorText(setListing.error)}
+            </span>
+          )}
+        </div>
+      )}
 
       {sync.isSuccess && (
         <p role="status" className="mb-4 rounded-xl bg-ok/10 px-3 py-2 text-[13px] text-ok">
@@ -398,9 +464,9 @@ export function ModelsPage() {
           {notice}
         </p>
       )}
-      {restore.isError && (
+      {(restore.isError || restoreChecked.isError) && (
         <p role="alert" className="mb-4 rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-          Restore failed. {errorText(restore.error)}
+          Restore failed. {errorText(restore.error ?? restoreChecked.error)}
         </p>
       )}
       {view.state !== "removed" && goneInScope > 0 && (
@@ -503,7 +569,52 @@ export function ModelsPage() {
               className="panel flex min-w-0 flex-col gap-1.5 p-2.5 sm:p-3.5"
               aria-label="Model catalog"
             >
-              <div className="hidden grid-cols-[minmax(0,1fr)_64px] gap-2 px-3 py-2 text-xs text-fg-3 md:grid">
+              <div className="flex min-h-[36px] flex-wrap items-center justify-between gap-2 px-2.5 md:px-3">
+                <div className="flex items-center gap-2.5 text-[13px] text-fg-2">
+                  <input
+                    type="checkbox"
+                    checked={allChecked}
+                    ref={(el) => {
+                      if (el) el.indeterminate = checkedCount > 0 && !allChecked;
+                    }}
+                    onChange={toggleAllChecked}
+                    aria-label={`Select all ${filtered.length} models in this view`}
+                    className="size-4 cursor-pointer accent-lime"
+                  />
+                  {checkedCount > 0 ? (
+                    <span className="font-semibold text-fg num">{checkedCount} selected</span>
+                  ) : (
+                    <span className="num">
+                      {filtered.length} {filtered.length === 1 ? "model" : "models"}
+                    </span>
+                  )}
+                </div>
+                {checkedCount > 0 && (
+                  <div className="flex items-center gap-1.5">
+                    <Button variant="ghost" size="sm" onClick={() => setChecked(new Set())}>
+                      Clear selection
+                    </Button>
+                    {view.state === "removed" ? (
+                      <Button
+                        size="sm"
+                        onClick={() => restoreChecked.mutate(checkedInView)}
+                        disabled={restoreChecked.isPending}
+                        busy={restoreChecked.isPending}
+                      >
+                        <RotateCcw size={13} />
+                        Restore selected
+                      </Button>
+                    ) : (
+                      <Button variant="danger" size="sm" onClick={() => setRemovingChecked(true)}>
+                        <Trash2 size={13} />
+                        Remove selected
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
+              <div className="hidden grid-cols-[16px_minmax(0,1fr)_64px] gap-2 px-3 py-2 text-xs text-fg-3 md:grid">
+                <span aria-hidden />
                 <div className="grid grid-cols-[minmax(190px,2.4fr)_44px_126px_42px_50px_96px] gap-2">
                   <span>Model</span>
                   <span>Ctx</span>
@@ -531,12 +642,19 @@ export function ModelsPage() {
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ duration: 0.25, delay: Math.min(idx * 0.025, 0.2), ease: easeOutExpo }}
                       aria-current={active ? "true" : undefined}
-                      className={`flex min-w-0 items-center justify-between gap-2 rounded-[13px] border px-2.5 py-2 transition-colors md:grid md:grid-cols-[minmax(0,1fr)_64px] md:gap-2 md:px-3 ${
+                      className={`flex min-w-0 items-center justify-between gap-2 rounded-[13px] border px-2.5 py-2 transition-colors md:grid md:grid-cols-[16px_minmax(0,1fr)_64px] md:gap-2 md:px-3 ${
                         active
                           ? "border-line bg-panel-2/70 md:border-lime/45 md:bg-lime/[0.05]"
                           : "border-line bg-panel-2/45 hover:border-line-2 hover:bg-panel-2"
                       } ${m.gone || m.removed ? "opacity-60" : ""}`}
                     >
+                      <input
+                        type="checkbox"
+                        checked={checked.has(m.id)}
+                        onChange={() => toggleChecked(m.id)}
+                        aria-label={`Select ${m.id}`}
+                        className="size-4 shrink-0 cursor-pointer accent-lime"
+                      />
                       <button
                         type="button"
                         onClick={() => {
@@ -558,6 +676,7 @@ export function ModelsPage() {
                                 {m.display || m.upstream_id}
                               </span>
                               {modelPrompt?.enabled && <Badge tone="info">PROMPT</Badge>}
+                              {m.stable && !m.removed && <Badge tone="ok">STABLE</Badge>}
                               {m.new && <Badge tone="ok">NEW</Badge>}
                               {m.gone && <Badge tone="bad">GONE</Badge>}
                               {m.listed === false && !m.gone && !m.removed && (
@@ -774,6 +893,31 @@ export function ModelsPage() {
           if (!removing) return;
           await adminExtras.models.remove(removing.provider, removing.upstream_id);
           setNotice(`Removed ${removing.id}. Restore it from the Removed filter.`);
+          refreshCatalog();
+        }}
+      />
+
+      <ConfirmDialog
+        open={removingChecked}
+        onClose={() => setRemovingChecked(false)}
+        title={`Remove ${checkedCount} ${checkedCount === 1 ? "model" : "models"}?`}
+        body={
+          <>
+            {checkedCount === 1 ? "It leaves" : "They leave"}{" "}
+            <span className="font-mono text-[12.5px]">/v1/models</span> and routing. A catalog sync will not
+            bring {checkedCount === 1 ? "it" : "them"} back; restore {checkedCount === 1 ? "it" : "them"} from
+            the Removed filter.
+          </>
+        }
+        confirmLabel={`Remove ${checkedCount} ${checkedCount === 1 ? "model" : "models"}`}
+        onConfirm={async () => {
+          const removed = await adminExtras.models.removeMany(checkedInView);
+          setNotice(
+            removed === 1
+              ? "Removed 1 model. Restore it from the Removed filter."
+              : `Removed ${removed} models. Restore them from the Removed filter.`,
+          );
+          setChecked(new Set());
           refreshCatalog();
         }}
       />
