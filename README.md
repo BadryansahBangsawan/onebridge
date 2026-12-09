@@ -41,10 +41,10 @@ Configuration comes from flags, then the environment, then `$ONEBRIDGE_HOME/conf
 | `ONEBRIDGE_ADMIN_KEY` | Admin key for non-loopback dashboard access |
 | `ONEBRIDGE_MASTER_KEY_FILE` | 32-byte master key file (0600); on macOS the key otherwise lives in the Keychain |
 | `ONEBRIDGE_PROVIDERS` | Comma-separated built-in providers to start; `antigravity` only runs when listed |
-| `ONEBRIDGE_EGRESS_<PROVIDER>` | Proxy URL per provider (for example `ONEBRIDGE_EGRESS_ANTIGRAVITY`, `ONEBRIDGE_EGRESS_FREE`); Antigravity refuses to start without one except on the Mac (`direct`) |
+| `ONEBRIDGE_EGRESS_<PROVIDER>` | Proxy URL per provider (for example `ONEBRIDGE_EGRESS_ANTIGRAVITY`, `ONEBRIDGE_EGRESS_FREE`); Antigravity refuses to start without one except on the Mac (`direct`). Since v0.1.21 it becomes a read-only route assigned to that provider; unset it and the provider falls back to the route chosen in Settings → Network. Routes, per-account overrides and supervised SSH tunnels are managed in the dashboard (`docs/behavior/server.md`, ADR 0007) |
 | `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID`, `_SECRET` | Antigravity OAuth client (public client values, kept out of the code) |
 | `ONEBRIDGE_HOST_NAME` | Short host label shown in the dashboard and the host selectors (default: the OS hostname) |
-| `ONEBRIDGE_BROWSER_LOGIN` | Default `true` on macOS, `false` elsewhere: Gemini/Antigravity Login with Google opens Chrome on this host. Where that is not allowed (a remote/tunnel dashboard, or the setting is off), Antigravity hands back the Google link and takes the pasted address the browser lands on (`flow: "redirect"`, `docs/behavior/antigravity.md`); Gemini gets `409 browser_login_unavailable` and takes a pasted credential |
+| `ONEBRIDGE_BROWSER_LOGIN` | Default `true` on macOS, `false` elsewhere: Gemini/Antigravity Login with Google and Login with Command Code open a browser on this host. Where that is not allowed (a remote/tunnel dashboard, or the setting is off), Antigravity and Command Code hand back the sign-in link and take the pasted address the browser lands on (`flow: "redirect"`, `docs/behavior/antigravity.md`, `docs/behavior/commandcode.md`); Gemini gets `409 browser_login_unavailable` and takes a pasted credential |
 | `ONEBRIDGE_TZ` | Time zone for the scheduler |
 | `ONEBRIDGE_CF_ACCESS_TEAM`, `ONEBRIDGE_CF_ACCESS_AUD` | Validate Cloudflare Access JWTs on tunnel traffic |
 | `ONEBRIDGE_R2_ACCOUNT_ID`, `_BUCKET`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` | Off-site backups to R2 |
@@ -117,7 +117,7 @@ Cells that did not answer after the deploy, and why:
 | free lane `stealth/tinsel-alpha` (bbserver) | 502 `upstream_empty_stream`, 3 of 3 | The upstream sends an empty stream. Since v0.1.10 this fails over without cooling the account. |
 | free lane `opencode/*` (bbserver) | 429 "Free usage limit reached" | OpenCode's free quota for the account. |
 | FreeCode (bbserver) | 502 `api_error`, "couldn't verify this device right now" | Free Code's device check upstream; the account needs a fresh sign-in. |
-| Command Code | 502 `no_active_account` | No API key added yet. |
+| Command Code | 502 `no_active_account` | No account yet: log in with Command Code or paste an API key. |
 | Gemini | Not served | Off on bbserver while gemini-stealth-bridge uses the cookies; no account on the Mac. |
 | Antigravity (Mac) | Not served | No account imported on the Mac. |
 

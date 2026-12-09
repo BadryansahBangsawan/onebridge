@@ -177,3 +177,7 @@ The router has no model `state`, so the server pushes only active models (or `ne
 ## Per-account catalogs (v0.1.21)
 
 A provider whose catalogs differ per account should implement `Provider::account_supports_model`, so the router skips accounts that cannot serve a model instead of queueing on them; otherwise a request can wait the full queue time before a cooling answer. Gemini does since v0.1.21 (see `gemini.md`), Command Code since v0.1.8. Tests `tests/cooling_wait.rs::without_catalog_knowledge_the_cooling_answer_waits_for_the_busy_sibling`, `::with_catalog_knowledge_every_account_cooling_answers_at_once`.
+
+## Egress per account (v0.1.21)
+
+The store hands the router each account with its effective `proxy_url` already resolved (account route override, then the account's own proxy, then the provider's assignment; see `server.md`). `direct` is a sentinel that providers read as "no proxy and no provider fallback"; it never reaches an HTTP client as a URL. Route and tunnel changes rebuild the snapshot at once (`Router::account_proxy` exposes the live value for tests). Providers key pooled clients by `(connection epoch, proxy)` and drop clients of older epochs when a tunnel reconnects.
