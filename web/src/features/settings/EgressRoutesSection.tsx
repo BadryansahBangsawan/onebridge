@@ -256,8 +256,8 @@ function RouteRow({
 
   return (
     <li className="px-5 py-3.5 sm:px-[22px]">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-1 items-center gap-3">
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+        <div className="flex min-w-0 items-center gap-3 sm:flex-1">
           <RouteIcon kind={route.kind} />
           <div className="min-w-0 flex-1">
             <p className="truncate text-[13.5px] font-medium text-fg">{route.name}</p>
@@ -267,79 +267,83 @@ function RouteRow({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 sm:gap-4">
-          <span
-            className="inline-flex items-center gap-1.5 text-xs text-fg-2"
-            title={ROUTE_STATUS_LABEL[route.status]}
-          >
-            <span aria-hidden className={`size-2 shrink-0 rounded-full ${ROUTE_DOT[route.status]}`} />
-            <span className="sr-only">{ROUTE_STATUS_LABEL[route.status]}</span>
-            <span className="font-mono text-[12.5px] num">{route.exit_ip_hint ?? "—"}</span>
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-3 pl-[46px] sm:justify-end sm:gap-4 sm:pl-0">
+          <div className="flex items-center gap-3 sm:gap-4">
+            <span
+              className="inline-flex items-center gap-1.5 text-xs text-fg-2"
+              title={ROUTE_STATUS_LABEL[route.status]}
+            >
+              <span aria-hidden className={`size-2 shrink-0 rounded-full ${ROUTE_DOT[route.status]}`} />
+              <span className="sr-only">{ROUTE_STATUS_LABEL[route.status]}</span>
+              <span className="font-mono text-[12.5px] num">{route.exit_ip_hint ?? "—"}</span>
+            </span>
 
-          <span className="min-w-[54px] text-right font-mono text-[12.5px] text-fg-2 num">
-            {route.handshake_ms != null ? formatMs(route.handshake_ms) : "—"}
-          </span>
+            <span className="min-w-[54px] text-right font-mono text-[12.5px] text-fg-2 num">
+              {route.handshake_ms != null ? formatMs(route.handshake_ms) : "—"}
+            </span>
+          </div>
 
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => test.mutate()}
-            disabled={test.isPending}
-            busy={test.isPending}
-          >
-            <Activity size={14} className="text-fg-2" />
-            {test.isPending ? "Testing…" : "Test"}
-          </Button>
+          <div className="flex items-center gap-2 sm:gap-3">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => test.mutate()}
+              disabled={test.isPending}
+              busy={test.isPending}
+            >
+              <Activity size={14} className="text-fg-2" />
+              {test.isPending ? "Testing…" : "Test"}
+            </Button>
 
-          {route.kind !== "direct" ? (
-            <div ref={menuRef} className="relative">
-              <button
-                type="button"
-                aria-label={`Actions for ${route.name}`}
-                aria-expanded={menuOpen}
-                aria-haspopup="menu"
-                onClick={() => setMenuOpen((o) => !o)}
-                className="grid size-8 place-items-center rounded-[10px] border border-transparent text-fg-3 transition-colors hover:border-line-2 hover:bg-panel-2 hover:text-fg"
-              >
-                <MoreHorizontal size={16} />
-              </button>
-              {menuOpen && (
-                <div
-                  role="menu"
-                  aria-label={`${route.name} options`}
-                  className="absolute right-0 z-20 mt-1.5 w-36 rounded-[12px] border border-line-2 bg-panel p-1 shadow-[0_16px_40px_rgba(0,0,0,0.55)]"
+            {route.kind !== "direct" ? (
+              <div ref={menuRef} className="relative">
+                <button
+                  type="button"
+                  aria-label={`Actions for ${route.name}`}
+                  aria-expanded={menuOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setMenuOpen((o) => !o)}
+                  className="grid size-8 place-items-center rounded-[10px] border border-transparent text-fg-3 transition-colors hover:border-line-2 hover:bg-panel-2 hover:text-fg"
                 >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onEdit();
-                    }}
-                    className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-medium text-fg-2 transition-colors hover:bg-panel-2 hover:text-fg"
+                  <MoreHorizontal size={16} />
+                </button>
+                {menuOpen && (
+                  <div
+                    role="menu"
+                    aria-label={`${route.name} options`}
+                    className="absolute right-0 z-20 mt-1.5 w-36 rounded-[12px] border border-line-2 bg-panel p-1 shadow-[0_16px_40px_rgba(0,0,0,0.55)]"
                   >
-                    <Pencil size={13} />
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onDelete();
-                    }}
-                    className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-medium text-bad transition-colors hover:bg-bad/10"
-                  >
-                    <Trash2 size={13} />
-                    Delete
-                  </button>
-                </div>
-              )}
-            </div>
-          ) : (
-            <span className="hidden w-8 sm:block" aria-hidden />
-          )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onEdit();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-medium text-fg-2 transition-colors hover:bg-panel-2 hover:text-fg"
+                    >
+                      <Pencil size={13} />
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onDelete();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-medium text-bad transition-colors hover:bg-bad/10"
+                    >
+                      <Trash2 size={13} />
+                      Delete
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <span className="hidden w-8 sm:block" aria-hidden />
+            )}
+          </div>
         </div>
       </div>
 
