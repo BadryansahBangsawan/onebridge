@@ -32,14 +32,18 @@ pub(crate) type ProviderIds = BTreeMap<String, usize>;
 /// Longest alias chain followed; a table that aliases itself must not spin.
 const MAX_ALIAS_DEPTH: usize = 8;
 
+/// Whether `(provider, model)` is a model the provider's catalog lists.
+pub(crate) type InCatalog<'a> = &'a dyn Fn(&str, &str) -> bool;
+
 pub(crate) fn resolve(
     entry: &Entry,
     model_id: &str,
     aliases: &Aliases,
     combos: &[Combo],
     known: &ProviderIds,
+    in_catalog: InCatalog<'_>,
 ) -> Result<Target, ChatError> {
-    resolve_at(entry, model_id, aliases, combos, known, 0)
+    resolve_at(entry, model_id, aliases, combos, known, in_catalog, 0)
 }
 
 fn resolve_at(
@@ -48,6 +52,7 @@ fn resolve_at(
     aliases: &Aliases,
     combos: &[Combo],
     known: &ProviderIds,
+    in_catalog: InCatalog<'_>,
     depth: usize,
 ) -> Result<Target, ChatError> {
     if model_id.is_empty() {
@@ -88,7 +93,15 @@ fn resolve_at(
             if depth < MAX_ALIAS_DEPTH
                 && let Some(target) = aliases.models.get(model_id)
             {
-                return resolve_at(&Entry::V1, target, aliases, combos, known, depth + 1);
+                return resolve_at(
+                    &Entry::V1,
+                    target,
+                    aliases,
+                    combos,
+                    known,
+                    in_catalog,
+                    depth + 1,
+                );
             }
             let Some((head, model)) = model_id.split_once('/') else {
                 return Err(
@@ -115,14 +128,26 @@ fn resolve_at(
             };
             // `gemini/gemini-auto` and the bare alias mean the same thing; only an alias whose
             // target lives on the prefix's provider applies, so one provider's data cannot
-            // silently redirect another provider's request.
+            // silently redirect another provider's request. A model the provider's catalog
+            // lists under this very id is served as-is: the alias exists for ids the catalog
+            // does not know (FreeCode advertises `deepseek-4.1-flash-10-17` itself and maps
+            // it to `free`, which its catalog hides).
             if depth < MAX_ALIAS_DEPTH
+                && !in_catalog(&provider, model)
                 && let Some(target) = aliases.models.get(model)
                 && target
                     .split_once('/')
                     .is_some_and(|(target_provider, _)| target_provider == provider)
             {
-                return resolve_at(&Entry::V1, target, aliases, combos, known, depth + 1);
+                return resolve_at(
+                    &Entry::V1,
+                    target,
+                    aliases,
+                    combos,
+                    known,
+                    in_catalog,
+                    depth + 1,
+                );
             }
             Ok(Target {
                 provider,
