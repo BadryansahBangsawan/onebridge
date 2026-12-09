@@ -7454,3 +7454,275 @@ async fn telegram_event_flags_and_the_bench_switch_round_trip() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+// --- v0.1.21 provider profile ---------------------------------------------------------------
+
+const PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+    0x42, 0x60, 0x82,
+];
+
+fn avatar_upload(path: &str, content_type: &str, body: Vec<u8>) -> Request<Body> {
+    let mut req = request(Method::PUT, path);
+    req.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_str(content_type).unwrap(),
+    );
+    req.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        header::HeaderValue::from_str(&body.len().to_string()).unwrap(),
+    );
+    *req.body_mut() = Body::from(body);
+    req
+}
+
+async fn provider_profile(harness: &Harness, id: &str) -> Value {
+    let (status, providers) = admin_call(harness, Method::GET, "/api/admin/providers", None).await;
+    assert_eq!(status, StatusCode::OK);
+    provider_row(&providers, id)["profile"].clone()
+}
+
+#[tokio::test]
+async fn a_provider_profile_has_a_template_avatar_and_a_colour() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    assert_eq!(
+        provider_profile(&harness, "fake").await,
+        json!({"avatar": "letter", "color": null, "image_url": null})
+    );
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/providers/fake",
+        Some(&json!({"profile": {"avatar": "kitsune", "color": "#1A2B3C"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        value["profile"],
+        json!({"avatar": "kitsune", "color": "#1A2B3C", "image_url": null})
+    );
+    assert_eq!(provider_profile(&harness, "fake").await, value["profile"]);
+    let (status, one) = admin_call(&harness, Method::GET, "/api/admin/providers/fake", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one["profile"], value["profile"]);
+
+    for profile in [
+        json!({"avatar": "dragon"}),
+        json!({"avatar": "neko", "color": "red"}),
+        json!({"avatar": "neko", "color": "#12345"}),
+        json!({"avatar": "neko", "color": "#12345G"}),
+        // "upload" needs an uploaded image first.
+        json!({"avatar": "upload"}),
+    ] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::PATCH,
+            "/api/admin/providers/fake",
+            Some(&json!({ "profile": profile })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{profile} -> {value}");
+    }
+    assert_eq!(
+        provider_profile(&harness, "fake").await["avatar"],
+        "kitsune",
+        "a refused patch changes nothing"
+    );
+
+    // A null colour clears it.
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/providers/fake",
+        Some(&json!({"profile": {"avatar": "neko", "color": null}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["profile"]["color"], Value::Null);
+
+    let (status, _) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/providers/nobody",
+        Some(&json!({"profile": {"avatar": "neko"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_uploaded_avatar_is_checked_by_magic_bytes_and_served_safely() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let path = "/api/admin/providers/fake/avatar";
+
+    // Nothing uploaded yet.
+    let (status, _, _) = call(&harness.router, request(Method::GET, path)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // SVG (even labelled as PNG), HTML and GIF are refused by their bytes.
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>".to_vec();
+    for (content_type, body) in [
+        ("image/png", svg.clone()),
+        ("image/svg+xml", svg),
+        (
+            "image/png",
+            b"<html><script>alert(1)</script></html>".to_vec(),
+        ),
+        ("image/png", b"GIF89a\x01\x00\x01\x00".to_vec()),
+        ("text/plain", PNG_1X1.to_vec()),
+        ("image/png", Vec::new()),
+    ] {
+        let (status, _, body) =
+            call(&harness.router, avatar_upload(path, content_type, body)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{content_type}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    // Over 256 KB.
+    let mut big = PNG_1X1.to_vec();
+    big.resize(256 * 1024 + 1, 0);
+    let (status, _, body) = call(&harness.router, avatar_upload(path, "image/png", big)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert!(error["error"]["code"].is_string(), "{error}");
+    assert_eq!(
+        provider_profile(&harness, "fake").await["image_url"],
+        Value::Null
+    );
+
+    // A real PNG, even labelled as JPEG, is stored and served as PNG.
+    let (status, _, body) = call(
+        &harness.router,
+        avatar_upload(path, "image/jpeg", PNG_1X1.to_vec()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["id"], "fake");
+    assert_eq!(value["profile"]["avatar"], "upload");
+    let url = value["profile"]["image_url"].as_str().unwrap().to_string();
+    assert!(
+        url.starts_with("/api/admin/providers/fake/avatar?v="),
+        "{url}"
+    );
+
+    let (status, headers, body) = call(&harness.router, request(Method::GET, &url)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, PNG_1X1);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=86400");
+
+    // A different image changes the version, so the browser refetches.
+    let mut webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ".to_vec();
+    webp.extend_from_slice(&[0u8; 24]);
+    let (status, _, body) = call(
+        &harness.router,
+        avatar_upload(path, "image/webp", webp.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let second = value["profile"]["image_url"].as_str().unwrap().to_string();
+    assert_ne!(second, url);
+    let (_, headers, body) = call(&harness.router, request(Method::GET, path)).await;
+    assert_eq!(body, webp);
+    assert_eq!(headers[header::CONTENT_TYPE], "image/webp");
+
+    // A JPEG works too.
+    let jpeg = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00".to_vec();
+    let (status, _, _) = call(&harness.router, avatar_upload(path, "image/jpeg", jpeg)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, headers, _) = call(&harness.router, request(Method::GET, path)).await;
+    assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+
+    // An unknown provider has no avatar to set.
+    let (status, _, _) = call(
+        &harness.router,
+        avatar_upload(
+            "/api/admin/providers/nobody/avatar",
+            "image/png",
+            PNG_1X1.to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Delete: back to the letter, the image is gone.
+    let (status, value) = admin_call(&harness, Method::DELETE, path, None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["profile"]["avatar"], "letter");
+    assert_eq!(value["profile"]["image_url"], Value::Null);
+    let (status, _, _) = call(&harness.router, request(Method::GET, path)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_openai_compat_instance_has_a_profile_and_loses_it_when_deleted() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let create = json!({
+        "id": "nexa",
+        "display": "Nexa",
+        "base_url": "https://nexa.example/v1",
+        "auth": "bearer",
+        // A placeholder, not a credential: the fake factory never calls out.
+        "secret": "x".repeat(16),
+        "model_source": "static",
+        "models": ["inst-model"],
+    });
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers",
+        Some(&create),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(value["profile"]["avatar"], "letter");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/providers/nexa",
+        Some(&json!({"profile": {"avatar": "robo", "color": "#00aa00"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["profile"]["avatar"], "robo");
+    let (status, _, _) = call(
+        &harness.router,
+        avatar_upload(
+            "/api/admin/providers/nexa/avatar",
+            "image/png",
+            PNG_1X1.to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = admin_call(&harness, Method::DELETE, "/api/admin/providers/nexa", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // A new instance with the same id starts clean.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers",
+        Some(&create),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(
+        value["profile"],
+        json!({"avatar": "letter", "color": null, "image_url": null})
+    );
+}

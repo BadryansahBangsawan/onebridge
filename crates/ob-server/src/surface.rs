@@ -1292,6 +1292,15 @@ impl Surface {
             "settings": settings,
             "removable": removable,
             "stats_24h": stats_24h,
+            "profile": crate::profile::json(
+                id,
+                self.inner
+                    .store
+                    .setting(&crate::profile::profile_key(id))
+                    .ok()
+                    .flatten()
+                    .as_ref(),
+            ),
         })
     }
 
@@ -1490,6 +1499,17 @@ impl Surface {
     pub async fn patch_provider(&self, id: &str, body: Value) -> Result<Value, ApiError> {
         let body: PatchProvider = serde_json::from_value(body)
             .map_err(|error| ApiError::invalid(format!("invalid patch: {error}")))?;
+        if let Some(profile) = &body.profile {
+            // Checked and written before the other fields, so a refused profile changes
+            // nothing and an unknown provider gets no profile row.
+            if !self.provider_known(id) {
+                return Err(ApiError::not_found(id));
+            }
+            let next = self.patched_profile(id, profile)?;
+            self.inner
+                .store
+                .set_setting(&crate::profile::profile_key(id), &next)?;
+        }
         let mode = match body.unknown_models.as_deref() {
             None => None,
             Some("passthrough") => Some("passthrough".to_string()),
@@ -1620,16 +1640,7 @@ impl Surface {
         }
         drop(instances);
         self.rebuild()?;
-        let object = self
-            .providers_json()?
-            .as_array()
-            .and_then(|providers| {
-                providers
-                    .iter()
-                    .find(|provider| provider["id"] == id)
-                    .cloned()
-            })
-            .ok_or_else(|| ApiError::not_found(id))?;
+        let object = self.provider_object(id)?;
         self.emit(
             Level::Info,
             "provider.health",
@@ -1644,6 +1655,139 @@ impl Surface {
         Ok(object)
     }
 
+    /// One provider's admin JSON, as the list shows it.
+    pub fn provider_object(&self, id: &str) -> Result<Value, ApiError> {
+        self.providers_json()?
+            .as_array()
+            .and_then(|providers| {
+                providers
+                    .iter()
+                    .find(|provider| provider["id"] == id)
+                    .cloned()
+            })
+            .ok_or_else(|| ApiError::not_found(id))
+    }
+
+    fn stored_profile(&self, id: &str) -> Value {
+        self.inner
+            .store
+            .setting(&crate::profile::profile_key(id))
+            .ok()
+            .flatten()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
+    }
+
+    /// The stored profile with a PATCH `profile` applied. A field left out keeps its value;
+    /// `color: null` clears the colour.
+    fn patched_profile(&self, id: &str, patch: &Value) -> Result<Value, ApiError> {
+        let Value::Object(patch) = patch else {
+            return Err(ApiError::invalid("profile must be an object"));
+        };
+        let mut next = self.stored_profile(id);
+        if let Some(avatar) = patch.get("avatar") {
+            let Some(avatar) = avatar
+                .as_str()
+                .filter(|avatar| crate::profile::valid_avatar(avatar))
+            else {
+                return Err(ApiError::invalid(format!(
+                    "avatar must be letter, upload or one of: {}",
+                    crate::profile::TEMPLATES.join(", ")
+                )));
+            };
+            if avatar == "upload" && next.get("image").is_none() {
+                return Err(ApiError::invalid(
+                    "avatar `upload` needs an uploaded image first",
+                ));
+            }
+            next["avatar"] = json!(avatar);
+        }
+        match patch.get("color") {
+            None => {}
+            Some(Value::Null) => {
+                if let Some(map) = next.as_object_mut() {
+                    map.remove("color");
+                }
+            }
+            Some(Value::String(color)) if crate::profile::valid_color(color) => {
+                next["color"] = json!(color);
+            }
+            Some(_) => return Err(ApiError::invalid("color must be #RRGGBB or null")),
+        }
+        Ok(next)
+    }
+
+    /// Stores an uploaded avatar after checking its size and its magic bytes (PNG, JPEG or
+    /// WebP; SVG and everything else are refused), and makes it the provider's avatar.
+    pub fn set_avatar_image(&self, id: &str, bytes: &[u8]) -> Result<Value, ApiError> {
+        if !self.provider_known(id) {
+            return Err(ApiError::not_found(id));
+        }
+        if bytes.len() > crate::profile::MAX_IMAGE_BYTES {
+            return Err(ApiError::new(
+                413,
+                "avatar_too_large",
+                "the avatar must be at most 256 KB",
+            ));
+        }
+        let Some(mime) = crate::profile::sniff(bytes) else {
+            return Err(ApiError::new(
+                415,
+                "unsupported_image",
+                "the avatar must be a PNG, JPEG or WebP image",
+            ));
+        };
+        self.inner.store.set_setting(
+            &crate::profile::image_key(id),
+            &json!({"mime": mime, "data": crate::profile::encode(bytes)}),
+        )?;
+        let mut profile = self.stored_profile(id);
+        profile["avatar"] = json!("upload");
+        profile["image"] = json!({"mime": mime, "hash": crate::profile::short_hash(bytes)});
+        self.inner
+            .store
+            .set_setting(&crate::profile::profile_key(id), &profile)?;
+        self.provider_object(id)
+    }
+
+    /// Drops the uploaded avatar; the provider shows its letter again.
+    pub fn delete_avatar_image(&self, id: &str) -> Result<Value, ApiError> {
+        if !self.provider_known(id) {
+            return Err(ApiError::not_found(id));
+        }
+        let mut profile = self.stored_profile(id);
+        if let Some(map) = profile.as_object_mut() {
+            map.remove("image");
+        }
+        profile["avatar"] = json!("letter");
+        self.inner
+            .store
+            .set_setting(&crate::profile::profile_key(id), &profile)?;
+        self.inner
+            .store
+            .delete_setting(&crate::profile::image_key(id))?;
+        self.provider_object(id)
+    }
+
+    /// The uploaded avatar as `(content type, bytes)`; the type is the one sniffed at upload.
+    pub fn avatar_image(&self, id: &str) -> Result<(&'static str, Vec<u8>), ApiError> {
+        let stored = self
+            .inner
+            .store
+            .setting(&crate::profile::image_key(id))?
+            .ok_or_else(|| ApiError::not_found(format!("avatar of {id}")))?;
+        let bytes = stored
+            .get("data")
+            .and_then(Value::as_str)
+            .and_then(crate::profile::decode)
+            .ok_or_else(|| ApiError::internal("stored avatar is unreadable"))?;
+        // Sniffed again rather than read from the row: the served type always matches the
+        // bytes, whatever the row says.
+        let mime = crate::profile::sniff(&bytes)
+            .ok_or_else(|| ApiError::internal("stored avatar is not an image"))?;
+        Ok((mime, bytes))
+    }
+
     pub fn delete_provider(&self, id: &str) -> Result<(), ApiError> {
         let removable = lock(&self.inner.instances)
             .iter()
@@ -1656,6 +1800,13 @@ impl Surface {
             ));
         }
         self.inner.store.delete_provider_instance(id)?;
+        // A later instance with the same id starts with the letter, not this one's image.
+        self.inner
+            .store
+            .delete_setting(&crate::profile::profile_key(id))?;
+        self.inner
+            .store
+            .delete_setting(&crate::profile::image_key(id))?;
         lock(&self.inner.instances).retain(|entry| entry.provider.id() != id);
         self.rebuild()?;
         Ok(())
@@ -5453,6 +5604,9 @@ struct PatchProvider {
     /// `passthrough` or `strict`; openai-compat instances only.
     #[serde(default)]
     unknown_models: Option<String>,
+    /// `{avatar, color}` (v0.1.21 provider profile).
+    #[serde(default)]
+    profile: Option<Value>,
 }
 
 #[derive(Default, Deserialize)]

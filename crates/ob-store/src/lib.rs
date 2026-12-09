@@ -1047,6 +1047,11 @@ impl Store {
         })
     }
 
+    /// Removes a plain setting (a provider's profile and avatar when the provider goes).
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        self.delete_secret_setting(key)
+    }
+
     /// Removes a sealed setting (the dashboard clearing an egress proxy).
     pub fn delete_secret_setting(&self, key: &str) -> Result<()> {
         let key = key.to_owned();
