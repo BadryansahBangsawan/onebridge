@@ -24,6 +24,7 @@ import { Dialog } from "../../ui/Dialog";
 import { Field, Select, TextInput } from "../../ui/Fields";
 import { Pill, type Tone } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
+import { Segmented } from "../../ui/Segmented";
 import { Empty, errorText, Skeleton } from "../../ui/States";
 import { Toggle } from "../../ui/Toggle";
 import {
@@ -36,6 +37,7 @@ import {
   type RouteKind,
   type RouteStatus,
   settingsApi,
+  type TunnelMode,
   type TunnelState,
   type TunnelUpdateBody,
 } from "./api";
@@ -254,8 +256,8 @@ function RouteRow({
 
   return (
     <li className="px-5 py-3.5 sm:px-[22px]">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-1 items-center gap-3">
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+        <div className="flex min-w-0 items-center gap-3 sm:flex-1">
           <RouteIcon kind={route.kind} />
           <div className="min-w-0 flex-1">
             <p className="truncate text-[13.5px] font-medium text-fg">{route.name}</p>
@@ -265,79 +267,83 @@ function RouteRow({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 sm:gap-4">
-          <span
-            className="inline-flex items-center gap-1.5 text-xs text-fg-2"
-            title={ROUTE_STATUS_LABEL[route.status]}
-          >
-            <span aria-hidden className={`size-2 shrink-0 rounded-full ${ROUTE_DOT[route.status]}`} />
-            <span className="sr-only">{ROUTE_STATUS_LABEL[route.status]}</span>
-            <span className="font-mono text-[12.5px] num">{route.exit_ip_hint ?? "—"}</span>
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-3 pl-[46px] sm:justify-end sm:gap-4 sm:pl-0">
+          <div className="flex items-center gap-3 sm:gap-4">
+            <span
+              className="inline-flex items-center gap-1.5 text-xs text-fg-2"
+              title={ROUTE_STATUS_LABEL[route.status]}
+            >
+              <span aria-hidden className={`size-2 shrink-0 rounded-full ${ROUTE_DOT[route.status]}`} />
+              <span className="sr-only">{ROUTE_STATUS_LABEL[route.status]}</span>
+              <span className="font-mono text-[12.5px] num">{route.exit_ip_hint ?? "—"}</span>
+            </span>
 
-          <span className="min-w-[54px] text-right font-mono text-[12.5px] text-fg-2 num">
-            {route.handshake_ms != null ? formatMs(route.handshake_ms) : "—"}
-          </span>
+            <span className="min-w-[54px] text-right font-mono text-[12.5px] text-fg-2 num">
+              {route.handshake_ms != null ? formatMs(route.handshake_ms) : "—"}
+            </span>
+          </div>
 
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => test.mutate()}
-            disabled={test.isPending}
-            busy={test.isPending}
-          >
-            <Activity size={14} className="text-fg-2" />
-            {test.isPending ? "Testing…" : "Test"}
-          </Button>
+          <div className="flex items-center gap-2 sm:gap-3">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => test.mutate()}
+              disabled={test.isPending}
+              busy={test.isPending}
+            >
+              <Activity size={14} className="text-fg-2" />
+              {test.isPending ? "Testing…" : "Test"}
+            </Button>
 
-          {route.kind !== "direct" ? (
-            <div ref={menuRef} className="relative">
-              <button
-                type="button"
-                aria-label={`Actions for ${route.name}`}
-                aria-expanded={menuOpen}
-                aria-haspopup="menu"
-                onClick={() => setMenuOpen((o) => !o)}
-                className="grid size-8 place-items-center rounded-[10px] border border-transparent text-fg-3 transition-colors hover:border-line-2 hover:bg-panel-2 hover:text-fg"
-              >
-                <MoreHorizontal size={16} />
-              </button>
-              {menuOpen && (
-                <div
-                  role="menu"
-                  aria-label={`${route.name} options`}
-                  className="absolute right-0 z-20 mt-1.5 w-36 rounded-[12px] border border-line-2 bg-panel p-1 shadow-[0_16px_40px_rgba(0,0,0,0.55)]"
+            {route.kind !== "direct" ? (
+              <div ref={menuRef} className="relative">
+                <button
+                  type="button"
+                  aria-label={`Actions for ${route.name}`}
+                  aria-expanded={menuOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setMenuOpen((o) => !o)}
+                  className="grid size-8 place-items-center rounded-[10px] border border-transparent text-fg-3 transition-colors hover:border-line-2 hover:bg-panel-2 hover:text-fg"
                 >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onEdit();
-                    }}
-                    className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-medium text-fg-2 transition-colors hover:bg-panel-2 hover:text-fg"
+                  <MoreHorizontal size={16} />
+                </button>
+                {menuOpen && (
+                  <div
+                    role="menu"
+                    aria-label={`${route.name} options`}
+                    className="absolute right-0 z-20 mt-1.5 w-36 rounded-[12px] border border-line-2 bg-panel p-1 shadow-[0_16px_40px_rgba(0,0,0,0.55)]"
                   >
-                    <Pencil size={13} />
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onDelete();
-                    }}
-                    className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-medium text-bad transition-colors hover:bg-bad/10"
-                  >
-                    <Trash2 size={13} />
-                    Delete
-                  </button>
-                </div>
-              )}
-            </div>
-          ) : (
-            <span className="hidden w-8 sm:block" aria-hidden />
-          )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onEdit();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-medium text-fg-2 transition-colors hover:bg-panel-2 hover:text-fg"
+                    >
+                      <Pencil size={13} />
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onDelete();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-[8px] px-2.5 py-2 text-left text-xs font-medium text-bad transition-colors hover:bg-bad/10"
+                    >
+                      <Trash2 size={13} />
+                      Delete
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <span className="hidden w-8 sm:block" aria-hidden />
+            )}
+          </div>
         </div>
       </div>
 
@@ -604,23 +610,39 @@ export function AssignmentsSection() {
 export function TunnelSection() {
   const tunnels = useQuery(egressTunnelsQuery);
   const routes = useQuery(egressRoutesQuery);
+  const [adding, setAdding] = useState(false);
   const [managing, setManaging] = useState<DeviceTunnel | null>(null);
   const qc = useQueryClient();
 
   const routeById = new Map((routes.data ?? []).map((r) => [r.id, r]));
+  const hasTunnels = Boolean(tunnels.data && tunnels.data.length > 0);
 
   return (
     <Section
       id="tunnel"
       title="Device tunnel"
       description="Share this host's IP over SSH or use a peer's IP as a route."
+      headerAction={
+        hasTunnels ? (
+          <Button size="sm" variant="secondary" onClick={() => setAdding(true)}>
+            <Plus size={14} />
+            Add tunnel
+          </Button>
+        ) : undefined
+      }
     >
       {tunnels.isPending && <Skeleton className="h-20" />}
       {tunnels.isError && (
         <LoadError error={tunnels.error} onRetry={() => tunnels.refetch()} retrying={tunnels.isFetching} />
       )}
       {tunnels.data && tunnels.data.length === 0 && (
-        <p className="text-[13px] text-fg-3">No device tunnels configured on this host.</p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-[13px] text-fg-3">No device tunnels configured on this host.</p>
+          <Button size="sm" variant="primary" onClick={() => setAdding(true)}>
+            <Plus size={14} />
+            Add tunnel
+          </Button>
+        </div>
       )}
       {tunnels.data && tunnels.data.length > 0 && (
         <ul className="-mx-5 -mb-5 divide-y divide-line border-t border-line sm:-mx-[22px] sm:-mb-[22px]">
@@ -670,6 +692,18 @@ export function TunnelSection() {
         </ul>
       )}
 
+      {adding && (
+        <AddTunnelDialog
+          open={adding}
+          onClose={() => setAdding(false)}
+          onSaved={() => {
+            setAdding(false);
+            void qc.invalidateQueries({ queryKey: ["egress", "tunnels"] });
+            void qc.invalidateQueries({ queryKey: ["egress", "routes"] });
+          }}
+        />
+      )}
+
       {managing && (
         <ManageTunnelDialog
           key={managing.id}
@@ -685,6 +719,187 @@ export function TunnelSection() {
         />
       )}
     </Section>
+  );
+}
+
+function AddTunnelDialog({
+  open,
+  onClose,
+  onSaved,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const [mode, setMode] = useState<TunnelMode>("share");
+  const [sshHost, setSshHost] = useState("");
+  const [port, setPort] = useState("");
+  const [enabled, setEnabled] = useState(false);
+  const [attempted, setAttempted] = useState(false);
+
+  const baseErrors = tunnelErrors({
+    enabled: true,
+    ssh_host: sshHost,
+    remote_port: mode === "share" ? port : "",
+    local_port: mode === "use" ? port : "",
+  });
+  const portTrimmed = port.trim();
+  const portError = !portTrimmed
+    ? mode === "share"
+      ? "Enter the remote port."
+      : "Enter the local SOCKS port."
+    : mode === "share"
+      ? baseErrors.remote_port
+      : baseErrors.local_port;
+  const hostError = baseErrors.ssh_host;
+  const invalid = Boolean(hostError || portError);
+
+  const save = useMutation({
+    mutationFn: ({ id, body }: { id: string; body: TunnelUpdateBody }) =>
+      settingsApi.tunnels.update(id, body),
+    onSuccess: onSaved,
+  });
+  const send = useOnce((payload: { id: string; body: TunnelUpdateBody }) => save.mutateAsync(payload));
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    setAttempted(true);
+    if (invalid) return;
+    const portNum = Number(portTrimmed);
+    const id = `${mode}-${portNum}`;
+    const body: TunnelUpdateBody =
+      mode === "share"
+        ? { enabled, ssh_host: sshHost.trim(), remote_port: portNum }
+        : { enabled, ssh_host: sshHost.trim(), local_port: portNum };
+    void send({ id, body });
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      title="Add tunnel"
+      width={460}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose} disabled={save.isPending}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            type="submit"
+            form="add-tunnel-form"
+            disabled={save.isPending}
+            busy={save.isPending}
+          >
+            {save.isPending ? "Saving…" : "Save"}
+          </Button>
+        </>
+      }
+    >
+      <form id="add-tunnel-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
+        <div className="flex flex-col gap-1.5">
+          <span className="text-[13px] font-medium text-fg-2">Mode</span>
+          <Segmented
+            ariaLabel="Tunnel mode"
+            surface="inset"
+            fullWidth
+            value={mode}
+            onChange={(next) => {
+              setMode(next);
+              save.reset();
+            }}
+            options={[
+              { value: "share", label: "Share this host's IP" },
+              { value: "use", label: "Use a peer's IP" },
+            ]}
+          />
+          <p className="text-xs text-fg-3">
+            {mode === "share"
+              ? "Runs ssh -R to lend this host's IP to the peer."
+              : "Runs ssh -D to route providers through the peer's IP."}
+          </p>
+        </div>
+
+        <Field
+          label="SSH host"
+          error={attempted ? hostError : undefined}
+          hint="Uses the SSH host alias from ~/.ssh/config (for example bbserver). Your SSH key never leaves this machine."
+        >
+          {({ id, described, invalid: bad }) => (
+            <TextInput
+              id={id}
+              described={described}
+              invalid={bad}
+              value={sshHost}
+              onChange={(e) => {
+                setSshHost(e.target.value);
+                if (save.isError) save.reset();
+              }}
+              placeholder="bbserver"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          )}
+        </Field>
+
+        <Field
+          label={mode === "share" ? "Remote port" : "Local SOCKS port"}
+          error={attempted ? portError : undefined}
+          hint={
+            mode === "share"
+              ? "Only reachable on the SSH host itself (127.0.0.1)."
+              : "Localhost port used by OneBridge when routing through this tunnel."
+          }
+        >
+          {({ id, described, invalid: bad }) => (
+            <TextInput
+              id={id}
+              described={described}
+              invalid={bad}
+              type="number"
+              min={1}
+              max={65535}
+              value={port}
+              onChange={(e) => {
+                setPort(e.target.value);
+                if (save.isError) save.reset();
+              }}
+              placeholder="20183"
+              className="font-mono num"
+            />
+          )}
+        </Field>
+
+        {mode === "share" && (
+          <p className="rounded-xl border border-warn/25 bg-warn/10 px-3 py-2 text-xs text-warn">
+            If another tunnel already holds that port on the SSH host, this one takes it over.
+          </p>
+        )}
+
+        <div
+          className={`flex items-center justify-between gap-4 rounded-[14px] border p-3.5 transition-colors ${
+            enabled ? "border-lime/25 bg-olive-tint" : "border-line-2 bg-panel-2"
+          }`}
+        >
+          <div className="min-w-0">
+            <p className="text-[13.5px] font-semibold text-fg">Start now</p>
+            <p className="mt-0.5 text-xs text-fg-2">
+              {enabled
+                ? "Connect as soon as the tunnel is saved."
+                : "Save turned off so you can start it later."}
+            </p>
+          </div>
+          <Toggle checked={enabled} onChange={setEnabled} label="Start now" />
+        </div>
+
+        {save.isError && (
+          <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+            {errorText(save.error)}
+          </p>
+        )}
+      </form>
+    </Dialog>
   );
 }
 
