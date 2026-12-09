@@ -2030,4 +2030,64 @@ mod tests {
         );
         assert!(events.iter().any(Result::is_err), "{events:?}");
     }
+    /// Sends every frame but the last, collects the text released before the last frame, then
+    /// sends it and returns the early text plus everything that followed.
+    async fn early_and_rest(
+        contract: Contract,
+        parts: &[&str],
+    ) -> (String, Vec<Result<ChatEvent, ChatError>>) {
+        let mut frames = cumulative_frames(parts).into_iter();
+        let (tx, rx) = futures::channel::mpsc::unbounded::<Result<Bytes, ChatError>>();
+        let mut stream = events(
+            Box::pin(rx),
+            model(),
+            "gemini-4-hydrogen".into(),
+            Duration::from_secs(5),
+            Some(contract),
+            false,
+            None,
+            None,
+            true,
+            None,
+            None,
+        );
+        for _ in 1..parts.len() {
+            tx.unbounded_send(Ok(Bytes::from(frames.next().unwrap())))
+                .unwrap();
+        }
+        let mut early = String::new();
+        loop {
+            match tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
+                Ok(Some(Ok(ChatEvent::Delta(text)))) => early.push_str(&text),
+                Ok(Some(Ok(_))) => {}
+                Ok(other) => panic!("stream ended early: {other:?}"),
+                Err(_) => break,
+            }
+        }
+        tx.unbounded_send(Ok(Bytes::from(frames.next().unwrap())))
+            .unwrap();
+        drop(tx);
+        (early, collect(stream).await)
+    }
+
+    fn deltas(items: &[Result<ChatEvent, ChatError>]) -> String {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                Ok(ChatEvent::Delta(text)) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The early gate stays shut while the text mentions tools, even when it is no refusal:
+    /// such a reply waits for the 2000-byte gate or the end, as before.
+    #[tokio::test]
+    async fn prose_that_mentions_tools_is_not_released_early() {
+        let opening = format!("A hammer is the right tool for this job. {}", prose(10));
+        let parts = [opening.as_str(), " The end."];
+        let (early, rest) = early_and_rest(tool_contract(), &parts).await;
+        assert_eq!(early, "", "a reply mentioning tools streamed early");
+        assert_eq!(deltas(&rest), format!("{opening} The end.").trim());
+    }
 }
