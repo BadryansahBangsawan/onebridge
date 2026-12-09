@@ -39,6 +39,13 @@ const SHORT_ERROR: Record<string, string> = {
   server_error: "upstr",
   auth_failed: "auth",
   auth: "auth",
+  no_active_account: "no account",
+  account_cooling: "cooling",
+  account_busy: "busy",
+  upstream_error_reply: "upstr",
+  upstream_empty_stream: "empty",
+  upstream_first_byte_timeout: "timeout",
+  model_not_found: "no model",
 };
 
 function shortErrorCode(code: string | null | undefined): string | null {
