@@ -219,6 +219,7 @@ describe("HostSwitch in Sidebar", () => {
             gates: { rpm: 0, concurrency: 1, queue_wait_ms: 30000, min_interval_ms: 0 },
             settings: { auto_ad: true },
             removable: false,
+            profile: { avatar: "kitsune", color: "#7DD3FC", image_url: null },
           },
           {
             id: "free",
@@ -293,7 +294,7 @@ describe("HostSwitch in Sidebar", () => {
     });
 
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
+    const { container } = render(
       <QueryClientProvider client={qc}>
         <ShellContext.Provider
           value={{
@@ -313,6 +314,14 @@ describe("HostSwitch in Sidebar", () => {
     expect(screen.getByText("2/3")).toBeTruthy();
     expect(screen.getByTitle("FreeCode · Down")).toBeTruthy();
     expect(screen.getByTitle("FreePi · Healthy")).toBeTruthy();
+    // FreePi has a chosen profile avatar (kitsune + #7DD3FC); FreeCode keeps its stock logo.
+    const freepiLink = screen.getByTitle("FreePi · Healthy");
+    const kitsuneSvg = freepiLink.querySelector('svg[data-avatar="kitsune"]');
+    expect(kitsuneSvg).toBeTruthy();
+    expect(freepiLink.innerHTML.toLowerCase()).toContain("#7dd3fc");
+    const freecodeLink = screen.getByTitle("FreeCode · Down");
+    expect(freecodeLink.querySelector("img")).toBeTruthy();
+    expect(container.querySelectorAll('svg[data-avatar="kitsune"]')).toHaveLength(1);
     expect(screen.getByTitle("Free lane · Healthy")).toBeTruthy();
   });
 });

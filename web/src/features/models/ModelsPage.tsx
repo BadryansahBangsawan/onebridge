@@ -651,6 +651,7 @@ export function ModelsPage() {
                           <ProviderLogo
                             kind={providerKind(m.provider)}
                             name={providerDisplay(m.provider)}
+                            profile={providerById.get(m.provider)?.profile}
                             size={32}
                           />
                           <div className="min-w-0 flex-1">

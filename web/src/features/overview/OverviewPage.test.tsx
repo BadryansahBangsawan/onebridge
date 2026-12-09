@@ -316,4 +316,98 @@ describe("OverviewPage", () => {
     await waitFor(() => expect(screen.getAllByText("Success").length).toBeGreaterThan(0));
     expect(screen.queryAllByText("100%")).toHaveLength(0);
   });
+
+  it("omits the decorative built-in/custom pill in the Overview Providers card while keeping Manage and per-row health pills", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "/api/admin/overview") {
+          return jsonReply({
+            today: { requests: 10, tokens: 1000, error_rate: 0, ttft_p50_ms: 200 },
+            per_minute: [],
+            providers: [
+              {
+                id: "gemini",
+                display: "Gemini Web",
+                health: "healthy",
+                accounts_ready: 1,
+                accounts_total: 1,
+              },
+              { id: "nexa", display: "Nexa", health: "healthy", accounts_ready: 1, accounts_total: 1 },
+            ],
+            attention: [],
+            activity: [],
+          });
+        }
+        if (input === "/api/admin/providers") {
+          return jsonReply([
+            {
+              id: "gemini",
+              kind: "gemini",
+              display: "Gemini Web",
+              enabled: true,
+              health: "healthy",
+              accounts_ready: 1,
+              accounts_total: 1,
+              models: 4,
+              endpoint: "/p/gemini/v1",
+              strategy: "rotate",
+              gates: { rpm: 0, concurrency: 2, queue_wait_ms: 30000, min_interval_ms: 0 },
+              settings: {},
+              removable: false,
+            },
+            {
+              id: "nexa",
+              kind: "openai-compat",
+              display: "Nexa",
+              enabled: true,
+              health: "healthy",
+              accounts_ready: 1,
+              accounts_total: 1,
+              models: 4,
+              endpoint: "/p/nexa/v1",
+              strategy: "rotate",
+              gates: { rpm: 0, concurrency: 2, queue_wait_ms: 30000, min_interval_ms: 0 },
+              settings: {},
+              removable: true,
+            },
+          ]);
+        }
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply({
+            totals: {
+              requests: 10,
+              tokens_in: 500,
+              tokens_out: 500,
+              tokens_cached: 0,
+              tokens_reasoning: 0,
+              error_rate: 0,
+              ttft_p50_ms: 200,
+            },
+            daily: [],
+            by_provider: [],
+            by_model: [],
+          });
+        }
+        return jsonReply([]);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <OverviewPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("Gemini Web")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("Nexa")).toBeTruthy());
+    expect(screen.queryByText(/built-in/i)).toBeNull();
+    expect(screen.getByRole("link", { name: /Manage/i })).toBeTruthy();
+    expect(screen.getAllByText("Healthy").length).toBeGreaterThanOrEqual(2);
+  });
 });

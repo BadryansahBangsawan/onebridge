@@ -589,7 +589,12 @@ export function AddAccountDialog({
         <form id="add-account-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
           {reloginAccount ? (
             <div className="flex items-center gap-3 rounded-[16px] border border-line-2 bg-panel-2 px-3.5 py-3">
-              <ProviderLogo kind={reloginAccount.provider} name={accountTitle(reloginAccount)} size={32} />
+              <ProviderLogo
+                kind={reloginAccount.provider}
+                name={accountTitle(reloginAccount)}
+                profile={providers.data?.find((p) => p.id === reloginAccount.provider)?.profile}
+                size={32}
+              />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-[14px] font-semibold text-fg">{accountTitle(reloginAccount)}</p>
                 <p className="truncate text-xs text-fg-3">

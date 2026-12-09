@@ -14,6 +14,7 @@ import { accountTitle, formatMs, kindLabel } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
 import { formatPercent } from "../../lib/observe";
 import { benchQuery } from "../../lib/queries";
+import { useProviderProfile } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
 import { easeOutExpo, motion } from "../../ui/motion";
 import { Pill } from "../../ui/Pill";
@@ -85,6 +86,8 @@ export function ModelInspector({
     onSuccess: () => void qc.invalidateQueries({ queryKey: ["bench"] }),
   });
 
+  const providerProfile = useProviderProfile(model?.provider);
+
   if (!model) return null;
 
   const matchingRoutes: string[] = [];
@@ -126,7 +129,12 @@ export function ModelInspector({
     <section className="panel flex h-full flex-col gap-4 p-5" aria-label={`Inspect ${model.id}`}>
       <div className="flex items-start justify-between gap-2.5">
         <div className="flex min-w-0 items-center gap-3">
-          <ProviderLogo kind={providerKind} name={providerDisplay || kindLabel(model.provider)} size={40} />
+          <ProviderLogo
+            kind={providerKind}
+            name={providerDisplay || kindLabel(model.provider)}
+            profile={providerProfile}
+            size={40}
+          />
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
               <h2 className="truncate text-[16px] leading-tight font-semibold text-fg">

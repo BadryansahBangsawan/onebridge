@@ -4,6 +4,7 @@ import { useState } from "react";
 import { adminExtras, type ImportResult, importSourcesQuery } from "../../lib/adminExtras";
 import { kindLabel } from "../../lib/entities";
 import { useOnce } from "../../lib/useOnce";
+import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
 import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
@@ -71,6 +72,7 @@ export function ImportSection() {
   const sources = sourcesQuery.data?.sources ?? [];
   const foundSources = sources.filter((s) => s.found);
   const missingCount = sources.length - foundSources.length;
+  const profileFor = useProviderProfiles();
 
   return (
     <Section
@@ -125,7 +127,7 @@ export function ImportSection() {
                     className="flex items-center justify-between gap-3 px-5 py-3.5 sm:px-[22px]"
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-3">
-                      <ProviderLogo kind={kind} name={label} size={28} />
+                      <ProviderLogo kind={kind} name={label} profile={profileFor(kind)} size={28} />
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-[13.5px] font-medium text-fg">{label}</p>
                         <p className="mt-0.5 truncate text-xs text-fg-3 num" title={src.path}>
@@ -177,7 +179,12 @@ export function ImportSection() {
                       className="flex items-center justify-between gap-2 rounded-[10px] bg-panel-2 px-2.5 py-2 text-xs"
                     >
                       <span className="flex min-w-0 items-center gap-2">
-                        <ProviderLogo kind={item.provider} name={kindLabel(item.provider)} size={20} />
+                        <ProviderLogo
+                          kind={item.provider}
+                          name={kindLabel(item.provider)}
+                          profile={profileFor(item.provider)}
+                          size={20}
+                        />
                         <span className="truncate font-medium text-fg">{item.name}</span>
                         <span className="shrink-0 text-fg-3">{kindLabel(item.provider)}</span>
                       </span>

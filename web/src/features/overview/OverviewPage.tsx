@@ -268,10 +268,6 @@ export function OverviewPage() {
         formatClock(minutes.at(-1)?.minute_ms ?? 0),
       ];
 
-  const allProviders = (providersList.data ?? []) as ProviderOverviewV3[];
-  const customCount = allProviders.filter((p) => p.removable).length;
-  const builtinCount = allProviders.length - customCount;
-
   return (
     <Page>
       {header}
@@ -414,16 +410,9 @@ export function OverviewPage() {
             aria-labelledby="providers-title"
           >
             <div className="flex items-center justify-between gap-3">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <h2 id="providers-title" className="text-[15px] font-semibold">
-                  Providers
-                </h2>
-                {allProviders.length > 0 && (
-                  <span className="hidden rounded-full border border-line-2 bg-panel-2 px-2.5 py-0.5 text-[11px] text-fg-3 sm:inline-flex num">
-                    {builtinCount} built-in{customCount > 0 ? ` · ${customCount} custom` : ""}
-                  </span>
-                )}
-              </div>
+              <h2 id="providers-title" className="text-[15px] font-semibold">
+                Providers
+              </h2>
               <Link
                 to="/providers"
                 className="hidden items-center gap-1 text-xs font-medium text-fg-3 transition-colors hover:text-fg sm:inline-flex"
@@ -458,7 +447,7 @@ export function OverviewPage() {
                         to="/providers"
                         className="flex items-center gap-3.5 rounded-[14px] border border-line/70 bg-panel-2/50 px-3 py-2.5 transition-colors hover:border-line-2 hover:bg-panel-2"
                       >
-                        <ProviderLogo kind={kind} name={p.display} size={34} />
+                        <ProviderLogo kind={kind} name={p.display} profile={meta?.profile} size={34} />
                         <div className="min-w-0 flex-1 sm:w-[152px] sm:flex-none">
                           <p className="truncate text-[14px] font-semibold text-fg">{p.display}</p>
                           <div className="mt-1 sm:hidden">

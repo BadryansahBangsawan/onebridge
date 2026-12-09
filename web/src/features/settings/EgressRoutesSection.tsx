@@ -17,6 +17,7 @@ import { formatMs, kindLabel } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
 import { providersQuery } from "../../lib/queries";
 import { useOnce } from "../../lib/useOnce";
+import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Dialog } from "../../ui/Dialog";
@@ -478,6 +479,7 @@ export function AssignmentsSection() {
   const [savingProvider, setSavingProvider] = useState<string | null>(null);
   const [savedProvider, setSavedProvider] = useState<string | null>(null);
   const [failed, setFailed] = useState<{ provider: string; route: string; error: unknown } | null>(null);
+  const profileFor = useProviderProfiles();
 
   const assign = useMutation({
     mutationFn: ({ provider, route }: { provider: string; route: string }) =>
@@ -536,7 +538,12 @@ export function AssignmentsSection() {
               <li key={row.provider} className="px-5 py-3.5 sm:px-[22px]">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex min-w-0 flex-1 items-center gap-3">
-                    <ProviderLogo kind={kind} name={displayName} size={30} />
+                    <ProviderLogo
+                      kind={kind}
+                      name={displayName}
+                      profile={profileFor(row.provider)}
+                      size={30}
+                    />
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-[13.5px] font-medium text-fg">{displayName}</p>
                       {fromEnv ? (
