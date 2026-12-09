@@ -332,6 +332,10 @@ impl Provider for CommandcodeProvider {
         }
     }
 
+    fn relogin_secret(&self, old: &ob_core::Secret, new: &ob_core::Secret) -> ob_core::Secret {
+        ob_core::Secret::new(credential::with_new_key(old.expose(), new.expose()))
+    }
+
     fn login(&self) -> Option<&dyn ob_core::provider::Loginer> {
         Some(self)
     }

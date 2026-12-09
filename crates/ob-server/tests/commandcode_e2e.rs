@@ -423,14 +423,19 @@ fn param(url: &str, name: &str) -> String {
 /// Starts a sign-in from the (remote) dashboard, pastes the callback Command Code sends,
 /// and waits for the attempt to end. Returns the final status body.
 async fn sign_in(harness: &Harness, callback_query: impl Fn(&str) -> String) -> Value {
+    sign_in_with(harness, json!({"provider": "commandcode"}), callback_query).await
+}
+
+/// [`sign_in`] with extra start fields (`account_id` for a re-login, `label`).
+async fn sign_in_with(
+    harness: &Harness,
+    start: Value,
+    callback_query: impl Fn(&str) -> String,
+) -> Value {
     let (status, started) = send(
         &harness.router,
         authorized(
-            json_request(
-                Method::POST,
-                "/api/admin/login/start",
-                &json!({"provider": "commandcode"}),
-            ),
+            json_request(Method::POST, "/api/admin/login/start", &start),
             ADMIN_KEY,
         ),
     )
@@ -633,5 +638,167 @@ async fn a_denied_command_code_login_ends_failed_without_an_account() {
     assert!(
         upstream.requests().is_empty(),
         "a denied sign-in calls nothing"
+    );
+}
+
+async fn paste_key(harness: &Harness, name: &str, secret: &str) -> String {
+    let (status, account) = send(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/api/admin/accounts",
+                &json!({"provider": "commandcode", "name": name, "secret": secret}),
+            ),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{account}");
+    account["id"].as_str().unwrap().to_string()
+}
+
+/// Review finding 1: signing in again on an account that was added by pasting the old
+/// bridge's JSON credential (models with an alias, plan) swaps only the key. Before the fix
+/// the bare key replaced the JSON, the account lost its models and every chat answered
+/// "model is not enabled for this account". The account had no stored Command Code user, so
+/// the login binds the signed-in user and says so in the finished state.
+#[tokio::test]
+async fn a_re_login_of_a_pasted_json_account_keeps_models_and_plan_and_binds_the_user() {
+    let mut fixtures = login_fixtures();
+    fixtures.push(
+        Fixture::new("POST", GENERATE_PATH, 200)
+            .header("content-type", "application/x-ndjson")
+            .chunk(TEXT, 0),
+    );
+    let upstream = FakeUpstream::start(fixtures).await.unwrap();
+    let harness = harness(provider(&upstream)).await;
+    let pasted = json!({
+        "api_key": "user_pasted_json_key_0009",
+        "plan": "pro",
+        "models": [{"name": "deepseek/deepseek-v4-flash", "alias": "flash"}],
+    });
+    let account_id = paste_key(&harness, "cc", &pasted.to_string()).await;
+
+    let done = sign_in_with(
+        &harness,
+        json!({"provider": "commandcode", "account_id": account_id}),
+        |_| format!("apiKey={LOGIN_KEY}&userId=u_42&userName=badry"),
+    )
+    .await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["account_id"], account_id.as_str(), "{done}");
+    assert_eq!(done["identity"], "u_42", "{done}");
+    assert_eq!(done["identity_bound"], true, "{done}");
+    assert!(!done.to_string().contains(LOGIN_KEY), "{done}");
+    assert_eq!(commandcode_accounts(&harness).await.len(), 1);
+
+    let saved = harness
+        .store
+        .load_account(&ob_core::AccountId(account_id.clone()))
+        .unwrap();
+    let secret: Value = serde_json::from_slice(saved.secret.expose()).expect("still JSON");
+    assert_eq!(secret["api_key"], LOGIN_KEY);
+    assert_eq!(secret["plan"], "pro");
+    assert_eq!(secret["models"], pasted["models"]);
+
+    // A chat through the alias still works, with the new key.
+    let (status, body) = send(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/p/commandcode/v1/chat/completions",
+                &json!({
+                    "model": "flash",
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }),
+            ),
+            &harness.token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let recorded = upstream
+        .requests()
+        .into_iter()
+        .find(|request| request.path == GENERATE_PATH)
+        .expect("the chat reached the upstream");
+    assert_eq!(
+        recorded.headers.get("authorization").map(String::as_str),
+        Some(format!("Bearer {LOGIN_KEY}").as_str())
+    );
+    let envelope: Value = serde_json::from_slice(&recorded.body).unwrap();
+    assert_eq!(envelope["params"]["model"], "deepseek/deepseek-v4-flash");
+
+    // Now bound: another Command Code user may not take this account over.
+    let other = sign_in_with(
+        &harness,
+        json!({"provider": "commandcode", "account_id": account_id}),
+        |_| format!("apiKey={LOGIN_KEY_2}&userId=u_99"),
+    )
+    .await;
+    assert_eq!(other["state"], "failed", "{other}");
+    assert_eq!(other["error"]["code"], "identity_mismatch", "{other}");
+}
+
+/// A re-login of a pasted bare key (no models stored anywhere) seeds the catalog like a
+/// fresh paste, so the account can serve.
+#[tokio::test]
+async fn a_re_login_of_a_pasted_bare_key_seeds_the_catalog() {
+    let upstream = FakeUpstream::start(login_fixtures()).await.unwrap();
+    let harness = harness(provider(&upstream)).await;
+    let account_id = paste_key(&harness, "cc", "user_pasted_bare_key_0010").await;
+    // Simulate an account saved before model seeding existed: no models anywhere.
+    harness
+        .store
+        .replace_account_credential(
+            &ob_core::AccountId(account_id.clone()),
+            &Secret::new(b"user_pasted_bare_key_0010".to_vec()),
+            &json!({}),
+            None,
+        )
+        .unwrap();
+    let done = sign_in_with(
+        &harness,
+        json!({"provider": "commandcode", "account_id": account_id}),
+        |_| format!("apiKey={LOGIN_KEY}&userId=u_42"),
+    )
+    .await;
+    assert_eq!(done["state"], "done", "{done}");
+    let saved = harness
+        .store
+        .load_account(&ob_core::AccountId(account_id))
+        .unwrap();
+    assert_eq!(saved.secret.expose(), LOGIN_KEY.as_bytes());
+    assert_eq!(saved.meta["models"].as_array().map(Vec::len), Some(2));
+}
+
+/// A re-login of an unbound account must not attach a user that another account already
+/// holds (the store keeps one row per Command Code user).
+#[tokio::test]
+async fn a_re_login_as_a_user_another_account_holds_is_refused() {
+    let upstream = FakeUpstream::start(login_fixtures()).await.unwrap();
+    let harness = harness(provider(&upstream)).await;
+    let first = sign_in(&harness, |_| format!("apiKey={LOGIN_KEY}&userId=u_42")).await;
+    assert_eq!(first["state"], "done", "{first}");
+    let pasted = paste_key(&harness, "cc", "user_pasted_bare_key_0011").await;
+    let taken = sign_in_with(
+        &harness,
+        json!({"provider": "commandcode", "account_id": pasted}),
+        |_| format!("apiKey={LOGIN_KEY_2}&userId=u_42"),
+    )
+    .await;
+    assert_eq!(taken["state"], "failed", "{taken}");
+    assert_eq!(taken["error"]["code"], "identity_in_use", "{taken}");
+    let saved = harness
+        .store
+        .load_account(&ob_core::AccountId(pasted))
+        .unwrap();
+    assert_eq!(
+        saved.secret.expose(),
+        b"user_pasted_bare_key_0011",
+        "unchanged"
     );
 }
