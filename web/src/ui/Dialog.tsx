@@ -15,6 +15,7 @@ export function Dialog({
   footer,
   footerLeft,
   width = 620,
+  sheetOnMobile = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -25,6 +26,7 @@ export function Dialog({
   footer?: ReactNode;
   footerLeft?: ReactNode;
   width?: number;
+  sheetOnMobile?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleRef = useRef<HTMLHeadingElement>(null);
@@ -52,8 +54,12 @@ export function Dialog({
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      style={{ maxWidth: `min(${width}px, calc(100vw - 24px))` }}
-      className="panel m-auto w-full rounded-[26px] border-[#2a2a2f] p-0 text-fg shadow-[0_24px_64px_rgba(0,0,0,0.68)] open:animate-[pop_180ms_var(--ease-out-expo)]"
+      style={{ maxWidth: `min(${width}px, calc(100vw - ${sheetOnMobile ? "0px" : "24px"}))` }}
+      className={`panel m-auto w-full border-[#2a2a2f] p-0 text-fg shadow-[0_24px_64px_rgba(0,0,0,0.68)] open:animate-[pop_180ms_var(--ease-out-expo)] ${
+        sheetOnMobile
+          ? "max-sm:mb-0 max-sm:mt-auto max-sm:max-h-[92dvh] max-sm:rounded-t-[26px] max-sm:rounded-b-none sm:max-w-[calc(100vw-24px)] sm:rounded-[26px]"
+          : "rounded-[26px]"
+      }`}
     >
       <div className="flex items-start justify-between gap-4 border-b border-line/80 px-[26px] pt-5 pb-4">
         <div className="min-w-0">

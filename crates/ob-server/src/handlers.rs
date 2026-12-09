@@ -97,6 +97,7 @@ pub(crate) async fn capabilities(
         "version": env!("CARGO_PKG_VERSION"),
         "auth": method.as_str(),
         "api_base": format!("http://{}/v1", ctx.config.bind),
+        "login_providers": ctx.surface.login_providers(),
     }))
     .into_response()
 }

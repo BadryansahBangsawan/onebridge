@@ -139,7 +139,35 @@ fn apply_stored_egress(config: &mut Config, store: &Store) {
     }
 }
 
+/// Expand-only migration at start: env/config egress rows (read-only), then the legacy
+/// `egress` settings and per-account proxies. Idempotent; the old settings and columns stay.
+fn prepare_egress(store: &Store, config: &Config) {
+    let mut keep: Vec<String> = Vec::new();
+    for (provider, value) in &config.egress {
+        if value.origin == crate::config::Origin::Settings {
+            continue;
+        }
+        keep.push(provider.clone());
+        if let Err(error) = store.sync_env_egress(provider, &value.value) {
+            tracing::warn!(provider, error = %error, "syncing an environment egress route failed");
+        }
+    }
+    // An env var that is gone no longer owns its provider: drop the row so the provider
+    // falls back to its setting or direct instead of keeping a proxy nobody configured.
+    match store.remove_stale_env_egress(&keep) {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(count, "removed stale environment egress rows"),
+        Err(error) => tracing::warn!(error = %error, "removing stale environment egress failed"),
+    }
+    match store.migrate_legacy_egress() {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(count, "migrated legacy egress settings"),
+        Err(error) => tracing::warn!(error = %error, "migrating legacy egress failed"),
+    }
+}
+
 async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
+    prepare_egress(&store, &config);
     let bind = config.bind_addr().context("start: http bind")?;
     let events = EventBus::new(store.clone(), EVENT_CAPACITY);
     let cf_access = match (&config.cf_access_aud.value, &config.cf_access_team.value) {
@@ -260,6 +288,21 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     .await
     .map_err(anyhow::Error::msg)
     .context("start: providers")?;
+    // Egress routes are a first-class object now; the supervisor owns every enabled tunnel.
+    let supervisor =
+        crate::tunnel::Supervisor::new(store.clone(), crate::tunnel::TunnelConfig::default());
+    surface.attach_tunnel_controller(supervisor.clone());
+    tokio::spawn(Arc::clone(&supervisor).run());
+    // Health of every route every 60 s, on top of the explicit Test button.
+    {
+        let surface = surface.clone();
+        tokio::spawn(async move {
+            loop {
+                surface.check_all_egress().await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+    }
     // One install before the first request: the media, agy and peer tools.
     crate::mcp_hooks::install(surface.clone(), Arc::clone(&media), gemini);
     // Score the auto profiles before the first request, not a minute later (PRD §5.16).
@@ -951,6 +994,19 @@ struct FreepiSessionReset {
     provider_proxy: Option<String>,
 }
 
+impl FreepiSessionReset {
+    /// `direct` is the store's sentinel, not a URL: a reset for a direct account must not
+    /// hand it to reqwest (which would retry it as `http://direct`) nor fall back to the
+    /// provider proxy. Only an explicit proxy or, with no account value, the provider one.
+    fn proxy(&self, account: &Account) -> Option<String> {
+        match account.proxy_url.as_deref() {
+            Some("direct") => None,
+            Some(url) if !url.trim().is_empty() => Some(url.trim().to_string()),
+            _ => self.provider_proxy.clone(),
+        }
+    }
+}
+
 impl SessionReset for FreepiSessionReset {
     fn reset<'a>(
         &'a self,
@@ -958,10 +1014,7 @@ impl SessionReset for FreepiSessionReset {
     ) -> BoxFuture<'a, std::result::Result<(), ChatError>> {
         Box::pin(async move {
             let opts = ob_core::http::HttpOpts {
-                proxy: account
-                    .proxy_url
-                    .clone()
-                    .or_else(|| self.provider_proxy.clone()),
+                proxy: self.proxy(account),
                 ..ob_core::http::HttpOpts::default()
             };
             let client = ob_core::http::client(&opts).map_err(ob_core::http::from_reqwest_error)?;
@@ -1510,6 +1563,49 @@ mod tests {
             AntigravityImport
                 .inspect("antigravity", &Secret::new(b"{}".to_vec()))
                 .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod freepi_reset_tests {
+    use super::FreepiSessionReset;
+    use ob_core::{Account, AccountId, AccountStatus, Secret};
+
+    fn account(proxy: Option<&str>) -> Account {
+        Account {
+            id: AccountId("acc_test".to_string()),
+            provider: "freepi".to_string(),
+            name: "one".to_string(),
+            label: None,
+            group: None,
+            plan: None,
+            priority: 0,
+            status: AccountStatus::Active,
+            proxy_url: proxy.map(str::to_string),
+            secret: Secret::new(b"x".to_vec()),
+            meta: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn a_direct_account_never_sends_the_sentinel_as_a_proxy() {
+        let reset = FreepiSessionReset {
+            base_url: "http://127.0.0.1:1".to_string(),
+            provider_proxy: Some("http://127.0.0.1:8080".to_string()),
+        };
+        assert_eq!(
+            reset.proxy(&account(Some("direct"))),
+            None,
+            "direct means no proxy, not the provider's"
+        );
+        assert_eq!(
+            reset.proxy(&account(Some("socks5h://127.0.0.1:1080"))),
+            Some("socks5h://127.0.0.1:1080".to_string())
+        );
+        assert_eq!(
+            reset.proxy(&account(None)),
+            Some("http://127.0.0.1:8080".to_string())
         );
     }
 }

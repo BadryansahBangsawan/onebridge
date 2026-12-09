@@ -45,6 +45,8 @@ ob-commandcode.workspace = true
 # The provider connection test drives the real OpenAI-compatible client against a fake upstream.
 ob-openai-compat.workspace = true
 tempfile.workspace = true
+# Log capture: the Command Code login test proves no key reaches a log line.
+tracing-subscriber.workspace = true
 tower = { workspace = true, features = ["util"] }
 
 # M0 baseline benches (PRD §5.9.1, §10). Manual harnesses so every case reports

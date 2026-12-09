@@ -31,6 +31,9 @@ use tracing::warn;
 
 use crate::{EventBus, media::MediaStore};
 
+#[path = "egress.rs"]
+pub mod egress;
+
 const LOGIN_INTERVAL_MS: u64 = 2000;
 /// Provider ids this build ships (`onebridge/src/serve.rs` builds them). `openai-compat` is a
 /// crate, not a lane, so it is not here.
@@ -214,6 +217,7 @@ impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::NotFound(what) => Self::not_found(what),
+            StoreError::Conflict(message) => Self::new(409, "conflict", message),
             other => {
                 tracing::error!(error = %other, "store request failed");
                 Self::internal("internal server error")
@@ -251,6 +255,10 @@ pub struct LoginEntry {
     pub target_peer: Option<String>,
     /// Re-login target: the finished credential replaces this account's credential.
     pub target_account_id: Option<String>,
+    /// The upstream user the finished login saved (Command Code `userId`).
+    pub identity: Option<String>,
+    /// A re-login attached `identity` to an account that had none before.
+    pub identity_bound: bool,
 }
 
 struct InstanceEntry {
@@ -282,6 +290,12 @@ struct Inner {
     sync_lock: AsyncMutex<()>,
     /// Every provider id in the last successful rebuild.
     live: Mutex<HashSet<String>>,
+    /// Last route health result, keyed by route id.
+    egress_health: Mutex<HashMap<String, egress::RouteHealth>>,
+    /// Network probe; tests attach a fake so no real exit IP is called.
+    egress_probe: Mutex<Option<Arc<dyn egress::EgressProbe>>>,
+    /// Tunnel runtime state, owned by the supervisor in `onebridge`.
+    tunnel_status: Mutex<Option<Arc<dyn egress::TunnelController>>>,
 }
 
 /// Cloneable handle shared by every handler.
@@ -327,6 +341,9 @@ impl Surface {
                 logins: Mutex::new(HashMap::new()),
                 sync_lock: AsyncMutex::new(()),
                 live: Mutex::new(HashSet::new()),
+                egress_health: Mutex::new(HashMap::new()),
+                egress_probe: Mutex::new(None),
+                tunnel_status: Mutex::new(None),
             }),
         };
         surface.rebuild().map_err(|error| error.message)?;
@@ -373,6 +390,9 @@ impl Surface {
                 logins: Mutex::new(HashMap::new()),
                 sync_lock: AsyncMutex::new(()),
                 live: Mutex::new(HashSet::new()),
+                egress_health: Mutex::new(HashMap::new()),
+                egress_probe: Mutex::new(None),
+                tunnel_status: Mutex::new(None),
             }),
         };
         surface
@@ -544,7 +564,9 @@ impl Surface {
                     inner: Arc::clone(&entry.provider),
                     events: Arc::clone(&self.inner.events),
                 }));
-                if let Some(rpm) = entry.row.rpm
+                // A stored RPM of 0 is "no limit", the same as none.
+                let row_rpm = entry.row.rpm.filter(|rpm| *rpm > 0);
+                if let Some(rpm) = row_rpm
                     && let Some(concurrency) = entry.row.concurrency
                 {
                     let mut policy = config.policy_for(entry.provider.id());
@@ -554,7 +576,7 @@ impl Surface {
                     config
                         .providers
                         .insert(entry.provider.id().to_string(), policy);
-                } else if let Some(rpm) = entry.row.rpm {
+                } else if let Some(rpm) = row_rpm {
                     let mut policy = config.policy_for(entry.provider.id());
                     policy.rpm = Some(rpm);
                     policy.passthrough = entry.row.mode != "strict";
@@ -1292,6 +1314,15 @@ impl Surface {
             "settings": settings,
             "removable": removable,
             "stats_24h": stats_24h,
+            "profile": crate::profile::json(
+                id,
+                self.inner
+                    .store
+                    .setting(&crate::profile::profile_key(id))
+                    .ok()
+                    .flatten()
+                    .as_ref(),
+            ),
         })
     }
 
@@ -1316,7 +1347,7 @@ impl Surface {
             .iter()
             .find(|entry| entry.provider.id() == id)
         {
-            if let Some(rpm) = entry.row.rpm {
+            if let Some(rpm) = entry.row.rpm.filter(|rpm| *rpm > 0) {
                 policy.rpm = Some(rpm);
             }
             if let Some(concurrency) = entry.row.concurrency {
@@ -1490,6 +1521,10 @@ impl Surface {
     pub async fn patch_provider(&self, id: &str, body: Value) -> Result<Value, ApiError> {
         let body: PatchProvider = serde_json::from_value(body)
             .map_err(|error| ApiError::invalid(format!("invalid patch: {error}")))?;
+        // Every field is checked before anything is written, so a 400 saves nothing.
+        if !self.provider_known(id) {
+            return Err(ApiError::not_found(id));
+        }
         let mode = match body.unknown_models.as_deref() {
             None => None,
             Some("passthrough") => Some("passthrough".to_string()),
@@ -1500,33 +1535,59 @@ impl Surface {
                 )));
             }
         };
+        let instance = lock(&self.inner.instances)
+            .iter()
+            .any(|entry| entry.provider.id() == id);
+        if mode.is_some() && !instance {
+            return Err(ApiError::invalid(
+                "unknown_models is only available for openai-compat providers",
+            ));
+        }
+        if body
+            .strategy
+            .as_deref()
+            .is_some_and(|strategy| parse_strategy(strategy).is_none())
+        {
+            return Err(ApiError::invalid(
+                "strategy must be rotate, lru, priority or fill-first",
+            ));
+        }
+        if body.gates.as_ref().is_some_and(|gates| !gates.is_object()) {
+            return Err(ApiError::invalid("gates must be an object"));
+        }
+        if body
+            .settings
+            .as_ref()
+            .is_some_and(|settings| !settings.is_object())
+        {
+            return Err(ApiError::invalid("settings must be an object"));
+        }
+        let profile = body
+            .profile
+            .as_ref()
+            .map(|profile| self.patched_profile(id, profile))
+            .transpose()?;
+        if let Some(profile) = &profile {
+            self.inner
+                .store
+                .set_setting(&crate::profile::profile_key(id), profile)?;
+        }
         if let Some(enabled) = body.enabled {
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.enabled"), &json!(enabled))?;
         }
         if let Some(strategy) = &body.strategy {
-            if parse_strategy(strategy).is_none() {
-                return Err(ApiError::invalid(
-                    "strategy must be rotate, lru, priority or fill-first",
-                ));
-            }
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.strategy"), &json!(strategy))?;
         }
         if let Some(gates) = &body.gates {
-            if !gates.is_object() {
-                return Err(ApiError::invalid("gates must be an object"));
-            }
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.gates"), gates)?;
         }
         if let Some(settings) = &body.settings {
-            if !settings.is_object() {
-                return Err(ApiError::invalid("settings must be an object"));
-            }
             self.inner
                 .store
                 .set_setting(&format!("provider.{id}.settings"), settings)?;
@@ -1562,6 +1623,12 @@ impl Surface {
                     .store
                     .set_setting(&format!("provider.{id}.strategy"), &json!(strategy))?;
             }
+            // `rpm: null` or `0` clears the instance's limit; a missing key keeps it.
+            let patched_rpm = body
+                .gates
+                .as_ref()
+                .and_then(|gates| gates.get("rpm"))
+                .and_then(gate_rpm);
             let stored = NewProviderInstance {
                 id: row.id.clone(),
                 kind: row.kind.clone(),
@@ -1574,13 +1641,7 @@ impl Surface {
                 models: row.models.clone(),
                 mode: row.mode.clone(),
                 egress: row.egress.clone(),
-                rpm: body
-                    .gates
-                    .as_ref()
-                    .and_then(|gates| gates.get("rpm"))
-                    .and_then(Value::as_u64)
-                    .map(|value| value as u32)
-                    .or(row.rpm),
+                rpm: patched_rpm.unwrap_or(row.rpm),
                 concurrency: body
                     .gates
                     .as_ref()
@@ -1592,13 +1653,7 @@ impl Surface {
                 display: row.display.clone(),
             };
             self.inner.store.upsert_provider_instance(stored)?;
-            row.rpm = body
-                .gates
-                .as_ref()
-                .and_then(|gates| gates.get("rpm"))
-                .and_then(Value::as_u64)
-                .map(|value| value as u32)
-                .or(row.rpm);
+            row.rpm = patched_rpm.unwrap_or(row.rpm);
             row.concurrency = body
                 .gates
                 .as_ref()
@@ -1611,25 +1666,10 @@ impl Surface {
             {
                 instances[index] = InstanceEntry { row, provider };
             }
-        } else if !self.provider_known(id) {
-            return Err(ApiError::not_found(id));
-        } else if mode.is_some() {
-            return Err(ApiError::invalid(
-                "unknown_models is only available for openai-compat providers",
-            ));
         }
         drop(instances);
         self.rebuild()?;
-        let object = self
-            .providers_json()?
-            .as_array()
-            .and_then(|providers| {
-                providers
-                    .iter()
-                    .find(|provider| provider["id"] == id)
-                    .cloned()
-            })
-            .ok_or_else(|| ApiError::not_found(id))?;
+        let object = self.provider_object(id)?;
         self.emit(
             Level::Info,
             "provider.health",
@@ -1644,6 +1684,145 @@ impl Surface {
         Ok(object)
     }
 
+    /// The v0.1.21 latency split over the newest timed `request.commit` events.
+    pub fn latency_split(&self, last: u32, provider: Option<&str>) -> Result<Value, ApiError> {
+        let events = self.inner.store.recent_timed_commits(provider, last)?;
+        Ok(crate::latency::split(&events))
+    }
+
+    /// One provider's admin JSON, as the list shows it.
+    pub fn provider_object(&self, id: &str) -> Result<Value, ApiError> {
+        self.providers_json()?
+            .as_array()
+            .and_then(|providers| {
+                providers
+                    .iter()
+                    .find(|provider| provider["id"] == id)
+                    .cloned()
+            })
+            .ok_or_else(|| ApiError::not_found(id))
+    }
+
+    fn stored_profile(&self, id: &str) -> Value {
+        self.inner
+            .store
+            .setting(&crate::profile::profile_key(id))
+            .ok()
+            .flatten()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}))
+    }
+
+    /// The stored profile with a PATCH `profile` applied. A field left out keeps its value;
+    /// `color: null` clears the colour.
+    fn patched_profile(&self, id: &str, patch: &Value) -> Result<Value, ApiError> {
+        let Value::Object(patch) = patch else {
+            return Err(ApiError::invalid("profile must be an object"));
+        };
+        let mut next = self.stored_profile(id);
+        if let Some(avatar) = patch.get("avatar") {
+            let Some(avatar) = avatar
+                .as_str()
+                .filter(|avatar| crate::profile::valid_avatar(avatar))
+            else {
+                return Err(ApiError::invalid(format!(
+                    "avatar must be letter, upload or one of: {}",
+                    crate::profile::TEMPLATES.join(", ")
+                )));
+            };
+            if avatar == "upload" && next.get("image").is_none() {
+                return Err(ApiError::invalid(
+                    "avatar `upload` needs an uploaded image first",
+                ));
+            }
+            next["avatar"] = json!(avatar);
+        }
+        match patch.get("color") {
+            None => {}
+            Some(Value::Null) => {
+                if let Some(map) = next.as_object_mut() {
+                    map.remove("color");
+                }
+            }
+            Some(Value::String(color)) if crate::profile::valid_color(color) => {
+                next["color"] = json!(color);
+            }
+            Some(_) => return Err(ApiError::invalid("color must be #RRGGBB or null")),
+        }
+        Ok(next)
+    }
+
+    /// Stores an uploaded avatar after checking its size and its magic bytes (PNG, JPEG or
+    /// WebP; SVG and everything else are refused), and makes it the provider's avatar.
+    pub fn set_avatar_image(&self, id: &str, bytes: &[u8]) -> Result<Value, ApiError> {
+        if !self.provider_known(id) {
+            return Err(ApiError::not_found(id));
+        }
+        if bytes.len() > crate::profile::MAX_IMAGE_BYTES {
+            return Err(ApiError::new(
+                413,
+                "avatar_too_large",
+                "the avatar must be at most 256 KB",
+            ));
+        }
+        let Some(mime) = crate::profile::sniff(bytes) else {
+            return Err(ApiError::new(
+                415,
+                "unsupported_image",
+                "the avatar must be a PNG, JPEG or WebP image",
+            ));
+        };
+        self.inner.store.set_setting(
+            &crate::profile::image_key(id),
+            &json!({"mime": mime, "data": crate::profile::encode(bytes)}),
+        )?;
+        let mut profile = self.stored_profile(id);
+        profile["avatar"] = json!("upload");
+        profile["image"] = json!({"mime": mime, "hash": crate::profile::short_hash(bytes)});
+        self.inner
+            .store
+            .set_setting(&crate::profile::profile_key(id), &profile)?;
+        self.provider_object(id)
+    }
+
+    /// Drops the uploaded avatar; the provider shows its letter again.
+    pub fn delete_avatar_image(&self, id: &str) -> Result<Value, ApiError> {
+        if !self.provider_known(id) {
+            return Err(ApiError::not_found(id));
+        }
+        let mut profile = self.stored_profile(id);
+        if let Some(map) = profile.as_object_mut() {
+            map.remove("image");
+        }
+        profile["avatar"] = json!("letter");
+        self.inner
+            .store
+            .set_setting(&crate::profile::profile_key(id), &profile)?;
+        self.inner
+            .store
+            .delete_setting(&crate::profile::image_key(id))?;
+        self.provider_object(id)
+    }
+
+    /// The uploaded avatar as `(content type, bytes)`; the type is the one sniffed at upload.
+    pub fn avatar_image(&self, id: &str) -> Result<(&'static str, Vec<u8>), ApiError> {
+        let stored = self
+            .inner
+            .store
+            .setting(&crate::profile::image_key(id))?
+            .ok_or_else(|| ApiError::not_found(format!("avatar of {id}")))?;
+        let bytes = stored
+            .get("data")
+            .and_then(Value::as_str)
+            .and_then(crate::profile::decode)
+            .ok_or_else(|| ApiError::internal("stored avatar is unreadable"))?;
+        // Sniffed again rather than read from the row: the served type always matches the
+        // bytes, whatever the row says.
+        let mime = crate::profile::sniff(&bytes)
+            .ok_or_else(|| ApiError::internal("stored avatar is not an image"))?;
+        Ok((mime, bytes))
+    }
+
     pub fn delete_provider(&self, id: &str) -> Result<(), ApiError> {
         let removable = lock(&self.inner.instances)
             .iter()
@@ -1656,6 +1835,13 @@ impl Surface {
             ));
         }
         self.inner.store.delete_provider_instance(id)?;
+        // A later instance with the same id starts with the letter, not this one's image.
+        self.inner
+            .store
+            .delete_setting(&crate::profile::profile_key(id))?;
+        self.inner
+            .store
+            .delete_setting(&crate::profile::image_key(id))?;
         lock(&self.inner.instances).retain(|entry| entry.provider.id() != id);
         self.rebuild()?;
         Ok(())
@@ -1905,6 +2091,19 @@ impl Surface {
         }))
     }
 
+    /// The proxy a provider call must use before an account row exists: an explicit value
+    /// from the request wins, otherwise the provider's assigned route (which may be the
+    /// `direct` sentinel). `None` leaves the provider's own fallback in place.
+    fn effective_proxy(&self, provider: &str, account_proxy: Option<&str>) -> Option<String> {
+        if let Some(proxy) = account_proxy
+            .map(str::trim)
+            .filter(|proxy| !proxy.is_empty())
+        {
+            return Some(proxy.to_string());
+        }
+        self.inner.store.provider_egress(provider).ok().flatten()
+    }
+
     /// Shared verification for every account add (PRD §5.6.3): the provider must accept the
     /// credential from this instance's egress before anything is stored.
     async fn verify_and_upsert(
@@ -1924,7 +2123,7 @@ impl Surface {
             plan: verify.plan.clone(),
             priority: verify.priority.unwrap_or(0),
             status: AccountStatus::Active,
-            proxy_url: verify.proxy_url.clone(),
+            proxy_url: self.effective_proxy(&verify.provider, verify.proxy_url.as_deref()),
             secret: verify.secret.clone(),
             meta: verify.meta.clone(),
         };
@@ -1959,7 +2158,15 @@ impl Surface {
             )
         })?;
         let mut meta = verify.meta;
-        if is_commandcode && !secret_has_models(&verify.secret) {
+        let kept_models = if is_commandcode && meta.get("models").is_none_or(Value::is_null) {
+            self.models_of_identity(&verify.provider, verify.identity.as_deref())
+        } else {
+            None
+        };
+        if let Some(models) = kept_models {
+            // Same upstream user signing in again: the new key keeps the owner's selection.
+            meta["models"] = models;
+        } else if is_commandcode && !secret_has_models(&verify.secret) {
             meta["models"] = json!(
                 models
                     .iter()
@@ -1992,6 +2199,45 @@ impl Surface {
         self.rebuild()?;
         let _ = self.sync_catalog(Some(&verify.provider)).await;
         Ok((id, updated))
+    }
+
+    /// The model selection of the account that already holds `identity`, if any.
+    fn models_of_identity(&self, provider: &str, identity: Option<&str>) -> Option<Value> {
+        let id = self.account_with_identity(provider, identity?)?;
+        self.inner
+            .store
+            .list_accounts()
+            .ok()?
+            .into_iter()
+            .find(|row| row.id == id)
+            .and_then(|row| row.meta.get("models").filter(|m| !m.is_null()).cloned())
+    }
+
+    /// The account of `provider` that already holds the upstream user `identity`.
+    fn account_with_identity(&self, provider: &str, identity: &str) -> Option<AccountId> {
+        self.inner
+            .store
+            .list_accounts()
+            .ok()?
+            .into_iter()
+            .filter(|row| row.provider == provider)
+            .find(|row| {
+                self.inner
+                    .store
+                    .account_identity(&row.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|known| known == identity)
+            })
+            .map(|row| row.id)
+    }
+
+    /// Records which upstream user a login saved, for `GET /api/admin/login/{id}`.
+    fn note_login_identity(&self, id: &str, identity: &str, bound: bool) {
+        if let Some(entry) = lock(&self.inner.logins).get_mut(id) {
+            entry.identity = Some(identity.to_string());
+            entry.identity_bound = bound;
+        }
     }
 
     pub async fn patch_account(&self, id: &str, body: Value) -> Result<Value, ApiError> {
@@ -2037,12 +2283,13 @@ impl Surface {
             }
             meta_patch.insert("auto_ad".to_string(), json!(auto_ad));
         }
+        let proxy_touched = body.proxy_url.is_some();
         let mut patch = AccountPatch {
             label: body.label.map(Some),
             group: body.group.map(Some),
             priority: body.priority,
             plan: body.plan.map(Some),
-            proxy_url: body.proxy_url.map(Some),
+            proxy_url: body.proxy_url,
             meta_patch: (!meta_patch.is_empty()).then_some(Value::Object(meta_patch)),
             ..AccountPatch::default()
         };
@@ -2064,6 +2311,30 @@ impl Surface {
             }
         }
         self.inner.store.update_account(&account_id, patch)?;
+        if let Some(route) = body.egress_route {
+            if let Some(route_id) = &route {
+                self.inner.store.egress_route(route_id)?;
+            }
+            self.inner
+                .store
+                .set_account_egress_route(&account_id.0, route.as_deref())?;
+        } else if proxy_touched
+            && self
+                .inner
+                .store
+                .list_accounts()?
+                .into_iter()
+                .find(|row| row.id == account_id)
+                .and_then(|row| row.egress_route)
+                .is_some_and(|route| route.starts_with("account-url:"))
+        {
+            // The one-time migration turned a legacy proxy into an account override. That
+            // override would keep winning over the column patched above, so a proxy edit or
+            // clear drops it; a route the user chose through the API is left alone.
+            self.inner
+                .store
+                .set_account_egress_route(&account_id.0, None)?;
+        }
         self.rebuild()?;
         let row = self
             .inner
@@ -2180,6 +2451,16 @@ impl Surface {
     // -------------------------------------------------------------------------------------
     // Admin: login flows (PRD §5.6.3)
     // -------------------------------------------------------------------------------------
+
+    /// Providers that add accounts through a login flow (`/api/admin/capabilities`).
+    pub fn login_providers(&self) -> Vec<String> {
+        self.inner
+            .builtin
+            .iter()
+            .filter(|builtin| builtin.provider.login().is_some())
+            .map(|builtin| builtin.provider.id().to_string())
+            .collect()
+    }
 
     pub async fn start_login(&self, body: Value, allow_browser: bool) -> Result<Value, ApiError> {
         let body: StartLogin = serde_json::from_value(body)
@@ -2305,6 +2586,8 @@ impl Surface {
                     proxy_url: body.proxy_url.clone(),
                     target_peer: target_peer.clone(),
                     target_account_id: target_account.clone(),
+                    identity: None,
+                    identity_bound: false,
                 },
             );
         }
@@ -2341,8 +2624,10 @@ impl Surface {
     /// Finishes a paste-back login (`flow: redirect`) with the address the browser landed on.
     /// The attempt then completes through the usual poll, so verify and save stay one path.
     pub async fn complete_login(&self, id: &str, body: Value) -> Result<(), ApiError> {
+        // `callback_url` is the Command Code name for the same pasted address.
         let pasted = body
             .get("redirect_url")
+            .or_else(|| body.get("callback_url"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|text| !text.is_empty())
@@ -2479,7 +2764,7 @@ impl Surface {
                             .account_identity(&account_id)
                             .ok()
                             .flatten();
-                        if let Some(known) = known
+                        if let Some(known) = &known
                             && !known
                                 .trim()
                                 .eq_ignore_ascii_case(credential.identity.trim())
@@ -2498,7 +2783,35 @@ impl Surface {
                             );
                             return;
                         }
-                        if let Err(error) = loginer.verify(&credential, proxy.as_deref()).await {
+                        // An account saved without an upstream user (a pasted key) is bound
+                        // to the user who signed in; the finished state names that user. A
+                        // user another account already holds is refused: one row per user.
+                        let binds = known.is_none();
+                        if binds
+                            && let Some(other) =
+                                self.account_with_identity(&provider_id, &credential.identity)
+                            && other != account_id
+                        {
+                            self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some((
+                                    "identity_in_use".into(),
+                                    format!(
+                                        "{} is already signed in on account `{}`; sign in again from that account instead",
+                                        credential.identity, other.0
+                                    ),
+                                )),
+                            );
+                            return;
+                        }
+                        // Relogin verifies from the same egress the account already uses:
+                        // the request's proxy, else the account's resolved route.
+                        let verify_proxy = proxy.clone().or_else(|| account.proxy_url.clone());
+                        if let Err(error) =
+                            loginer.verify(&credential, verify_proxy.as_deref()).await
+                        {
                             self.finish_login(
                                 &id,
                                 "failed",
@@ -2507,10 +2820,70 @@ impl Surface {
                             );
                             return;
                         }
+                        // A re-login replaces the key, not the owner's model selection: the
+                        // provider keeps the rest of its stored secret (Command Code JSON with
+                        // models, aliases and plan) and the account's `meta.models` stays.
+                        let secret = provider.relogin_secret(&account.secret, &credential.secret);
+                        let mut meta = credential.meta.clone();
+                        if let (Some(models), Value::Object(map)) = (
+                            account.meta.get("models").filter(|m| !m.is_null()),
+                            &mut meta,
+                        ) {
+                            map.entry("models").or_insert_with(|| models.clone());
+                        }
+                        // A Command Code account with no model selection anywhere would
+                        // serve nothing: seed it from the catalog like a pasted key.
+                        if provider_id == "commandcode"
+                            && meta.get("models").is_none_or(Value::is_null)
+                            && !secret_has_models(&secret)
+                        {
+                            let probe = Account {
+                                secret: secret.clone(),
+                                meta: meta.clone(),
+                                ..account.clone()
+                            };
+                            let catalog =
+                                tokio::time::timeout(PROBE_TIMEOUT, provider.catalog(&probe)).await;
+                            match catalog {
+                                Ok(Ok(models)) => {
+                                    meta["models"] = json!(
+                                        models
+                                            .iter()
+                                            .map(|model| json!({"name": model.id}))
+                                            .collect::<Vec<_>>()
+                                    );
+                                }
+                                Ok(Err(error)) => {
+                                    self.finish_login(
+                                        &id,
+                                        "failed",
+                                        None,
+                                        Some((
+                                            "credential_rejected".into(),
+                                            format!("the model list could not be read: {error}"),
+                                        )),
+                                    );
+                                    return;
+                                }
+                                Err(_) => {
+                                    self.finish_login(
+                                        &id,
+                                        "failed",
+                                        None,
+                                        Some((
+                                            "credential_rejected".into(),
+                                            "the upstream did not answer in time".into(),
+                                        )),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        self.note_login_identity(&id, &credential.identity, binds);
                         if let Err(error) = self.inner.store.replace_account_credential(
                             &account_id,
-                            &credential.secret,
-                            &credential.meta,
+                            &secret,
+                            &meta,
                             Some(credential.identity.as_str()),
                         ) {
                             self.finish_login(
@@ -2555,7 +2928,63 @@ impl Surface {
                         }
                         return;
                     }
-                    if let Err(error) = loginer.verify(&credential, proxy.as_deref()).await {
+                    // Command Code: the same check, model seeding and dedupe as a pasted key
+                    // (`verify_and_upsert`), keyed by the Command Code user id.
+                    if provider_id == "commandcode" {
+                        // A key pasted earlier under this name belongs to an unknown user; it
+                        // is not overwritten and no second row is made.
+                        if self
+                            .inner
+                            .store
+                            .account_name_conflict(&provider_id, &name, Some(&credential.identity))
+                            .unwrap_or(false)
+                        {
+                            self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some((
+                                    "account_name_taken".into(),
+                                    format!(
+                                        "an account named `{name}` already holds another Command Code key; to replace that key, sign in again from that account, or choose another label"
+                                    ),
+                                )),
+                            );
+                            return;
+                        }
+                        self.note_login_identity(&id, &credential.identity, false);
+                        let outcome = self
+                            .verify_and_upsert(AccountVerify {
+                                provider: provider_id.clone(),
+                                name,
+                                label,
+                                group,
+                                plan: None,
+                                priority: None,
+                                proxy_url: proxy,
+                                secret: credential.secret,
+                                identity: Some(credential.identity),
+                                meta: credential.meta,
+                                timeout: PROBE_TIMEOUT,
+                            })
+                            .await;
+                        match outcome {
+                            Ok((account_id, _)) => {
+                                self.finish_login(&id, "done", Some(account_id.0), None)
+                            }
+                            Err(error) => self.finish_login(
+                                &id,
+                                "failed",
+                                None,
+                                Some((error.code, error.message)),
+                            ),
+                        }
+                        return;
+                    }
+                    // The new account will route through the provider assignment, so the
+                    // credential is verified on that egress, not from the host's own IP.
+                    let verify_proxy = self.effective_proxy(&provider_id, proxy.as_deref());
+                    if let Err(error) = loginer.verify(&credential, verify_proxy.as_deref()).await {
                         self.finish_login(
                             &id,
                             "failed",
@@ -2760,6 +3189,10 @@ impl Surface {
         }
         if let Some((code, message)) = &entry.error {
             out["error"] = json!({"code": code, "message": message});
+        }
+        if let Some(identity) = &entry.identity {
+            out["identity"] = json!(identity);
+            out["identity_bound"] = json!(entry.identity_bound);
         }
         Ok(out)
     }
@@ -4157,6 +4590,8 @@ impl Surface {
                 Ok(json!({
                     "nightly_budget": stored.get("nightly_budget").cloned().unwrap_or_else(|| json!({})),
                     "hour": stored.get("hour").cloned().unwrap_or_else(|| json!("02:00")),
+                    // Missing on settings written before the switch: the nightly run is on.
+                    "enabled": stored.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                 }))
             }
             "egress" => {
@@ -4218,6 +4653,7 @@ impl Surface {
                         .get("quota_low_percent")
                         .and_then(Value::as_f64)
                         .unwrap_or(10.0),
+                    "events": telegram_events(&stored),
                 }))
             }
             "r2" => {
@@ -4310,7 +4746,27 @@ impl Surface {
                 self.refresh_unstable_models()
             }
             "bench" => {
-                let hour = body.get("hour").and_then(Value::as_str).unwrap_or("02:00");
+                // A field left out keeps its stored value, so the on/off switch and the
+                // hour/budget form can save separately.
+                let stored = self
+                    .inner
+                    .store
+                    .setting("bench")
+                    .ok()
+                    .flatten()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                let enabled = match body.get("enabled") {
+                    None => stored.get("enabled").and_then(Value::as_bool),
+                    Some(Value::Bool(enabled)) => Some(*enabled),
+                    Some(_) => return Err(ApiError::invalid("enabled must be a bool")),
+                };
+                let stored_hour = stored.get("hour").and_then(Value::as_str);
+                let hour = body
+                    .get("hour")
+                    .and_then(Value::as_str)
+                    .or(stored_hour)
+                    .unwrap_or("02:00");
                 let valid_hour = hour
                     .split_once(':')
                     .map(|(h, m)| {
@@ -4334,12 +4790,19 @@ impl Surface {
                             budgets.insert(provider.clone(), json!(budget));
                         }
                     }
-                    None | Some(Value::Null) => {}
+                    None => {
+                        if let Some(Value::Object(map)) = stored.get("nightly_budget") {
+                            budgets = map.clone();
+                        }
+                    }
+                    Some(Value::Null) => {}
                     Some(_) => return Err(ApiError::invalid("nightly_budget must be an object")),
                 }
-                self.inner
-                    .store
-                    .set_setting("bench", &json!({"nightly_budget": budgets, "hour": hour}))?;
+                let mut next = json!({"nightly_budget": budgets, "hour": hour});
+                if let Some(enabled) = enabled {
+                    next["enabled"] = json!(enabled);
+                }
+                self.inner.store.set_setting("bench", &next)?;
                 Ok(())
             }
             "retention" => {
@@ -4408,6 +4871,7 @@ impl Surface {
                             if let Some(map) = stored.as_object_mut() {
                                 map.remove(&provider);
                             }
+                            self.sync_legacy_egress(&provider, None)?;
                         }
                         Some(Value::String(url)) => {
                             let url = url.trim();
@@ -4425,6 +4889,7 @@ impl Surface {
                                 &Secret::new(url.as_bytes().to_vec()),
                             )?;
                             stored[&provider] = json!({});
+                            self.sync_legacy_egress(&provider, Some(url))?;
                         }
                         _ => {
                             return Err(ApiError::invalid(format!(
@@ -4434,6 +4899,7 @@ impl Surface {
                     }
                 }
                 self.inner.store.set_setting("egress", &stored)?;
+                self.rebuild()?;
                 Ok(())
             }
             "telegram" => {
@@ -4457,14 +4923,11 @@ impl Surface {
                     };
                     stored["chat_id"] = json!(chat_id.trim());
                 }
-                if let Some(token) = body.get("bot_token").and_then(Value::as_str) {
-                    if token.trim().is_empty() {
-                        return Err(ApiError::invalid("bot_token must not be empty"));
-                    }
-                    self.inner.store.set_secret_setting(
-                        "telegram.bot_token",
-                        &Secret::new(token.trim().as_bytes().to_vec()),
-                    )?;
+                // Checked here, stored only after every other field passed, so a 400
+                // leaves the saved token as it was.
+                let token = body.get("bot_token").and_then(Value::as_str).map(str::trim);
+                if token.is_some_and(str::is_empty) {
+                    return Err(ApiError::invalid("bot_token must not be empty"));
                 }
                 if let Some(percent) = body.get("quota_low_percent") {
                     let Some(percent) = percent.as_f64() else {
@@ -4474,6 +4937,36 @@ impl Surface {
                         return Err(ApiError::invalid("quota_low_percent must be 1..50"));
                     }
                     stored["quota_low_percent"] = json!(percent);
+                }
+                if let Some(events) = body.get("events") {
+                    let Value::Object(events) = events else {
+                        return Err(ApiError::invalid("events must be an object"));
+                    };
+                    let mut merged = stored
+                        .get("events")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (event, value) in events {
+                        if !TELEGRAM_EVENTS.contains(&event.as_str()) {
+                            return Err(ApiError::invalid(format!(
+                                "unknown telegram event `{event}`"
+                            )));
+                        }
+                        let Some(on) = value.as_bool() else {
+                            return Err(ApiError::invalid(format!(
+                                "events.{event} must be a bool"
+                            )));
+                        };
+                        merged.insert(event.clone(), json!(on));
+                    }
+                    stored["events"] = Value::Object(merged);
+                }
+                if let Some(token) = token {
+                    self.inner.store.set_secret_setting(
+                        "telegram.bot_token",
+                        &Secret::new(token.as_bytes().to_vec()),
+                    )?;
                 }
                 self.inner.store.set_setting("telegram", &stored)?;
                 Ok(())
@@ -5009,6 +5502,29 @@ impl Surface {
     }
 }
 
+/// The Telegram triggers the owner can switch off one by one (`telegram.events`).
+const TELEGRAM_EVENTS: [&str; 5] = [
+    "quota_low",
+    "provider_down",
+    "pool_eta",
+    "new_models",
+    "backup_failed",
+];
+
+/// Every trigger's flag; a missing one is on, as the notifier reads it.
+fn telegram_events(stored: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for event in TELEGRAM_EVENTS {
+        let on = stored
+            .get("events")
+            .and_then(|events| events.get(event))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        out.insert(event.to_string(), json!(on));
+    }
+    Value::Object(out)
+}
+
 struct CatalogSyncJob {
     surface: Surface,
 }
@@ -5376,6 +5892,9 @@ struct PatchProvider {
     /// `passthrough` or `strict`; openai-compat instances only.
     #[serde(default)]
     unknown_models: Option<String>,
+    /// `{avatar, color}` (v0.1.21 provider profile).
+    #[serde(default)]
+    profile: Option<Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -5485,10 +6004,21 @@ struct PatchAccount {
     priority: Option<i32>,
     #[serde(default)]
     plan: Option<String>,
-    #[serde(default)]
-    proxy_url: Option<String>,
+    /// Missing = unchanged; `null` clears the legacy per-account proxy.
+    #[serde(default, deserialize_with = "double_option")]
+    proxy_url: Option<Option<String>>,
+    /// Missing = unchanged; `null` clears the account's route override.
+    #[serde(default, deserialize_with = "double_option")]
+    egress_route: Option<Option<String>>,
     #[serde(default)]
     status: Option<String>,
+}
+
+fn double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Default, Deserialize)]
@@ -5568,6 +6098,7 @@ fn account_json_full(
         "quota": buckets,
         "details": details,
         "proxy_url_set": row.proxy_url.is_some(),
+        "egress_route": row.egress_route,
         "secret_hint": row.secret_last4,
         "last_used_ms": row.last_used_at_ms,
         "created_at_ms": row.created_at_ms,
@@ -5839,13 +6370,21 @@ fn parse_strategy(value: &str) -> Option<Strategy> {
     }
 }
 
+/// A gates `rpm` value read from a PATCH or a stored setting: `Some(None)` for "no limit"
+/// (`null` or `0`), `Some(Some(n))` for a limit, `None` when it is not a usable value.
+fn gate_rpm(value: &Value) -> Option<Option<u32>> {
+    match value {
+        Value::Null => Some(None),
+        Value::Number(number) => number
+            .as_u64()
+            .map(|value| Some(value as u32).filter(|rpm| *rpm > 0)),
+        _ => None,
+    }
+}
+
 fn apply_gates(policy: &mut ob_router::ProviderPolicy, gates: &serde_json::Map<String, Value>) {
-    if let Some(rpm) = gates.get("rpm") {
-        policy.rpm = match rpm {
-            Value::Null => None,
-            Value::Number(number) => number.as_u64().map(|value| value as u32),
-            _ => policy.rpm,
-        };
+    if let Some(rpm) = gates.get("rpm").and_then(gate_rpm) {
+        policy.rpm = rpm;
     }
     if let Some(concurrency) = gates.get("concurrency").and_then(Value::as_u64) {
         policy.concurrency = concurrency.max(1) as usize;
@@ -6686,12 +7225,12 @@ fn is_link_local(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn secret_hint(secret: &Secret) -> Option<String> {
+pub(crate) fn secret_hint(secret: &Secret) -> Option<String> {
     let text = secret.expose_str()?;
     Some(last4(text))
 }
 
-fn last4(text: &str) -> String {
+pub(crate) fn last4(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     chars[chars.len().saturating_sub(4)..].iter().collect()
 }
@@ -6726,7 +7265,7 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

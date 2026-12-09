@@ -7,6 +7,7 @@
 
 mod catalog;
 mod credential;
+mod login;
 mod request;
 mod stream;
 
@@ -46,6 +47,16 @@ pub struct CommandcodeConfig {
     /// Sent as `config.environment` in the generate envelope (`<os>-<arch>`).
     pub environment: String,
     pub http: HttpOpts,
+    /// The CLI sign-in page (`studio/auth/cli`); the callback, state and `mode=redirect`
+    /// are appended.
+    pub auth_url: String,
+    /// First loopback port for the sign-in callback; the local flow tries upward from here
+    /// like the CLI. `0` lets the OS pick (tests).
+    pub callback_port: u16,
+    /// A sign-in attempt is abandoned after this long.
+    pub login_ttl: Duration,
+    /// Shell command that opens the sign-in URL instead of the default browser (tests).
+    pub browser_command: Option<String>,
 }
 
 impl Default for CommandcodeConfig {
@@ -57,6 +68,10 @@ impl Default for CommandcodeConfig {
             cli_version: "1.26.0".to_string(),
             environment: default_environment(),
             http: HttpOpts::default(),
+            auth_url: "https://commandcode.ai/studio/auth/cli".to_string(),
+            callback_port: 5959,
+            login_ttl: Duration::from_secs(5 * 60),
+            browser_command: None,
         }
     }
 }
@@ -67,6 +82,7 @@ pub struct CommandcodeProvider {
     /// One pooled client per `proxy_url`. A configured egress never falls back to
     /// direct (PRD §13 decision 1).
     clients: Mutex<HashMap<String, reqwest::Client>>,
+    login: login::LoginStore,
 }
 
 impl CommandcodeProvider {
@@ -81,22 +97,25 @@ impl CommandcodeProvider {
             config,
             default_client,
             clients: Mutex::new(HashMap::new()),
+            login: login::LoginStore::default(),
         })
     }
 
     fn client(&self, proxy: Option<&str>) -> Result<reqwest::Client, ChatError> {
-        let Some(proxy) = proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) else {
+        let Some(account_proxy) = proxy else {
             return Ok(self.default_client.clone());
         };
+        let proxy = http::proxy_from_account(Some(account_proxy));
+        let key = http::cache_key(proxy);
         let mut clients = self
             .clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(client) = clients.get(proxy) {
+        if let Some(client) = clients.get(&key) {
             return Ok(client.clone());
         }
         let options = HttpOpts {
-            proxy: Some(proxy.to_string()),
+            proxy: proxy.map(str::to_string),
             ..self.config.http.clone()
         };
         let client = http::client(&options).map_err(|_| {
@@ -104,7 +123,8 @@ impl CommandcodeProvider {
             ChatError::new(Kind::Upstream, "CommandCode proxy URL is invalid")
                 .with_code("bad_proxy")
         })?;
-        clients.insert(proxy.to_string(), client.clone());
+        http::prune_stale_clients(&mut clients);
+        clients.insert(key, client.clone());
         Ok(client)
     }
 
@@ -313,6 +333,14 @@ impl Provider for CommandcodeProvider {
             Ok(credential) => credential.resolve_model(model).is_some(),
             Err(_) => true,
         }
+    }
+
+    fn relogin_secret(&self, old: &ob_core::Secret, new: &ob_core::Secret) -> ob_core::Secret {
+        ob_core::Secret::new(credential::with_new_key(old.expose(), new.expose()))
+    }
+
+    fn login(&self) -> Option<&dyn ob_core::provider::Loginer> {
+        Some(self)
     }
 
     fn account_priority(&self, account: &Account) -> i32 {

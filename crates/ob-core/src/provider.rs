@@ -83,6 +83,13 @@ pub trait Provider: Send + Sync {
         acc.priority
     }
 
+    /// The secret a re-login stores on an existing account. The default is the new
+    /// credential; a provider whose stored secret carries more than the key (Command Code's
+    /// JSON with models, aliases and plan) swaps only the key and keeps the rest.
+    fn relogin_secret(&self, _old: &crate::Secret, new: &crate::Secret) -> crate::Secret {
+        new.clone()
+    }
+
     fn responder(&self) -> Option<&dyn Responder> {
         None
     }

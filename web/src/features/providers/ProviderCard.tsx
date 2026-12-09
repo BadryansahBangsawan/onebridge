@@ -2,15 +2,9 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Boxes, Check, ChevronDown, Copy, Play, Plus, SlidersHorizontal, Trash2, Users } from "lucide-react";
 import { useState } from "react";
+import { ProviderAvatar } from "../../components/ProviderAvatar";
 import { type Account, api, type TestAllItem, type TestResult } from "../../lib/api";
-import {
-  HEALTH_LABEL,
-  HEALTH_TONE,
-  initials,
-  kindColor,
-  providerTitle,
-  STRATEGY_LABEL,
-} from "../../lib/entities";
+import { HEALTH_LABEL, HEALTH_TONE, kindColor, providerTitle, STRATEGY_LABEL } from "../../lib/entities";
 import { exact } from "../../lib/observe";
 import { isLoginFlowKind, summarizeProviderAccounts } from "../../lib/providerHealth";
 import { Button } from "../../ui/Button";
@@ -184,7 +178,15 @@ export function ProviderCard({
         className={`panel flex h-full min-w-0 flex-col gap-3.5 p-4 sm:p-[20px] ${p.enabled ? "" : "opacity-65"}`}
       >
         <div className="flex items-center gap-3">
-          <ProviderLogo kind={p.kind} name={providerTitle(p)} size={38} />
+          <button
+            type="button"
+            onClick={onConfigure}
+            aria-label={`Configure ${providerTitle(p)} avatar`}
+            title={`Configure ${providerTitle(p)}`}
+            className="shrink-0 rounded-xl transition-transform hover:scale-[1.03] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-lime"
+          >
+            <ProviderLogo kind={p.kind} name={providerTitle(p)} profile={p.profile} size={38} />
+          </button>
           <button
             type="button"
             onClick={onConfigure}
@@ -287,7 +289,7 @@ export function ProviderCard({
               >
                 <span>
                   {STRATEGY_LABEL[p.strategy]}
-                  {p.gates.rpm > 0 ? ` · ${p.gates.rpm} RPM` : ` · ${p.gates.concurrency} parallel`}
+                  {(p.gates.rpm ?? 0) > 0 ? ` · ${p.gates.rpm} RPM` : ` · ${p.gates.concurrency} parallel`}
                 </span>
                 <ChevronDown size={13} className="text-fg-3" />
               </button>
@@ -444,9 +446,15 @@ export function CustomProviderRow({
     <article className={`panel flex flex-col gap-3 px-4 py-3.5 sm:px-5 ${p.enabled ? "" : "opacity-65"}`}>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-3.5">
-          <div className="grid size-9 shrink-0 place-items-center rounded-xl border border-line-2 bg-raise text-xs font-bold tracking-wide text-fg">
-            {initials(providerTitle(p))}
-          </div>
+          <button
+            type="button"
+            onClick={onConfigure}
+            aria-label={`Configure ${providerTitle(p)} avatar`}
+            title={`Configure ${providerTitle(p)}`}
+            className="shrink-0 rounded-xl transition-transform hover:scale-[1.03] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-lime"
+          >
+            <ProviderAvatar name={providerTitle(p)} kind={p.kind} profile={p.profile} size={36} />
+          </button>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="truncate text-[14.5px] font-semibold text-fg">{providerTitle(p)}</h2>

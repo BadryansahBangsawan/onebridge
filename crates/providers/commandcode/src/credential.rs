@@ -188,6 +188,37 @@ fn normalize_plan(raw: &str) -> Result<String, ChatError> {
     Ok(plan)
 }
 
+/// Key field names the credential JSON may use (old bridge, CLI `auth.json`, CPA files).
+const KEY_FIELDS: [&str; 4] = [
+    "api_key",
+    "apiKey",
+    "COMMAND_CODE_API_KEY",
+    "COMMANDCODE_API_KEY",
+];
+
+/// The stored secret with its key swapped for `new_key`. A JSON credential keeps its models,
+/// aliases, plan and priority; a bare key is simply replaced.
+pub fn with_new_key(old: &[u8], new_key: &[u8]) -> Vec<u8> {
+    let Ok(new_key) = std::str::from_utf8(new_key) else {
+        return new_key.to_vec();
+    };
+    let parsed = std::str::from_utf8(old)
+        .ok()
+        .map(str::trim)
+        .filter(|text| text.starts_with('{'))
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let Some(Value::Object(mut map)) = parsed else {
+        return new_key.as_bytes().to_vec();
+    };
+    let field = KEY_FIELDS
+        .iter()
+        .find(|name| map.get(**name).is_some_and(Value::is_string))
+        .copied()
+        .unwrap_or("api_key");
+    map.insert(field.to_string(), Value::String(new_key.trim().to_string()));
+    serde_json::to_vec(&Value::Object(map)).unwrap_or_else(|_| new_key.as_bytes().to_vec())
+}
+
 fn api_key_from_object(value: &Value) -> Result<String, ChatError> {
     if let Some(type_name) = value.get("type").and_then(Value::as_str) {
         let type_name = type_name.trim().to_ascii_lowercase();
@@ -196,12 +227,7 @@ fn api_key_from_object(value: &Value) -> Result<String, ChatError> {
             return Err(routing_error("credential belongs to another provider"));
         }
     }
-    for name in [
-        "api_key",
-        "apiKey",
-        "COMMAND_CODE_API_KEY",
-        "COMMANDCODE_API_KEY",
-    ] {
+    for name in KEY_FIELDS {
         if let Some(key) = value.get(name).and_then(Value::as_str) {
             let key = key.trim();
             if !key.is_empty() {

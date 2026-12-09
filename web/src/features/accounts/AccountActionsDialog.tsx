@@ -19,8 +19,10 @@ import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { type Account, api } from "../../lib/api";
 import { accountTitle, kindLabel } from "../../lib/entities";
 import { isLoginFlowKind } from "../../lib/providerHealth";
+import { egressRoutesQuery } from "../../lib/queries";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
+import { Field, Select } from "../../ui/Fields";
 import { ErrorState, errorText, Skeleton } from "../../ui/States";
 import { Toggle } from "../../ui/Toggle";
 
@@ -61,6 +63,7 @@ export function AccountActionsDialog({
   const [selectedModels, setSelectedModels] = useState<string[]>([]);
   const [modelSearch, setModelSearch] = useState("");
   const [autoAdChecked, setAutoAdChecked] = useState(Boolean(a?.details.auto_ad));
+  const [selectedRoute, setSelectedRoute] = useState<string>(a?.egress_route ?? "");
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const refresh = () => {
@@ -68,7 +71,14 @@ export function AccountActionsDialog({
     void qc.invalidateQueries({ queryKey: ["providers"] });
     void qc.invalidateQueries({ queryKey: ["models"] });
     void qc.invalidateQueries({ queryKey: ["overview"] });
+    void qc.invalidateQueries({ queryKey: ["egress-routes"] });
   };
+
+  const egressRoutes = useQuery({
+    ...egressRoutesQuery,
+    enabled: Boolean(a && !choosingModels),
+    retry: false,
+  });
 
   const catalog = useQuery({
     queryKey: ["models", "commandcode"],
@@ -121,6 +131,20 @@ export function AccountActionsDialog({
       refresh();
     },
   });
+  const saveRoute = useMutation({
+    mutationFn: (nextRoute: string) => {
+      if (!a) throw new Error("no account");
+      return api.accounts.update(a.id, { egress_route: nextRoute || null });
+    },
+    onSuccess: (_updated, nextRoute) => {
+      setSelectedRoute(nextRoute);
+      setStatusNotice(nextRoute ? "Route updated." : "Using provider default route.");
+      refresh();
+    },
+    onError: () => {
+      setSelectedRoute(a?.egress_route ?? "");
+    },
+  });
   const reset = useMutation({
     mutationFn: () => api.accounts.resetSession(a?.id ?? ""),
     onSuccess: () => {
@@ -136,10 +160,12 @@ export function AccountActionsDialog({
     setSelectedModels(readAccountModels(a));
     setModelSearch("");
     setAutoAdChecked(Boolean(a?.details.auto_ad));
+    setSelectedRoute(a?.egress_route ?? "");
     setStatusNotice(null);
     patch.reset();
     saveModels.reset();
     toggleAutoAd.reset();
+    saveRoute.reset();
     probe.reset();
     rotate.reset();
     reset.reset();
@@ -150,10 +176,16 @@ export function AccountActionsDialog({
     if (typeof rawAutoAd === "boolean") setAutoAdChecked(rawAutoAd);
   }, [rawAutoAd]);
 
+  const rawRoute = a?.egress_route ?? "";
+  useEffect(() => {
+    setSelectedRoute(rawRoute);
+  }, [rawRoute]);
+
   const pending =
     patch.isPending ||
     saveModels.isPending ||
     toggleAutoAd.isPending ||
+    saveRoute.isPending ||
     probe.isPending ||
     rotate.isPending ||
     reset.isPending;
@@ -204,7 +236,32 @@ export function AccountActionsDialog({
   );
 
   const activeError =
-    patch.error ?? saveModels.error ?? toggleAutoAd.error ?? probe.error ?? rotate.error ?? reset.error;
+    patch.error ??
+    saveModels.error ??
+    toggleAutoAd.error ??
+    saveRoute.error ??
+    probe.error ??
+    rotate.error ??
+    reset.error;
+
+  const routeOptions = useMemo(() => {
+    const routes = egressRoutes.data ?? [];
+    const seen = new Set<string>(["direct"]);
+    const directLabel = routes.find((r) => r.id === "direct")?.name || "Direct";
+    const opts: { id: string; label: string }[] = [
+      { id: "", label: "Provider default" },
+      { id: "direct", label: directLabel },
+    ];
+    for (const r of routes) {
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      opts.push({ id: r.id, label: r.name });
+    }
+    if (selectedRoute && !seen.has(selectedRoute)) {
+      opts.push({ id: selectedRoute, label: selectedRoute });
+    }
+    return opts;
+  }, [egressRoutes.data, selectedRoute]);
 
   return (
     <Dialog
@@ -476,6 +533,29 @@ export function AccountActionsDialog({
               })}
             </>
           )}
+          <div className="my-1.5 rounded-xl border border-line bg-panel-2/60 px-3 py-2.5">
+            <Field label="Route">
+              {(ids) => (
+                <Select
+                  {...ids}
+                  value={selectedRoute}
+                  disabled={pending}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setSelectedRoute(next);
+                    setStatusNotice(null);
+                    saveRoute.mutate(next);
+                  }}
+                >
+                  {routeOptions.map((opt) => (
+                    <option key={opt.id || "__default__"} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </Field>
+          </div>
           <div className="my-1 h-px bg-line" />
           {action(
             "Delete account",

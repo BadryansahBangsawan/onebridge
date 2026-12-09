@@ -12,7 +12,7 @@ interface JumpItem {
   group: string;
   label: string;
   sub?: string;
-  to: "/" | "/logs" | "/usage" | "/providers" | "/accounts" | "/routing" | "/models" | "/settings";
+  to: "/" | "/logs" | "/usage" | "/providers" | "/accounts" | "/routing" | "/models" | "/keys" | "/settings";
 }
 
 /** Command palette (⌘K) for quick navigation across routes and live entities. */

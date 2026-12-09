@@ -189,9 +189,7 @@ describe("ModelsPage", () => {
     expect((await screen.findAllByText("Provider 5")).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByRole("region", { name: /^Inspect / })).toHaveLength(1);
     expect(screen.getAllByText("88").length).toBeGreaterThanOrEqual(1);
-
-    // Header synced pill shows counts
-    expect(screen.getByText(/6 synced · 1 new · 1 gone/)).toBeTruthy();
+    expect(screen.queryByText(/synced · 1 new · 1 gone/)).toBeNull();
 
     // Auto / Combos / Aliases tabs were removed from ModelsPage
     const providerBar = screen.getAllByRole("tablist", {

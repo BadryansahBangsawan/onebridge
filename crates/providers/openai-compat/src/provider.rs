@@ -34,7 +34,7 @@ pub struct OpenaiCompatProvider {
     models_url: String,
     /// One pooled client per effective proxy. Building per request would pay a TLS handshake
     /// on every call (PRD §5.9.1); the map is only touched off the byte path.
-    clients: Mutex<HashMap<Option<String>, reqwest::Client>>,
+    clients: Mutex<HashMap<String, reqwest::Client>>,
 }
 
 impl OpenaiCompatProvider {
@@ -63,22 +63,28 @@ impl OpenaiCompatProvider {
     }
 
     fn client(&self, proxy: Option<&str>) -> Result<reqwest::Client, ChatError> {
-        let key = proxy.map(str::to_string);
+        let key = http::cache_key(proxy);
         if let Some(client) = lock(&self.clients).get(&key) {
             return Ok(client.clone());
         }
         let opts = HttpOpts {
-            proxy: key.clone(),
+            proxy: proxy.map(str::to_string),
             user_agent: self.config.user_agent.clone(),
             ..HttpOpts::default()
         };
         let client = http::client(&opts).map_err(http::from_reqwest_error)?;
-        lock(&self.clients).insert(key, client.clone());
+        let mut clients = lock(&self.clients);
+        http::prune_stale_clients(&mut clients);
+        clients.insert(key, client.clone());
         Ok(client)
     }
 
     fn proxy_for(&self, acc: &Account) -> Option<String> {
-        acc.proxy_url.clone().or_else(|| self.config.egress.clone())
+        match acc.proxy_url.as_deref() {
+            Some("direct") => None,
+            Some(url) => Some(url.to_string()),
+            None => self.config.egress.clone(),
+        }
     }
 
     /// The instance's own sealed key wins; an account on the instance may carry it instead.

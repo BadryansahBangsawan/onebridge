@@ -217,6 +217,16 @@ impl Router {
     // Snapshots pushed in by `onebridge`
     // -----------------------------------------------------------------------------------------
 
+    /// The proxy URL the live snapshot holds for one account; the resolved egress a request
+    /// will use right now.
+    pub fn account_proxy(&self, id: &AccountId) -> Option<String> {
+        self.accounts
+            .load()
+            .by_id
+            .get(id)
+            .and_then(|runtime| runtime.account().proxy_url.clone())
+    }
+
     /// Replace the account list. Runtime gates of accounts that still exist (cooldowns, quota
     /// tokens, TTFT EWMA) survive; the store stays the source of truth for status and fields.
     pub fn set_accounts(&self, accounts: Vec<Account>) {
@@ -537,12 +547,14 @@ impl Router {
         {
             return self.resolve_auto(name);
         }
+        let catalog = self.catalog.load();
         resolve::resolve(
             &entry,
             model_id,
             &self.aliases.load(),
             &self.combos.load(),
             &self.provider_ids,
+            &|provider, model| catalog.has(provider, model),
         )
     }
 
@@ -816,6 +828,7 @@ impl Router {
         let combos = self.combos.load_full();
         let gone = self.gone.load();
         let aliases = self.aliases.load();
+        let catalog = self.catalog.load_full();
         let request_id = request
             .extra
             .get(REQUEST_ID_EXTRA)
@@ -825,22 +838,28 @@ impl Router {
         let mut attempts = 0usize;
         let total = ordered.len();
         for (index, step) in ordered.iter().enumerate() {
-            let step_target =
-                match resolve::resolve(&Entry::V1, step, &aliases, &combos, &self.provider_ids) {
-                    Ok(target) => target,
-                    Err(error) => {
-                        // A stored step that no longer resolves is as dead as a gone model.
-                        self.emit_step_skipped(
-                            event_kind,
-                            label,
-                            step,
-                            "unresolved",
-                            &error.envelope_code(),
-                            request_id.as_deref(),
-                        );
-                        continue;
-                    }
-                };
+            let step_target = match resolve::resolve(
+                &Entry::V1,
+                step,
+                &aliases,
+                &combos,
+                &self.provider_ids,
+                &|provider, model| catalog.has(provider, model),
+            ) {
+                Ok(target) => target,
+                Err(error) => {
+                    // A stored step that no longer resolves is as dead as a gone model.
+                    self.emit_step_skipped(
+                        event_kind,
+                        label,
+                        step,
+                        "unresolved",
+                        &error.envelope_code(),
+                        request_id.as_deref(),
+                    );
+                    continue;
+                }
+            };
             if gone.contains(&(step_target.provider.clone(), step_target.model.clone())) {
                 self.emit_step_skipped(
                     event_kind,

@@ -25,7 +25,7 @@ Copied from `CommandCode-Bridge` (Go) into `crates/providers/commandcode`. Each 
 OneBridge differences from the old bridge (PRD §6): `n != 1`, `response_format`, and `stop` are rejected before any request with `Kind::Unsupported` / code `unsupported_input` (the old bridge silently ignored them). Test: `unsupported_features_are_rejected_before_upstream`.
 
 
-Also different: model and alias ids may contain `:`. `quota()` is empty for now (the old bridge has no quota endpoint); accounts are added by API key or import, not a login flow.
+Also different: model and alias ids may contain `:`. `quota()` is empty for now (the old bridge has no quota endpoint). Accounts are added by API key, import, or (since v0.1.21) a browser login; see "Login with Command Code" below.
 
 ## Review fixes (2026-12-07)
 
@@ -46,9 +46,25 @@ Also different: model and alias ids may contain `:`. `quota()` is empty for now 
 
 - With no Command Code account the provider publishes the old bridge's bundled list (`CommandCode-Bridge/internal/modelsnapshot/snapshot.json`, 55 models, byte-identical copy in `crates/providers/commandcode/src/snapshot.json`) through `Provider::static_catalog()`, so the dashboard card is not empty. Since round 6 (v0.1.14) client lists (`/p/commandcode/v1/models`, `/v1/models`) show a model only after it passed the health sweep, so they stay empty until an account exists and a check passes. Test `ob-server/tests/commandcode_e2e.rs::the_catalog_is_on_the_dashboard_before_any_account_exists`.
 - The first catalog sync from a real account replaces the snapshot on that same sync: the store remembers that the rows came from the static list (`settings['catalog.<provider>.source']`) and drops ids the account does not list. Account-to-account syncs keep the two-missed-syncs grace. Tests `ob-store/tests/store.rs::account_sync_replaces_static_snapshot_immediately_while_account_syncs_keep_grace` and `commandcode_e2e.rs::a_pasted_key_is_verified_seeds_models_and_serves_chat_with_the_old_bridge_headers` (whole API-key path: add by key, verify, seed models, chat with `Authorization: Bearer`, `X-Cli-Environment`, `X-Command-Code-Version`, `X-Session-Id`).
-- Command Code is API key only (`user_…`); the old bridge had no login flow and OneBridge has no `Loginer` for it.
+- Until v0.1.21 Command Code was API key only (`user_…`). Since v0.1.21 it also has a browser login; see "Login with Command Code".
 
 ## Latency and stability pass (round 5, 2026-12-08, v0.1.10)
 
-- Audit only, no code change: error bodies and the catalog read were already bounded by size and idle timeout, there is no login flow to race, and the catalog is not on the chat path (the router reads its in-memory copy).
+- Audit only, no code change: error bodies and the catalog read were already bounded by size and idle timeout, and the catalog is not on the chat path (the router reads its in-memory copy). (There was no login flow at the time; v0.1.21 added one.)
 - Live: no API key was configured at measurement time, so there is no live latency cell.
+
+## Login with Command Code (v0.1.21)
+
+`crates/providers/commandcode/src/login.rs` implements `Loginer` the way the Command Code CLI signs in.
+
+- Flow: the dashboard starts a login (`POST /api/admin/login/start`, provider `commandcode`). The provider binds `127.0.0.1` from port 5959 upward (20 tries, like the CLI) and opens `https://commandcode.ai/studio/auth/cli?callback=http://127.0.0.1:<port>/callback&state=<state>&mode=redirect` in the browser of the machine running OneBridge. When the dashboard runs on another device, the owner pastes the final callback URL back (`POST /api/admin/login/{id}/complete` with `{callback_url}`; `{redirect_url}` is still accepted).
+- State: 256-bit random, compared in constant time. A wrong state is 400 `login_state_mismatch` and the attempt stays open.
+- One callback per attempt: after a result or failure a second callback is 409 `login_finished`, and the local listener closes after the one accepted callback.
+- Lifetime 5 minutes (`login_ttl`); after it `complete` is `login_timeout` and the attempt shows `expired`. The dashboard can cancel (`DELETE /api/admin/login/{id}`), which closes the listener and the browser window it opened.
+- Errors: `error=access_denied` is `login_denied`; any other upstream error is `login_failed` with only a sanitised code. A key that is not `user_…` is `login_malformed`; a callback without `userId` is `login_identity_missing`.
+- Saving: the key goes through the same check as a pasted key (`check_credential`, then the catalog seeds `meta.models`). A rejected key finishes the login `failed` with `credential_rejected` and nothing is stored. The account identity is the upstream `userId`, so a second login of the same user replaces the key of the existing account instead of adding one, and keeps the owner's model selection. Re-login of a chosen account ("Sign in again") fails with `identity_mismatch` when the account belongs to another user than the one who signed in. An account saved from a pasted key has no user yet: its re-login binds it to the user who signed in, unless another account already holds that user (`identity_in_use`), so there is one account per user. A new login whose account name already belongs to another Command Code account (for example a pasted key) fails with `account_name_taken` and changes nothing.
+- The login state reports `identity` and `identity_bound` so the dashboard can say "Now signed in as <identity>".
+- Secrets: the key is stored only in the sealed secret column, never in meta, logs, events, error text or the callback page (`Cache-Control: no-store`, `Referrer-Policy: no-referrer`).
+- `GET /api/admin/capabilities` lists the providers with a login in `login_providers` (includes `commandcode`).
+
+Tests: `crates/providers/commandcode/tests/login.rs` (`remote_sign_in_uses_the_cli_url_and_a_pasted_callback_becomes_a_credential`, `local_sign_in_opens_the_url_and_takes_the_loopback_callback`, `a_callback_for_another_state_is_refused_and_the_attempt_stays_open`, `the_same_callback_is_accepted_once`, `a_denied_sign_in_fails_the_attempt`, `an_attempt_expires_after_its_ttl`, `a_callback_without_a_command_code_key_or_user_is_rejected_without_echoing_it`) and `crates/ob-server/tests/commandcode_e2e.rs` (`capabilities_list_commandcode_as_a_login_provider`, `a_command_code_login_is_verified_saved_and_a_second_login_of_the_same_user_replaces_the_key`, `a_login_whose_key_fails_the_check_saves_nothing_and_leaks_nothing`, `a_denied_command_code_login_ends_failed_without_an_account`, `a_re_login_of_a_pasted_json_account_keeps_models_and_plan_and_binds_the_user`, `a_re_login_of_a_pasted_bare_key_seeds_the_catalog`, `a_re_login_as_a_user_another_account_holds_is_refused`, `a_first_login_named_like_a_pasted_account_fails_clearly_without_a_duplicate`).

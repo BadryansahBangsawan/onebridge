@@ -34,6 +34,7 @@ use tower_http::{
 use tracing::Level;
 
 use crate::http_error::envelope;
+use crate::surface::egress;
 
 mod admin;
 mod auth;
@@ -44,10 +45,12 @@ mod handlers;
 pub mod health;
 mod http_error;
 mod jwt;
+mod latency;
 pub mod mcp;
 pub mod media;
 mod openai;
 pub mod peers;
+mod profile;
 pub(crate) mod stable;
 pub mod surface;
 mod ui;
@@ -291,6 +294,28 @@ fn build(ctx: Ctx) -> Router {
     let admin_private = Router::new()
         .route("/api/admin/capabilities", get(handlers::capabilities))
         .route(
+            "/api/admin/egress/routes",
+            get(egress::list_routes).post(egress::create_route),
+        )
+        .route(
+            "/api/admin/egress/routes/{id}",
+            axum::routing::patch(egress::patch_route).delete(egress::delete_route),
+        )
+        .route(
+            "/api/admin/egress/routes/{id}/test",
+            post(egress::test_route),
+        )
+        .route(
+            "/api/admin/egress/assignments",
+            get(egress::list_assignments),
+        )
+        .route(
+            "/api/admin/egress/assignments/{provider}",
+            put(egress::put_assignment),
+        )
+        .route("/api/admin/egress/tunnels", get(egress::list_tunnels))
+        .route("/api/admin/egress/tunnels/{id}", put(egress::put_tunnel))
+        .route(
             "/api/admin/settings/{key}",
             get(handlers::get_setting).put(handlers::put_setting),
         )
@@ -307,13 +332,21 @@ fn build(ctx: Ctx) -> Router {
         )
         .route(
             "/api/admin/providers/{id}",
-            axum::routing::patch(admin::patch_provider).delete(admin::delete_provider),
+            get(admin::get_provider)
+                .patch(admin::patch_provider)
+                .delete(admin::delete_provider),
         )
         .route(
             "/api/admin/providers/test-connection",
             post(admin::test_connection),
         )
         .route("/api/admin/providers/{id}/test", post(admin::test_provider))
+        .route(
+            "/api/admin/providers/{id}/avatar",
+            get(admin::get_avatar)
+                .put(admin::put_avatar)
+                .delete(admin::delete_avatar),
+        )
         .route("/api/admin/test-all", post(admin::test_all))
         .route(
             "/api/admin/accounts",
@@ -367,6 +400,7 @@ fn build(ctx: Ctx) -> Router {
         .route("/api/admin/requests/facets", get(admin::request_facets))
         .route("/api/admin/requests/{id}", get(admin::request_detail))
         .route("/api/admin/usage", get(admin::usage))
+        .route("/api/admin/stats/latency", get(admin::latency))
         .route("/api/admin/overview", get(admin::overview))
         .route("/api/admin/doctor", post(admin::doctor))
         .route("/api/admin/combos", get(admin::list_combos))

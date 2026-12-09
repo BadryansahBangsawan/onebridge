@@ -160,11 +160,11 @@ fn migrations_apply_once_and_file_modes_are_0600() {
         })
         .expect("count")
     };
-    assert_eq!(count(&db), 10);
+    assert_eq!(count(&db), 11);
 
     let (store, _) = open_store(dir.path());
     store.close().expect("close");
-    assert_eq!(count(&db), 10, "reopen must not re-apply migrations");
+    assert_eq!(count(&db), 11, "reopen must not re-apply migrations");
 }
 
 #[test]
@@ -1200,4 +1200,442 @@ fn remove_gone_models_tombstones_only_gone_rows() {
         "{states:?}"
     );
     assert_eq!(store.remove_gone_models(None).expect("bulk all"), 1);
+}
+
+/// Review fix 5: the latency query reads only the newest `TIMED_COMMIT_SCAN` events, so a
+/// provider filter that matches few rows never walks the whole events table.
+#[test]
+fn timed_commits_are_read_from_a_bounded_window_of_newest_events() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    store.close().expect("close");
+    let now = now_ms();
+    let mut conn = rusqlite::Connection::open(&db).expect("open db");
+    let tx = conn.transaction().expect("tx");
+    tx.execute(
+        "INSERT INTO events (ts, level, kind, provider, message, data)
+         VALUES (?1, 'info', 'request.commit', 'rare', '', '{\"route_ms\": 5, \"upstream_ms\": 4}')",
+        [now - 1_000_000],
+    )
+    .expect("old commit");
+    let newer = i64::from(ob_store::TIMED_COMMIT_SCAN) - 1;
+    for index in 0..newer {
+        tx.execute(
+            "INSERT INTO events (ts, level, kind, provider, message, data)
+             VALUES (?1, 'info', 'request.commit', 'busy', '', '{\"route_ms\": 1}')",
+            [now - 500_000 + index],
+        )
+        .expect("noise");
+    }
+    tx.commit().expect("commit");
+    drop(conn);
+
+    let (store, db) = open_store(dir.path());
+    let inside = store.recent_timed_commits(Some("rare"), 50).expect("query");
+    assert_eq!(
+        inside.len(),
+        1,
+        "the commit is the oldest row of the window"
+    );
+    store.close().expect("close");
+
+    let conn = rusqlite::Connection::open(&db).expect("open db");
+    conn.execute(
+        "INSERT INTO events (ts, level, kind, provider, message, data)
+         VALUES (?1, 'info', 'test', NULL, '', '{}')",
+        [now],
+    )
+    .expect("one more");
+    drop(conn);
+    let (store, _) = open_store(dir.path());
+    let outside = store.recent_timed_commits(Some("rare"), 50).expect("query");
+    assert!(
+        outside.is_empty(),
+        "one newer event pushes it out of the window"
+    );
+}
+
+// --- egress routes (v0.1.21) --------------------------------------------------------------
+
+#[test]
+fn egress_routes_are_crud_and_a_route_in_use_cannot_be_deleted() {
+    use ob_store::StoreError;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let direct = store.egress_route("direct").expect("direct route");
+    assert_eq!(direct.kind, "direct");
+
+    let route = store
+        .create_egress_route(
+            "Office",
+            "proxy",
+            Some("socks5h://owner:secret@127.0.0.1:1080"),
+        )
+        .expect("create");
+    assert_eq!(route.kind, "proxy");
+    assert_eq!(
+        route.proxy_url.as_deref(),
+        Some("socks5h://owner:secret@127.0.0.1:1080")
+    );
+
+    store
+        .set_egress_assignment("freepi", &route.id, "setting")
+        .expect("assign");
+    store
+        .upsert_account(account(
+            "freepi",
+            "one",
+            None,
+            "secret",
+            serde_json::json!({}),
+        ))
+        .expect("account");
+
+    let usage = store.egress_route_usage(&route.id).expect("usage");
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].provider, "freepi");
+    assert_eq!(usage[0].accounts, 1);
+
+    let error = store
+        .delete_egress_route(&route.id)
+        .expect_err("a route in use must not be deleted");
+    assert!(
+        matches!(error, StoreError::Conflict(_)),
+        "a route a provider uses must answer 409, got {error:?}"
+    );
+    assert!(store.delete_egress_route("direct").is_err());
+
+    let unused = store
+        .create_egress_route("Unused", "proxy", Some("http://127.0.0.1:9"))
+        .expect("create");
+    store
+        .delete_egress_route(&unused.id)
+        .expect("delete unused");
+    assert!(store.egress_route(&unused.id).is_err());
+
+    store
+        .update_egress_route(&route.id, Some("Renamed"), None)
+        .expect("rename");
+    assert_eq!(
+        store.egress_route(&route.id).expect("route").name,
+        "Renamed"
+    );
+}
+
+#[test]
+fn account_override_applies_to_the_next_load_and_clears_to_the_provider_route() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let provider_route = store
+        .create_egress_route("Provider", "proxy", Some("socks5h://127.0.0.1:1080"))
+        .expect("provider route");
+    let override_route = store
+        .create_egress_route("Account", "proxy", Some("socks5h://127.0.0.1:1090"))
+        .expect("override route");
+    store
+        .set_egress_assignment("freepi", &provider_route.id, "setting")
+        .expect("assign");
+    let id = store
+        .upsert_account(account(
+            "freepi",
+            "one",
+            None,
+            "secret",
+            serde_json::json!({}),
+        ))
+        .expect("account");
+
+    let proxy = |store: &Store| {
+        store
+            .load_accounts()
+            .expect("load")
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("account")
+            .proxy_url
+    };
+    assert_eq!(
+        proxy(&store).as_deref(),
+        Some("socks5h://127.0.0.1:1080"),
+        "the provider assignment is the default"
+    );
+
+    store
+        .set_account_egress_route(&id.0, Some(&override_route.id))
+        .expect("override");
+    assert_eq!(
+        proxy(&store).as_deref(),
+        Some("socks5h://127.0.0.1:1090"),
+        "no restart: the next load resolves the override"
+    );
+
+    store.set_account_egress_route(&id.0, None).expect("clear");
+    assert_eq!(
+        proxy(&store).as_deref(),
+        Some("socks5h://127.0.0.1:1080"),
+        "clearing the override falls back to the provider route"
+    );
+
+    // A direct assignment must not fall back to any stored proxy.
+    store
+        .set_egress_assignment("freepi", "direct", "setting")
+        .expect("direct");
+    assert_eq!(proxy(&store).as_deref(), Some("direct"));
+}
+
+#[test]
+fn legacy_egress_settings_and_account_proxies_migrate_once_and_old_rows_stay_readable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    store
+        .set_setting("egress", &serde_json::json!({"freepi": {}}))
+        .expect("setting");
+    store
+        .set_secret_setting(
+            "egress.freepi",
+            &secret("socks5h://owner:secret@127.0.0.1:1080"),
+        )
+        .expect("secret");
+    let mut new = account("freepi", "legacy", None, "secret", serde_json::json!({}));
+    new.proxy_url = Some("http://owner:secret@127.0.0.1:8080".to_string());
+    let id = store.upsert_account(new).expect("account");
+
+    let before = store
+        .list_accounts()
+        .expect("list")
+        .into_iter()
+        .find(|row| row.id == id)
+        .expect("row");
+    assert_eq!(before.egress_route, None);
+
+    let migrated = store.migrate_legacy_egress().expect("migrate");
+    assert_eq!(migrated, 2, "one setting route and one account proxy route");
+
+    let after = store
+        .list_accounts()
+        .expect("list")
+        .into_iter()
+        .find(|row| row.id == id)
+        .expect("row");
+    assert_eq!(
+        after.proxy_url.as_deref(),
+        Some("http://owner:secret@127.0.0.1:8080"),
+        "the legacy column stays so the previous binary keeps working"
+    );
+    let override_route = after.egress_route.expect("account override route");
+    assert!(store.egress_route(&override_route).is_ok());
+    assert!(store.egress_route("setting:freepi").is_ok());
+    let routes_after_first = store.egress_routes().expect("routes").len();
+
+    store
+        .update_egress_route("setting:freepi", Some("Office"), None)
+        .expect("rename the setting route");
+    let again = store.migrate_legacy_egress().expect("second migrate");
+    assert_eq!(again, 0, "the migration is recorded and runs once");
+    assert_eq!(
+        store.egress_routes().expect("routes").len(),
+        routes_after_first,
+        "the migration is idempotent"
+    );
+    assert_eq!(
+        store
+            .egress_route("setting:freepi")
+            .expect("setting route")
+            .name,
+        "Office",
+        "a later edit is not overwritten by the legacy setting on the next start"
+    );
+
+    // The account route wins over the provider setting route, and the URL resolves.
+    let effective = store
+        .load_accounts()
+        .expect("load")
+        .into_iter()
+        .find(|row| row.id == id)
+        .expect("account")
+        .proxy_url;
+    assert_eq!(
+        effective.as_deref(),
+        Some("http://owner:secret@127.0.0.1:8080")
+    );
+}
+
+#[test]
+fn environment_routes_are_read_only() {
+    use ob_store::StoreError;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let id = store
+        .sync_env_egress("antigravity", "socks5h://127.0.0.1:9050")
+        .expect("env route");
+    assert!(matches!(
+        store.update_egress_route(&id, Some("nope"), None),
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        store.delete_egress_route(&id),
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[test]
+fn an_accounts_own_proxy_beats_the_provider_assignment() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let route = store
+        .create_egress_route("Office", "proxy", Some("socks5h://127.0.0.1:1080"))
+        .expect("route");
+    store
+        .set_egress_assignment("freepi", &route.id, "setting")
+        .expect("assign");
+    let mut own = account("freepi", "own", None, "secret", serde_json::json!({}));
+    own.proxy_url = Some("http://127.0.0.1:8080".to_string());
+    let id = store.upsert_account(own).expect("account");
+    let proxy = |store: &Store| {
+        store
+            .load_accounts()
+            .expect("load")
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("account")
+            .proxy_url
+    };
+    assert_eq!(
+        proxy(&store).as_deref(),
+        Some("http://127.0.0.1:8080"),
+        "the account's own proxy wins over the provider assignment"
+    );
+
+    // Even an explicit direct assignment cannot override the account's own proxy.
+    store
+        .set_egress_assignment("freepi", "direct", "setting")
+        .expect("direct");
+    assert_eq!(
+        proxy(&store).as_deref(),
+        Some("http://127.0.0.1:8080"),
+        "precedence is account proxy, assignment, then direct"
+    );
+}
+
+#[test]
+fn an_env_route_disappears_when_its_variable_is_unset() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let referenced = store
+        .sync_env_egress("antigravity", "socks5h://127.0.0.1:9050")
+        .expect("env route");
+    let stale = store
+        .sync_env_egress("freepi", "socks5h://127.0.0.1:9051")
+        .expect("stale env route");
+    let kept = store
+        .sync_env_egress("gemini", "socks5h://127.0.0.1:9052")
+        .expect("kept env route");
+    let account_id = store
+        .upsert_account(account(
+            "freecode",
+            "one",
+            None,
+            "secret",
+            serde_json::json!({}),
+        ))
+        .expect("account");
+    store
+        .set_account_egress_route(&account_id.0, Some(&referenced))
+        .expect("override to the env route");
+
+    let removed = store
+        .remove_stale_env_egress(&["gemini".to_string()])
+        .expect("purge");
+    assert!(
+        removed >= 3,
+        "both unset providers go: two assignments and the unreferenced route"
+    );
+    assert!(
+        store.egress_route(&kept).is_ok(),
+        "a provider still set keeps its env route"
+    );
+    assert!(
+        store
+            .egress_assignments()
+            .expect("assignments")
+            .iter()
+            .all(|row| row.provider != "antigravity" && row.provider != "freepi"),
+        "an unset provider falls back to its setting or direct"
+    );
+    assert!(store.egress_route(&stale).is_err(), "the stale route goes");
+    assert!(
+        store.egress_route(&referenced).is_ok(),
+        "a route still named by an account override cannot be deleted"
+    );
+}
+
+#[test]
+fn a_tunnel_route_cannot_be_deleted_while_a_tunnel_uses_it() {
+    use ob_store::{EgressTunnelRow, StoreError};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    store
+        .upsert_egress_tunnel(&EgressTunnelRow {
+            id: "work".to_string(),
+            mode: "use".to_string(),
+            enabled: false,
+            ssh_host: "peer".to_string(),
+            remote_port: None,
+            local_port: Some(20194),
+            route_id: None,
+        })
+        .expect("tunnel");
+    let route = store.sync_tunnel_route("work", 20194).expect("route");
+    assert!(
+        matches!(
+            store.delete_egress_route(&route),
+            Err(StoreError::Conflict(_))
+        ),
+        "a tunnel still points at its route"
+    );
+}
+
+#[test]
+fn a_route_without_a_url_fails_closed_instead_of_going_direct() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    let route = store
+        .create_egress_route("Tunnel", "tunnel", Some("socks5h://127.0.0.1:20194"))
+        .expect("route");
+    store
+        .set_egress_assignment("freepi", &route.id, "setting")
+        .expect("assign");
+    let id = store
+        .upsert_account(account(
+            "freepi",
+            "one",
+            None,
+            "secret",
+            serde_json::json!({}),
+        ))
+        .expect("account");
+    let proxy = |store: &Store| {
+        store
+            .load_accounts()
+            .expect("load")
+            .into_iter()
+            .find(|row| row.id == id)
+            .expect("account")
+            .proxy_url
+    };
+    assert_eq!(proxy(&store).as_deref(), Some("socks5h://127.0.0.1:20194"));
+
+    // A route that lost its URL (cleared, or a row that will not unseal) must not fall
+    // through to a direct connection: the account fails the request instead.
+    store
+        .update_egress_route(&route.id, None, Some(None))
+        .expect("clear url");
+    assert_eq!(
+        proxy(&store).as_deref(),
+        Some(ob_store::MISSING_ROUTE_PROXY),
+        "an unusable route must fail closed, never go direct"
+    );
 }

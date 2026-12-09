@@ -6,6 +6,7 @@ import { formatContext, formatMs, kindLabel } from "../../lib/entities";
 import { formatPercent } from "../../lib/observe";
 import { modelsQuery, usageQuery } from "../../lib/queries";
 import { useOnce } from "../../lib/useOnce";
+import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
 import { Field, TextInput } from "../../ui/Fields";
@@ -80,6 +81,7 @@ function ProfileForm({
   onClose: () => void;
   onBusy: (busy: boolean) => void;
 }) {
+  const profileFor = useProviderProfiles();
   const qc = useQueryClient();
   const models = useQuery(modelsQuery);
   const usage = useQuery(usageQuery(30));
@@ -326,7 +328,12 @@ function ProfileForm({
               {previewPicks.map((c, i) => (
                 <li key={c.id} className="flex items-center gap-3 py-2.5">
                   <span className="w-3 shrink-0 text-[13px] font-semibold text-fg-3 num">{i + 1}</span>
-                  <ProviderLogo kind={c.provider} name={kindLabel(c.provider)} size={28} />
+                  <ProviderLogo
+                    kind={c.provider}
+                    name={kindLabel(c.provider)}
+                    profile={profileFor(c.provider)}
+                    size={28}
+                  />
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-[13.5px] font-semibold text-fg">{c.name}</p>
                     <p className="truncate text-xs text-fg-3 num">{c.meta}</p>

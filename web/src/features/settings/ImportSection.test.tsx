@@ -57,7 +57,8 @@ describe("ImportSection", () => {
     expect(await screen.findByText("gemini-stealth-bridge")).toBeTruthy();
     expect(screen.getByText(/2 accounts/)).toBeTruthy();
     expect(screen.getByText(/1 account/)).toBeTruthy();
-    expect(screen.getByText("Not found")).toBeTruthy();
+    expect(screen.queryByText("freecode-bridge")).toBeNull();
+    expect(screen.getByText(/1 other source was not found/i)).toBeTruthy();
 
     // Per-source import sends { sources: ["gsb"] }
     fireEvent.click(screen.getByRole("button", { name: "Import from gemini-stealth-bridge" }));

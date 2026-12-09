@@ -14,6 +14,7 @@ mod notify;
 mod r2;
 mod schedule;
 mod serve;
+mod tunnel;
 
 use std::process::ExitCode;
 

@@ -166,7 +166,6 @@ export function ModelsPage() {
   const tabs = providerTabs(scoped);
 
   const kept = useMemo(() => all.filter((m) => !m.removed), [all]);
-  const newCount = useMemo(() => kept.filter((m) => m.new).length, [kept]);
   const goneCount = useMemo(() => kept.filter((m) => m.gone).length, [kept]);
   const removedCount = all.length - kept.length;
   const stableCount = useMemo(() => kept.filter((m) => m.stable).length, [kept]);
@@ -258,22 +257,6 @@ export function ModelsPage() {
     testMutation.mutate({ modelId, account_id: opts?.account_id, prompt: opts?.prompt });
   }
 
-  const catalogBadgeParts = models.data
-    ? [
-        `${kept.length} synced`,
-        newCount > 0 ? `${newCount} new` : null,
-        goneCount > 0 ? `${goneCount} gone` : null,
-        removedCount > 0 ? `${removedCount} removed` : null,
-      ].filter(Boolean)
-    : [];
-
-  const headerBadge =
-    catalogBadgeParts.length > 0 ? (
-      <span className="inline-flex h-6 items-center rounded-full border border-line bg-panel-2 px-2.5 text-[12px] font-medium text-fg-2 num">
-        {catalogBadgeParts.join(" · ")}
-      </span>
-    ) : undefined;
-
   const headerActions = (
     <>
       <Button
@@ -331,7 +314,7 @@ export function ModelsPage() {
 
   return (
     <Page>
-      <PageHeader title="Models" badge={headerBadge} actions={headerActions} />
+      <PageHeader title="Models" actions={headerActions} />
 
       <Reveal className="mb-4 flex min-w-0 flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
         <div className="hidden min-w-0 sm:block">
@@ -668,6 +651,7 @@ export function ModelsPage() {
                           <ProviderLogo
                             kind={providerKind(m.provider)}
                             name={providerDisplay(m.provider)}
+                            profile={providerById.get(m.provider)?.profile}
                             size={32}
                           />
                           <div className="min-w-0 flex-1">

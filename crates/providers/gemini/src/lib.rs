@@ -423,9 +423,10 @@ impl GeminiProvider {
     }
 
     fn client(&self, account: &Account) -> Result<Client, ChatError> {
-        self.inner
-            .clients
-            .get_for_account(&account.id.0, account.proxy_url.as_deref())
+        self.inner.clients.get_for_account(
+            &account.id.0,
+            ob_core::http::proxy_from_account(account.proxy_url.as_deref()),
+        )
     }
 }
 
@@ -434,10 +435,10 @@ impl GeminiProvider {
     /// (PRD §7 account action). Saves the new credential through the sink and updates the
     /// provider's in-memory jar.
     pub async fn rotate_account(&self, account: &Account) -> Result<(), ChatError> {
-        let client = self
-            .inner
-            .clients
-            .get_for_account(&account.id.0, account.proxy_url.as_deref())?;
+        let client = self.inner.clients.get_for_account(
+            &account.id.0,
+            ob_core::http::proxy_from_account(account.proxy_url.as_deref()),
+        )?;
         let mut credential = Credential::from_account(account)?;
         let before = credential.jar.header();
         // A manual click must not be swallowed by the 60 s sentinel gate.
@@ -1141,6 +1142,39 @@ impl Provider for GeminiProvider {
 
     fn login(&self) -> Option<&dyn ob_core::provider::Loginer> {
         Some(self)
+    }
+
+    /// Catalogs differ per account (tier). An account whose known catalog lacks a model that
+    /// a sibling's catalog has cannot serve it, so the router does not queue a request on it
+    /// only to get a catalog miss back (v0.1.21: with the siblings cooling, that wait ended in
+    /// 429 `account_cooling` after 22.7 s on average on bbserver). Without a known catalog, or
+    /// when no account has the model, the account stays a candidate and the upstream answer
+    /// (404 `model_not_found`) is unchanged.
+    fn account_supports_model(&self, account: &Account, model: &str) -> bool {
+        let (wanted, _) = parse_model_request(model);
+        if wanted.is_empty() {
+            return true;
+        }
+        let accounts = self
+            .inner
+            .accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // `None` while the catalog is unknown, else whether it lists the model.
+        let lists = |state: &AccountState| -> Option<bool> {
+            let catalog = state.catalog.read().unwrap_or_else(|e| e.into_inner());
+            let (_, models) = catalog.as_ref().filter(|(_, models)| !models.is_empty())?;
+            Some(models.iter().any(|info| info.matches(&wanted)))
+        };
+        let Some(state) = accounts.get(&account.id) else {
+            return true;
+        };
+        if lists(state) != Some(false) {
+            return true;
+        }
+        !accounts
+            .iter()
+            .any(|(id, other)| id != &account.id && lists(other) == Some(true))
     }
 
     /// A paused, disabled or deleted account must never be rotated: two rotators on one

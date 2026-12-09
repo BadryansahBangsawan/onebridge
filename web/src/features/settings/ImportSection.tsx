@@ -4,6 +4,7 @@ import { useState } from "react";
 import { adminExtras, type ImportResult, importSourcesQuery } from "../../lib/adminExtras";
 import { kindLabel } from "../../lib/entities";
 import { useOnce } from "../../lib/useOnce";
+import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
 import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
@@ -27,7 +28,7 @@ function sourceKind(id: string): string {
 }
 
 function accountCountText(count: number): string {
-  return `${count} ${count === 1 ? "account" : "accounts"}`;
+  return `${count} ${count === 1 ? "account" : "accounts"} found`;
 }
 
 function importSummary(result: ImportResult): string {
@@ -70,12 +71,14 @@ export function ImportSection() {
 
   const sources = sourcesQuery.data?.sources ?? [];
   const foundSources = sources.filter((s) => s.found);
+  const missingCount = sources.length - foundSources.length;
+  const profileFor = useProviderProfiles();
 
   return (
     <Section
       id="import"
       title="Import from old bridges"
-      description="Reads their data folders on this machine. Source files are never modified."
+      description="Copies accounts in. The old files are never changed."
       headerAction={
         foundSources.length > 0 ? (
           <Button
@@ -91,7 +94,7 @@ export function ImportSection() {
         ) : undefined
       }
     >
-      {sourcesQuery.isPending && <Skeleton className="h-44" />}
+      {sourcesQuery.isPending && <Skeleton className="h-32" />}
       {sourcesQuery.isError && (
         <LoadError
           error={sourcesQuery.error}
@@ -107,63 +110,64 @@ export function ImportSection() {
       )}
 
       {sourcesQuery.data && sources.length > 0 && (
-        <div className="flex flex-col gap-3">
-          {foundSources.length === 0 && (
-            <p className="rounded-xl border border-line bg-panel-2 px-3 py-2 text-xs text-fg-3">
+        <div className="-mx-5 -mb-5 divide-y divide-line border-t border-line sm:-mx-[22px] sm:-mb-[22px]">
+          {foundSources.length === 0 ? (
+            <p className="px-5 py-3.5 text-xs text-fg-3 sm:px-[22px]">
               No old bridge folders found on this host.
+            </p>
+          ) : (
+            <ul className="divide-y divide-line" aria-label="Import sources">
+              {foundSources.map((src) => {
+                const label = sourceLabel(src.id);
+                const kind = sourceKind(src.id);
+                const busyThis = runImport.isPending && activeTarget === src.id;
+                return (
+                  <li
+                    key={src.id}
+                    className="flex items-center justify-between gap-3 px-5 py-3.5 sm:px-[22px]"
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <ProviderLogo kind={kind} name={label} profile={profileFor(kind)} size={28} />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-[13.5px] font-medium text-fg">{label}</p>
+                        <p className="mt-0.5 truncate text-xs text-fg-3 num" title={src.path}>
+                          {accountCountText(src.accounts)}
+                        </p>
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      aria-label={`Import from ${label}`}
+                      onClick={() => startImport(src.id)}
+                      disabled={runImport.isPending}
+                      busy={busyThis}
+                    >
+                      {busyThis ? "Importing…" : "Import"}
+                    </Button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          {missingCount > 0 && foundSources.length > 0 && (
+            <p className="px-5 py-3 text-xs text-fg-4 sm:px-[22px]">
+              {missingCount} {missingCount === 1 ? "other source was" : "other sources were"} not found on
+              this host.
             </p>
           )}
 
-          <ul className="flex flex-col gap-2" aria-label="Import sources">
-            {sources.map((src) => {
-              const label = sourceLabel(src.id);
-              const kind = sourceKind(src.id);
-              const busyThis = runImport.isPending && activeTarget === src.id;
-              return (
-                <li
-                  key={src.id}
-                  className={`flex items-center justify-between gap-3 rounded-[13px] border border-line bg-panel-2 px-3 py-2.5 ${
-                    src.found ? "" : "opacity-60"
-                  }`}
-                >
-                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                    <ProviderLogo kind={kind} name={label} size={28} />
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-[13px] font-medium text-fg">{label}</p>
-                      <p className="truncate text-[11.5px] text-fg-3 num" title={src.path}>
-                        {src.found ? `${accountCountText(src.accounts)} · ${src.path}` : src.path}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="shrink-0">
-                    {src.found ? (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        aria-label={`Import from ${label}`}
-                        onClick={() => startImport(src.id)}
-                        disabled={runImport.isPending}
-                        busy={busyThis}
-                      >
-                        {busyThis ? "Importing…" : "Import"}
-                      </Button>
-                    ) : (
-                      <span className="text-xs text-fg-4">Not found</span>
-                    )}
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-
           {runImport.isError && (
-            <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-xs text-bad">
-              {errorText(runImport.error)}
-            </p>
+            <div className="px-5 py-3 sm:px-[22px]">
+              <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-xs text-bad">
+                {errorText(runImport.error)}
+              </p>
+            </div>
           )}
 
           {result && (
-            <div className="flex flex-col gap-2 border-t border-line pt-3">
+            <div className="flex flex-col gap-2 px-5 py-3.5 sm:px-[22px]">
               <p role="status" className="text-xs font-medium text-fg-2">
                 {importSummary(result)}
               </p>
@@ -175,7 +179,12 @@ export function ImportSection() {
                       className="flex items-center justify-between gap-2 rounded-[10px] bg-panel-2 px-2.5 py-2 text-xs"
                     >
                       <span className="flex min-w-0 items-center gap-2">
-                        <ProviderLogo kind={item.provider} name={kindLabel(item.provider)} size={20} />
+                        <ProviderLogo
+                          kind={item.provider}
+                          name={kindLabel(item.provider)}
+                          profile={profileFor(item.provider)}
+                          size={20}
+                        />
                         <span className="truncate font-medium text-fg">{item.name}</span>
                         <span className="shrink-0 text-fg-3">{kindLabel(item.provider)}</span>
                       </span>
