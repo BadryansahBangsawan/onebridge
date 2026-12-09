@@ -7921,6 +7921,104 @@ async fn the_latency_split_takes_medians_of_the_last_commits() {
     );
 }
 
+/// An RPM of 0 means "no limit": the server stores and reports it as `null`, whether it
+/// arrives in a PATCH or is read from a stored setting, and the provider keeps serving.
+#[tokio::test]
+async fn provider_rpm_zero_means_no_limit() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            settings: vec![("provider.fake.gates", json!({"rpm": 0}))],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, value) =
+        admin_call(&harness, Method::GET, "/api/admin/providers/fake", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["gates"]["rpm"], Value::Null, "{value}");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/providers/fake",
+        Some(&json!({"gates": {"rpm": 5}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["gates"]["rpm"], 5, "{value}");
+    let (status, value) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/providers/fake",
+        Some(&json!({"gates": {"rpm": 0}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["gates"]["rpm"], Value::Null, "{value}");
+
+    for _ in 0..3 {
+        let req = authorized(
+            json_request(
+                Method::POST,
+                "/p/fake/v1/chat/completions",
+                &chat_body("model", false, false),
+            ),
+            &harness.token,
+        );
+        let (status, _, body) = call(&harness.router, req).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+}
+
+/// An instance's RPM limit is cleared by `rpm: null` or `rpm: 0`, the values the Configure
+/// dialog sends for "no limit".
+#[tokio::test]
+async fn an_instance_rpm_limit_clears_with_null_or_zero() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let create = json!({
+        "id": "nexa",
+        "base_url": "https://nexa.example/v1",
+        "auth": "bearer",
+        // Not a real key: a placeholder long enough to pass the non-empty check.
+        "secret": "x".repeat(16),
+        "model_source": "static",
+        "models": ["inst-model"],
+    });
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers",
+        Some(&create),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+
+    for clear in [json!(null), json!(0)] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::PATCH,
+            "/api/admin/providers/nexa",
+            Some(&json!({"gates": {"rpm": 30}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["gates"]["rpm"], 30, "{value}");
+        let (status, value) = admin_call(
+            &harness,
+            Method::PATCH,
+            "/api/admin/providers/nexa",
+            Some(&json!({"gates": {"rpm": clear}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["gates"]["rpm"], Value::Null, "rpm {clear}: {value}");
+    }
+}
+
 /// Review fix 6: a PATCH that answers 400 saves none of its fields, whichever field is wrong.
 #[tokio::test]
 async fn a_refused_provider_patch_saves_nothing() {

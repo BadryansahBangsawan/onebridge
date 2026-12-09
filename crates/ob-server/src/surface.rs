@@ -548,7 +548,9 @@ impl Surface {
                     inner: Arc::clone(&entry.provider),
                     events: Arc::clone(&self.inner.events),
                 }));
-                if let Some(rpm) = entry.row.rpm
+                // A stored RPM of 0 is "no limit", the same as none.
+                let row_rpm = entry.row.rpm.filter(|rpm| *rpm > 0);
+                if let Some(rpm) = row_rpm
                     && let Some(concurrency) = entry.row.concurrency
                 {
                     let mut policy = config.policy_for(entry.provider.id());
@@ -558,7 +560,7 @@ impl Surface {
                     config
                         .providers
                         .insert(entry.provider.id().to_string(), policy);
-                } else if let Some(rpm) = entry.row.rpm {
+                } else if let Some(rpm) = row_rpm {
                     let mut policy = config.policy_for(entry.provider.id());
                     policy.rpm = Some(rpm);
                     policy.passthrough = entry.row.mode != "strict";
@@ -1329,7 +1331,7 @@ impl Surface {
             .iter()
             .find(|entry| entry.provider.id() == id)
         {
-            if let Some(rpm) = entry.row.rpm {
+            if let Some(rpm) = entry.row.rpm.filter(|rpm| *rpm > 0) {
                 policy.rpm = Some(rpm);
             }
             if let Some(concurrency) = entry.row.concurrency {
@@ -1605,6 +1607,12 @@ impl Surface {
                     .store
                     .set_setting(&format!("provider.{id}.strategy"), &json!(strategy))?;
             }
+            // `rpm: null` or `0` clears the instance's limit; a missing key keeps it.
+            let patched_rpm = body
+                .gates
+                .as_ref()
+                .and_then(|gates| gates.get("rpm"))
+                .and_then(gate_rpm);
             let stored = NewProviderInstance {
                 id: row.id.clone(),
                 kind: row.kind.clone(),
@@ -1617,13 +1625,7 @@ impl Surface {
                 models: row.models.clone(),
                 mode: row.mode.clone(),
                 egress: row.egress.clone(),
-                rpm: body
-                    .gates
-                    .as_ref()
-                    .and_then(|gates| gates.get("rpm"))
-                    .and_then(Value::as_u64)
-                    .map(|value| value as u32)
-                    .or(row.rpm),
+                rpm: patched_rpm.unwrap_or(row.rpm),
                 concurrency: body
                     .gates
                     .as_ref()
@@ -1635,13 +1637,7 @@ impl Surface {
                 display: row.display.clone(),
             };
             self.inner.store.upsert_provider_instance(stored)?;
-            row.rpm = body
-                .gates
-                .as_ref()
-                .and_then(|gates| gates.get("rpm"))
-                .and_then(Value::as_u64)
-                .map(|value| value as u32)
-                .or(row.rpm);
+            row.rpm = patched_rpm.unwrap_or(row.rpm);
             row.concurrency = body
                 .gates
                 .as_ref()
@@ -6297,13 +6293,21 @@ fn parse_strategy(value: &str) -> Option<Strategy> {
     }
 }
 
+/// A gates `rpm` value read from a PATCH or a stored setting: `Some(None)` for "no limit"
+/// (`null` or `0`), `Some(Some(n))` for a limit, `None` when it is not a usable value.
+fn gate_rpm(value: &Value) -> Option<Option<u32>> {
+    match value {
+        Value::Null => Some(None),
+        Value::Number(number) => number
+            .as_u64()
+            .map(|value| Some(value as u32).filter(|rpm| *rpm > 0)),
+        _ => None,
+    }
+}
+
 fn apply_gates(policy: &mut ob_router::ProviderPolicy, gates: &serde_json::Map<String, Value>) {
-    if let Some(rpm) = gates.get("rpm") {
-        policy.rpm = match rpm {
-            Value::Null => None,
-            Value::Number(number) => number.as_u64().map(|value| value as u32),
-            _ => policy.rpm,
-        };
+    if let Some(rpm) = gates.get("rpm").and_then(gate_rpm) {
+        policy.rpm = rpm;
     }
     if let Some(concurrency) = gates.get("concurrency").and_then(Value::as_u64) {
         policy.concurrency = concurrency.max(1) as usize;
