@@ -15,7 +15,14 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { type Account, ApiError, api, type LoginStart, type NewAccount } from "../../lib/api";
+import {
+  type Account,
+  ApiError,
+  api,
+  type LoginStart,
+  type NewAccount,
+  type ProviderProfile,
+} from "../../lib/api";
 import { accountSecondary, accountTitle, kindLabel } from "../../lib/entities";
 import { isLoginFlowKind, providerKindFor } from "../../lib/providerHealth";
 import { loginPollQuery, peersQuery, providersQuery } from "../../lib/queries";
@@ -50,6 +57,7 @@ interface ProviderChoice {
   id: string;
   kind: string;
   label: string;
+  profile?: ProviderProfile | null;
   accentBorder: string;
   accentBg: string;
   accentIcon: string;
@@ -115,11 +123,14 @@ function browserLoginFor(kind: string, browserLogin: boolean): boolean {
   return browserLogin || kind === "antigravity";
 }
 
-function defaultMethodFor(providerId: string, browserLogin: boolean): Method {
+function defaultMethodFor(providerId: string, browserLogin: boolean, commandcodeLogin = false): Method {
   if (providerId === "gemini" || providerId === "antigravity") {
     return browserLoginFor(providerId, browserLogin) ? "browser" : "paste";
   }
   if (providerId === "freepi" || providerId === "freecode") {
+    return "login";
+  }
+  if (providerId === "commandcode" && commandcodeLogin) {
     return "login";
   }
   return "apikey";
@@ -142,6 +153,7 @@ export function AddAccountDialog({
 }) {
   const qc = useQueryClient();
   const { caps, host } = useShell();
+  const commandcodeLoginEnabled = Boolean(caps.login_providers?.includes("commandcode"));
   const isRelogin = reloginAccount !== null;
   const viewingPeer = Boolean(host?.isPeer);
   const providers = useQuery({ ...providersQuery, enabled: open });
@@ -149,18 +161,20 @@ export function AddAccountDialog({
   const peerList = viewingPeer || isRelogin ? [] : (peers.data ?? []);
 
   const { builtinChoices, compatChoices } = useMemo(() => {
+    const byId = new Map((providers.data ?? []).map((p) => [p.id, p]));
     const builtinIds = new Set(
       (providers.data ?? []).filter((p) => p.kind !== "openai-compat").map((p) => p.id),
     );
     const builtins = BUILTIN_CHOICES.filter((c) =>
       providers.data ? builtinIds.has(c.id) : DEFAULT_ENABLED_BUILTINS.has(c.id),
-    );
+    ).map((c) => ({ ...c, profile: byId.get(c.id)?.profile ?? null }));
     const compat: ProviderChoice[] = (providers.data ?? [])
       .filter((p) => p.kind === "openai-compat")
       .map((p) => ({
         id: p.id,
         kind: p.kind,
         label: p.display || p.id,
+        profile: p.profile ?? null,
         accentBorder: "border-[1.5px] border-lime",
         accentBg: "bg-olive-tint",
         accentIcon: "bg-lime/12 text-lime",
@@ -186,7 +200,7 @@ export function AddAccountDialog({
   const initialId = reloginAccount?.provider || initialProvider || "gemini";
   const [provider, setProvider] = useState(initialId);
   const [method, setMethod] = useState<Method>(() =>
-    defaultMethodFor(resolveKind(initialId), caps.browser_login),
+    defaultMethodFor(resolveKind(initialId), caps.browser_login, commandcodeLoginEnabled),
   );
   const [name, setName] = useState(reloginAccount?.name ?? "");
   const [group, setGroup] = useState(reloginAccount?.group ?? "");
@@ -263,7 +277,7 @@ export function AddAccountDialog({
   function resetForm(target: string, relogin: Account | null = null) {
     const nextId = relogin?.provider || target;
     setProvider(nextId);
-    setMethod(defaultMethodFor(resolveKind(nextId), caps.browser_login));
+    setMethod(defaultMethodFor(resolveKind(nextId), caps.browser_login, commandcodeLoginEnabled));
     setName(relogin?.name ?? "");
     setGroup(relogin?.group ?? "");
     setLabel(relogin?.label ?? "");
@@ -300,16 +314,19 @@ export function AddAccountDialog({
     if (!open || session) return;
     const isGoogleKind = selectedKind === "gemini" || selectedKind === "antigravity";
     const isFlowKind = selectedKind === "freepi" || selectedKind === "freecode";
+    const isCommandCodeLogin = selectedKind === "commandcode" && commandcodeLoginEnabled;
     if (isGoogleKind && method === "browser" && !browserLoginFor(selectedKind, caps.browser_login)) {
       setMethod("paste");
-    } else if (!isGoogleKind && !isFlowKind && method !== "apikey") {
+    } else if (isCommandCodeLogin && method !== "login" && method !== "apikey") {
+      setMethod("login");
+    } else if (!isGoogleKind && !isFlowKind && !isCommandCodeLogin && method !== "apikey") {
       setMethod("apikey");
     }
-  }, [caps.browser_login, method, open, selectedKind, session]);
+  }, [caps.browser_login, commandcodeLoginEnabled, method, open, selectedKind, session]);
 
   function selectProvider(next: string) {
     setProvider(next);
-    setMethod(defaultMethodFor(resolveKind(next), caps.browser_login));
+    setMethod(defaultMethodFor(resolveKind(next), caps.browser_login, commandcodeLoginEnabled));
     setTouched(false);
     setKeyBlurred(false);
     setLoginNotice(null);
@@ -342,7 +359,8 @@ export function AddAccountDialog({
   const choice = allChoices.find((c) => c.id === provider) ?? DEFAULT_CHOICE;
   const isGoogle = selectedKind === "gemini" || selectedKind === "antigravity";
   const isFlow = selectedKind === "freepi" || selectedKind === "freecode";
-  const isKey = !isGoogle && !isFlow;
+  const isCommandCodeWithLogin = selectedKind === "commandcode" && commandcodeLoginEnabled;
+  const isKey = !isGoogle && !isFlow && !isCommandCodeWithLogin;
   const canBrowser = browserLoginFor(selectedKind, caps.browser_login);
   /** No Chrome on this host: Google opens in a new tab here and the address comes back by paste. */
   const remoteGoogle = canBrowser && !caps.browser_login;
@@ -482,7 +500,11 @@ export function AddAccountDialog({
         ) : method === "login" ? (
           <>
             <ExternalLink size={15} />
-            {startLogin.isPending ? "Starting…" : `Sign in to ${kindLabel(provider)}`}
+            {startLogin.isPending
+              ? "Starting…"
+              : selectedKind === "commandcode"
+                ? "Login with Command Code"
+                : `Sign in to ${kindLabel(provider)}`}
           </>
         ) : createAccount.isPending ? (
           "Checking…"
@@ -526,7 +548,7 @@ export function AddAccountDialog({
                         : "border-line bg-panel-2/60 opacity-50"
                     }`}
                   >
-                    <ProviderLogo kind={item.kind} name={item.label} size={28} />
+                    <ProviderLogo kind={item.kind} name={item.label} profile={item.profile} size={28} />
                     <span
                       className={`max-w-full truncate text-[11px] ${active ? "font-semibold text-fg" : "text-fg-3"}`}
                     >
@@ -539,6 +561,7 @@ export function AddAccountDialog({
           )}
           <SessionStep
             start={session}
+            browserLogin={caps.browser_login}
             targetHostName={hostNameFor(session.target_peer ?? (targetPeer || null))}
             isPeerTarget={Boolean(session.target_peer ?? targetPeer)}
             reloginLabel={reloginAccount ? accountTitle(reloginAccount) : null}
@@ -559,6 +582,7 @@ export function AddAccountDialog({
               });
               finishAndClose();
             }}
+            onInvalidate={invalidate}
           />
         </div>
       ) : (
@@ -589,7 +613,7 @@ export function AddAccountDialog({
                         : "border-line-2 bg-panel-2 hover:border-line-3"
                     }`}
                   >
-                    <ProviderLogo kind={item.kind} name={item.label} size={30} />
+                    <ProviderLogo kind={item.kind} name={item.label} profile={item.profile} size={30} />
                     <span
                       className={`max-w-full truncate text-[11.5px] tracking-[-0.01em] ${
                         active ? "font-semibold text-fg" : "font-medium text-fg-2"
@@ -623,7 +647,7 @@ export function AddAccountDialog({
                         : "border-line-2 bg-panel-2 text-fg-2 hover:border-line-3"
                     }`}
                   >
-                    <ProviderLogo kind={item.kind} name={item.label} size={18} />
+                    <ProviderLogo kind={item.kind} name={item.label} profile={item.profile} size={18} />
                     {item.label}
                   </button>
                 );
@@ -706,6 +730,38 @@ export function AddAccountDialog({
                   review.
                 </p>
               )}
+            </fieldset>
+          )}
+
+          {isCommandCodeWithLogin && (
+            <fieldset className="m-0 flex flex-col gap-2.5 border-0 p-0" aria-label="Sign-in method">
+              <MethodCard
+                selected={method === "login"}
+                onSelect={() => selectMethod("login")}
+                accentBorder={choice.accentBorder}
+                accentBg={choice.accentBg}
+                accentIcon={choice.accentIcon}
+                accentRadio={choice.accentRadio}
+                icon={<ExternalLink size={18} />}
+                title="Login with Command Code"
+                badge="Recommended"
+                description={
+                  caps.browser_login
+                    ? "Sign in on commandcode.ai in your browser. If an account for the same user already exists, its key is replaced."
+                    : "Sign in on commandcode.ai in any browser, then paste the address it lands on."
+                }
+              />
+              <MethodCard
+                selected={method === "apikey"}
+                onSelect={() => selectMethod("apikey")}
+                accentBorder={choice.accentBorder}
+                accentBg={choice.accentBg}
+                accentIcon={choice.accentIcon}
+                accentRadio={choice.accentRadio}
+                icon={<KeyRound size={18} />}
+                title="API key"
+                description="Keys start with user_. Paste one from commandcode.ai."
+              />
             </fieldset>
           )}
 
@@ -880,6 +936,33 @@ export function AddAccountDialog({
             >
               <p className="font-semibold">{loginNotice.title}</p>
               <p className="mt-0.5 text-xs opacity-90">{loginNotice.detail}</p>
+              {isCommandCodeWithLogin && loginNotice.state !== "cancelled" && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      setLoginNotice(null);
+                      setMethod("login");
+                      void launchFlow();
+                    }}
+                    disabled={busy}
+                  >
+                    Try again
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setLoginNotice(null);
+                      setMethod("apikey");
+                      requestAnimationFrame(() => keyInputRef.current?.focus());
+                    }}
+                  >
+                    Paste API key instead
+                  </Button>
+                </div>
+              )}
             </div>
           )}
 
@@ -997,27 +1080,60 @@ function MethodCard({
   );
 }
 
+function formatRedirectError(err: unknown): string {
+  if (err instanceof ApiError) {
+    const code = err.code.toLowerCase();
+    if (code === "login_finished") {
+      return "This sign-in was already completed. Close this dialog or start a new sign-in.";
+    }
+    if (code === "login_expired" || code === "expired" || /expired/i.test(err.message)) {
+      return "This sign-in attempt expired. Start again to get a fresh link.";
+    }
+    if (
+      code === "login_denied" ||
+      code === "denied" ||
+      code === "access_denied" ||
+      /denied/i.test(err.message)
+    ) {
+      return "Sign-in was denied. Start again if you want to try once more.";
+    }
+    if (code === "credential_rejected") {
+      return "Command Code rejected that API key. Try signing in again or paste an API key instead.";
+    }
+    if (code.includes("state") || /state/i.test(err.message)) {
+      return "That address is from an older sign-in attempt. Open the current sign-in link and paste the new address.";
+    }
+  }
+  return errorText(err);
+}
+
 function SessionStep({
   start,
+  browserLogin,
   targetHostName,
   isPeerTarget,
   reloginLabel,
   onEnd,
   onDone,
+  onInvalidate,
 }: {
   start: LoginStart;
+  browserLogin: boolean;
   targetHostName: string;
   isPeerTarget: boolean;
   reloginLabel: string | null;
   onEnd: (notice: LoginNotice) => void;
   onDone: (targetPeer: string | null) => void;
+  onInvalidate: () => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
   const [cancelling, setCancelling] = useState(false);
+  const [donePeer, setDonePeer] = useState<string | null | undefined>(undefined);
   const finished = useRef(false);
+  const isCommandCode = start.provider === "commandcode";
   const poll = useQuery({
     ...loginPollQuery(start.id, start.interval_ms),
-    enabled: !cancelling,
+    enabled: !cancelling && donePeer === undefined,
   });
   const state = poll.data?.state ?? "pending";
 
@@ -1031,7 +1147,13 @@ function SessionStep({
     if (finished.current) return;
     if (state === "done") {
       finished.current = true;
-      onDone(poll.data?.target_peer ?? start.target_peer ?? null);
+      const peer = poll.data?.target_peer ?? start.target_peer ?? null;
+      if (isCommandCode) {
+        onInvalidate();
+        setDonePeer(peer);
+      } else {
+        onDone(peer);
+      }
       return;
     }
     if (state === "failed" || state === "expired" || state === "cancelled") {
@@ -1045,11 +1167,21 @@ function SessionStep({
             ? "Sign-in was cancelled"
             : errCode === "identity_mismatch"
               ? "Different account signed in"
-              : errCode === "peer_unreachable"
-                ? `Could not reach ${targetHostName}`
-                : errCode === "peer_rejected"
-                  ? `${targetHostName} rejected the credentials`
-                  : "Sign-in failed";
+              : errCode === "state_mismatch"
+                ? "Sign-in link is from an older attempt"
+                : errCode === "login_denied" || errCode === "denied" || errCode === "access_denied"
+                  ? "Sign-in was denied"
+                  : errCode === "login_expired"
+                    ? "This attempt expired"
+                    : errCode === "login_finished"
+                      ? "Sign-in already completed"
+                      : errCode === "credential_rejected"
+                        ? "API key rejected"
+                        : errCode === "peer_unreachable"
+                          ? `Could not reach ${targetHostName}`
+                          : errCode === "peer_rejected"
+                            ? `${targetHostName} rejected the credentials`
+                            : "Sign-in failed";
       const mismatchSuffix = "Nothing was changed — sign in with the same account and try again.";
       const detail =
         errCode === "identity_mismatch"
@@ -1059,19 +1191,28 @@ function SessionStep({
               : `${errMessage} ${mismatchSuffix}`
             : `The account you signed in with does not match ${reloginLabel ?? "this account"}. ${mismatchSuffix}`
           : (errMessage ??
-            (state === "expired"
+            (state === "expired" || errCode === "login_expired"
               ? "The code or link timed out. Your details were kept — start again to get a fresh one."
               : state === "cancelled"
                 ? "Your details were kept. Start again whenever you're ready."
-                : errCode === "peer_unreachable"
-                  ? `Check that ${targetHostName} is online in Settings → Peers and try again.`
-                  : errCode === "peer_rejected"
-                    ? "Try setting a Proxy URL under Proxy and egress, then start again."
-                    : "Start again to get a new code or link."));
+                : errCode === "state_mismatch"
+                  ? "Open the latest sign-in link instead of an older tab."
+                  : errCode === "login_denied" || errCode === "denied" || errCode === "access_denied"
+                    ? "Access was denied on the sign-in page. Try again or paste an API key instead."
+                    : errCode === "login_finished"
+                      ? "This sign-in was already completed. Start again if you need a new attempt."
+                      : errCode === "credential_rejected"
+                        ? "Command Code rejected the key. Try again or paste an API key instead."
+                        : errCode === "peer_unreachable"
+                          ? `Check that ${targetHostName} is online in Settings → Peers and try again.`
+                          : errCode === "peer_rejected"
+                            ? "Try setting a Proxy URL under Proxy and egress, then start again."
+                            : "Start again to get a new code or link."));
       onEnd({ state, title, detail, openProxy: errCode === "peer_rejected" });
     }
   }, [
     state,
+    isCommandCode,
     poll.data?.error?.code,
     poll.data?.error?.message,
     poll.data?.target_peer,
@@ -1080,6 +1221,7 @@ function SessionStep({
     reloginLabel,
     onDone,
     onEnd,
+    onInvalidate,
   ]);
 
   const cancelAttempt = useOnce(async () => {
@@ -1100,16 +1242,47 @@ function SessionStep({
     }
   });
 
+  if (donePeer !== undefined) {
+    return (
+      <div className="flex flex-col gap-4">
+        <div
+          role="status"
+          className="flex flex-col gap-2 rounded-2xl border border-ok/30 bg-ok/10 p-4 text-fg"
+        >
+          <div className="flex items-center gap-2 text-ok">
+            <Check size={16} />
+            <h3 className="text-[15px] font-semibold">Account added</h3>
+          </div>
+          <p className="text-[13px] leading-relaxed text-fg-2">
+            Command Code is ready on <span className="font-semibold text-fg">{targetHostName}</span>. If this
+            user already had an account on OneBridge, its existing API key was replaced.
+          </p>
+        </div>
+        <div className="flex justify-end">
+          <Button
+            variant="primary"
+            onClick={() => onDone(donePeer)}
+            className="h-10 rounded-[12px] px-4 text-sm"
+          >
+            Done
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   const pollGone = poll.error instanceof ApiError && poll.error.status === 404;
   const pollSec = Math.max(1, Math.round((start.interval_ms || 2000) / 1000));
   const waitingHeading =
     start.provider === "freepi"
       ? "Sign in with GitHub · Waiting"
-      : start.flow === "popup"
-        ? "Isolated browser · Waiting"
-        : start.flow === "redirect"
-          ? "Login with Google · Waiting"
-          : "Device code sign-in · Waiting";
+      : start.provider === "commandcode"
+        ? "Login with Command Code · Waiting"
+        : start.flow === "popup"
+          ? "Isolated browser · Waiting"
+          : start.flow === "redirect"
+            ? "Login with Google · Waiting"
+            : "Device code sign-in · Waiting";
   const primaryCode = start.flow === "device_code" ? start.user_code : start.confirm_code;
   const primaryUrl = start.flow === "device_code" ? start.verification_url : start.connect_url;
 
@@ -1134,7 +1307,12 @@ function SessionStep({
         </div>
 
         {start.flow === "redirect" ? (
-          <RedirectStep loginId={start.id} authUrl={start.auth_url ?? ""} />
+          <RedirectStep
+            loginId={start.id}
+            provider={start.provider}
+            authUrl={start.auth_url ?? ""}
+            showPaste={!browserLogin || start.provider !== "commandcode"}
+          />
         ) : start.flow === "popup" ? (
           <div className="flex flex-col gap-1.5 rounded-xl border border-line-2 bg-well px-4 py-3">
             <p className="text-[13px] leading-relaxed text-fg-2">
@@ -1249,9 +1427,20 @@ function SessionStep({
   );
 }
 
-/** Google sign-in on a host without its own browser: open the consent link anywhere, then
- * paste back the loopback address Google redirects to. The poll above finishes the dialog. */
-function RedirectStep({ loginId, authUrl }: { loginId: string; authUrl: string }) {
+/** Redirect sign-in (Antigravity Google or Command Code): open the sign-in link, and on a
+ * headless host paste back the loopback callback address so OneBridge can finish the exchange. */
+function RedirectStep({
+  loginId,
+  provider,
+  authUrl,
+  showPaste,
+}: {
+  loginId: string;
+  provider: string;
+  authUrl: string;
+  showPaste: boolean;
+}) {
+  const isCommandCode = provider === "commandcode";
   const [pasted, setPasted] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
@@ -1262,13 +1451,18 @@ function RedirectStep({ loginId, authUrl }: { loginId: string; authUrl: string }
       setError(null);
       setSent(true);
     },
-    onError: (err) => setError(errorText(err)),
+    onError: (err) => setError(formatRedirectError(err)),
   });
   const send = useOnce(async () => {
     const address = pasted.trim();
-    if (!/^https?:\/\/(127\.0\.0\.1|localhost)[:/]/i.test(address) || !/[?&](code|error)=/.test(address)) {
+    const hasCallbackParam = isCommandCode
+      ? /[?&](apiKey|error)=/.test(address)
+      : /[?&](code|error)=/.test(address);
+    if (!/^https?:\/\/(127\.0\.0\.1|localhost)[:/]/i.test(address) || !hasCallbackParam) {
       setError(
-        "Paste the whole address from the browser bar. It starts with http://127.0.0.1 and contains code=.",
+        isCommandCode
+          ? "Paste the whole address from the browser bar. It starts with http://127.0.0.1 and contains apiKey=."
+          : "Paste the whole address from the browser bar. It starts with http://127.0.0.1 and contains code=.",
       );
       inputRef.current?.focus();
       return;
@@ -1279,14 +1473,25 @@ function RedirectStep({ loginId, authUrl }: { loginId: string; authUrl: string }
 
   return (
     <div className="flex flex-col gap-3">
-      <ol className="flex flex-col gap-1.5 pl-5 text-[13px] leading-relaxed text-fg-2 list-decimal">
-        <li>Open Google sign-in and choose the account. Use a private window for a second account.</li>
-        <li>
-          After you allow access, the tab shows a page that cannot be reached. That is expected: copy the
-          whole address from its address bar.
-        </li>
-        <li>Paste it below and finish.</li>
-      </ol>
+      {showPaste ? (
+        <ol className="flex flex-col gap-1.5 pl-5 text-[13px] leading-relaxed text-fg-2 list-decimal">
+          <li>
+            {isCommandCode
+              ? "Open the Command Code sign-in link and approve access."
+              : "Open Google sign-in and choose the account. Use a private window for a second account."}
+          </li>
+          <li>
+            After you allow access, the tab shows a page that cannot be reached. That is expected: copy the
+            whole address from its address bar.
+          </li>
+          <li>Paste it below and finish.</li>
+        </ol>
+      ) : (
+        <p className="text-[13px] leading-relaxed text-fg-2">
+          Open the sign-in link in your browser and approve access. OneBridge captures the callback
+          automatically once you finish.
+        </p>
+      )}
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <a
           href={authUrl}
@@ -1295,7 +1500,7 @@ function RedirectStep({ loginId, authUrl }: { loginId: string; authUrl: string }
           className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-lime px-4 text-[13px] font-semibold text-ink transition-colors hover:bg-lime-hover"
         >
           <ExternalLink size={14} />
-          Open Google sign-in
+          {isCommandCode ? "Open sign-in link" : "Open Google sign-in"}
         </a>
         <CopyButton
           text={authUrl}
@@ -1304,34 +1509,42 @@ function RedirectStep({ loginId, authUrl }: { loginId: string; authUrl: string }
           className="h-10 w-full justify-center rounded-xl bg-panel-2 text-[13px]"
         />
       </div>
-      <Field label="Address after sign-in" error={error ?? undefined}>
-        {(ids) => (
-          <TextArea
-            ref={inputRef}
-            {...ids}
-            value={pasted}
-            onChange={(e) => {
-              setPasted(e.target.value);
-              if (error) setError(null);
-            }}
-            rows={3}
-            spellCheck={false}
-            autoComplete="off"
-            className="font-mono text-xs"
-            placeholder="http://127.0.0.1:…/callback?state=…&code=…"
-            disabled={sent}
-          />
-        )}
-      </Field>
-      <Button
-        variant="primary"
-        onClick={() => void send()}
-        disabled={complete.isPending || sent || !pasted.trim()}
-        busy={complete.isPending}
-        className="h-10 rounded-[12px] px-4 text-sm"
-      >
-        {sent ? "Checking the account…" : complete.isPending ? "Finishing…" : "Finish sign-in"}
-      </Button>
+      {showPaste && (
+        <>
+          <Field label="Address after sign-in" error={error ?? undefined}>
+            {(ids) => (
+              <TextArea
+                ref={inputRef}
+                {...ids}
+                value={pasted}
+                onChange={(e) => {
+                  setPasted(e.target.value);
+                  if (error) setError(null);
+                }}
+                rows={3}
+                spellCheck={false}
+                autoComplete="off"
+                className="font-mono text-xs"
+                placeholder={
+                  isCommandCode
+                    ? "http://127.0.0.1:…/callback?state=…&apiKey=…"
+                    : "http://127.0.0.1:…/callback?state=…&code=…"
+                }
+                disabled={sent}
+              />
+            )}
+          </Field>
+          <Button
+            variant="primary"
+            onClick={() => void send()}
+            disabled={complete.isPending || sent || !pasted.trim()}
+            busy={complete.isPending}
+            className="h-10 rounded-[12px] px-4 text-sm"
+          >
+            {sent ? "Checking the account…" : complete.isPending ? "Finishing…" : "Finish sign-in"}
+          </Button>
+        </>
+      )}
     </div>
   );
 }
