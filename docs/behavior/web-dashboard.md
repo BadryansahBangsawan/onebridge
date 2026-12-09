@@ -120,3 +120,12 @@ Every page was scanned on bbserver and Mac data at 1440×900 and 390×844 (local
 - **Models**: `modelState` gives one label per row: Gone first; then a non-ok router status or a listed model shows Ready / Rate-limited / Not answering / Unknown; a hidden ok model shows "Failed check" when unhealthy, else "Not checked". A hidden model no longer reads Ready (`catalog.test.ts`).
 - **Overview**: the Antigravity row shows no quota without accounts, the switch count without a doubled "sw", and "week left" (`OverviewPage.test.tsx`). `/ui/overview` redirects to `/ui/` (`routes.test.ts`).
 - Checked with forced 500s: Accounts, Providers, Models and Keys show "Couldn't load this" with Retry once the query's two retries are spent (about 3 s).
+
+## Remove model (2026-12-09, v0.1.19)
+
+Spec: `docs/specs/remove-model.md`.
+
+- The model inspector ends with **Remove model**. It opens the shared `ConfirmDialog` ("Remove model?") naming the full model id and saying that a sync will not bring it back; Cancel and Escape close it, the confirm button is disabled while the request runs, and a failure stays in the dialog. On a phone the inspector sheet closes first, so only one modal is open.
+- When the current provider has `gone` models, a bar above the table says how many and offers **Remove all gone (n)** with its own confirmation; it removes the gone models of the selected provider (or of every provider on All), not only the ones a search shows.
+- A **Model state** select next to Capability: All models (everything not removed), Gone (n), Removed (n). Removed models are left out of every other view, the provider tab counts and the header's synced count (the header adds "n removed"). In Removed, each row's action is **Restore** instead of Test, and the inspector shows "Removed. Not listed and not routed." with Restore. An empty Removed list reads "Nothing removed" with Show all models.
+- Tests: `ModelsPage.test.tsx` ("ModelsPage remove"), `adminExtras.test.ts`.
