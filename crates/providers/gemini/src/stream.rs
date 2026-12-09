@@ -691,10 +691,10 @@ impl Events {
             if !self.gate_released {
                 let clean = !toolbridge::has_tool_marker(&self.gate_buffer)
                     && !toolbridge::is_tool_protocol_refusal(&self.gate_buffer);
-                if clean
-                    && (self.gate_buffer.len() > 2000
-                        || toolbridge::opens_as_prose(&self.gate_buffer))
-                {
+                // A required call makes a call-less reply an error, so its prose waits.
+                let early = !self.tools.as_ref().is_some_and(|c| c.choice.needs_call())
+                    && toolbridge::opens_as_prose(&self.gate_buffer);
+                if clean && (self.gate_buffer.len() > 2000 || early) {
                     self.gate_released = true;
                 } else {
                     return;
@@ -2089,5 +2089,24 @@ mod tests {
         let (early, rest) = early_and_rest(tool_contract(), &parts).await;
         assert_eq!(early, "", "a reply mentioning tools streamed early");
         assert_eq!(deltas(&rest), format!("{opening} The end.").trim());
+    }
+    /// Review fix 1: with `tool_choice: required` a reply without a call is an error, so its
+    /// prose must not stream: the failure stays pre-commit and the router can retry it.
+    #[tokio::test]
+    async fn a_required_tool_choice_never_streams_prose_early() {
+        let required = Contract::parse(
+            Some(&[json!({
+                "type": "function",
+                "function": {"name": "read_file", "parameters": {"type": "object"}}
+            })]),
+            Some(&json!("required")),
+        )
+        .unwrap();
+        let parts = [prose(6), prose(6), "Done.".to_string()];
+        let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+        let (early, rest) = early_and_rest(required, &parts).await;
+        assert_eq!(early, "", "prose streamed before the turn ended");
+        assert_eq!(deltas(&rest), "", "{rest:?}");
+        assert!(rest.iter().any(Result::is_err), "{rest:?}");
     }
 }

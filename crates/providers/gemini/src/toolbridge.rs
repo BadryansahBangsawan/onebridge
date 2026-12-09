@@ -46,7 +46,8 @@ pub enum Choice {
 }
 
 impl Choice {
-    fn needs_call(&self) -> bool {
+    /// `required` or a forced function: a reply without a call is an error.
+    pub fn needs_call(&self) -> bool {
         !matches!(self, Self::Auto | Self::None)
     }
 }
