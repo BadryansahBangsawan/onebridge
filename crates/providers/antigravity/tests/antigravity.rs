@@ -1393,12 +1393,18 @@ async fn onboarding_sends_client_headers_persists_project_and_skips_pending_cach
         );
     }
 
+    // Verification uses a unique `pending-<uuid>` id per attempt (no account row exists yet).
     let mut pending_a = account.clone();
-    pending_a.id = AccountId("pending".to_string());
+    pending_a.id = AccountId("pending-0b6f".to_string());
     let mut pending_b = account.clone();
-    pending_b.id = AccountId("pending".to_string());
+    pending_b.id = AccountId("pending-9c21".to_string());
     provider.models(&pending_a).await.unwrap();
     provider.models(&pending_b).await.unwrap();
+    assert_eq!(
+        sink.saved.lock().unwrap().len(),
+        1,
+        "a verify account is never saved (it has no row: the store answers NotFound)"
+    );
 
     let fetch_bodies: Vec<Value> = upstream
         .requests()

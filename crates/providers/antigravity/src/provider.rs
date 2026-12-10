@@ -313,7 +313,7 @@ impl AntigravityProvider {
         let _guard = lock.lock().await;
         self.gate(account)?;
         let now = credential::now_ms();
-        let is_pending = account.id.0 == "pending";
+        let is_pending = is_pending(&account.id);
 
         let cached = if is_pending {
             None
@@ -463,7 +463,7 @@ impl AntigravityProvider {
     ) -> Result<Credential, ChatError> {
         let credential = Credential::from_account(account)?;
         let now = credential::now_ms();
-        let cached = if account.id.0 != "pending" {
+        let cached = if !is_pending(&account.id) {
             self.refreshed
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -566,7 +566,7 @@ impl AntigravityProvider {
         {
             return Ok(project.to_string());
         }
-        let is_pending = account.id.0 == "pending";
+        let is_pending = is_pending(&account.id);
         if !is_pending && let Some(hit) = self.cached_project(&account.id) {
             return hit;
         }
@@ -825,7 +825,7 @@ impl Provider for AntigravityProvider {
             let available = self
                 .fetch_available_with_refresh(account, &mut credential, &client, &project, false)
                 .await?;
-            if account.id.0 != "pending"
+            if !is_pending(&account.id)
                 && !self.config.quota_cache_ttl.is_zero()
                 && !available.quota.is_empty()
             {
@@ -842,7 +842,7 @@ impl Provider for AntigravityProvider {
                         ),
                     );
             }
-            if account.id.0 != "pending" {
+            if !is_pending(&account.id) {
                 self.catalogs
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -956,7 +956,7 @@ impl Provider for AntigravityProvider {
     async fn quota(&self, account: &Account) -> Result<Quota, ChatError> {
         let result = async {
             self.gate(account)?;
-            let is_pending = account.id.0 == "pending";
+            let is_pending = is_pending(&account.id);
             if !is_pending && !self.config.quota_cache_ttl.is_zero() {
                 let cached = self
                     .quota_cache
@@ -1041,6 +1041,12 @@ impl Provider for AntigravityProvider {
     fn login(&self) -> Option<&dyn ob_core::provider::Loginer> {
         Some(self)
     }
+}
+
+/// The server verifies a credential under a temporary `pending-<uuid>` id before any account
+/// row exists: nothing is cached or saved for it.
+fn is_pending(id: &AccountId) -> bool {
+    id.0 == "pending" || id.0.starts_with("pending-")
 }
 
 fn quota_reset_passed(quota: &Quota, now_ms: i64) -> bool {
