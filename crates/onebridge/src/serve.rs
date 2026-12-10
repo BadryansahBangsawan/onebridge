@@ -406,19 +406,6 @@ fn build_providers(
     let mut builtins: Vec<BuiltinProvider> = Vec::new();
     let mut extra_jobs: Vec<JobSpec> = Vec::new();
 
-    let freecode = ob_freecode::FreecodeProvider::new(
-        ob_freecode::FreecodeConfig {
-            http: http_for("freecode"),
-            ..ob_freecode::FreecodeConfig::default()
-        },
-        Arc::clone(&sink),
-    );
-    builtins.push(BuiltinProvider {
-        provider: Arc::new(freecode),
-        kind: "freecode".to_string(),
-        display: "FreeCode".to_string(),
-    });
-
     let auto_ad = store
         .setting("provider.freepi.settings")
         .ok()
@@ -557,13 +544,7 @@ fn build_providers(
     for provider in &config.providers.value {
         if !matches!(
             provider.as_str(),
-            "freecode"
-                | "freepi"
-                | "commandcode"
-                | "openai-compat"
-                | "gemini"
-                | "free"
-                | "antigravity"
+            "freepi" | "commandcode" | "openai-compat" | "gemini" | "free" | "antigravity"
         ) {
             tracing::warn!(
                 provider = %provider,

@@ -83,8 +83,8 @@ mod tests {
 
     #[test]
     fn a_json_credential_shows_its_token_not_its_punctuation() {
-        let freecode = r#"{"clientID":"freecode-cli","accessToken":"at-9999","refreshToken":"rt-abcd","authURL":"https://auth.example/refresh"}"#;
-        assert_eq!(Secret::new(freecode).last4(), "abcd");
+        let oauth = r#"{"clientID":"example-cli","accessToken":"at-9999","refreshToken":"rt-abcd","authURL":"https://auth.example/refresh"}"#;
+        assert_eq!(Secret::new(oauth).last4(), "abcd");
         let antigravity = r#"{"refresh_token":"1//0g-xyz7","project_id":"p"}"#;
         assert_eq!(Secret::new(antigravity).last4(), "xyz7");
         let other = r#"{"cookie":"SID=aaaa; HSID=bbbbwxyz"}"#;

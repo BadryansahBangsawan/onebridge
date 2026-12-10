@@ -37,14 +37,7 @@ pub mod egress;
 const LOGIN_INTERVAL_MS: u64 = 2000;
 /// Provider ids this build ships (`onebridge/src/serve.rs` builds them). `openai-compat` is a
 /// crate, not a lane, so it is not here.
-const BUILTIN_PROVIDER_IDS: [&str; 6] = [
-    "gemini",
-    "freecode",
-    "freepi",
-    "free",
-    "commandcode",
-    "antigravity",
-];
+const BUILTIN_PROVIDER_IDS: [&str; 5] = ["gemini", "freepi", "free", "commandcode", "antigravity"];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The catalog sync and the model health sweep that follows it (PRD §5.6.2).
 const CATALOG_SYNC_EVERY: Duration = crate::health::HEALTH_WINDOW;
@@ -58,7 +51,7 @@ const POOL_ETA_HORIZON_MS: i64 = 3_600_000;
 /// FreePi ad impression for an account used in the last half hour (PRD §5.10).
 const FREEPI_AD_EVERY: Duration = Duration::from_secs(10 * 60);
 
-/// One provider the binary built from config. `kind` is the crate family (`freecode`,
+/// One provider the binary built from config. `kind` is the crate family (`gemini`,
 /// `freepi`, `commandcode`, …); the id may differ for openai-compat instances, but built-ins
 /// always use their kind.
 pub struct BuiltinProvider {
@@ -1255,8 +1248,8 @@ impl Surface {
     ) -> Value {
         let mine: Vec<&AccountRow> = accounts.iter().filter(|row| row.provider == id).collect();
         // The free lane serves without an account row; its shared account still counts.
-        // A provider refreshes a passed access-token expiry on use (freecode and antigravity
-        // both refresh before the token lapses), so expiry alone is not a reason to drop it.
+        // A provider refreshes a passed access-token expiry on use (antigravity
+        // refreshes before the token lapses), so expiry alone is not a reason to drop it.
         // Per-model cooldowns do not count either: one cooling model leaves the account usable.
         let router = self.router();
         let blocked = |account: &AccountId| router.account_blocked(account);
@@ -2132,8 +2125,8 @@ impl Surface {
         // asks an endpoint that answers 401 before body validation; the catalog then seeds
         // the initial selection so a dashboard-added key is usable at once.
         let checked = tokio::time::timeout(verify.timeout, async {
-            // Every provider gets its own credential proof first (FreePi /me, FreeCode
-            // funded-models, Command Code key check); the default is Ok for providers
+            // Every provider gets its own credential proof first (FreePi /me,
+            // Command Code key check); the default is Ok for providers
             // whose models call is the proof.
             provider.check_credential(&account).await?;
             if is_commandcode {

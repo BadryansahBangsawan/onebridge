@@ -12,7 +12,6 @@ fn run(state_home: &Path, cli_home: &Path, key: &Path, args: &[&str]) -> Output 
         .env_remove("FREEPI_TOKEN")
         .env_remove("FREEPI_CREDENTIALS")
         .env_remove("FREEPI_BRIDGE_DIR")
-        .env_remove("FREECODE_BRIDGE_HOME")
         .env_remove("BRIDGE_HOME")
         .env_remove("WEB_CRED_FILE")
         .env_remove("AGYP_HOME")

@@ -120,7 +120,7 @@ const SETTINGS_NEVER: &[&str] = &[
     "ONEBRIDGE_HOME",
 ];
 /// Every built-in provider except `antigravity`, which is opt-in (PRD §5.12).
-pub const DEFAULT_PROVIDERS: &[&str] = &["gemini", "freecode", "freepi", "free", "commandcode"];
+pub const DEFAULT_PROVIDERS: &[&str] = &["gemini", "freepi", "free", "commandcode"];
 
 #[derive(Clone, Debug)]
 pub struct R2Config {

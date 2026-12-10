@@ -56,7 +56,7 @@ pub enum Command {
     },
     /// Import accounts from the old bridges (PRD §9 step 1).
     Import {
-        /// Source to read: gsb, freecode, freepi, commandcode, agy or all.
+        /// Source to read: gsb, freepi, commandcode, agy or all.
         #[arg(long, default_value = "all")]
         from: String,
         /// Report what would change without writing to the database.
@@ -72,7 +72,7 @@ pub enum Command {
     },
     /// Log in to a provider through the local OneBridge instance (PRD §5.6.3).
     Login {
-        /// Provider id: gemini, antigravity, freepi, freecode or commandcode.
+        /// Provider id: gemini, antigravity, freepi or commandcode.
         provider: String,
         /// Save the account on this peer instead of this instance (peer id or name).
         #[arg(long)]

@@ -371,7 +371,7 @@ mod tests {
         let server = tokio::spawn(fake_instance(listener, Arc::clone(&seen)));
         let client = http_client().unwrap();
         let args = LoginArgs {
-            provider: "freecode".to_string(),
+            provider: "freepi".to_string(),
             peer: None,
             label: None,
             group: None,

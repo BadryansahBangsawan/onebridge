@@ -14,16 +14,14 @@ const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Gsb,
-    Freecode,
     Freepi,
     Commandcode,
     Agy,
 }
 
 impl Source {
-    pub const ALL: [Source; 5] = [
+    pub const ALL: [Source; 4] = [
         Source::Gsb,
-        Source::Freecode,
         Source::Freepi,
         Source::Commandcode,
         Source::Agy,
@@ -32,7 +30,6 @@ impl Source {
     pub fn id(self) -> &'static str {
         match self {
             Source::Gsb => "gsb",
-            Source::Freecode => "freecode",
             Source::Freepi => "freepi",
             Source::Commandcode => "commandcode",
             Source::Agy => "agy",
@@ -46,12 +43,11 @@ impl std::str::FromStr for Source {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
             "gsb" | "gemini" => Ok(Source::Gsb),
-            "freecode" => Ok(Source::Freecode),
             "freepi" | "fpi" => Ok(Source::Freepi),
             "commandcode" | "cmc" => Ok(Source::Commandcode),
             "agy" | "agyp" => Ok(Source::Agy),
             other => Err(format!(
-                "unknown source {other:?}; expected gsb, freecode, freepi, commandcode, agy or all"
+                "unknown source {other:?}; expected gsb, freepi, commandcode, agy or all"
             )),
         }
     }
@@ -71,7 +67,7 @@ pub struct Options {
     /// The user's home directory; never guessed inside the core so tests can point it at a
     /// tempdir.
     pub home: PathBuf,
-    /// Environment overrides (`FREECODE_BRIDGE_HOME`, `FREEPI_TOKEN`, ...), passed in rather
+    /// Environment overrides (`FREEPI_TOKEN`, ...), passed in rather
     /// than read from the process so tests never touch the real environment.
     pub env: BTreeMap<String, String>,
 }

@@ -160,11 +160,11 @@ fn migrations_apply_once_and_file_modes_are_0600() {
         })
         .expect("count")
     };
-    assert_eq!(count(&db), 11);
+    assert_eq!(count(&db), 12);
 
     let (store, _) = open_store(dir.path());
     store.close().expect("close");
-    assert_eq!(count(&db), 11, "reopen must not re-apply migrations");
+    assert_eq!(count(&db), 12, "reopen must not re-apply migrations");
 }
 
 #[test]
@@ -1534,7 +1534,7 @@ fn an_env_route_disappears_when_its_variable_is_unset() {
         .expect("kept env route");
     let account_id = store
         .upsert_account(account(
-            "freecode",
+            "commandcode",
             "one",
             None,
             "secret",
@@ -1638,4 +1638,142 @@ fn a_route_without_a_url_fails_closed_instead_of_going_direct() {
         Some(ob_store::MISSING_ROUTE_PROXY),
         "an unusable route must fail closed, never go direct"
     );
+}
+
+/// FreeCode was removed (owner decision 2026-12-10: it refused inference from the server's
+/// IP). Migration 0012 deletes its configuration and catalog rows; history (`requests`,
+/// `events`, `usage_daily`, `bench_runs`) stays, and other providers are untouched.
+#[test]
+fn migration_0012_removes_freecode_configuration_and_keeps_history() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    store.close().expect("close");
+
+    // A database as the previous binary left it: FreeCode rows everywhere, 0012 not run.
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open db");
+        conn.execute_batch(
+            r#"
+            PRAGMA foreign_keys = ON;
+            INSERT INTO accounts (id, provider, name, secret, created_at, updated_at)
+                VALUES ('fc1', 'freecode', 'one', x'00', 1, 1),
+                       ('gm1', 'gemini', 'one', x'00', 1, 1);
+            INSERT INTO account_models (account_id, model) VALUES ('fc1', 'free'), ('gm1', 'g');
+            INSERT INTO quota_buckets (account_id, bucket, fetched_at) VALUES ('fc1', 'b', 1);
+            INSERT INTO models (provider, id, first_seen_at, last_seen_at)
+                VALUES ('freecode', 'free', 1, 1), ('gemini', 'g', 1, 1);
+            INSERT INTO model_overrides (provider, id) VALUES ('freecode', 'free');
+            INSERT OR IGNORE INTO aliases (kind, provider, "from", "to", source)
+                VALUES ('model', 'freecode', 'deepseek-4.1-flash-10-17', 'free', 'seed'),
+                       ('prefix', NULL, 'fc', 'freecode', 'user'),
+                       ('model', NULL, 'my-free', 'freecode/free', 'user');
+            INSERT INTO provider_instances (id, kind, base_url, auth_kind)
+                VALUES ('freecode', 'freecode', 'https://x', 'none');
+            INSERT INTO probe_reports (provider, model, state, checked_at)
+                VALUES ('freecode', 'free', 'available', 1);
+            INSERT INTO egress_assignments (provider, route_id, source)
+                VALUES ('freecode', 'direct', 'setting'), ('gemini', 'direct', 'setting');
+            INSERT INTO settings (key, value) VALUES
+                ('provider.freecode.mode', '"strict"'),
+                ('provider.freecode.settings', '{}'),
+                ('egress.freecode', '"direct"'),
+                ('provider.freepi.mode', '"strict"');
+            INSERT INTO system_prompts (id, target_kind, target, mode, text, updated_at)
+                VALUES ('sp1', 'provider', 'freecode', 'prepend', 't', 1);
+            INSERT INTO requests (id, ts, model, provider, account_id)
+                VALUES ('r1', 1, 'free', 'freecode', 'fc1');
+            INSERT INTO events (ts, level, kind, provider, account_id, message)
+                VALUES (1, 'info', 'x', 'freecode', 'fc1', 'm');
+            INSERT INTO usage_daily (day, provider, model) VALUES ('2026-12-01', 'freecode', 'free');
+            INSERT INTO bench_runs (id, ts, provider, model) VALUES ('b1', 1, 'freecode', 'free');
+            DELETE FROM schema_migrations WHERE version = '0012_remove_freecode';
+            "#,
+        )
+        .expect("seed freecode rows");
+    }
+
+    let (store, _) = open_store(dir.path());
+    store.close().expect("close");
+    let conn = rusqlite::Connection::open(&db).expect("open db");
+    let count = |sql: &str| -> i64 {
+        conn.query_row(sql, [], |row| row.get(0))
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    for (sql, expected) in [
+        (
+            "SELECT COUNT(*) FROM accounts WHERE provider = 'freecode'",
+            0,
+        ),
+        (
+            "SELECT COUNT(*) FROM account_models WHERE account_id = 'fc1'",
+            0,
+        ),
+        (
+            "SELECT COUNT(*) FROM quota_buckets WHERE account_id = 'fc1'",
+            0,
+        ),
+        ("SELECT COUNT(*) FROM models WHERE provider = 'freecode'", 0),
+        (
+            "SELECT COUNT(*) FROM model_overrides WHERE provider = 'freecode'",
+            0,
+        ),
+        (
+            "SELECT COUNT(*) FROM aliases WHERE provider = 'freecode' OR \"to\" = 'freecode' \
+             OR \"to\" LIKE 'freecode/%'",
+            0,
+        ),
+        (
+            "SELECT COUNT(*) FROM provider_instances WHERE id = 'freecode'",
+            0,
+        ),
+        (
+            "SELECT COUNT(*) FROM probe_reports WHERE provider = 'freecode'",
+            0,
+        ),
+        (
+            "SELECT COUNT(*) FROM egress_assignments WHERE provider = 'freecode'",
+            0,
+        ),
+        (
+            "SELECT COUNT(*) FROM settings WHERE key LIKE 'provider.freecode.%' \
+             OR key = 'egress.freecode'",
+            0,
+        ),
+        (
+            "SELECT COUNT(*) FROM system_prompts WHERE target = 'freecode'",
+            0,
+        ),
+        // Other providers keep their rows.
+        ("SELECT COUNT(*) FROM accounts WHERE provider = 'gemini'", 1),
+        (
+            "SELECT COUNT(*) FROM account_models WHERE account_id = 'gm1'",
+            1,
+        ),
+        ("SELECT COUNT(*) FROM models WHERE provider = 'gemini'", 1),
+        (
+            "SELECT COUNT(*) FROM egress_assignments WHERE provider = 'gemini'",
+            1,
+        ),
+        (
+            "SELECT COUNT(*) FROM settings WHERE key = 'provider.freepi.mode'",
+            1,
+        ),
+        ("SELECT COUNT(*) FROM aliases WHERE provider = 'gemini'", 1),
+        // History stays.
+        (
+            "SELECT COUNT(*) FROM requests WHERE provider = 'freecode'",
+            1,
+        ),
+        ("SELECT COUNT(*) FROM events WHERE provider = 'freecode'", 1),
+        (
+            "SELECT COUNT(*) FROM usage_daily WHERE provider = 'freecode'",
+            1,
+        ),
+        (
+            "SELECT COUNT(*) FROM bench_runs WHERE provider = 'freecode'",
+            1,
+        ),
+    ] {
+        assert_eq!(count(sql), expected, "{sql}");
+    }
 }

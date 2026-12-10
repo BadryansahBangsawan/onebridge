@@ -17,7 +17,7 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Result<ChatEvent, ChatError>> +
 
 #[async_trait]
 pub trait Provider: Send + Sync {
-    /// `gemini`, `freecode`, `freepi`, `free`, `commandcode`, `antigravity`, or an
+    /// `gemini`, `freepi`, `free`, `commandcode`, `antigravity`, or an
     /// `openai-compat` instance id.
     fn id(&self) -> &str;
     async fn models(&self, acc: &Account) -> Result<Vec<Model>, ChatError>;
