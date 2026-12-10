@@ -293,19 +293,21 @@ Spec `docs/specs/self-update.md`. Code `crates/ob-server/src/update.rs`, wired i
   1. Downloads the target's tarball and `SHA256SUMS` (256 MiB cap, 5 min per download) into `.onebridge-update/` next to the binary, and verifies the checksum before anything is written next to the binary.
   2. Extracts with the system `tar` and checks that `onebridge.new --version` prints the release version.
   3. Snapshots the database with `Store::backup`. The name is `backups/onebridge-YYYYMMDD.db`, so an update replaces that day's nightly snapshot.
-  4. Copies the binary to `onebridge.prev`, renames `onebridge.new` over it and writes the marker `~/.onebridge/update.json` (`from`, `to`, `attempts`). If the marker cannot be written, the swap is undone.
+  4. Writes the marker `~/.onebridge/update.json` (`from`, `to`, `attempts`), then writes `onebridge.prev` through a temp file and a rename, then renames `onebridge.new` over the binary. If any of these steps fails, the steps before it are undone (the marker is removed) and the running binary is never touched. Nothing is ever copied into the binary path. An archive whose `onebridge` is a symlink is refused.
   5. Shuts down gracefully and exits 75. systemd (`Restart=on-failure`) and launchd (`KeepAlive.SuccessfulExit=false`) start it again.
 
   Any failure sets `state` to `failed` with `state_error`, leaves the running binary unchanged and emits `update.failed`.
 
   A second POST while one runs gets 409 `update_in_progress`. A version other than the latest newer release gets 409 `update_not_available`.
 - **Rollback.**
-  - Each start of version `to` counts an attempt. A start that finds 3 attempts already made restores `onebridge.prev` and exits 75, so the new version gets 3 real tries.
+  - Each start of version `to` counts an attempt, in `main` before argument parsing and config, so a release that fails on its own flags or config still counts. It holds the home lock briefly. Only `serve` counts (named, or the default command); `--version`, `--help` and every other subcommand never touch the marker. A start that finds 3 attempts already made restores `onebridge.prev` and exits 75, so the new version gets 3 real tries.
+  - If the rollback cannot run (for example `onebridge.prev` is missing), the marker records the error. Every start then logs it at error level, sets `state` to `failed` with that `state_error`, and emits `update.failed` until the operator fixes it by hand: put `onebridge.prev` back, or delete `update.json`.
+  - The early check mirrors the global flags that take a value (`VALUED` in `crates/onebridge/src/serve.rs`). A new global flag with a value must be added there.
   - The version that reaches ready deletes the marker and emits `update.applied` (`from`, `to`) or `update.rolled_back`. In `update.rolled_back`, `from` is the version that failed and `to` the one that came back.
-  - A binary that crashes before its start check never counts and is never rolled back.
+  - A binary that crashes before `main` reaches the start check (a loader error, for example) never counts and is never rolled back.
   - The database snapshot is never restored automatically. To restore it by hand: stop the service, copy `~/.onebridge/backups/onebridge-YYYYMMDD.db` over `onebridge.db`, start it.
 - **When install is supported.** All of these must hold:
-  - it runs under systemd (`INVOCATION_ID`) or under launchd on macOS (parent pid 1);
+  - it runs under systemd (`INVOCATION_ID`), or under launchd on macOS: parent pid 1 and an `XPC_SERVICE_NAME` that is a job label (non-empty, not `0`, not `application.*`). A `nohup` or terminal run reports install as unsupported, since nothing would restart it;
   - the target is `x86_64-unknown-linux-gnu` or `aarch64-apple-darwin`;
   - the binary's folder is writable;
   - `ONEBRIDGE_SELF_UPDATE` is not `false`.
@@ -322,6 +324,10 @@ Spec `docs/specs/self-update.md`. Code `crates/ob-server/src/update.rs`, wired i
 | A swap keeps `.prev`, writes the marker and the snapshot, and asks for a restart | `tests/update.rs::an_install_swaps_the_binary_keeps_prev_writes_the_marker_and_asks_for_a_restart` |
 | Rollback after 3 starts that never reached ready; it is reported once ready | `update.rs::three_starts_that_never_reach_ready_bring_the_old_binary_back`, `tests/update.rs::a_rolled_back_start_that_reaches_ready_reports_the_rollback` |
 | One install at a time; only the latest newer version | `tests/update.rs::a_second_post_while_one_runs_gets_409`, `::only_the_latest_newer_release_can_be_installed` |
+| Swap order: a marker that cannot be written leaves the binary untouched; a symlinked binary is refused | `tests/update.rs::a_marker_that_cannot_be_written_leaves_the_binary_untouched`, `::a_symlinked_binary_in_the_archive_is_refused` |
+| The start counts before flags and config, only for `serve`, and not while a daemon holds the lock | `serve.rs::a_serve_start_counts_before_flags_and_config_are_read`, `::other_commands_never_count_or_roll_back`, `::a_start_while_the_daemon_holds_the_lock_does_not_count` |
+| A rollback that could not run is reported | `tests/update.rs::a_rollback_that_could_not_restore_the_old_binary_is_reported` |
+| Only systemd or a real launchd job counts (a `nohup` run on the Mac does not) | `update.rs::only_systemd_or_a_real_launchd_job_counts_as_a_service_manager` |
 | Unsupported outside a service manager, or with the switch off | `update.rs::install_needs_a_service_manager_a_target_a_writable_folder_and_the_switch`, `tests/update.rs::install_is_refused_outside_a_service_manager_and_with_the_switch_off`, `config.rs::self_update_is_on_unless_the_operator_turns_it_off` |
 
 ## Merge custom providers (v0.1.26)
