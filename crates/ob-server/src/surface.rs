@@ -2107,8 +2107,11 @@ impl Surface {
             .provider(&verify.provider)
             .ok_or_else(|| ApiError::invalid(format!("unknown provider `{}`", verify.provider)))?;
         let is_commandcode = verify.provider == "commandcode";
+        // A unique id per verification: two concurrent verifies must not share a provider's
+        // per-account state (Gemini's jar, its rotation gate), and a provider can tell a
+        // temporary account from a stored one by the `pending-` prefix.
         let account = Account {
-            id: AccountId("pending".to_string()),
+            id: AccountId(format!("pending-{}", uuid::Uuid::new_v4())),
             provider: verify.provider.clone(),
             name: verify.name.clone(),
             label: verify.label.clone(),
@@ -2142,8 +2145,11 @@ impl Surface {
                 "credential_rejected",
                 "the upstream did not answer in time",
             )
-        })?;
-        let models = checked.map_err(|error| {
+        });
+        // Asked on every outcome so the provider drops its temporary state; on success it is
+        // the credential to store (Gemini's `/app` may have rotated the pasted cookies).
+        let verified_secret = provider.verified_secret(&account);
+        let models = checked?.map_err(|error| {
             ApiError::new(
                 400,
                 "credential_rejected",
@@ -2175,7 +2181,7 @@ impl Surface {
             group: verify.group,
             plan: verify.plan,
             proxy_url: verify.proxy_url,
-            secret: verify.secret,
+            secret: verified_secret.unwrap_or(verify.secret),
             meta,
         })?;
         // Only the owner's explicit override is stored; a plan preset is derived at routing time
