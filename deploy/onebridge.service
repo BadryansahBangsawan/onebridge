@@ -8,6 +8,10 @@
 Description=OneBridge - one binary for every AI bridge
 After=network-online.target
 Wants=network-online.target
+; A dashboard update that never reaches ready restarts up to 3 times, then rolls
+; back: room for those starts plus the old binary's within the limit.
+StartLimitIntervalSec=60
+StartLimitBurst=10
 
 [Service]
 Type=simple
