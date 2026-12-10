@@ -286,6 +286,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         media: Some(Arc::clone(&media)),
         lease: Some(lease),
         utc_offset_minutes,
+        live_catalog_ttl: ob_server::surface::LIVE_CATALOG_TTL,
         server: server_info,
         importer: Some(Arc::new(crate::import::HttpImporter::for_user(
             store.clone(),

@@ -98,6 +98,7 @@ async fn harness(provider: Arc<CommandcodeProvider>) -> Harness {
         lease: None,
         importer: None,
         utc_offset_minutes: 0,
+        live_catalog_ttl: ob_server::surface::LIVE_CATALOG_TTL,
         server: ob_server::surface::ServerInfo {
             bind: "127.0.0.1".to_string(),
             port: 20192,

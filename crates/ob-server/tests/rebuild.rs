@@ -108,6 +108,7 @@ async fn surface(names: &[&str]) -> (Surface, Store, TempDir) {
         media: None,
         lease: None,
         utc_offset_minutes: 0,
+        live_catalog_ttl: ob_server::surface::LIVE_CATALOG_TTL,
         server: Default::default(),
         importer: None,
     })

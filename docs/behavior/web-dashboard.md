@@ -8,7 +8,7 @@ Admin contract behaviour the dashboard implements, each pinned by a test:
 - Error envelope → readable `ApiError` with status/code/Retry-After (`web/src/lib/api.test.ts`).
 - Accounts filter query encoding (empty values omitted) and login/test endpoints use DELETE/POST as contracted (`lib/api.test.ts`).
 - SSE kinds map to the exact query keys the pages read: `account.status` → `["accounts"]`, `["providers"]`; `provider.health` → `["providers"]`; `catalog.changed` → `["models"]`; `login.state` → `["login"]` (`lib/stream.test.ts`).
-- Add-provider validation: slug id, http(s) URL without credentials, header name for header auth, secret unless auth none, static model list required, `Name: value` header parsing (`features/providers/form.test.ts`).
+- Add-provider validation: slug id, http(s) URL without credentials, header name for header auth, an optional API key (left empty, each account brings its own key; v0.1.25), static model list required, `Name: value` header parsing (`features/providers/form.test.ts`).
 - Account search covers name/label/group/secret hint/public details; provider+status combine; sort priority/name/recent/status; 24-per-page clamp (`features/accounts/filter.test.ts`).
 - Provider tabs are built from data; capabilities arrive as `yes`/`no`/`unknown` (`ob_core::Cap`) and only `yes` counts: `unknown` and `caps: null` never match a capability filter and show no chip, an all-unknown row shows a dash; sync summary wording (`features/models/catalog.test.ts`).
 

@@ -116,6 +116,7 @@ async fn a_failover_commit_reports_select_queue_and_failed_attempt_time() {
         media: None,
         lease: None,
         utc_offset_minutes: 0,
+        live_catalog_ttl: ob_server::surface::LIVE_CATALOG_TTL,
         server: Default::default(),
         importer: None,
     })

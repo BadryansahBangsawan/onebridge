@@ -87,6 +87,8 @@ struct TestProvider {
     check_result: Mutex<Option<Result<(), ChatError>>>,
     /// Fail this many `models()` calls first, to exercise import verification and its retry.
     model_failures: AtomicUsize,
+    /// What `models()` answers once set: the upstream published a new catalog.
+    next_models: Mutex<Option<Vec<Model>>>,
     quota: Mutex<Quota>,
     rotations: AtomicUsize,
     /// The account ids of the last `retain_accounts` call.
@@ -124,6 +126,7 @@ impl TestProvider {
             catalog_result: Mutex::new(None),
             check_result: Mutex::new(None),
             model_failures: AtomicUsize::new(0),
+            next_models: Mutex::new(None),
             quota: Mutex::new(Quota::default()),
             rotations: AtomicUsize::new(0),
             retained: Mutex::new(None),
@@ -290,6 +293,9 @@ impl Provider for TestProvider {
             self.model_failures.fetch_sub(1, Ordering::SeqCst);
             return Err(ChatError::new(Kind::Auth, "the credential was rejected")
                 .with_code("credential_rejected"));
+        }
+        if let Some(models) = self.next_models.lock().unwrap().clone() {
+            return Ok(models);
         }
         Ok(self.models.clone())
     }
@@ -664,6 +670,8 @@ struct HarnessOptions {
     public_api: bool,
     /// The test key's model list (spec `key-model-access.md`); empty allows every model.
     allowed_models: Vec<String>,
+    /// How old a catalog may get before a model list refreshes it.
+    live_catalog_ttl: Duration,
 }
 
 impl Default for HarnessOptions {
@@ -685,6 +693,7 @@ impl Default for HarnessOptions {
             egress_env: Vec::new(),
             public_api: false,
             allowed_models: Vec::new(),
+            live_catalog_ttl: ob_server::surface::LIVE_CATALOG_TTL,
         }
     }
 }
@@ -733,6 +742,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         lease: options.lease,
         importer: options.importer,
         utc_offset_minutes: 0,
+        live_catalog_ttl: options.live_catalog_ttl,
         server: ob_server::surface::ServerInfo {
             bind: "127.0.0.1".to_string(),
             port: 20140,
@@ -9196,4 +9206,224 @@ async fn gemini_default_effort_shows_medium_and_takes_only_known_levels() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (_, providers) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
     assert_eq!(effort(&providers), json!("high"), "{providers}");
+}
+
+/// Owner request 2026-12-10 (move 9router's `hms` node with its four keys): an instance with
+/// bearer auth may leave its own key empty, so each account calls the upstream with its own
+/// key, as 9router's node with several connections did.
+#[tokio::test]
+async fn an_instance_without_its_own_key_calls_the_upstream_with_each_accounts_key() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", "/v1/models", 200)
+            .header("content-type", "application/json")
+            .chunk(r#"{"data":[{"id":"seek-free"}]}"#, 0),
+        Fixture::new("POST", "/v1/chat/completions", 200)
+            .header("content-type", "application/json")
+            .chunk(
+                r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let harness = build_harness(
+        Arc::new(TestProvider::with_model("fake", "model")),
+        HarnessOptions {
+            instance_factory: Some(Arc::new(RealFactory)),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers",
+        Some(&json!({
+            "id": "hms",
+            "base_url": upstream.base_url(),
+            "auth": "bearer",
+            "model_source": "fetch",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "hms", "name": "seek 1", "secret": "key-one"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+
+    let (status, _, body) = call(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/p/hms/v1/chat/completions",
+                &chat_body("seek-free", false, false),
+            ),
+            &harness.token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let requests = upstream.requests();
+    let auth: Vec<(&str, Option<&str>)> = requests
+        .iter()
+        .map(|r| {
+            (
+                r.path.as_str(),
+                r.headers.get("authorization").map(String::as_str),
+            )
+        })
+        .collect();
+    assert!(
+        auth.iter()
+            .any(|(path, _)| path.ends_with("/chat/completions")),
+        "{auth:?}"
+    );
+    assert!(
+        auth.iter()
+            .all(|(_, header)| *header == Some("Bearer key-one")),
+        "every upstream call carries the account's key: {auth:?}"
+    );
+
+    // The dashboard form sends an empty key as "": that is no key, so the account's key is
+    // still used instead of an empty Authorization header.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers",
+        Some(&json!({
+            "id": "hms2",
+            "base_url": upstream.base_url(),
+            "auth": "bearer",
+            "secret": "",
+            "model_source": "fetch",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "hms2", "name": "seek 2", "secret": "key-two"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let before = upstream.requests().len();
+    let (status, _, body) = call(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/p/hms2/v1/chat/completions",
+                &chat_body("seek-free", false, false),
+            ),
+            &harness.token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let later: Vec<Option<String>> = upstream.requests()[before..]
+        .iter()
+        .map(|r| r.headers.get("authorization").cloned())
+        .collect();
+    assert!(
+        !later.is_empty() && later.iter().all(|h| h.as_deref() == Some("Bearer key-two")),
+        "{later:?}"
+    );
+}
+
+fn named_models(ids: &[&str]) -> Vec<Model> {
+    ids.iter()
+        .map(|id| Model {
+            id: id.to_string(),
+            display: Some(id.to_string()),
+            context: Some(128_000),
+            caps: Default::default(),
+        })
+        .collect()
+}
+
+fn catalog_polls(provider: &TestProvider) -> usize {
+    provider
+        .polls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(call, _)| *call == "models")
+        .count()
+}
+
+/// Owner request 2026-12-10 ("seperti 9router yang auto update modelnya"): like 9router's
+/// live catalog, a model list asked for once a provider's catalog is older than the live TTL
+/// answers at once and refreshes that catalog once in the background, so a model the
+/// upstream adds shows up without waiting for the two-hour sync.
+#[tokio::test]
+async fn a_model_list_refreshes_a_stale_catalog_once_in_the_background() {
+    let provider = Arc::new(TestProvider::with_models("fake", &["alpha"]));
+    let harness = build_harness(
+        provider.clone(),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            // bbserver lists every servable model (`stable` would hide one with no traffic).
+            settings: vec![("model-listing", json!({"mode": "all"}))],
+            live_catalog_ttl: Duration::from_millis(300),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    // The startup sweep proves and lists the first catalog.
+    sweep(&harness).await;
+    *provider.next_models.lock().unwrap() = Some(named_models(&["alpha", "beta"]));
+    let before = catalog_polls(&provider);
+
+    // A fresh catalog is served as it is: no upstream call.
+    let ids = listed_ids(&harness, "/v1/models").await;
+    assert!(ids.iter().any(|id| id.ends_with("alpha")), "{ids:?}");
+    assert!(!ids.iter().any(|id| id.ends_with("beta")), "{ids:?}");
+    assert_eq!(catalog_polls(&provider), before);
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Several clients ask at once: one refresh, not one per request.
+    for _ in 0..5 {
+        listed_ids(&harness, "/v1/models").await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let ids = listed_ids(&harness, "/p/fake/v1/models").await;
+        if ids.iter().any(|id| id.ends_with("beta")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "beta never appeared: {ids:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(catalog_polls(&provider), before + 1);
+}
+
+/// A Google account's catalog call can be linked to the account and spends it, so Gemini and
+/// Antigravity keep the two-hour sync and a model list never refreshes them.
+#[tokio::test]
+async fn a_model_list_never_refreshes_a_google_account_catalog() {
+    let provider = Arc::new(TestProvider::with_models("gemini", &["alpha"]));
+    let harness = build_harness(
+        provider.clone(),
+        HarnessOptions {
+            accounts: vec![account("gemini", "a", 0, None)],
+            live_catalog_ttl: Duration::from_millis(50),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    *provider.next_models.lock().unwrap() = Some(named_models(&["alpha", "beta"]));
+    let before = catalog_polls(&provider);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    listed_ids(&harness, "/v1/models").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(catalog_polls(&provider), before);
 }

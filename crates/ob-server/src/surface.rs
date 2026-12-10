@@ -42,7 +42,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The catalog sync and the model health sweep that follows it (PRD §5.6.2).
 const CATALOG_SYNC_EVERY: Duration = crate::health::HEALTH_WINDOW;
 const QUOTA_SYNC_EVERY: Duration = Duration::from_secs(60);
+/// How old a provider's catalog may get before a model list refreshes it in the background,
+/// as 9router's live catalog does (`internal/handlers/chat/live_catalog.go`, 5 minutes).
+pub const LIVE_CATALOG_TTL: Duration = Duration::from_secs(5 * 60);
 const ANTIGRAVITY: &str = "antigravity";
+/// A catalog call on a Google account can be linked to it and spends it, so these keep the
+/// two-hour sync and a model list never refreshes them.
+const CATALOG_SYNC_ONLY: [&str; 2] = [ANTIGRAVITY, "gemini"];
 /// An Antigravity account's quota is polled only if the router used it this recently.
 const ANTIGRAVITY_QUOTA_WINDOW: Duration = Duration::from_secs(30 * 60);
 /// How often the pool exhaustion forecast is checked (PRD §5.16, one-hour horizon).
@@ -85,6 +91,9 @@ pub struct Assembly {
     pub utc_offset_minutes: i32,
     /// Read-only facts about this process for the dashboard's System page.
     pub server: ServerInfo,
+    /// How old a catalog may get before a model list refreshes it; `LIVE_CATALOG_TTL` in
+    /// production.
+    pub live_catalog_ttl: Duration,
     /// Reads the old bridges' state for the import page. `None` answers `unsupported`.
     pub importer: Option<Arc<dyn ImportRunner>>,
 }
@@ -283,6 +292,9 @@ struct Inner {
     router: ArcSwap<Router>,
     logins: Mutex<HashMap<String, LoginEntry>>,
     sync_lock: AsyncMutex<()>,
+    live_catalog_ttl: Duration,
+    /// When each provider's catalog was last fetched (or a refresh was started).
+    catalog_fetched: Mutex<HashMap<String, Instant>>,
     /// Every provider id in the last successful rebuild.
     live: Mutex<HashSet<String>>,
     /// Last route health result, keyed by route id.
@@ -322,6 +334,7 @@ impl Surface {
                 forecast: Mutex::new(HashMap::new()),
                 utc_offset_minutes: assembly.utc_offset_minutes,
                 server: assembly.server,
+                live_catalog_ttl: assembly.live_catalog_ttl,
                 importer: assembly.importer,
                 events: assembly.events,
                 base_config: assembly.router_config,
@@ -335,6 +348,7 @@ impl Surface {
                 router: ArcSwap::from_pointee(empty_router()),
                 logins: Mutex::new(HashMap::new()),
                 sync_lock: AsyncMutex::new(()),
+                catalog_fetched: Mutex::new(HashMap::new()),
                 live: Mutex::new(HashSet::new()),
                 egress_health: Mutex::new(HashMap::new()),
                 egress_probe: Mutex::new(None),
@@ -371,6 +385,7 @@ impl Surface {
                 forecast: Mutex::new(HashMap::new()),
                 utc_offset_minutes: 0,
                 server: ServerInfo::default(),
+                live_catalog_ttl: LIVE_CATALOG_TTL,
                 importer: None,
                 events,
                 base_config: config,
@@ -384,6 +399,7 @@ impl Surface {
                 router: ArcSwap::from_pointee(empty_router()),
                 logins: Mutex::new(HashMap::new()),
                 sync_lock: AsyncMutex::new(()),
+                catalog_fetched: Mutex::new(HashMap::new()),
                 live: Mutex::new(HashSet::new()),
                 egress_health: Mutex::new(HashMap::new()),
                 egress_probe: Mutex::new(None),
@@ -3451,6 +3467,54 @@ impl Surface {
     }
 
     /// Sync one provider or every live one. Returns `{added, removed, total}` (PRD §5.6.2).
+    /// 9router's live catalog for `/v1/models`: a provider whose catalog is older than the
+    /// live TTL gets one background refresh, and the caller is answered at once from the
+    /// catalog it has. A failed fetch keeps the last catalog (`sync_models`), and the fetch time
+    /// is set before the task starts, so concurrent lists start one refresh, not one each. When
+    /// the refresh adds a model, that provider's health sweep runs so the model is listed once
+    /// a probe passes, instead of at the next two-hour sweep.
+    pub fn refresh_stale_catalogs(&self, provider: Option<&str>) {
+        let ids: Vec<String> = match provider {
+            Some(id) => vec![id.to_string()],
+            None => self.live_providers().into_iter().collect(),
+        };
+        let now = Instant::now();
+        let mut due = Vec::new();
+        {
+            let mut fetched = lock(&self.inner.catalog_fetched);
+            for id in ids {
+                if CATALOG_SYNC_ONLY.contains(&id.as_str()) {
+                    continue;
+                }
+                let stale = fetched.get(&id).is_none_or(|at| {
+                    now.saturating_duration_since(*at) >= self.inner.live_catalog_ttl
+                });
+                if stale {
+                    fetched.insert(id.clone(), now);
+                    due.push(id);
+                }
+            }
+        }
+        for id in due {
+            let surface = self.clone();
+            tokio::spawn(async move {
+                match surface.sync_models(Some(&id)).await {
+                    // A new model is listed once a probe proves it, as the two-hour job does;
+                    // sweeping only when the catalog grew keeps the probes rare.
+                    Ok(outcome) if outcome["added"].as_u64().unwrap_or(0) > 0 => {
+                        if let Err(error) = crate::health::sweep(&surface, Some(&id)).await {
+                            warn!(provider = %id, error = %error.message, "live catalog sweep failed");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        warn!(provider = %id, error = %error.message, "live catalog refresh failed");
+                    }
+                }
+            });
+        }
+    }
+
     pub async fn sync_models(&self, provider: Option<&str>) -> Result<Value, ApiError> {
         if let Some(provider) = provider
             && !self.provider_known(provider)
@@ -3502,6 +3566,7 @@ impl Surface {
         id: &str,
         provider: &Arc<dyn Provider>,
     ) -> Option<(Vec<Model>, ob_store::CatalogSource)> {
+        lock(&self.inner.catalog_fetched).insert(id.to_string(), Instant::now());
         let accounts: Vec<Account> = self
             .inner
             .store
@@ -5820,9 +5885,6 @@ fn parse_provider_input(body: Value) -> Result<ProviderInput, ApiError> {
             )));
         }
     };
-    if auth != "none" && body.secret.is_none() {
-        return Err(ApiError::invalid("secret is required for this auth kind"));
-    }
     if auth == "header" && body.auth_header.as_deref().unwrap_or("").is_empty() {
         return Err(ApiError::invalid("auth_header is required for header auth"));
     }
@@ -5866,7 +5928,13 @@ fn parse_provider_input(body: Value) -> Result<ProviderInput, ApiError> {
         base_url,
         auth: auth.to_string(),
         auth_header: body.auth_header,
-        secret: body.secret.map(Secret::new),
+        // No instance key (absent or blank) means each account calls with its own key; a blank
+        // one stored here would win over the account's key and send no Authorization at all.
+        secret: body
+            .secret
+            .map(|secret| secret.trim().to_string())
+            .filter(|secret| !secret.is_empty())
+            .map(Secret::new),
         headers: body.headers.unwrap_or_default(),
         model_source: model_source.to_string(),
         models,
