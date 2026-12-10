@@ -162,11 +162,11 @@ fn migrations_apply_once_and_file_modes_are_0600() {
         })
         .expect("count")
     };
-    assert_eq!(count(&db), 13);
+    assert_eq!(count(&db), 14);
 
     let (store, _) = open_store(dir.path());
     store.close().expect("close");
-    assert_eq!(count(&db), 13, "reopen must not re-apply migrations");
+    assert_eq!(count(&db), 14, "reopen must not re-apply migrations");
 }
 
 #[test]
@@ -1959,4 +1959,62 @@ fn merging_providers_migrates_rows_once_and_refuses_a_second_merge() {
         2,
         "a refused second merge creates no account"
     );
+}
+
+/// Merging or deleting a custom provider used to leave its catalog behind (owner report
+/// 2026-12-10: Models tabs `fp1 … fp5` after merging them, and an older `fpp`). Migration 0014
+/// deletes catalog and probe rows whose provider is neither a built-in nor a stored instance.
+#[test]
+fn migration_0014_drops_catalog_rows_of_providers_that_no_longer_exist() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    store.close().expect("close");
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open db");
+        conn.execute_batch(
+            r#"
+            INSERT INTO provider_instances (id, kind, base_url, auth_kind)
+                VALUES ('fpall', 'openai-compat', 'https://x', 'none');
+            INSERT INTO models (provider, id, first_seen_at, last_seen_at) VALUES
+                ('fp1', 'm', 1, 1), ('fpp', 'm', 1, 1), ('fpall', 'm', 1, 1),
+                ('gemini', 'g', 1, 1), ('freepi', 'f', 1, 1), ('free', 'f', 1, 1),
+                ('commandcode', 'c', 1, 1), ('antigravity', 'a', 1, 1);
+            INSERT INTO probe_reports (provider, model, state, checked_at) VALUES
+                ('fp1', 'm', 'available', 1), ('fpall', 'm', 'available', 1),
+                ('gemini', 'g', 'available', 1);
+            INSERT INTO model_overrides (provider, id) VALUES ('fp1', 'm');
+            INSERT INTO requests (id, ts, model, provider) VALUES ('r1', 1, 'm', 'fp1');
+            DELETE FROM schema_migrations WHERE version = '0014_drop_orphan_catalog';
+            "#,
+        )
+        .expect("seed rows");
+    }
+    let (store, _) = open_store(dir.path());
+    store.close().expect("close");
+    let conn = rusqlite::Connection::open(&db).expect("open db");
+    let list = |sql: &str| -> Vec<String> {
+        let mut stmt = conn.prepare(sql).expect("prepare");
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .expect("query")
+            .map(|row| row.expect("row"))
+            .collect()
+    };
+    assert_eq!(
+        list("SELECT provider FROM models ORDER BY provider"),
+        [
+            "antigravity",
+            "commandcode",
+            "fpall",
+            "free",
+            "freepi",
+            "gemini"
+        ]
+    );
+    assert_eq!(
+        list("SELECT provider FROM probe_reports ORDER BY provider"),
+        ["fpall", "gemini"]
+    );
+    // The user's overrides and the request history are not catalog rows.
+    assert_eq!(list("SELECT provider FROM model_overrides"), ["fp1"]);
+    assert_eq!(list("SELECT provider FROM requests"), ["fp1"]);
 }

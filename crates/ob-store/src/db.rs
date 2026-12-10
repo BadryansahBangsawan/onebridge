@@ -55,6 +55,10 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
         "0013_key_model_access",
         include_str!("../migrations/0013_key_model_access.sql"),
     ),
+    (
+        "0014_drop_orphan_catalog",
+        include_str!("../migrations/0014_drop_orphan_catalog.sql"),
+    ),
 ];
 
 pub(crate) fn now_ms() -> i64 {

@@ -10271,3 +10271,79 @@ async fn merging_into_a_source_counts_only_real_changes() {
         .unwrap_or_else(|| panic!("{aliases}"));
     assert_eq!(legacy["to"], "fp1", "{legacy}");
 }
+
+/// Owner report 2026-12-10 (screenshot of the Models tabs `fp1 1 … fp5 1` after merging fp1–fp5):
+/// a provider that a merge or a delete removed must leave no catalog rows behind.
+#[tokio::test]
+async fn merged_and_deleted_providers_leave_no_catalog_rows() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", "/v1/models", 200)
+            .header("content-type", "application/json")
+            .chunk(r#"{"data":[{"id":"seek-free"}]}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let harness = build_harness(
+        Arc::new(TestProvider::with_model("fake", "model")),
+        HarnessOptions {
+            instance_factory: Some(Arc::new(RealFactory)),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    for (id, secret) in [("fp1", "key-0"), ("fp2", "key-1"), ("solo", "key-2")] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::POST,
+            "/api/admin/providers",
+            Some(&json!({
+                "id": id,
+                "base_url": upstream.base_url(),
+                "auth": "bearer",
+                "secret": secret,
+                "model_source": "static",
+                "models": ["seek-free"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+    }
+    let catalog_providers = |value: &Value| -> Vec<String> {
+        let mut out: Vec<String> = value
+            .as_array()
+            .expect("models array")
+            .iter()
+            .filter_map(|row| row["provider"].as_str().map(str::to_string))
+            .filter(|provider| provider != "fake")
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    };
+    let (status, value) = admin_call(&harness, Method::GET, "/api/admin/models", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog_providers(&value), ["fp1", "fp2", "solo"]);
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers/merge",
+        Some(&json!({"id": "seek", "sources": ["fp1", "fp2"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (status, value) = admin_call(&harness, Method::GET, "/api/admin/models", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        catalog_providers(&value),
+        ["seek", "solo"],
+        "after the merge"
+    );
+
+    let (status, value) =
+        admin_call(&harness, Method::DELETE, "/api/admin/providers/solo", None).await;
+    assert!(status.is_success(), "{value}");
+    let (status, value) = admin_call(&harness, Method::GET, "/api/admin/models", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog_providers(&value), ["seek"], "after the delete");
+}
