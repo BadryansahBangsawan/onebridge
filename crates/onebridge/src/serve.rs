@@ -23,6 +23,7 @@ use ob_server::{
         AccountImporter, Assembly, BuiltinProvider, ImportedAccount, InstanceFactory, InstanceSpec,
         SessionReset, Surface,
     },
+    update,
 };
 use ob_store::{AccountPatch, AccountRow, ApiKey, MasterKey, MasterKeySource, Scope, Store};
 use tokio::{net::TcpListener, sync::watch};
@@ -42,6 +43,8 @@ const MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Generated media: 512 MiB on disk, kept for a day (the gsb cache was 128 MiB / 24 h).
 const MEDIA_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MEDIA_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// The first release check waits until start-up work is done.
+const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(30);
 
 pub enum KeySource {
     Keychain,
@@ -139,10 +142,19 @@ fn apply_stored_egress(config: &mut Config, store: &Store) {
     }
 }
 
-/// Antigravity may leave `direct` from the Mac, whose IP is residential, or anywhere the
-/// operator set `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT` (bbserver since 2026-12-10, owner choice).
+/// Antigravity may leave `direct` from the Mac, whose IP is residential, and anywhere else
+/// unless the operator set `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT=false` (default on since
+/// 2026-12-10, owner: no setup, like FreePi).
 fn antigravity_direct_allowed(config: &Config) -> bool {
     cfg!(target_os = "macos") || config.antigravity_allow_direct.value
+}
+
+/// `ONEBRIDGE_EGRESS_ANTIGRAVITY` when set, otherwise `direct` on every host.
+fn antigravity_egress(config: &Config) -> String {
+    config
+        .egress
+        .get("antigravity")
+        .map_or_else(|| "direct".to_string(), |egress| egress.value.clone())
 }
 
 /// Expand-only migration at start: env/config egress rows (read-only), then the legacy
@@ -224,6 +236,21 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
             .collect(),
     };
     let ready = Arc::new(AtomicBool::new(false));
+    let binary = current_binary();
+    let updater = update::Updater::new(
+        update::UpdaterConfig {
+            api_base: update::GITHUB_API.to_string(),
+            repo: update::REPO.to_string(),
+            current: env!("CARGO_PKG_VERSION").to_string(),
+            // Without a known binary path there is nothing to replace.
+            enabled: config.self_update.value && binary.is_some(),
+            binary: binary.unwrap_or_default(),
+            home: home.path().to_path_buf(),
+            host: update::Host::detect(),
+        },
+        store.clone(),
+        Arc::new(events.clone()),
+    );
 
     // Provider crates are built here, not in ob-server: the HTTP crate only sees the
     // `Provider` trait (PRD §5.4).
@@ -361,6 +388,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     for spec in extra_jobs {
         scheduler.add(spec);
     }
+    scheduler.add(updater.job());
     for provider in provider_jobs {
         for spec in provider.jobs() {
             scheduler.add(spec);
@@ -377,18 +405,134 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     let listener = TcpListener::bind(bind)
         .await
         .with_context(|| format!("start: http bind {bind}"))?;
-    let app = ob_server::app(state.clone());
+    let app = ob_server::app_with_updater(state.clone(), Arc::clone(&updater));
     ready.store(true, Ordering::SeqCst);
     tracing::info!(%bind, providers = ?config.providers.value, "onebridge ready");
+    updater.reached_ready();
+    // The first release check shortly after start; the scheduler repeats it every 6 h.
+    {
+        let updater = Arc::clone(&updater);
+        tokio::spawn(async move {
+            tokio::time::sleep(UPDATE_FIRST_CHECK).await;
+            let _ = updater.check().await;
+        });
+    }
 
-    let served = ob_server::serve(listener, app, shutdown_signal()).await;
+    let restart = Arc::clone(&updater);
+    let shutdown = async move {
+        tokio::select! {
+            _ = shutdown_signal() => {}
+            _ = restart.restart_requested() => {}
+        }
+    };
+    let served = ob_server::serve(listener, app, shutdown).await;
     let _ = stop_tx.send(true);
     let _ = scheduler.await;
     let _ = notifier_task.await;
     let closed = store.close();
     served.context("serve: http")?;
     closed.context("stop: store close")?;
+    if updater.restart_pending() {
+        // The new binary is in place; the service manager starts it on this exit code.
+        tracing::info!("exiting for the update restart");
+        std::process::exit(update::EXIT_CODE);
+    }
     Ok(())
+}
+
+/// The update start check for `onebridge serve`, run in `main` before clap and config so a
+/// release that fails on its flags or config still counts its start
+/// (docs/specs/self-update.md §4). Any other command never counts and never rolls back.
+pub fn early_start(
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    binary: &Path,
+    version: &str,
+) -> update::StartAction {
+    let Some(home_flag) = serve_home_flag(args) else {
+        return update::StartAction::Continue;
+    };
+    let cli = home_flag
+        .map(|home| BTreeMap::from([("ONEBRIDGE_HOME", home)]))
+        .unwrap_or_default();
+    let Ok(home) = crate::config::home_from(&cli, env) else {
+        return update::StartAction::Continue;
+    };
+    if !home.join("update.json").is_file() {
+        return update::StartAction::Continue;
+    }
+    // The daemon lock, held only for the marker update: a second process never counts while
+    // a running daemon holds it, and two starts cannot both read and write the marker.
+    let Ok(file) = crate::home::open_private(&home.join(".lock")) else {
+        return update::StartAction::Continue;
+    };
+    let mut lock = fd_lock::RwLock::new(file);
+    let Ok(_guard) = lock.try_write() else {
+        return update::StartAction::Continue;
+    };
+    match update::on_start(&home, binary, version) {
+        Ok(action) => action,
+        Err(error) => {
+            eprintln!("onebridge: error: update start check failed: {error}");
+            update::StartAction::Continue
+        }
+    }
+}
+
+/// `Some(--home value)` when `args` run `serve`, named or as the default command; `None` for
+/// any other command and for `--help`/`--version`. Mirrors the global flags in `cli.rs`.
+fn serve_home_flag(args: &[String]) -> Option<Option<String>> {
+    const VALUED: &[&str] = &["--host", "--port", "--admin-key", "--tz", "--providers"];
+    let mut home = None;
+    let mut command: Option<&str> = None;
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "-h" | "--help" | "-V" | "--version" => return None,
+            "--home" => home = rest.next().cloned(),
+            flag if VALUED.contains(&flag) => {
+                rest.next();
+            }
+            flag if flag.starts_with("--home=") => {
+                home = Some(flag["--home=".len()..].to_string());
+            }
+            flag if flag.starts_with('-') => {}
+            word => {
+                command.get_or_insert(word);
+            }
+        }
+    }
+    matches!(command, None | Some("serve")).then_some(home)
+}
+
+/// Runs [`early_start`] for this process. `Some(code)` means exit now.
+pub fn start_check() -> Option<std::process::ExitCode> {
+    let binary = current_binary()?;
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    match early_start(&args, &env, &binary, env!("CARGO_PKG_VERSION")) {
+        update::StartAction::Continue => None,
+        update::StartAction::RolledBack => {
+            eprintln!(
+                "onebridge: this release never reached ready; restored onebridge.prev, exiting {} for a restart",
+                update::EXIT_CODE
+            );
+            Some(std::process::ExitCode::from(update::EXIT_CODE as u8))
+        }
+        update::StartAction::RollbackFailed(error) => {
+            // Starts anyway: the dashboard shows the error once the store is open.
+            eprintln!("onebridge: error: {error}");
+            None
+        }
+    }
+}
+
+/// The running binary, symlinks resolved so the swap replaces the real file.
+fn current_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(std::fs::canonicalize(&exe).unwrap_or(exe))
 }
 
 // --- provider assembly --------------------------------------------------------------------
@@ -508,21 +652,17 @@ fn build_providers(
         display: "Free lane".to_string(),
     });
 
-    // Antigravity must not serve without a residential egress off the Mac (PRD §5.6.1
-    // safeguard 5), and it is not in the default provider list. Build it when asked for, and
-    // on the Mac build it anyway: adding an account through Login with Google must work even
-    // though the lane is off (login ≠ serving inference, PRD §5.6.3). Building it does not
-    // enable it; `rebuild` adds a provider to the router only while it is enabled.
+    // Antigravity is in the default provider list and goes `direct` unless an egress is set
+    // (owner 2026-12-10: no setup, like FreePi; PRD §5.6.1 safeguard 5 is now the operator's
+    // `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT=false`). Build it when listed, and on the Mac build
+    // it anyway: adding an account through Login with Google must work even though the lane
+    // is off (login ≠ serving inference, PRD §5.6.3). Building it does not enable it; `rebuild`
+    // adds a provider to the router only while it is enabled.
     let antigravity_requested = config.providers.value.iter().any(|id| id == "antigravity")
         || config.egress.contains_key("antigravity");
     if antigravity_requested || cfg!(target_os = "macos") {
         let mut antigravity_config = ob_antigravity::AntigravityConfig::from_env();
-        if let Some(egress) = config.egress.get("antigravity") {
-            antigravity_config.egress = Some(egress.value.clone());
-        } else if cfg!(target_os = "macos") {
-            // The owner's Mac IP is the residential egress, so it goes `direct` by default.
-            antigravity_config.egress = Some("direct".to_string());
-        }
+        antigravity_config.egress = Some(antigravity_egress(config));
         antigravity_config.allow_direct = antigravity_direct_allowed(config);
         // Round 6: a ban signal on one account pauses the lane; the switch persists it,
         // alerts the owner and reads the owner's resume from Settings.
@@ -1215,6 +1355,109 @@ mod tests {
     use super::*;
     use ob_core::Secret;
 
+    fn marker(home: &Path, attempts: u32) {
+        std::fs::write(
+            home.join("update.json"),
+            format!(r#"{{"from":"0.1.27","to":"0.1.28","attempts":{attempts}}}"#),
+        )
+        .unwrap();
+    }
+
+    fn attempts(home: &Path) -> u64 {
+        let marker: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(home.join("update.json")).unwrap()).unwrap();
+        marker["attempts"].as_u64().unwrap()
+    }
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    #[test]
+    fn a_serve_start_counts_before_flags_and_config_are_read() {
+        let home = tempfile::tempdir().unwrap();
+        let apps = tempfile::tempdir().unwrap();
+        let binary = apps.path().join("onebridge");
+        std::fs::write(&binary, b"new").unwrap();
+        std::fs::write(apps.path().join("onebridge.prev"), b"old").unwrap();
+        marker(home.path(), 0);
+        let h = home.path().to_str().unwrap();
+        let env = BTreeMap::new();
+
+        // A flag this release no longer understands: clap fails after the check counted.
+        let args = argv(&["onebridge", "serve", "--home", h, "--port", "not-a-port"]);
+        assert_eq!(
+            early_start(&args, &env, &binary, "0.1.28"),
+            update::StartAction::Continue
+        );
+        assert_eq!(attempts(home.path()), 1);
+        assert!(<Cli as clap::Parser>::try_parse_from(&args).is_err());
+
+        // `--home=` and a bare `onebridge` (which serves) count too.
+        let home_flag = format!("--home={h}");
+        early_start(&argv(&["onebridge", &home_flag]), &env, &binary, "0.1.28");
+        assert_eq!(attempts(home.path()), 2);
+
+        // ONEBRIDGE_HOME is the home when no flag names one.
+        let env_home = BTreeMap::from([("ONEBRIDGE_HOME".to_string(), h.to_string())]);
+        let serve = argv(&["onebridge", "--host", "127.0.0.1", "serve"]);
+        early_start(&serve, &env_home, &binary, "0.1.28");
+        assert_eq!(attempts(home.path()), 3);
+        assert_eq!(
+            early_start(&serve, &env_home, &binary, "0.1.28"),
+            update::StartAction::RolledBack,
+            "the 4th start finds 3 failed starts"
+        );
+        assert_eq!(std::fs::read(&binary).unwrap(), b"old");
+    }
+
+    #[test]
+    fn other_commands_never_count_or_roll_back() {
+        let home = tempfile::tempdir().unwrap();
+        let apps = tempfile::tempdir().unwrap();
+        let binary = apps.path().join("onebridge");
+        std::fs::write(&binary, b"new").unwrap();
+        std::fs::write(apps.path().join("onebridge.prev"), b"old").unwrap();
+        marker(home.path(), 3);
+        let h = home.path().to_str().unwrap();
+        let env = BTreeMap::new();
+        for args in [
+            vec!["onebridge", "--version", "--home", h],
+            vec!["onebridge", "-V", "--home", h],
+            vec!["onebridge", "serve", "--help", "--home", h],
+            vec!["onebridge", "keys", "list", "--home", h],
+            vec!["onebridge", "--home", h, "doctor"],
+            vec!["onebridge", "--home", h, "version"],
+        ] {
+            assert_eq!(
+                early_start(&argv(&args), &env, &binary, "0.1.28"),
+                update::StartAction::Continue,
+                "{args:?}"
+            );
+            assert_eq!(attempts(home.path()), 3, "{args:?}");
+            assert_eq!(std::fs::read(&binary).unwrap(), b"new", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_start_while_the_daemon_holds_the_lock_does_not_count() {
+        let home = tempfile::tempdir().unwrap();
+        let apps = tempfile::tempdir().unwrap();
+        let binary = apps.path().join("onebridge");
+        std::fs::write(&binary, b"new").unwrap();
+        marker(home.path(), 0);
+        let running = Home::ensure(home.path()).unwrap();
+        let _held = running.lock().unwrap();
+        let h = home.path().to_str().unwrap();
+        early_start(
+            &argv(&["onebridge", "serve", "--home", h]),
+            &BTreeMap::new(),
+            &binary,
+            "0.1.28",
+        );
+        assert_eq!(attempts(home.path()), 0);
+    }
+
     #[test]
     fn the_zone_offset_is_in_minutes() {
         let now = jiff::Timestamp::now();
@@ -1241,7 +1484,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_may_go_direct_on_the_mac_or_when_the_operator_allows_it() {
+    fn antigravity_goes_direct_unless_the_operator_forbids_it_off_the_mac() {
         let config = |env: &[(&str, &str)]| {
             Config::from_layers(
                 &crate::config::Layers {
@@ -1257,14 +1500,59 @@ mod tests {
             )
             .unwrap()
         };
+        assert!(antigravity_direct_allowed(&config(&[])));
         assert_eq!(
-            antigravity_direct_allowed(&config(&[])),
+            antigravity_direct_allowed(&config(&[("ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT", "false")])),
             cfg!(target_os = "macos")
         );
-        assert!(antigravity_direct_allowed(&config(&[(
-            "ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT",
-            "true"
-        )])));
+    }
+
+    /// Owner request 2026-12-10: a fresh install on any host builds Antigravity with direct
+    /// egress and no environment, so its login and lane are there like FreePi's.
+    #[test]
+    fn a_default_install_builds_antigravity_on_any_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let config = Config::from_layers(
+            &crate::config::Layers {
+                cli: std::collections::BTreeMap::new(),
+                env: std::collections::BTreeMap::new(),
+                file: std::collections::BTreeMap::new(),
+                settings: None,
+            },
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        assert_eq!(antigravity_egress(&config), "direct");
+
+        struct NoSink;
+        #[async_trait::async_trait]
+        impl CredentialSink for NoSink {
+            async fn save(
+                &self,
+                _account: &AccountId,
+                _secret: Secret,
+                _meta_patch: Option<serde_json::Value>,
+            ) -> Result<(), ChatError> {
+                Ok(())
+            }
+        }
+        let media_store = Arc::new(ob_server::media::MediaStore::new(
+            dir.path().join("media"),
+            store.derive_key(b"test:media"),
+            1024,
+            Duration::from_secs(60),
+        ));
+        let media: Arc<dyn ob_gemini::media::MediaStore> =
+            Arc::new(GeminiMediaStore { store: media_store });
+        let events = Arc::new(EventBus::new(store.clone(), 16));
+        let built = build_providers(&config, &store, Arc::new(NoSink), events, media).unwrap();
+        assert!(
+            built
+                .builtins
+                .iter()
+                .any(|builtin| builtin.provider.id() == "antigravity")
+        );
     }
 
     #[test]
@@ -1514,7 +1802,11 @@ mod tests {
         let config = Config::from_layers(
             &crate::config::Layers {
                 cli: std::collections::BTreeMap::new(),
-                env: std::collections::BTreeMap::new(),
+                // The lane is off: an operator list without antigravity.
+                env: std::collections::BTreeMap::from([(
+                    "ONEBRIDGE_PROVIDERS".to_string(),
+                    "gemini".to_string(),
+                )]),
                 file: std::collections::BTreeMap::new(),
                 settings: None,
             },

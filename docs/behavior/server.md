@@ -280,3 +280,92 @@ Owner request 2026-12-10: model lists should update on their own, the way 9route
 ## Per-account keys on custom providers (v0.1.25)
 
 - `POST /api/admin/providers` no longer needs `secret` for `bearer` or `header` auth. With no instance key, each account on the instance calls the upstream with its own key (`ob-openai-compat` already fell back to the account secret), the way a 9router node holds several API keys. A blank or whitespace `secret` counts as none: stored as `""` it would win over the account's key and send no `Authorization` header. Test `http.rs::an_instance_without_its_own_key_calls_the_upstream_with_each_accounts_key`.
+
+## Dashboard self-update (v0.1.26)
+
+Spec `docs/specs/self-update.md`. Code `crates/ob-server/src/update.rs`, wired in `crates/onebridge/src/serve.rs`.
+
+- **Check.**
+  - The `update_check` job reads GitHub's latest release of `BadryansahBangsawan/onebridge` every 6 h, plus once 30 s after start (no token, 10 s timeout).
+  - Only a strictly newer semver counts. A failed check keeps the last good result and sets `check_error`.
+  - `GET /api/admin/update?refresh=1` forces a check, at most once per 60 s. The first newer version seen emits `update.available`.
+- **Install.** `POST /api/admin/update` `{"version":"x.y.z"}` answers 202 and works in the background:
+  1. Downloads the target's tarball and `SHA256SUMS` (256 MiB cap, 5 min per download) into `.onebridge-update/` next to the binary, and verifies the checksum before anything is written next to the binary.
+  2. Extracts with the system `tar` and checks that `onebridge.new --version` prints the release version.
+  3. Snapshots the database with `Store::backup`. The name is `backups/onebridge-YYYYMMDD.db`, so an update replaces that day's nightly snapshot.
+  4. Writes the marker `~/.onebridge/update.json` (`from`, `to`, `attempts`), then writes `onebridge.prev` through a temp file and a rename, then renames `onebridge.new` over the binary. If any of these steps fails, the steps before it are undone (the marker is removed) and the running binary is never touched. Nothing is ever copied into the binary path. An archive whose `onebridge` is a symlink is refused.
+  5. Shuts down gracefully and exits 75. systemd (`Restart=on-failure`) and launchd (`KeepAlive.SuccessfulExit=false`) start it again.
+
+  Any failure sets `state` to `failed` with `state_error`, leaves the running binary unchanged and emits `update.failed`.
+
+  A second POST while one runs gets 409 `update_in_progress`. A version other than the latest newer release gets 409 `update_not_available`.
+- **Rollback.**
+  - Each start of version `to` counts an attempt, in `main` before argument parsing and config, so a release that fails on its own flags or config still counts. It holds the home lock briefly. Only `serve` counts (named, or the default command); `--version`, `--help` and every other subcommand never touch the marker. A start that finds 3 attempts already made restores `onebridge.prev` and exits 75, so the new version gets 3 real tries.
+  - If the rollback cannot run (for example `onebridge.prev` is missing), the marker records the error. Every start then logs it at error level, sets `state` to `failed` with that `state_error`, and emits `update.failed` until the operator fixes it by hand: put `onebridge.prev` back, or delete `update.json`.
+  - The early check mirrors the global flags that take a value (`VALUED` in `crates/onebridge/src/serve.rs`). A new global flag with a value must be added there.
+  - The version that reaches ready deletes the marker and emits `update.applied` (`from`, `to`) or `update.rolled_back`. In `update.rolled_back`, `from` is the version that failed and `to` the one that came back.
+  - A binary that crashes before `main` reaches the start check (a loader error, for example) never counts and is never rolled back.
+  - The database snapshot is never restored automatically. To restore it by hand: stop the service, copy `~/.onebridge/backups/onebridge-YYYYMMDD.db` over `onebridge.db`, start it.
+- **When install is supported.** All of these must hold:
+  - it runs under systemd (`INVOCATION_ID`), or under launchd on macOS: parent pid 1 and an `XPC_SERVICE_NAME` that is a job label (non-empty, not `0`, not `application.*`). A `nohup` or terminal run reports install as unsupported, since nothing would restart it;
+  - the target is `x86_64-unknown-linux-gnu` or `aarch64-apple-darwin`;
+  - the binary's folder is writable;
+  - `ONEBRIDGE_SELF_UPDATE` is not `false`.
+
+  Otherwise `install.supported` is `false`, with the reason, and `install.command` gives the `deploy/deploy.sh` line.
+- **bbserver.** `deploy/onebridge.service` gains `ReadWritePaths=/home/admin/apps/onebridge`. That folder holds `master.key` and `onebridge.env`, which the service can now write too. It also gains `StartLimitIntervalSec=60` and `StartLimitBurst=10`, so three failed starts plus the rollback stay within systemd's start limit. The unit change needs one copy plus `daemon-reload` on the next manual deploy.
+- **Not proven live.** The restart through systemd or launchd and a real GitHub download were not run in tests. The fake-GitHub tests cover everything up to the exit request.
+
+| Rule | Test |
+|---|---|
+| Only a strictly newer release counts | `update.rs::only_a_strictly_newer_release_counts`, `tests/update.rs::the_running_version_or_an_older_one_is_not_an_update` |
+| A failed check keeps the cached result; refresh is limited | `tests/update.rs::a_newer_release_is_reported_and_a_failed_check_keeps_it` |
+| A checksum mismatch leaves the binary unchanged | `tests/update.rs::a_checksum_mismatch_aborts_and_leaves_the_binary_unchanged` |
+| A swap keeps `.prev`, writes the marker and the snapshot, and asks for a restart | `tests/update.rs::an_install_swaps_the_binary_keeps_prev_writes_the_marker_and_asks_for_a_restart` |
+| Rollback after 3 starts that never reached ready; it is reported once ready | `update.rs::three_starts_that_never_reach_ready_bring_the_old_binary_back`, `tests/update.rs::a_rolled_back_start_that_reaches_ready_reports_the_rollback` |
+| One install at a time; only the latest newer version | `tests/update.rs::a_second_post_while_one_runs_gets_409`, `::only_the_latest_newer_release_can_be_installed` |
+| Swap order: a marker that cannot be written leaves the binary untouched; a symlinked binary is refused | `tests/update.rs::a_marker_that_cannot_be_written_leaves_the_binary_untouched`, `::a_symlinked_binary_in_the_archive_is_refused` |
+| The start counts before flags and config, only for `serve`, and not while a daemon holds the lock | `serve.rs::a_serve_start_counts_before_flags_and_config_are_read`, `::other_commands_never_count_or_roll_back`, `::a_start_while_the_daemon_holds_the_lock_does_not_count` |
+| A rollback that could not run is reported | `tests/update.rs::a_rollback_that_could_not_restore_the_old_binary_is_reported` |
+| Only systemd or a real launchd job counts (a `nohup` run on the Mac does not) | `update.rs::only_systemd_or_a_real_launchd_job_counts_as_a_service_manager` |
+| Unsupported outside a service manager, or with the switch off | `update.rs::install_needs_a_service_manager_a_target_a_writable_folder_and_the_switch`, `tests/update.rs::install_is_refused_outside_a_service_manager_and_with_the_switch_off`, `config.rs::self_update_is_on_unless_the_operator_turns_it_off` |
+
+## Merge custom providers (v0.1.26)
+
+Spec `docs/specs/provider-merge.md`.
+
+- **List.** `GET /api/admin/providers` entries carry `base_url`: the instance URL for `openai-compat`, `null` for every other kind.
+- **Validation.** `POST /api/admin/providers/merge` `{id, display?, sources[], dry_run?}` checks:
+  - 400 when there are fewer than 2 sources, a source is unknown or not `openai-compat`, or the sources differ in `base_url` (trailing `/` ignored) or auth kind;
+  - 409 `id_conflict` when `id` is a built-in, an instance that is not a source, or a configured or stored prefix alias. `fp` is the built-in alias for `freepi`, so `fp1`…`fp4` need another id, such as `fpall`.
+- **The merge.** `Store::merge_providers` does it in one write transaction:
+  - the target row takes the first source's settings, with no instance key;
+  - each source's instance key becomes an account, sealed as an account secret, labelled with the source's display name, with priorities in source order;
+  - existing source accounts move over, renamed if a name collides;
+  - `<source>/` is rewritten to `<id>/` in API keys' `allowed_models`, combo steps and auto-profile allow/deny lists;
+  - every source that disappears gets a prefix alias to `<id>`, so `fp1/<model>` keeps routing;
+  - `provider.<id>.strategy` and `.gates` are copied from the first source;
+  - the source rows are deleted.
+- **What else moves or changes (review fixes):**
+  - Deny entries (`!x`, `-x`) are rewritten too, and matching is case-insensitive, as in `access::matches`. Because a deny on one source now covers every merged key, the answer lists it under `warnings`.
+  - Each created or moved account takes its source's egress assignment as an account-level `egress_route` (when it has none), and the source assignment rows are deleted, so traffic keeps its tunnel or proxy.
+  - Existing prefix aliases pointing at a source, and model aliases whose target starts with `<source>/`, are retargeted and counted in `rewritten.aliases`.
+  - `model_overrides` move to the target; the first source wins a conflict. Static `models` lists are unioned. The target is disabled only if every source was. The sources' profile and avatar settings are deleted.
+  - When the target id is one of the sources, its own accounts keep their names.
+- **Transaction.** Everything, including the sources, their unsealed keys, their accounts and the id conflicts, is read and checked inside the write transaction. Every source delete and account move must change exactly 1 row, a target row that is not a source is a 409, and a second merge creates no accounts. A failed live reload, rebuild or catalog sync after the commit is logged, and the merge still answers success.
+- **Unchanged:** request history stays as recorded.
+- **After commit:** the instances are swapped, the router is rebuilt, the target's catalog is synced, and `provider.merged` is emitted. A dry run (`Store::merge_preview`) writes nothing and returns the same answer.
+- **Answer:** `{id, display, base_url, accounts[{label, from}], aliases[{from, to}], rewritten{keys, combos, auto_profiles, aliases}, warnings[]}`. `accounts` lists only accounts created from a source's instance key or moved from a source other than the target. The target's own accounts stay as they are and are not listed. The counts are rows whose stored value actually changes, so a reference that already names the target is neither written nor counted.
+
+| Rule | Test |
+|---|---|
+| Errors, the dry run, the real merge, rewritten references, old names still routing, a limited key moving to the new id, and each moved key reaching the upstream | `http.rs::merging_custom_providers_keeps_old_names_keys_and_routing` |
+| Deny rules rewritten case-insensitively, with a warning | `http.rs::merging_rewrites_deny_entries_case_insensitively_and_warns` |
+| A target that is a source keeps its account names | `http.rs::merging_into_a_source_keeps_its_account_names` |
+| A target that is a source: only real changes are listed and counted | `http.rs::merging_into_a_source_counts_only_real_changes` |
+| Aliases pointing at a source are retargeted | `http.rs::merging_retargets_aliases_that_point_at_a_source` |
+| A second merge creates no duplicates; egress assignments become account routes | `store.rs::merging_providers_migrates_rows_once_and_refuses_a_second_merge` |
+
+## Usage with refused requests (v0.1.26)
+
+A request refused before routing (for example 403 `model_not_allowed` from a key's `allowed_models`) is stored with `provider` NULL. Before v0.1.26, `usage_days_by_provider` read that column into a `String`, so `GET /api/admin/usage` answered 500 (`Invalid column type Null ... name: provider`) and the Usage page did not load. Rows whose provider is NULL or empty are now left out of the per-provider series, since they spent no provider tokens. Every other query over `requests` already coalesced the column. Test `http.rs::usage_skips_requests_without_a_provider` (500 on the old code).

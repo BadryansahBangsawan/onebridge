@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Button } from "./Button";
 import { Dialog } from "./Dialog";
 import { errorText } from "./States";
@@ -25,6 +25,7 @@ export function ConfirmDialog({
   danger?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState<unknown>(null);
 
   useEffect(() => {
@@ -32,7 +33,8 @@ export function ConfirmDialog({
   }, [open]);
 
   async function run() {
-    if (busy) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -42,6 +44,7 @@ export function ConfirmDialog({
       // Keeps the message where the user is looking; the dialog stays open to retry or cancel.
       setError(e);
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }

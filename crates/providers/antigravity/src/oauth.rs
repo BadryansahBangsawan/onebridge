@@ -218,6 +218,8 @@ mod secret_tests {
         // error, not the configuration error asserted here.
         let config = AntigravityConfig {
             oauth_token_url: "http://127.0.0.1:9/token".to_string(),
+            // A release build carries a built-in secret; this case is a build without one.
+            client_secret: String::new(),
             ..AntigravityConfig::default()
         };
         let client = reqwest::Client::new();

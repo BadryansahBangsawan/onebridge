@@ -25,7 +25,6 @@ export interface ProviderV3 extends Omit<Provider, "stats_24h"> {
   stats_24h?: ProviderStats24hV3;
   antigravity?: AntigravityProviderStats;
   unknown_models?: UnknownModelsMode;
-  base_url?: string;
   auth?: "bearer" | "header" | "none";
 }
 

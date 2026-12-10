@@ -333,4 +333,65 @@ describe("api", () => {
       account_id: "acc-fp-1",
     });
   });
+
+  it("reads self-update status with optional refresh and posts update apply", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
+      reply(200, { current: "0.1.27", latest: "0.1.28", has_update: true }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.update.get();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/admin/update");
+
+    await api.update.get(true);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/update?refresh=1");
+
+    await api.update.apply("0.1.28");
+    expect(fetchMock.mock.calls[2]).toEqual([
+      "/api/admin/update",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ version: "0.1.28" }),
+      }),
+    ]);
+  });
+
+  it("posts dry-run and real provider merge requests", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
+      reply(200, {
+        id: "fp",
+        display: "freepi",
+        base_url: "https://inference.freepi.ai/v1",
+        accounts: [],
+        aliases: [],
+        rewritten: { keys: 0, combos: 0, auto_profiles: 0 },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.providers.merge({
+      id: "fp",
+      display: "freepi",
+      sources: ["fp1", "fp2"],
+      dry_run: true,
+    });
+    expect(fetchMock.mock.calls[0]).toEqual([
+      "/api/admin/providers/merge",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ id: "fp", display: "freepi", sources: ["fp1", "fp2"], dry_run: true }),
+      }),
+    ]);
+
+    await api.providers.merge({
+      id: "freepi-pool",
+      display: "freepi",
+      sources: ["fp1", "fp2"],
+    });
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      id: "freepi-pool",
+      display: "freepi",
+      sources: ["fp1", "fp2"],
+    });
+  });
 });

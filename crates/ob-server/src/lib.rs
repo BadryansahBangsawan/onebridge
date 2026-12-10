@@ -55,6 +55,7 @@ mod profile;
 pub(crate) mod stable;
 pub mod surface;
 mod ui;
+pub mod update;
 
 const REQUEST_ID_HEADER: &str = "x-onebridge-request-id";
 const DEFAULT_BODY_LIMIT: usize = 8 * 1024 * 1024;
@@ -257,6 +258,8 @@ pub(crate) struct Ctx {
     pub(crate) jwt: jwt::Validator,
     pub(crate) surface: surface::Surface,
     pub(crate) started: std::time::Instant,
+    /// The dashboard self-update; `None` answers `/api/admin/update` with 404.
+    pub(crate) updater: Option<Arc<update::Updater>>,
 }
 
 impl Ctx {
@@ -273,14 +276,24 @@ impl Ctx {
             jwt,
             surface,
             started: std::time::Instant::now(),
+            updater: None,
         }
     }
 }
 
 /// Builds the axum app with all middleware (request id, body limit, panic catch, auth).
 pub fn app(state: AppState) -> Router {
+    build(ctx(state, None))
+}
+
+/// [`app`] with the dashboard self-update (`/api/admin/update`) wired to `updater`.
+pub fn app_with_updater(state: AppState, updater: Arc<update::Updater>) -> Router {
+    build(ctx(state, Some(updater)))
+}
+
+fn ctx(state: AppState, updater: Option<Arc<update::Updater>>) -> Ctx {
     let config = state.config;
-    let ctx = Ctx {
+    Ctx {
         store: state.store,
         events: state.events,
         ready: state.ready,
@@ -290,8 +303,8 @@ pub fn app(state: AppState) -> Router {
         limiter: auth::RateLimiter::new(),
         surface: state.surface,
         started: std::time::Instant::now(),
-    };
-    build(ctx)
+        updater,
+    }
 }
 
 fn build(ctx: Ctx) -> Router {
@@ -337,6 +350,7 @@ fn build(ctx: Ctx) -> Router {
             "/api/admin/providers",
             get(admin::list_providers).post(admin::add_provider),
         )
+        .route("/api/admin/providers/merge", post(admin::merge_providers))
         .route(
             "/api/admin/providers/{id}",
             get(admin::get_provider)
@@ -433,6 +447,10 @@ fn build(ctx: Ctx) -> Router {
             put(admin::update_prompt).delete(admin::delete_prompt),
         )
         .route("/api/admin/system", get(admin::system_info))
+        .route(
+            "/api/admin/update",
+            get(update::get_status).post(update::post_install),
+        )
         .route("/api/admin/import/sources", get(admin::import_sources))
         .route("/api/admin/import", post(admin::run_import))
         .route(

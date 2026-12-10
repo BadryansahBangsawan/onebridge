@@ -26,6 +26,7 @@ const STALE: Record<string, QueryKey[]> = {
   auto: [["auto-profiles"]],
   bench: [["bench"]],
   request: [["overview"], ["usage"]],
+  update: [["update"], ["system"]],
 };
 
 // Live tail: request.logged carries the row itself, so the Logs page can prepend it without a refetch.

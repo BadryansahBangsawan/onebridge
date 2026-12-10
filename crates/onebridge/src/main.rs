@@ -32,6 +32,10 @@ fn main() -> ExitCode {
         return run_agy(args);
     }
 
+    // Before clap and config: a release that fails on either still counts its start.
+    if let Some(code) = serve::start_check() {
+        return code;
+    }
     let cli = Cli::parse();
     if let Some(Command::Agy { args }) = &cli.command {
         return run_agy(args.clone());

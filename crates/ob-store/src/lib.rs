@@ -483,6 +483,65 @@ pub struct NewProviderInstance {
     pub display: Option<String>,
 }
 
+/// A merge request; the store re-reads every row inside one transaction.
+#[derive(Clone, Debug)]
+pub struct MergeProviders {
+    pub id: String,
+    pub display: String,
+    pub sources: Vec<String>,
+}
+
+/// What a merge creates and rewrites; a dry run previews the same shape.
+#[derive(Clone, Debug, Default)]
+pub struct MergeOutcome {
+    pub base_url: String,
+    pub accounts: Vec<MergeAccountOutcome>,
+    pub aliases: Vec<MergeAliasOutcome>,
+    /// Notes for the owner, e.g. a deny that now covers every merged key.
+    pub warnings: Vec<String>,
+    /// API keys whose `allowed_models` changed.
+    pub rewritten_keys: usize,
+    /// Combos whose steps changed.
+    pub rewritten_combos: usize,
+    /// Auto profiles whose provider lists changed.
+    pub rewritten_auto_profiles: usize,
+    /// Existing aliases retargeted from a source to the target.
+    pub rewritten_aliases: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct MergeAccountOutcome {
+    pub label: String,
+    pub from: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct MergeAliasOutcome {
+    pub from: String,
+    pub to: String,
+}
+
+/// The source rows a merge reads once, in request order, plus their accounts.
+struct MergePlan {
+    id: String,
+    display: String,
+    instances: Vec<ProviderInstanceRow>,
+    accounts: Vec<MergePlanAccount>,
+}
+
+struct MergePlanAccount {
+    id: String,
+    provider: String,
+    name: String,
+    label: Option<String>,
+}
+
+impl MergePlan {
+    fn sources(&self) -> std::collections::HashSet<String> {
+        self.instances.iter().map(|row| row.id.clone()).collect()
+    }
+}
+
 /// Cloneable handle. Cheap to clone; all clones share one writer and one reader pool.
 #[derive(Clone)]
 pub struct Store {
@@ -2635,6 +2694,7 @@ impl Store {
 
     /// Tokens per day and provider, from the retained request rows (the daily rollup has no
     /// provider dimension, so history older than the request window is not covered here).
+    /// Rows with no provider (refused before routing) are skipped, not shown as a blank series.
     pub fn usage_days_by_provider(
         &self,
         days: u32,
@@ -2651,6 +2711,7 @@ impl Store {
                         COALESCE(SUM(tokens_in + tokens_out), 0)
                  FROM requests
                  WHERE date(ts / 1000 + ?1, 'unixepoch') >= date('now', ?2, ?3)
+                   AND COALESCE(provider, '') <> ''
                    AND (?4 IS NULL OR provider = ?4) AND (?5 IS NULL OR key_id = ?5)
                  GROUP BY day, provider ORDER BY day, provider",
             )?;
@@ -3039,6 +3100,198 @@ impl Store {
         })
     }
 
+    /// What [`Store::merge_providers`] would write, from the same rows, touching nothing.
+    pub fn merge_preview(&self, merge: &MergeProviders) -> Result<MergeOutcome> {
+        let instances = self.provider_instances()?;
+        let accounts = self.inner.readers.with(read_merge_accounts)?;
+        let plan = merge_plan(merge, instances, accounts)?;
+        let mut outcome = merge_outcome(&plan);
+        let sources = plan.sources();
+        self.inner.readers.with(|conn| {
+            let counts =
+                rewrite_references(conn, &sources, &plan.id, &mut outcome.warnings, false)?;
+            outcome.rewritten_keys = counts.0;
+            outcome.rewritten_combos = counts.1;
+            outcome.rewritten_auto_profiles = counts.2;
+            outcome.rewritten_aliases = counts.3;
+            Ok(())
+        })?;
+        Ok(outcome)
+    }
+
+    /// Applies a merge in one transaction, re-reading every row it writes inside it: the
+    /// sources and their unsealed keys, the accounts it moves, the assignments it migrates and
+    /// the references it rewrites.
+    pub fn merge_providers(&self, merge: MergeProviders) -> Result<MergeOutcome> {
+        let sealer = Arc::clone(&self.inner.sealer);
+        self.write(move |conn| {
+            let instances = read_merge_instances(conn, &sealer, &merge.sources)?;
+            let accounts = read_merge_accounts(conn)?;
+            let plan = merge_plan(&merge, instances, accounts)?;
+            let target_is_source = merge.sources.iter().any(|id| id == &merge.id);
+            let target_exists: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM provider_instances WHERE id = ?1",
+                    [&merge.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if target_exists.is_some() && !target_is_source {
+                return Err(StoreError::Conflict(format!(
+                    "provider id `{}` is already in use",
+                    merge.id
+                )));
+            }
+            if !target_is_source {
+                let alias: Option<String> = conn
+                    .query_row(
+                        "SELECT \"to\" FROM aliases WHERE kind = 'prefix' AND \"from\" = ?1",
+                        [&merge.id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(to) = alias {
+                    return Err(StoreError::Conflict(format!(
+                        "`{}` is a prefix alias for `{to}`",
+                        merge.id
+                    )));
+                }
+            }
+            let mut outcome = merge_outcome(&plan);
+            write_target_row(conn, &merge_target_row(&plan))?;
+            for id in &merge.sources {
+                if id == &merge.id {
+                    continue;
+                }
+                let changed = conn.execute("DELETE FROM provider_instances WHERE id = ?1", [id])?;
+                if changed != 1 {
+                    return Err(StoreError::Conflict(format!(
+                        "provider `{id}` changed during the merge"
+                    )));
+                }
+            }
+            let assignments = merge_assignments(conn, &merge.sources)?;
+            let mut taken = account_names(conn, &merge.id)?;
+            let now = db::now_ms();
+            for (index, instance) in plan.instances.iter().enumerate() {
+                let route = assignments.get(&instance.id).map(String::as_str);
+                if let Some(secret) = instance
+                    .secret
+                    .as_ref()
+                    .filter(|secret| !secret.expose().is_empty())
+                {
+                    let account_id = format!("acc_{}", random_text(12));
+                    let name = unique_name(&instance_label(instance), &mut taken);
+                    let sealed = sealer.seal(&format!("account:{account_id}"), secret.expose())?;
+                    conn.execute(
+                        "INSERT INTO accounts (
+                            id, provider, name, identity, label, group_name, plan, priority,
+                            disabled, status, status_reason, proxy_url, egress_route, secret,
+                            meta, last_used_at, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, NULL, ?4, NULL, NULL, ?5, 0, 'active', NULL, NULL,
+                            ?6, ?7, '{}', NULL, ?8, ?8)",
+                        params![
+                            account_id,
+                            merge.id,
+                            name,
+                            instance_label(instance),
+                            index as i64,
+                            route,
+                            sealed,
+                            now,
+                        ],
+                    )?;
+                }
+                for account in plan
+                    .accounts
+                    .iter()
+                    .filter(|account| account.provider == instance.id)
+                {
+                    if instance.id == merge.id {
+                        // Its own accounts keep their name; only fill a missing override.
+                        conn.execute(
+                            "UPDATE accounts SET egress_route = COALESCE(egress_route, ?1)
+                             WHERE id = ?2",
+                            params![route, account.id],
+                        )?;
+                        continue;
+                    }
+                    let name = unique_name(&account.name, &mut taken);
+                    let changed = conn.execute(
+                        "UPDATE accounts SET provider = ?1, name = ?2,
+                            egress_route = COALESCE(egress_route, ?3), updated_at = ?4
+                         WHERE id = ?5 AND provider = ?6",
+                        params![merge.id, name, route, now, account.id, instance.id],
+                    )?;
+                    if changed != 1 {
+                        return Err(StoreError::Conflict(format!(
+                            "account `{}` changed during the merge",
+                            account.name
+                        )));
+                    }
+                }
+            }
+            for id in &merge.sources {
+                conn.execute("DELETE FROM egress_assignments WHERE provider = ?1", [id])?;
+            }
+            let sources = plan.sources();
+            let (keys, combos, profiles, aliases) =
+                rewrite_references(conn, &sources, &merge.id, &mut outcome.warnings, true)?;
+            outcome.rewritten_keys = keys;
+            outcome.rewritten_combos = combos;
+            outcome.rewritten_auto_profiles = profiles;
+            outcome.rewritten_aliases = aliases;
+            for id in &merge.sources {
+                if id == &merge.id {
+                    continue;
+                }
+                conn.execute(
+                    "INSERT OR IGNORE INTO model_overrides
+                        (provider, id, display, context, caps)
+                     SELECT ?1, id, display, context, caps FROM model_overrides
+                     WHERE provider = ?2",
+                    params![merge.id, id],
+                )?;
+                conn.execute("DELETE FROM model_overrides WHERE provider = ?1", [id])?;
+                for key in [
+                    format!("provider.{id}.profile"),
+                    format!("provider.{id}.avatar_image"),
+                ] {
+                    conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+                }
+                conn.execute(
+                    "DELETE FROM aliases WHERE kind = 'prefix' AND \"from\" = ?1",
+                    [id],
+                )?;
+                conn.execute(
+                    "INSERT INTO aliases (kind, provider, \"from\", \"to\", source)
+                     VALUES ('prefix', NULL, ?1, ?2, 'user')",
+                    params![id, merge.id],
+                )?;
+            }
+            let first_id = &plan.instances[0].id;
+            for suffix in ["strategy", "gates"] {
+                let value: Option<String> = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = ?1",
+                        [format!("provider.{first_id}.{suffix}")],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(value) = value {
+                    conn.execute(
+                        "INSERT INTO settings (key, value, secret, updated_at)
+                         VALUES (?1, ?2, NULL, ?3)
+                         ON CONFLICT(key) DO UPDATE SET
+                             value = excluded.value, updated_at = excluded.updated_at",
+                        params![format!("provider.{}.{suffix}", merge.id), value, now],
+                    )?;
+                }
+            }
+            Ok(outcome)
+        })
+    }
+
     /// Never blocks. Returns `false` and counts a drop when the channel is full.
     pub fn log_request(&self, row: RequestLog) -> bool {
         self.send_log(writer::Msg::Request(row))
@@ -3423,6 +3676,540 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// The label a merged source shows: its display name, or its id when it has none.
+fn instance_label(row: &ProviderInstanceRow) -> String {
+    let display = row.display.as_deref().unwrap_or("").trim();
+    if display.is_empty() {
+        row.id.clone()
+    } else {
+        display.to_string()
+    }
+}
+
+/// Validates the request against the rows read in this scope and lines them up in request
+/// order. Runs once for the preview and again inside the merge transaction.
+fn merge_plan(
+    merge: &MergeProviders,
+    instances: Vec<ProviderInstanceRow>,
+    accounts: Vec<MergePlanAccount>,
+) -> Result<MergePlan> {
+    if merge.sources.len() < 2 {
+        return Err(StoreError::Invalid(
+            "a merge needs at least two sources".into(),
+        ));
+    }
+    let mut ordered = Vec::with_capacity(merge.sources.len());
+    for id in &merge.sources {
+        let row = instances.iter().find(|row| &row.id == id).ok_or_else(|| {
+            StoreError::Conflict(format!("provider `{id}` disappeared during the merge"))
+        })?;
+        if row.kind != "openai-compat" {
+            return Err(StoreError::Invalid(format!(
+                "provider `{id}` is not an openai-compat provider"
+            )));
+        }
+        ordered.push(row.clone());
+    }
+    let first = &ordered[0];
+    for row in &ordered[1..] {
+        if row.base_url.trim_end_matches('/') != first.base_url.trim_end_matches('/') {
+            return Err(StoreError::Invalid(format!(
+                "providers `{}` and `{}` do not share a base URL",
+                first.id, row.id
+            )));
+        }
+        if row.auth_kind != first.auth_kind {
+            return Err(StoreError::Invalid(format!(
+                "providers `{}` and `{}` do not share an auth kind",
+                first.id, row.id
+            )));
+        }
+    }
+    Ok(MergePlan {
+        id: merge.id.clone(),
+        display: merge.display.clone(),
+        instances: ordered,
+        accounts: accounts
+            .into_iter()
+            .filter(|account| merge.sources.contains(&account.provider))
+            .collect(),
+    })
+}
+
+fn merge_outcome(plan: &MergePlan) -> MergeOutcome {
+    let mut outcome = MergeOutcome {
+        base_url: plan.instances[0].base_url.clone(),
+        ..MergeOutcome::default()
+    };
+    for instance in &plan.instances {
+        if instance
+            .secret
+            .as_ref()
+            .is_some_and(|secret| !secret.expose().is_empty())
+        {
+            outcome.accounts.push(MergeAccountOutcome {
+                label: instance_label(instance),
+                from: instance.id.clone(),
+            });
+        }
+        for account in plan
+            .accounts
+            .iter()
+            .filter(|account| account.provider == instance.id && instance.id != plan.id)
+        {
+            outcome.accounts.push(MergeAccountOutcome {
+                label: account
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| account.name.clone()),
+                from: instance.id.clone(),
+            });
+        }
+    }
+    outcome.aliases = plan
+        .instances
+        .iter()
+        .filter(|row| row.id != plan.id)
+        .map(|row| MergeAliasOutcome {
+            from: row.id.clone(),
+            to: plan.id.clone(),
+        })
+        .collect();
+    outcome
+}
+
+/// The target row: the first source's transport, every source's static models, and no key.
+/// The target is enabled unless every source was disabled.
+fn merge_target_row(plan: &MergePlan) -> NewProviderInstance {
+    let first = &plan.instances[0];
+    let mut models: Vec<String> = Vec::new();
+    for instance in &plan.instances {
+        for model in &instance.models {
+            if !models.contains(model) {
+                models.push(model.clone());
+            }
+        }
+    }
+    NewProviderInstance {
+        id: plan.id.clone(),
+        kind: "openai-compat".to_string(),
+        base_url: first.base_url.clone(),
+        auth_kind: first.auth_kind.clone(),
+        auth_header: first.auth_header.clone(),
+        secret: None,
+        headers: first.headers.clone(),
+        model_source: first.model_source.clone(),
+        models: if first.model_source == "static" {
+            models
+        } else {
+            first.models.clone()
+        },
+        mode: first.mode.clone(),
+        egress: first.egress.clone(),
+        rpm: first.rpm,
+        concurrency: first.concurrency,
+        disabled: plan.instances.iter().all(|row| row.disabled),
+        display: Some(plan.display.clone()),
+    }
+}
+
+fn read_merge_instances(
+    conn: &Connection,
+    sealer: &Sealer,
+    ids: &[String],
+) -> Result<Vec<ProviderInstanceRow>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let row: Option<ProviderInstanceRow> = conn
+            .query_row(
+                "SELECT id, kind, base_url, auth_kind, auth_header, secret, headers, model_source,
+                        models, mode, egress, rpm, concurrency, disabled, display
+                 FROM provider_instances WHERE id = ?1",
+                [id],
+                |row| {
+                    let secret: Option<Vec<u8>> = row.get(5)?;
+                    Ok(ProviderInstanceRow {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        base_url: row.get(2)?,
+                        auth_kind: row.get(3)?,
+                        auth_header: row.get(4)?,
+                        // Unsealed below, outside the rusqlite closure.
+                        secret: secret.map(|_| Secret::new(Vec::new())),
+                        headers: serde_json::from_str(&row.get::<_, String>(6)?)
+                            .unwrap_or_default(),
+                        model_source: row.get(7)?,
+                        models: serde_json::from_str(&row.get::<_, String>(8)?).unwrap_or_default(),
+                        mode: row.get(9)?,
+                        egress: row.get(10)?,
+                        rpm: row.get::<_, Option<i64>>(11)?.map(|value| value as u32),
+                        concurrency: row.get::<_, Option<i64>>(12)?.map(|value| value as usize),
+                        disabled: row.get::<_, i64>(13)? != 0,
+                        display: row.get(14)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut row) = row else { continue };
+        if row.secret.is_some() {
+            let sealed: Vec<u8> = conn.query_row(
+                "SELECT secret FROM provider_instances WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )?;
+            row.secret = Some(sealer.open(&format!("instance:{id}"), &sealed)?);
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+fn read_merge_accounts(conn: &Connection) -> Result<Vec<MergePlanAccount>> {
+    let mut stmt =
+        conn.prepare("SELECT id, provider, name, label FROM accounts ORDER BY provider, name")?;
+    let rows = stmt.query_map([], |row| {
+        Ok(MergePlanAccount {
+            id: row.get(0)?,
+            provider: row.get(1)?,
+            name: row.get(2)?,
+            label: row.get(3)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn merge_assignments(
+    conn: &Connection,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, String>> {
+    let mut stmt = conn.prepare("SELECT provider, route_id FROM egress_assignments")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (provider, route) = row?;
+        if ids.contains(&provider) {
+            out.insert(provider, route);
+        }
+    }
+    Ok(out)
+}
+
+/// Names already in use under `provider`, so a merge never breaks `UNIQUE(provider, name)`.
+fn account_names(conn: &Connection, provider: &str) -> Result<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM accounts WHERE provider = ?1")?;
+    let rows = stmt.query_map([provider], |row| row.get::<_, String>(0))?;
+    let mut names = std::collections::HashSet::new();
+    for name in rows {
+        names.insert(name?);
+    }
+    Ok(names)
+}
+
+fn unique_name(name: &str, taken: &mut std::collections::HashSet<String>) -> String {
+    let base = name.trim();
+    let base = if base.is_empty() { "account" } else { base };
+    if taken.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut index = 2u32;
+    loop {
+        let candidate = format!("{base} {index}");
+        if taken.insert(candidate.clone()) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn parse_string_list(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+fn json_list(values: &[String]) -> Result<String> {
+    Ok(serde_json::to_string(values)?)
+}
+
+/// Rewrites `<source>/<rest>` (case-insensitive, as `access::matches` compares) to
+/// `<target>/<rest>`, keeping the rest's spelling. `None` when no source matches.
+fn rewritten_prefix(
+    value: &str,
+    sources: &std::collections::HashSet<String>,
+    target: &str,
+) -> Option<String> {
+    let lower = value.to_ascii_lowercase();
+    let source = sources.iter().find(|source| {
+        lower
+            .strip_prefix(&source.to_ascii_lowercase())
+            .is_some_and(|tail| tail.starts_with('/'))
+    })?;
+    let rewritten = format!("{target}{}", &value[source.len()..]);
+    // A source equal to the target rewrites to the same value: that is not a change.
+    (rewritten != value).then_some(rewritten)
+}
+
+/// Like [`rewritten_prefix`], but a leading access deny marker (`!` or `-`) survives and is
+/// returned, because a deny now covers every key the merge combined.
+fn rewrite_value(
+    value: &str,
+    sources: &std::collections::HashSet<String>,
+    target: &str,
+) -> Option<(Option<char>, String)> {
+    let marker = value
+        .chars()
+        .next()
+        .filter(|sign| matches!(sign, '!' | '-'));
+    let rest = match marker {
+        Some(_) => &value[1..],
+        None => value,
+    };
+    let rewritten = rewritten_prefix(rest, sources, target)?;
+    let prefix = if marker.is_some() { &value[..1] } else { "" };
+    Some((marker, format!("{prefix}{rewritten}")))
+}
+
+fn rewrite_prefixes(
+    values: &mut [String],
+    sources: &std::collections::HashSet<String>,
+    target: &str,
+) -> bool {
+    let mut changed = false;
+    for value in values {
+        if let Some(new) = rewritten_prefix(value, sources, target) {
+            *value = new;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Rewrites provider ids in an auto profile's allow/deny lists; `true` when one changed.
+fn rewrite_providers(
+    values: &mut [String],
+    sources: &std::collections::HashSet<String>,
+    target: &str,
+) -> bool {
+    let mut changed = false;
+    for value in values {
+        if sources.contains(value) && value != target {
+            *value = target.to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Rewrites a key's `allowed_models`; a rewritten deny is reported, since it now denies every
+/// key the merge combined.
+fn rewrite_key_models(
+    name: &str,
+    raw: &str,
+    sources: &std::collections::HashSet<String>,
+    target: &str,
+    warnings: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let mut models = parse_string_list(raw);
+    let mut changed = false;
+    for value in &mut models {
+        let Some((marker, new)) = rewrite_value(value, sources, target) else {
+            continue;
+        };
+        if marker.is_some() {
+            warnings.push(format!(
+                "key {name} denied {value}; after the merge it denies {new} (every merged key)"
+            ));
+        }
+        *value = new;
+        changed = true;
+    }
+    changed.then_some(models)
+}
+
+/// An existing alias that points at a source (`to`) now points at the target.
+fn retarget_alias(
+    kind: &str,
+    to: &str,
+    sources: &std::collections::HashSet<String>,
+    target: &str,
+) -> Option<String> {
+    match kind {
+        "prefix" if sources.contains(to) && to != target => Some(target.to_string()),
+        "model" => rewritten_prefix(to, sources, target),
+        _ => None,
+    }
+}
+
+/// Writes the target instance row, always clearing any instance key it had before: after a
+/// merge every credential lives on an account.
+fn write_target_row(conn: &Connection, target: &NewProviderInstance) -> Result<()> {
+    let headers = serde_json::to_string(&target.headers)?;
+    let models = serde_json::to_string(&target.models)?;
+    conn.execute(
+        "INSERT INTO provider_instances
+            (id, kind, base_url, auth_kind, auth_header, secret, headers, model_source,
+             models, mode, egress, rpm, concurrency, disabled, display)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            base_url = excluded.base_url,
+            auth_kind = excluded.auth_kind,
+            auth_header = excluded.auth_header,
+            secret = NULL,
+            headers = excluded.headers,
+            model_source = excluded.model_source,
+            models = excluded.models,
+            mode = excluded.mode,
+            egress = excluded.egress,
+            rpm = excluded.rpm,
+            concurrency = excluded.concurrency,
+            disabled = excluded.disabled,
+            display = excluded.display",
+        params![
+            target.id,
+            target.kind,
+            target.base_url,
+            target.auth_kind,
+            target.auth_header,
+            headers,
+            target.model_source,
+            models,
+            target.mode,
+            target.egress,
+            target.rpm.map(i64::from),
+            target.concurrency.map(|value| value as i64),
+            i64::from(target.disabled),
+            target.display,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Rewrites the stored references that name a source — API keys (deny markers included),
+/// combo steps, auto-profile provider lists and aliases that point at one — and returns how
+/// many rows of each changed. `write` updates the rows; a preview only counts them.
+fn rewrite_references(
+    conn: &Connection,
+    sources: &std::collections::HashSet<String>,
+    target: &str,
+    warnings: &mut Vec<String>,
+    write: bool,
+) -> Result<(usize, usize, usize, usize)> {
+    let mut keys = 0;
+    let mut rows = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, name, allowed_models FROM api_keys")?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in mapped {
+            rows.push(row?);
+        }
+    }
+    for (id, name, raw) in rows {
+        if let Some(models) = rewrite_key_models(&name, &raw, sources, target, warnings) {
+            if write {
+                conn.execute(
+                    "UPDATE api_keys SET allowed_models = ?2 WHERE id = ?1",
+                    params![id, json_list(&models)?],
+                )?;
+            }
+            keys += 1;
+        }
+    }
+    let mut combos = 0;
+    let mut rows = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT name, steps FROM combos")?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in mapped {
+            rows.push(row?);
+        }
+    }
+    for (name, raw) in rows {
+        let mut steps = parse_string_list(&raw);
+        if rewrite_prefixes(&mut steps, sources, target) {
+            if write {
+                conn.execute(
+                    "UPDATE combos SET steps = ?2 WHERE name = ?1",
+                    params![name, json_list(&steps)?],
+                )?;
+            }
+            combos += 1;
+        }
+    }
+    let mut profiles = 0;
+    let mut rows = Vec::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT name, providers_allow, providers_deny FROM auto_profiles")?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in mapped {
+            rows.push(row?);
+        }
+    }
+    for (name, allow, deny) in rows {
+        let mut allow = parse_string_list(&allow);
+        let mut deny = parse_string_list(&deny);
+        let allow_changed = rewrite_providers(&mut allow, sources, target);
+        let deny_changed = rewrite_providers(&mut deny, sources, target);
+        if allow_changed || deny_changed {
+            if write {
+                conn.execute(
+                    "UPDATE auto_profiles SET providers_allow = ?2, providers_deny = ?3
+                     WHERE name = ?1",
+                    params![name, json_list(&allow)?, json_list(&deny)?],
+                )?;
+            }
+            profiles += 1;
+        }
+    }
+    let mut aliases = 0;
+    let mut rows = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT rowid, kind, \"to\" FROM aliases")?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in mapped {
+            rows.push(row?);
+        }
+    }
+    for (id, kind, to) in rows {
+        let Some(new) = retarget_alias(&kind, &to, sources, target) else {
+            continue;
+        };
+        if write {
+            conn.execute(
+                "UPDATE aliases SET \"to\" = ?2 WHERE rowid = ?1",
+                params![id, new],
+            )?;
+        }
+        aliases += 1;
+    }
+    Ok((keys, combos, profiles, aliases))
 }
 
 fn random_text(bytes: usize) -> String {

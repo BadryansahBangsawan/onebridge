@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Account, Capabilities, Provider } from "../../lib/api";
@@ -539,5 +539,244 @@ describe("ProvidersPage", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Configure Gemini Web avatar" }));
     expect(await screen.findByRole("heading", { name: "Configure Gemini Web" })).toBeTruthy();
+  });
+
+  it("groups 2+ same-URL openai-compat providers, leaves singles ungrouped, and handles merge preview, 409 error, and confirm", async () => {
+    let mergeCalls: Array<Record<string, unknown>> = [];
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") {
+          return jsonReply(200, [
+            makeProvider({
+              id: "fp1",
+              kind: "openai-compat",
+              display: "pengujilabs1@gmail.com",
+              accounts_ready: 0,
+              accounts_total: 0,
+              removable: true,
+              base_url: "https://inference.freepi.ai/v1",
+            }),
+            makeProvider({
+              id: "fp2",
+              kind: "openai-compat",
+              display: "pengujilabs2@gmail.com",
+              accounts_ready: 0,
+              accounts_total: 0,
+              removable: true,
+              base_url: "https://inference.freepi.ai/v1/",
+            }),
+            makeProvider({
+              id: "fp3",
+              kind: "openai-compat",
+              display: "pengujilabs3@gmail.com",
+              accounts_ready: 0,
+              accounts_total: 0,
+              removable: true,
+              base_url: "https://inference.freepi.ai/v1",
+            }),
+            makeProvider({
+              id: "fp4",
+              kind: "openai-compat",
+              display: "pengujilabs4@gmail.com",
+              accounts_ready: 0,
+              accounts_total: 0,
+              removable: true,
+              base_url: "https://inference.freepi.ai/v1",
+            }),
+            makeProvider({
+              id: "solo",
+              kind: "openai-compat",
+              display: "Solo Bridge",
+              accounts_ready: 0,
+              accounts_total: 0,
+              removable: true,
+              base_url: "https://solo.example.com/v1",
+            }),
+          ]);
+        }
+        if (path === "/api/admin/accounts") return jsonReply(200, []);
+        if (path === "/api/admin/providers/merge" && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          mergeCalls.push(body);
+          if (body.id === "fp") {
+            return jsonReply(409, {
+              error: {
+                code: "id_conflict",
+                message: "Prefix alias 'fp' already exists for freepi.",
+                type: "conflict",
+              },
+            });
+          }
+          return jsonReply(200, {
+            id: String(body.id),
+            display: String(body.display || body.id),
+            base_url: "https://inference.freepi.ai/v1",
+            accounts: [
+              { label: "pengujilabs1@gmail.com", from: "fp1" },
+              { label: "pengujilabs2@gmail.com", from: "fp2" },
+              { label: "pengujilabs3@gmail.com", from: "fp3" },
+              { label: "pengujilabs4@gmail.com", from: "fp4" },
+            ],
+            aliases: [
+              { from: "fp1", to: String(body.id) },
+              { from: "fp2", to: String(body.id) },
+              { from: "fp3", to: String(body.id) },
+              { from: "fp4", to: String(body.id) },
+            ],
+            rewritten: { keys: 2, combos: 1, auto_profiles: 0, aliases: 3 },
+            warnings: ["key X denied fp2/*; after the merge it denies fp-pool/* (every merged key)"],
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <ProvidersPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("Solo Bridge")).toBeTruthy());
+
+    // Group header renders inside one group container for the 4 shared-URL providers, never wrapping Solo Bridge.
+    const groupContainer = screen.getByRole("region", { name: "inference.freepi.ai provider group" });
+    expect(groupContainer.className).toContain("border");
+    expect(within(groupContainer).getByText("inference.freepi.ai")).toBeTruthy();
+    expect(within(groupContainer).getByText("4 providers")).toBeTruthy();
+    expect(within(groupContainer).getByText("pengujilabs1@gmail.com")).toBeTruthy();
+    expect(within(groupContainer).queryByText("Solo Bridge")).toBeNull();
+    expect(screen.queryByText("solo.example.com")).toBeNull();
+    const mergeBtn = screen.getByRole("button", { name: "Merge" });
+    fireEvent.click(mergeBtn);
+    let dialog = screen.getByRole("dialog");
+
+    // Escape closes the dialog.
+    fireEvent(dialog, new Event("cancel", { cancelable: true }));
+    expect(dialog.hasAttribute("open")).toBe(false);
+
+    // Reopen to continue testing preview, validation, and submit.
+    fireEvent.click(mergeBtn);
+    dialog = screen.getByRole("dialog");
+    const idInput = screen.getByLabelText("Target id") as HTMLInputElement;
+    expect(idInput.value).toBe("fp");
+
+    // Initial dry run for default 'fp' returns 409 id_conflict -> shown inline under id, confirm disabled, id stays 'fp'.
+    await waitFor(() => expect(dialog.textContent).toContain("Prefix alias 'fp' already exists for freepi."));
+    expect(idInput.value).toBe("fp");
+    const confirmBtn = screen.getByRole("button", { name: "Merge 4 providers" }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+
+    // Unticking below 2 sources disables merge and shows inline validation.
+    const checkboxes = screen.getAllByRole("checkbox") as HTMLInputElement[];
+    expect(checkboxes).toHaveLength(4);
+    fireEvent.click(checkboxes[3] as HTMLInputElement);
+    expect(screen.getByRole("button", { name: "Merge 3 providers" })).toBeTruthy();
+    fireEvent.click(checkboxes[2] as HTMLInputElement);
+    fireEvent.click(checkboxes[1] as HTMLInputElement);
+    expect(screen.getByText("Select at least 2 providers to merge.")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Merge 1 provider" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    // Re-tick all 4 sources.
+    fireEvent.click(checkboxes[1] as HTMLInputElement);
+    fireEvent.click(checkboxes[2] as HTMLInputElement);
+    fireEvent.click(checkboxes[3] as HTMLInputElement);
+
+    // Changing id clears error, updates prefix hint, and runs live dry-run preview with aliases count & warnings.
+    fireEvent.change(idInput, { target: { value: "fp-pool" } });
+    expect(dialog.textContent).toContain("Used as the model prefix: fp-pool/*");
+    await waitFor(() => expect(dialog.textContent).toContain("pengujilabs1@gmail.com ← fp1"));
+    expect(dialog.textContent).toContain("fp1/* keeps working as fp-pool/*");
+    expect(dialog.textContent).toContain("2 API keys");
+    expect(dialog.textContent).toContain("1 combo");
+    expect(dialog.textContent).toContain("3 aliases");
+    const warningsBox = within(dialog).getByRole("note", { name: "Merge warnings" });
+    expect(warningsBox.className).toContain("warn");
+    expect(warningsBox.textContent).toContain(
+      "key X denied fp2/*; after the merge it denies fp-pool/* (every merged key)",
+    );
+    expect(confirmBtn.disabled).toBe(false);
+
+    // Double-click confirm -> exactly one POST without dry_run, closes dialog, invalidates queries.
+    mergeCalls = [];
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() => expect(dialog.hasAttribute("open")).toBe(false));
+    expect(mergeCalls).toHaveLength(1);
+    expect(mergeCalls[0]).toEqual({
+      id: "fp-pool",
+      display: "freepi",
+      sources: ["fp1", "fp2", "fp3", "fp4"],
+    });
+    expect(mergeCalls[0]).not.toHaveProperty("dry_run");
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["providers"] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["accounts"] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["models"] });
+    expect(await screen.findByRole("status")).toBeTruthy();
+  });
+
+  it("defaults target id and display name to an existing provider with accounts when merging again", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") {
+          return jsonReply(200, [
+            makeProvider({
+              id: "fpall",
+              kind: "openai-compat",
+              display: "FreePi All",
+              accounts_ready: 4,
+              accounts_total: 4,
+              removable: true,
+              base_url: "https://inference.freepi.ai/v1",
+            }),
+            makeProvider({
+              id: "fp5",
+              kind: "openai-compat",
+              display: "fp5",
+              accounts_ready: 0,
+              accounts_total: 0,
+              removable: true,
+              base_url: "https://inference.freepi.ai/v1",
+            }),
+          ]);
+        }
+        if (path === "/api/admin/accounts") return jsonReply(200, []);
+        if (path === "/api/admin/providers/merge" && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(200, {
+            id: String(body.id),
+            display: String(body.display || body.id),
+            base_url: "https://inference.freepi.ai/v1",
+            accounts: [{ label: "fp5", from: "fp5" }],
+            aliases: [{ from: "fp5", to: String(body.id) }],
+            rewritten: { keys: 0, combos: 0, auto_profiles: 0, aliases: 0 },
+            warnings: [],
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    renderProviders();
+    await waitFor(() => expect(screen.getByText("FreePi All")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Merge" }));
+    const dialog = screen.getByRole("dialog");
+    expect((within(dialog).getByLabelText("Target id") as HTMLInputElement).value).toBe("fpall");
+    expect((within(dialog).getByLabelText("Display name") as HTMLInputElement).value).toBe("FreePi All");
+    expect(dialog.textContent).toContain("Used as the model prefix: fpall/*");
   });
 });

@@ -7,8 +7,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ob_core::{AccountStatus, Event, Level, Secret};
 use ob_store::{
-    AccountPatch, MasterKey, MasterKeySource, NewAccount, RequestFilter, RequestLog, Scope, Store,
+    AccountPatch, MasterKey, MasterKeySource, MergeProviders, NewAccount, NewProviderInstance,
+    RequestFilter, RequestLog, Scope, Store, StoreError,
 };
+use serde_json::json;
 
 #[test]
 fn notification_claim_allows_one_send_per_hour_per_key() {
@@ -1861,4 +1863,100 @@ fn migration_0012_removes_freecode_configuration_and_keeps_history() {
     ] {
         assert_eq!(count(sql), expected, "{sql}");
     }
+}
+
+/// Review fixes 2, 3 and 6: one transaction, one merge per source set, and the rows that must
+/// follow the target (egress override, profile setting, model override, static models, flag).
+#[test]
+fn merging_providers_migrates_rows_once_and_refuses_a_second_merge() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, _) = open_store(dir.path());
+    for (id, model, disabled) in [("fp1", "a", true), ("fp2", "b", true)] {
+        store
+            .upsert_provider_instance(NewProviderInstance {
+                id: id.to_string(),
+                kind: "openai-compat".to_string(),
+                base_url: "https://example.test/v1".to_string(),
+                auth_kind: "bearer".to_string(),
+                auth_header: None,
+                secret: Some(secret("key")),
+                headers: Default::default(),
+                model_source: "static".to_string(),
+                models: vec![model.to_string()],
+                mode: "passthrough".to_string(),
+                egress: None,
+                rpm: None,
+                concurrency: None,
+                disabled,
+                display: Some(format!("Provider {id}")),
+            })
+            .expect("instance");
+    }
+    store
+        .set_setting("provider.fp1.profile", &json!({"avatar": "letter"}))
+        .expect("profile");
+    let route = store
+        .create_egress_route("proxy", "proxy", Some("socks5h://127.0.0.1:1080"))
+        .expect("route");
+    for provider in ["fp1", "fp2"] {
+        store
+            .set_egress_assignment(provider, &route.id, "setting")
+            .expect("assignment");
+    }
+    store
+        .upsert_model_override("fp1", "a", &json!({"display": "Alpha"}))
+        .expect("override");
+
+    let request = MergeProviders {
+        id: "fpall".to_string(),
+        display: "Merged".to_string(),
+        sources: vec!["fp1".to_string(), "fp2".to_string()],
+    };
+    let outcome = store.merge_providers(request.clone()).expect("merge");
+    assert_eq!(outcome.base_url, "https://example.test/v1");
+    assert_eq!(outcome.accounts.len(), 2, "{:?}", outcome.accounts);
+
+    let instances = store.provider_instances().expect("instances");
+    assert_eq!(instances.len(), 1, "{instances:?}");
+    let target = &instances[0];
+    assert_eq!(target.id, "fpall");
+    assert!(
+        target.disabled,
+        "the target is disabled only because every source was"
+    );
+    assert_eq!(target.models, vec!["a".to_string(), "b".to_string()]);
+    assert!(target.secret.is_none(), "the target keeps no instance key");
+
+    let accounts = store.list_accounts().expect("accounts");
+    assert_eq!(accounts.len(), 2);
+    for account in &accounts {
+        assert_eq!(account.provider, "fpall");
+        assert_eq!(
+            account.egress_route.as_deref(),
+            Some(route.id.as_str()),
+            "{account:?}"
+        );
+    }
+    assert!(store.egress_assignments().expect("assignments").is_empty());
+    assert!(
+        store
+            .setting("provider.fp1.profile")
+            .expect("profile")
+            .is_none()
+    );
+    let overrides = store.model_overrides().expect("overrides");
+    assert!(
+        overrides.iter().any(|row| row.provider == "fpall"
+            && row.model == "a"
+            && row.display.as_deref() == Some("Alpha")),
+        "{overrides:?}"
+    );
+
+    let again = store.merge_providers(request);
+    assert!(matches!(again, Err(StoreError::Conflict(_))), "{again:?}");
+    assert_eq!(
+        store.list_accounts().expect("accounts").len(),
+        2,
+        "a refused second merge creates no account"
+    );
 }

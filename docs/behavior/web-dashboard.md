@@ -160,3 +160,45 @@ Spec: `docs/specs/stable-models.md`.
 - **Gemini default effort.** Gemini's Configure dialog has a Default effort select (Low, Medium, High) under Routing; it saves `settings.default_effort` and keeps the provider's other settings.
 - Tests: `ModelAccess.test.tsx` (5 tests), `ProviderSettingsDialog.test.tsx` (Gemini default effort, 2 tests). Checked in a browser at 1440×900 and 390×844 against a local instance: create with a typed pattern, edit and save (one PATCH on a double click), duplicate refusal, a forced 500 on save, Escape, and the Gemini select.
 
+
+## Self-update (v0.1.26)
+
+Spec `docs/specs/self-update.md`.
+
+- **Query.** `updateQuery` reads `GET /api/admin/update`. "Check now" sends `?refresh=1`. The SSE kinds `update.*` invalidate `["update"]` and `["system"]`.
+- **Sidebar.** The Settings item shows a dot labelled "Update available" when `has_update` is true, in the expanded and the collapsed sidebar.
+- **Updates card** in Settings → System. Its states:
+
+  | State | What it shows |
+  |---|---|
+  | Up to date | "You're on the latest version (vX)" and the last check time |
+  | Available | "OneBridge vX available", Release notes (new tab) and **Update now** |
+  | `failed` | `state_error` and Retry |
+  | Install unsupported | The reason and the `deploy.sh` command, which wraps on a phone, with Copy |
+  | `check_error` | "Last check failed: …" under a cached result, which stays visible |
+
+  **Update now** first opens a confirm dialog that says the restart cuts off requests in progress. Then:
+  - one POST is sent, and the button is disabled while it runs;
+  - Downloading… then Restarting…;
+  - a poll every 2 s that ignores network errors while the server restarts;
+  - "Updated to vX" when `current` matches;
+  - a clear error with Retry after 3 minutes.
+- **Tests.** `web/src/features/settings/SystemUpdate.test.tsx` and `web/src/features/shell/Shell.test.tsx`.
+- **"This host" rows.** Since this release, long values such as the data folder path wrap under their label instead of overlapping it. On a phone the label stacks above the value.
+
+## Group and merge custom providers (v0.1.26)
+
+Spec `docs/specs/provider-merge.md`.
+
+- **Grouping.** `openai-compat` providers that share a `base_url` (2 or more; a trailing `/` is ignored) sit in one bordered group. The group shows the host, the count and a **Merge** button. A provider alone at its URL renders as before.
+- **Merge dialog** (`MergeProvidersDialog.tsx`, logic in `merge.ts`). The defaults:
+  - **target id:** the sources' common prefix without trailing digits (`fp1`…`fp4` → `fp`). If one source already has accounts, which means an earlier merge target such as `fpall`, the dialog defaults to that source's id and display name instead.
+  - **display name:** the host label before the public suffix (`inference.freepi.ai` → `freepi`, `100milionseek.top` → `100milionseek`). For an IP or `localhost` it is the target id.
+  - **sources:** all ticked; at least 2 are needed.
+
+  The hint under the id reads "Used as the model prefix: <id>/*".
+- **Preview.** A debounced dry run lists the accounts to create, the aliases that keep old names working, the rewritten counts (keys, combos, auto profiles, aliases) and any `warnings` in an amber list (a deny rule that now covers every merged key).
+  - A 400 or 409 shows inline under its field. `fp` answers 409 because it is the built-in alias for `freepi`, and the id is never changed automatically.
+  - The confirm button "Merge N providers" stays disabled until the preview succeeds.
+- **Confirm.** One POST. It then invalidates the providers, accounts, models, aliases, combos, keys and auto-profile queries, and shows a notice.
+- **Tests.** `web/src/features/providers/ProvidersPage.test.tsx` and `merge.test.ts`.

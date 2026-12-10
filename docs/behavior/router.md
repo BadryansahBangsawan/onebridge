@@ -202,3 +202,7 @@ A provider whose catalogs differ per account should implement `Provider::account
 ## Egress per account (v0.1.21)
 
 The store hands the router each account with its effective `proxy_url` already resolved (account route override, then the account's own proxy, then the provider's assignment; see `server.md`). `direct` is a sentinel that providers read as "no proxy and no provider fallback"; it never reaches an HTTP client as a URL. Route and tunnel changes rebuild the snapshot at once (`Router::account_proxy` exposes the live value for tests). Providers key pooled clients by `(connection epoch, proxy)` and drop clients of older epochs when a tunnel reconnects.
+
+## `auto/*` listed only when something can serve it (v0.1.26)
+
+`Router::listed_catalog()` adds `auto/<profile>` only when at least one listed model is a candidate for that profile (`provider_allowed` + `model_meets`). On a fresh install with no usable provider, `/v1/models` lists no `auto/*` entry. Before this, all four profiles were always listed. `catalog()` still lists every profile, so routing to `auto/<name>` by id is unchanged. Tests `http.rs::models_list_no_auto_profiles_when_nothing_can_serve_them`, `::models_list_an_auto_profile_only_when_a_candidate_is_listed`.
