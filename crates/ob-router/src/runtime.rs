@@ -77,6 +77,9 @@ pub(crate) struct State {
     /// Health only; selection never reads it.
     pub fail_streak: u32,
     pub fail_streak_at: Option<Instant>,
+    /// Models this account refused as missing from its own catalog (`model_not_found` with
+    /// `Kind::Conversation`), until when. Selection skips the account for them.
+    pub misses: HashMap<String, Instant>,
 }
 
 /// Time constant of the TTFT EWMA: a sample an hour old weighs `e^-1` of a fresh one.
@@ -94,6 +97,12 @@ const MAX_SAMPLES: usize = 256;
 const FAILING_STREAK: u32 = 3;
 /// The streak stops counting once its newest failure is this old.
 const FAILING_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// How long a per-account catalog miss keeps the account out of selection for that model.
+/// The account may gain the model later (tier change, catalog rollout), so it is retried.
+const MODEL_MISS_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Upstream code of a per-account catalog miss.
+const MODEL_NOT_FOUND: &str = "model_not_found";
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TtftEwma {
@@ -127,6 +136,8 @@ pub(crate) struct View {
     pub startable: bool,
     /// Lowest 1 h time-to-first-token EWMA; `None` until the account commits an answer.
     pub ttft_ewma: Option<Duration>,
+    /// The account refused this model as missing from its catalog within the last 6 h.
+    pub misses_model: bool,
 }
 
 impl Runtime {
@@ -153,6 +164,7 @@ impl Runtime {
                 ttft: None,
                 fail_streak: 0,
                 fail_streak_at: None,
+                misses: HashMap::new(),
             }),
         }
     }
@@ -264,6 +276,7 @@ impl Runtime {
             ttft_ewma: state
                 .ttft
                 .map(|ttft| Duration::from_secs_f64(ttft.mean_secs)),
+            misses_model: state.misses.get(model).is_some_and(|until| *until > now),
         }
     }
 
@@ -303,8 +316,18 @@ impl Runtime {
     ) -> (Option<FailureSnapshot>, Option<StatusChange>) {
         let mut state = lock(&self.state);
         // A conversation refusal says nothing about this account's health: it must not
-        // demote the account in fill-first, touch a cooldown or change its status.
+        // demote the account in fill-first, touch a cooldown or change its status. A model
+        // missing from this account's own catalog is remembered, so the next request for it
+        // goes to an account that has it (live Gemini: one account refused a model 32 times).
         if err.kind == Kind::Conversation {
+            if err
+                .code
+                .as_deref()
+                .is_some_and(|code| code.eq_ignore_ascii_case(MODEL_NOT_FOUND))
+            {
+                state.misses.retain(|_, until| *until > now);
+                state.misses.insert(model.to_string(), now + MODEL_MISS_TTL);
+            }
             return (None, None);
         }
         let previous_fail = state.last_fail;
@@ -465,6 +488,7 @@ impl Runtime {
         state.fail_streak_at = None;
         state.last_used = Some(now);
         state.cooldowns.remove(model);
+        state.misses.remove(model);
         // A success ends the fill-first demotion window too; otherwise a healthy primary
         // keeps losing to idle siblings until the old failure ages out.
         state.last_fail = None;

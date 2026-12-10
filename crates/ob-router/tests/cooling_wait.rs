@@ -121,7 +121,8 @@ async fn cool_and_occupy(router: &ob_router::Router) -> EventStream {
         .chat(&target("m"), &AccountFilter::Any, contract_request("m"))
         .await
         .unwrap_err();
-    assert_eq!(first.code.as_deref(), Some("account_cooling"), "{first:?}");
+    // `c`'s refusal does not replace the real 429 that `a` and `b` answered.
+    assert_eq!(first.kind, Kind::RateLimit, "{first:?}");
     router
         .chat(&target("x"), &AccountFilter::Any, contract_request("x"))
         .await
@@ -129,32 +130,25 @@ async fn cool_and_occupy(router: &ob_router::Router) -> EventStream {
         .stream
 }
 
+/// Without the provider's catalog knowledge the router still learns from `c`'s first miss
+/// (remembered for 6 h), so the next request for `m` no longer queues 20 s behind the busy `c`
+/// only to be refused there.
 #[tokio::test(start_paused = true)]
-async fn without_catalog_knowledge_the_cooling_answer_waits_for_the_busy_sibling() {
-    let (router, _provider) = setup();
+async fn without_catalog_knowledge_a_remembered_miss_answers_the_cooling_at_once() {
+    let (router, provider) = setup();
     let busy = cool_and_occupy(&router).await;
+    let dialled = provider.calls.lock().unwrap().len();
 
     let started = Instant::now();
-    let queued = {
-        let router = Arc::clone(&router);
-        tokio::spawn(async move {
-            router
-                .chat(&target("m"), &AccountFilter::Any, contract_request("m"))
-                .await
-                .map(|_| ())
-                .unwrap_err()
-        })
-    };
-    // `c` stays busy for 20 s, as a Gemini answer does.
-    tokio::time::sleep(Duration::from_secs(20)).await;
-    drop(busy);
-    let error = queued.await.unwrap();
+    let error = router
+        .chat(&target("m"), &AccountFilter::Any, contract_request("m"))
+        .await
+        .map(|_| ())
+        .unwrap_err();
     assert_eq!(error.code.as_deref(), Some("account_cooling"), "{error:?}");
-    assert!(
-        started.elapsed() >= Duration::from_secs(20),
-        "the request waited for c: {:?}",
-        started.elapsed()
-    );
+    assert_eq!(started.elapsed(), Duration::ZERO, "no wait for the busy c");
+    assert_eq!(provider.calls.lock().unwrap().len(), dialled);
+    drop(busy);
 }
 
 #[tokio::test(start_paused = true)]

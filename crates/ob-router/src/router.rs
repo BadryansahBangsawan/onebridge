@@ -805,6 +805,7 @@ impl Router {
                 view.status == AccountStatus::Active
                     && view.cooldown_until.is_none()
                     && view.quota_reset_ms.is_none()
+                    && !view.misses_model
             })
     }
 
@@ -1081,13 +1082,13 @@ impl Router {
                 Ok(admission) => admission,
                 // Local gate rejections and exhausted candidates never hide the last real
                 // upstream failure. A per-account refusal is not one: when accounts that may
-                // serve were skipped for cooldown, quota or limits, their answer (429 with
-                // Retry-After) wins over this account's refusal (404 `model_not_found`).
+                // serve were blocked (cooldown, quota, limits, expired, quarantined), that
+                // block is the answer, not this account's refusal (404 `model_not_found`).
+                // Only when no account is left that could serve does the refusal stand.
                 Err(error) => {
                     return Err(match last_error {
                         Some(last)
-                            if last.kind == Kind::Conversation
-                                && matches!(error.kind, Kind::RateLimit | Kind::Quota) =>
+                            if last.kind == Kind::Conversation && !is_no_candidate(&error) =>
                         {
                             error
                         }
@@ -1135,7 +1136,7 @@ impl Router {
                         rollback_stalls(&recorded);
                         return Err(error);
                     }
-                    last_error = Some(error);
+                    keep_last_error(&mut last_error, error);
                     continue;
                 }
             };
@@ -1192,7 +1193,7 @@ impl Router {
                         rollback_stalls(&recorded);
                         return Err(error);
                     }
-                    last_error = Some(error);
+                    keep_last_error(&mut last_error, error);
                     continue;
                 }
             }
@@ -1271,6 +1272,7 @@ impl Router {
         let mut blocks = Vec::new();
         let mut in_scope = false;
         let mut unsupported_model = false;
+        let mut missed = false;
         for runtime in &snapshot.accounts {
             if runtime.provider != target.provider {
                 continue;
@@ -1287,6 +1289,13 @@ impl Router {
                 unsupported_model = true;
                 continue;
             }
+            let mut view = runtime.view(&target.model, free_unlimited, policy.min_interval, now);
+            // The account refused this model as missing from its own catalog: it cannot
+            // serve it, so neither its readiness nor its block says anything here.
+            if view.misses_model {
+                missed = true;
+                continue;
+            }
             if let Some(pause) = self.egress_pause(&target.provider, &account, now) {
                 blocks.push(Block::Cooldown(pause.until));
                 continue;
@@ -1299,7 +1308,6 @@ impl Router {
                 blocks.push(Block::Leased);
                 continue;
             }
-            let mut view = runtime.view(&target.model, free_unlimited, policy.min_interval, now);
             if let Some(provider) = &provider {
                 view.priority = provider.account_priority(&account);
             }
@@ -1404,6 +1412,11 @@ impl Router {
         }
 
         if ready.is_empty() {
+            // Nothing is blocked and nothing is left: every account that could be asked
+            // refused the model (now or within the miss window).
+            if blocks.is_empty() && (missed || !tried.is_empty()) {
+                return Err(model_missing_error(&target.model));
+            }
             return Err(blocks_error(&blocks, policy));
         }
 
@@ -2379,6 +2392,37 @@ fn blocks_error(blocks: &[Block], policy: &ProviderPolicy) -> ChatError {
     ChatError::new(Kind::Auth, "no active account can serve this model")
         .with_code("no_active_account")
 }
+
+/// No account in scope can serve the model: each one refused it as missing from its own
+/// catalog. Still a per-account answer (`Kind::Conversation`), so health probes do not read it
+/// as the model gone for the whole provider.
+fn model_missing_error(model: &str) -> ChatError {
+    ChatError::new(
+        Kind::Conversation,
+        format!("no account in scope serves model `{model}`"),
+    )
+    .with_code(MODEL_NOT_FOUND)
+    .with_status(404)
+}
+
+/// The admission error that means "no candidate is left", as opposed to "a candidate that
+/// could serve is blocked".
+fn is_no_candidate(error: &ChatError) -> bool {
+    error.kind == Kind::Conversation && error.code.as_deref() == Some(MODEL_NOT_FOUND)
+}
+
+/// A per-account refusal never replaces an earlier real upstream failure as the answer.
+fn keep_last_error(last: &mut Option<ChatError>, error: ChatError) {
+    let keeps_real = error.kind == Kind::Conversation
+        && last
+            .as_ref()
+            .is_some_and(|last| last.kind != Kind::Conversation);
+    if !keeps_real {
+        *last = Some(error);
+    }
+}
+
+const MODEL_NOT_FOUND: &str = "model_not_found";
 
 fn admit_error(error: AdmitError) -> ChatError {
     ChatError::new(error.kind(), "candidate account stayed busy")
