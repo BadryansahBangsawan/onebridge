@@ -654,6 +654,9 @@ impl Surface {
         for entry in lock(&self.inner.instances).iter() {
             retain(&entry.provider);
         }
+        // Permits held by running streams, cooldowns, pins and pauses carry over; a fresh
+        // router would let a concurrency-1 account admit a second request at once.
+        router.inherit(&self.inner.router.load());
         router.set_accounts(accounts);
         for id in &live {
             router.set_catalog(id, self.inner.store.router_models(id)?);

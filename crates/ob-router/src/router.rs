@@ -76,6 +76,7 @@ struct ProviderEntry {
     provider: Arc<dyn Provider>,
 }
 
+#[derive(Clone)]
 struct Affinity {
     account: AccountId,
     at: Instant,
@@ -83,6 +84,7 @@ struct Affinity {
 
 /// One group's active account under the `sticky` strategy, plus the automatic switches it has
 /// used this hour (PRD §5.9: at most two).
+#[derive(Clone)]
 struct StickyState {
     account: AccountId,
     switches: Vec<Instant>,
@@ -243,6 +245,7 @@ impl Router {
                 .cloned();
             let runtime = match existing {
                 Some(runtime) => {
+                    runtime.resize(self.config.policy_for(&account.provider).concurrency);
                     runtime.update(&account);
                     runtime.set_order(order);
                     runtime
@@ -264,12 +267,25 @@ impl Router {
                 continue;
             }
             let policy = self.config.policy_for(&account.provider);
-            let runtime = Arc::new(Runtime::new(
-                account.clone(),
-                policy.concurrency,
-                next.len(),
-                now,
-            ));
+            let existing = current
+                .by_id
+                .get(&account.id)
+                .filter(|runtime| runtime.provider == account.provider)
+                .cloned();
+            let runtime = match existing {
+                Some(runtime) => {
+                    runtime.resize(policy.concurrency);
+                    runtime.update(&account);
+                    runtime.set_order(next.len());
+                    runtime
+                }
+                None => Arc::new(Runtime::new(
+                    account.clone(),
+                    policy.concurrency,
+                    next.len(),
+                    now,
+                )),
+            };
             by_id.insert(account.id.clone(), Arc::clone(&runtime));
             next.push(runtime);
         }
@@ -277,6 +293,34 @@ impl Router {
             accounts: next,
             by_id,
         }));
+    }
+
+    /// Take over the in-memory state of the router this one replaces (an admin change rebuilds
+    /// the router). Call before [`Router::set_accounts`]: account runtimes are reused, so a
+    /// running stream keeps its concurrency permit counted and cooldowns, ladder steps, model
+    /// misses, quota readings and TTFT averages survive; conversation pins, sticky groups,
+    /// provider and egress pauses, round-robin and combo cursors carry over too. Copies, so
+    /// requests still running on `old` stay consistent.
+    pub fn inherit(&self, old: &Router) {
+        self.accounts.store(old.accounts.load_full());
+        for (id, index) in &self.provider_ids {
+            if let Some(old_index) = old.provider_ids.get(id) {
+                let cursor = old.cursors[*old_index].load(Ordering::Relaxed);
+                self.cursors[*index].store(cursor, Ordering::Relaxed);
+            }
+        }
+        let sticky = lock(&old.sticky).clone();
+        *lock(&self.sticky) = sticky;
+        let pauses = lock(&old.provider_pauses).clone();
+        *lock(&self.provider_pauses) = pauses;
+        let pauses = lock(&old.egress_pauses).clone();
+        *lock(&self.egress_pauses) = pauses;
+        let pins = lock(&old.affinity).clone();
+        *lock(&self.affinity) = pins;
+        let pins = lock(&old.soft_affinity).clone();
+        *lock(&self.soft_affinity) = pins;
+        self.rotations.copy_from(&old.rotations);
+        self.model_stats.store(old.model_stats.load_full());
     }
 
     /// Replace one provider's catalog (`models()` result, `onebridge` upserts it separately).

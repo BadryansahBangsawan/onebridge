@@ -69,6 +69,8 @@ pub(crate) struct State {
     pub last_fail: Option<Instant>,
     /// Requests waiting for a concurrency slot; capped by `ProviderPolicy::max_queue`.
     pub waiting: usize,
+    /// Slots the semaphore is sized for (`ProviderPolicy::concurrency`).
+    pub concurrency: usize,
     /// Position in the account snapshot, used by fill-first and rotate.
     pub order: usize,
     /// Time-decayed EWMA of this account's time to first token (PRD §5.9.1).
@@ -160,6 +162,7 @@ impl Runtime {
                 last_used: None,
                 last_fail: None,
                 waiting: 0,
+                concurrency: concurrency.max(1),
                 order,
                 ttft: None,
                 fail_streak: 0,
@@ -187,6 +190,36 @@ impl Runtime {
 
     pub(crate) fn set_order(&self, order: usize) {
         lock(&self.state).order = order;
+    }
+
+    /// Resize the concurrency semaphore in place, so requests running on the old size keep
+    /// their permits counted. Shrinking forgets free slots at once and takes the rest back as
+    /// running requests release them (needs a Tokio runtime; without one the extra slots stay
+    /// until the next resize).
+    pub(crate) fn resize(&self, concurrency: usize) {
+        let concurrency = concurrency.max(1);
+        let current = {
+            let mut state = lock(&self.state);
+            std::mem::replace(&mut state.concurrency, concurrency)
+        };
+        if concurrency > current {
+            self.permits.add_permits(concurrency - current);
+            return;
+        }
+        let excess = current - concurrency;
+        let owed = excess - self.permits.forget_permits(excess);
+        if owed == 0 {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let permits = Arc::clone(&self.permits);
+        handle.spawn(async move {
+            if let Ok(permit) = permits.acquire_many_owned(owed as u32).await {
+                permit.forget();
+            }
+        });
     }
 
     pub(crate) fn set_quota(&self, quota: Quota) {
