@@ -119,6 +119,7 @@ async fn harness(provider: Arc<CommandcodeProvider>) -> Harness {
         body_limit: 8 * 1024 * 1024,
         browser_login: false,
         host_name: "test-host".to_string(),
+        public_api: false,
     };
     let app_events = EventBus::new(store.clone(), 64);
     let router = ob_server::app(AppState {

@@ -78,6 +78,9 @@ pub struct ServerConfig {
     /// Short label for this host in the dashboard ("mac", "bbserver"), from
     /// `ONEBRIDGE_HOST_NAME` or the OS hostname (PRD §5.6.3).
     pub host_name: String,
+    /// `ONEBRIDGE_PUBLIC_API`: `/v1` and `/p/{provider}/v1` also answer requests that came
+    /// through the Cloudflare tunnel (API key required; `/mcp` stays loopback-only).
+    pub public_api: bool,
 }
 
 /// `ONEBRIDGE_HOST_NAME`, else the short OS hostname.

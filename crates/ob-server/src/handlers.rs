@@ -84,6 +84,26 @@ pub(crate) async fn readyz(State(ctx): State<Ctx>) -> Response {
     }
 }
 
+/// The endpoint a client should use: the tunnel hostname when `ONEBRIDGE_PUBLIC_API` serves
+/// `/v1` there and the dashboard was reached through it, else the bind address.
+fn api_base(ctx: &Ctx, headers: &HeaderMap) -> String {
+    let public_host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .filter(|host| {
+            !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        });
+    match public_host {
+        Some(host) if ctx.config.public_api && auth::has_tunnel_header(headers) => {
+            format!("https://{host}/v1")
+        }
+        _ => format!("http://{}/v1", ctx.config.bind),
+    }
+}
+
 pub(crate) async fn capabilities(
     State(ctx): State<Ctx>,
     Extension(method): Extension<AuthMethod>,
@@ -96,7 +116,7 @@ pub(crate) async fn capabilities(
         "host_name": ctx.config.host_name,
         "version": env!("CARGO_PKG_VERSION"),
         "auth": method.as_str(),
-        "api_base": format!("http://{}/v1", ctx.config.bind),
+        "api_base": api_base(&ctx, &headers),
         "login_providers": ctx.surface.login_providers(),
     }))
     .into_response()
@@ -183,10 +203,11 @@ pub(crate) async fn logout(
 /// Environment settings that control security or where the process listens/reads. The generic
 /// key/value route has no typed schema yet, so it must never write these in plaintext or let
 /// a client flip a fail-closed flag (PRD §5.11, §5.12, §8).
-const LOCKED_SETTING_PREFIXES: [&str; 7] = [
+const LOCKED_SETTING_PREFIXES: [&str; 8] = [
     "ONEBRIDGE_ADMIN_KEY",
     "ONEBRIDGE_MASTER_KEY_FILE",
     "ONEBRIDGE_BROWSER_LOGIN",
+    "ONEBRIDGE_PUBLIC_API",
     "ONEBRIDGE_CF_ACCESS_",
     "ONEBRIDGE_HOST",
     "ONEBRIDGE_PORT",

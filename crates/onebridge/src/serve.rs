@@ -184,6 +184,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         body_limit: BODY_LIMIT,
         browser_login: config.browser_login.value,
         host_name: ob_server::host_name(),
+        public_api: config.public_api.value,
     };
     let key_source = key_source(&config, home);
     let server_info = ob_server::surface::ServerInfo {

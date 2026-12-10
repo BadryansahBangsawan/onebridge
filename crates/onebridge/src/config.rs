@@ -111,6 +111,7 @@ const SETTINGS_NEVER: &[&str] = &[
     "ONEBRIDGE_ADMIN_KEY",
     "ONEBRIDGE_MASTER_KEY_FILE",
     "ONEBRIDGE_BROWSER_LOGIN",
+    "ONEBRIDGE_PUBLIC_API",
     "ONEBRIDGE_CF_ACCESS_AUD",
     "ONEBRIDGE_CF_ACCESS_TEAM",
     "ONEBRIDGE_HOST",
@@ -154,6 +155,9 @@ pub struct Config {
     pub record_dir: Value<Option<PathBuf>>,
     /// Opening a local browser window is a security-relevant boolean: empty or unknown is off.
     pub browser_login: Value<bool>,
+    /// `/v1` and `/p/{provider}/v1` through the Cloudflare tunnel (ADR 0008); off unless the
+    /// environment, CLI or `config.env` says so, never from a settings row.
+    pub public_api: Value<bool>,
 }
 
 impl Config {
@@ -239,6 +243,9 @@ impl Config {
             cfg!(target_os = "macos"),
             |s| Ok(parse_bool(&s)),
         )?;
+        let public_api = parsed(layers, "ONEBRIDGE_PUBLIC_API", false, |s| {
+            Ok(parse_bool(&s))
+        })?;
 
         let config = Config {
             home: Value::new(home, home_origin(layers)),
@@ -259,6 +266,7 @@ impl Config {
             },
             record_dir,
             browser_login,
+            public_api,
         };
         config.validate()?;
         Ok(config)
@@ -776,6 +784,44 @@ NOT_A_SETTING
         )
         .unwrap();
         assert!(!off.browser_login.value);
+    }
+
+    #[test]
+    fn the_public_api_is_off_unless_the_environment_turns_it_on() {
+        let home = || PathBuf::from("/tmp/home");
+        let off = Config::from_layers(&layers(&[], &[], &[], &BTreeMap::new()), home()).unwrap();
+        assert!(!off.public_api.value);
+        assert_eq!(off.public_api.origin, Origin::Default);
+
+        let on = Config::from_layers(
+            &layers(
+                &[],
+                &[("ONEBRIDGE_PUBLIC_API", "true")],
+                &[],
+                &BTreeMap::new(),
+            ),
+            home(),
+        )
+        .unwrap();
+        assert!(on.public_api.value);
+        assert_eq!(on.public_api.origin, Origin::Env);
+
+        // A dashboard settings row cannot open `/v1` to the internet, and an unreadable value
+        // keeps it closed.
+        let settings = BTreeMap::from([("ONEBRIDGE_PUBLIC_API".to_string(), "true".to_string())]);
+        let from_settings = Config::from_layers(&layers(&[], &[], &[], &settings), home()).unwrap();
+        assert!(!from_settings.public_api.value);
+        let unreadable = Config::from_layers(
+            &layers(
+                &[],
+                &[],
+                &[("ONEBRIDGE_PUBLIC_API", "maybe")],
+                &BTreeMap::new(),
+            ),
+            home(),
+        )
+        .unwrap();
+        assert!(!unreadable.public_api.value);
     }
 
     #[test]

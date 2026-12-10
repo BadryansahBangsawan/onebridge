@@ -39,10 +39,22 @@ pub(crate) fn invalid_admin_key() -> Response {
 }
 
 pub(crate) fn too_many(retry_after: Duration) -> Response {
+    rate_limited(retry_after, "too many failed admin authentication attempts")
+}
+
+/// The public API's answer to an address that sent too many wrong keys (ADR 0008).
+pub(crate) fn too_many_key_failures(retry_after: Duration) -> Response {
+    rate_limited(
+        retry_after,
+        "too many failed API key attempts from this address",
+    )
+}
+
+fn rate_limited(retry_after: Duration, message: &str) -> Response {
     let seconds = retry_after.as_secs().max(1).to_string();
     let mut response = envelope(
         StatusCode::TOO_MANY_REQUESTS,
-        "too many failed admin authentication attempts",
+        message,
         "rate_limit_error",
         "rate_limited",
     );
