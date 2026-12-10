@@ -23,6 +23,7 @@ use ob_server::{
         AccountImporter, Assembly, BuiltinProvider, ImportedAccount, InstanceFactory, InstanceSpec,
         SessionReset, Surface,
     },
+    update,
 };
 use ob_store::{AccountPatch, AccountRow, ApiKey, MasterKey, MasterKeySource, Scope, Store};
 use tokio::{net::TcpListener, sync::watch};
@@ -42,6 +43,8 @@ const MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Generated media: 512 MiB on disk, kept for a day (the gsb cache was 128 MiB / 24 h).
 const MEDIA_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MEDIA_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// The first release check waits until start-up work is done.
+const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(30);
 
 pub enum KeySource {
     Keychain,
@@ -102,6 +105,15 @@ pub async fn run(cli: &Cli) -> Result<()> {
     let config = Config::load(cli, None).context("start: config")?;
     let home = Home::ensure(&config.home.value).context("start: home")?;
     let _lock = home.lock().context("start: lock")?;
+    // Before anything else: a release that keeps failing to start is rolled back here
+    // (docs/specs/self-update.md §4).
+    if let Some(binary) = current_binary() {
+        match update::on_start(home.path(), &binary, env!("CARGO_PKG_VERSION")) {
+            Ok(update::StartAction::Continue) => {}
+            Ok(update::StartAction::RolledBack) => std::process::exit(update::EXIT_CODE),
+            Err(error) => tracing::warn!(error = %error, "update marker check failed"),
+        }
+    }
     let key = key_source(&config, &home)
         .load_or_create()
         .context("start: master key")?;
@@ -233,6 +245,21 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
             .collect(),
     };
     let ready = Arc::new(AtomicBool::new(false));
+    let binary = current_binary();
+    let updater = update::Updater::new(
+        update::UpdaterConfig {
+            api_base: update::GITHUB_API.to_string(),
+            repo: update::REPO.to_string(),
+            current: env!("CARGO_PKG_VERSION").to_string(),
+            // Without a known binary path there is nothing to replace.
+            enabled: config.self_update.value && binary.is_some(),
+            binary: binary.unwrap_or_default(),
+            home: home.path().to_path_buf(),
+            host: update::Host::detect(),
+        },
+        store.clone(),
+        Arc::new(events.clone()),
+    );
 
     // Provider crates are built here, not in ob-server: the HTTP crate only sees the
     // `Provider` trait (PRD §5.4).
@@ -370,6 +397,7 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     for spec in extra_jobs {
         scheduler.add(spec);
     }
+    scheduler.add(updater.job());
     for provider in provider_jobs {
         for spec in provider.jobs() {
             scheduler.add(spec);
@@ -386,18 +414,45 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
     let listener = TcpListener::bind(bind)
         .await
         .with_context(|| format!("start: http bind {bind}"))?;
-    let app = ob_server::app(state.clone());
+    let app = ob_server::app_with_updater(state.clone(), Arc::clone(&updater));
     ready.store(true, Ordering::SeqCst);
     tracing::info!(%bind, providers = ?config.providers.value, "onebridge ready");
+    updater.reached_ready();
+    // The first release check shortly after start; the scheduler repeats it every 6 h.
+    {
+        let updater = Arc::clone(&updater);
+        tokio::spawn(async move {
+            tokio::time::sleep(UPDATE_FIRST_CHECK).await;
+            let _ = updater.check().await;
+        });
+    }
 
-    let served = ob_server::serve(listener, app, shutdown_signal()).await;
+    let restart = Arc::clone(&updater);
+    let shutdown = async move {
+        tokio::select! {
+            _ = shutdown_signal() => {}
+            _ = restart.restart_requested() => {}
+        }
+    };
+    let served = ob_server::serve(listener, app, shutdown).await;
     let _ = stop_tx.send(true);
     let _ = scheduler.await;
     let _ = notifier_task.await;
     let closed = store.close();
     served.context("serve: http")?;
     closed.context("stop: store close")?;
+    if updater.restart_pending() {
+        // The new binary is in place; the service manager starts it on this exit code.
+        tracing::info!("exiting for the update restart");
+        std::process::exit(update::EXIT_CODE);
+    }
     Ok(())
+}
+
+/// The running binary, symlinks resolved so the swap replaces the real file.
+fn current_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(std::fs::canonicalize(&exe).unwrap_or(exe))
 }
 
 // --- provider assembly --------------------------------------------------------------------

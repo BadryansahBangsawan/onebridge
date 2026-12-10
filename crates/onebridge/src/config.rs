@@ -113,6 +113,7 @@ const SETTINGS_NEVER: &[&str] = &[
     "ONEBRIDGE_BROWSER_LOGIN",
     "ONEBRIDGE_PUBLIC_API",
     "ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT",
+    "ONEBRIDGE_SELF_UPDATE",
     "ONEBRIDGE_CF_ACCESS_AUD",
     "ONEBRIDGE_CF_ACCESS_TEAM",
     "ONEBRIDGE_HOST",
@@ -164,6 +165,9 @@ pub struct Config {
     /// default since 2026-12-10 (owner: no setup, like FreePi); `false` from the environment,
     /// CLI or `config.env` forbids it, and a settings row cannot change it.
     pub antigravity_allow_direct: Value<bool>,
+    /// The dashboard may install a release over this binary (`docs/specs/self-update.md`).
+    /// On unless the environment, CLI or `config.env` says `false`; never from a settings row.
+    pub self_update: Value<bool>,
 }
 
 impl Config {
@@ -256,6 +260,12 @@ impl Config {
             parsed(layers, "ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT", true, |s| {
                 Ok(parse_bool(&s))
             })?;
+        let self_update = parsed(layers, "ONEBRIDGE_SELF_UPDATE", true, |s| {
+            Ok(!matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            ))
+        })?;
 
         let config = Config {
             home: Value::new(home, home_origin(layers)),
@@ -278,6 +288,7 @@ impl Config {
             browser_login,
             public_api,
             antigravity_allow_direct,
+            self_update,
         };
         config.validate()?;
         Ok(config)
@@ -863,6 +874,29 @@ NOT_A_SETTING
         )]);
         let from_settings = Config::from_layers(&layers(&[], &[], &[], &settings), home()).unwrap();
         assert!(from_settings.antigravity_allow_direct.value);
+    }
+
+    /// `docs/specs/self-update.md` §5: on unless the environment, CLI or `config.env` says
+    /// `false`; a dashboard settings row cannot change it.
+    #[test]
+    fn self_update_is_on_unless_the_operator_turns_it_off() {
+        let home = || PathBuf::from("/tmp/home");
+        let default =
+            Config::from_layers(&layers(&[], &[], &[], &BTreeMap::new()), home()).unwrap();
+        assert!(default.self_update.value);
+
+        for (env, file) in [
+            (&[("ONEBRIDGE_SELF_UPDATE", "false")][..], &[][..]),
+            (&[][..], &[("ONEBRIDGE_SELF_UPDATE", "false")][..]),
+        ] {
+            let off =
+                Config::from_layers(&layers(&[], env, file, &BTreeMap::new()), home()).unwrap();
+            assert!(!off.self_update.value);
+        }
+
+        let settings = BTreeMap::from([("ONEBRIDGE_SELF_UPDATE".to_string(), "false".to_string())]);
+        let from_settings = Config::from_layers(&layers(&[], &[], &[], &settings), home()).unwrap();
+        assert!(from_settings.self_update.value);
     }
 
     #[test]
