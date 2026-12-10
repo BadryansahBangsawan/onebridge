@@ -109,7 +109,29 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 async fn start_fake(gated: bool) -> Arc<Fake> {
-    let archive = build_archive(LATEST);
+    start_fake_with(gated, build_archive(LATEST)).await
+}
+
+/// An archive whose `onebridge` is a symlink to `target`, a script outside the archive that
+/// prints the right version, so only the symlink check can refuse it.
+fn build_symlink_archive(target: &Path) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, dir.path().join("onebridge")).unwrap();
+    let out = dir.path().join("out.tar.gz");
+    let status = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&out)
+        .arg("-C")
+        .arg(dir.path())
+        .arg("onebridge")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::read(out).unwrap()
+}
+
+async fn start_fake_with(gated: bool, archive: Vec<u8>) -> Arc<Fake> {
     let sums = format!(
         "{}  onebridge-{TARGET}.tar.gz\n{}  onebridge-aarch64-apple-darwin.tar.gz\n",
         sha256_hex(&archive),
@@ -561,4 +583,120 @@ async fn install_is_refused_outside_a_service_manager_and_with_the_switch_off() 
         );
         assert_eq!(std::fs::read(h.binary()).unwrap(), b"old binary");
     }
+}
+
+#[tokio::test]
+async fn a_marker_that_cannot_be_written_leaves_the_binary_untouched() {
+    let fake = start_fake(false).await;
+    let h = harness(&fake, service_host(true), true).await;
+    // A folder where the marker's temp file goes makes the marker write fail.
+    std::fs::create_dir(h.home.join("update.json.tmp")).unwrap();
+    h.updater.check().await.unwrap();
+
+    let (status, body) = h
+        .call(
+            "POST",
+            "/api/admin/update",
+            Some(json!({"version": LATEST})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let settled = h.settled().await;
+    assert_eq!(settled["state"], "failed");
+    assert!(
+        settled["state_error"].as_str().unwrap().contains("marker"),
+        "{settled}"
+    );
+    assert_eq!(std::fs::read(h.binary()).unwrap(), b"old binary");
+    assert!(!h.home.join("update.json").exists());
+    // The marker comes first: nothing next to the binary was touched yet.
+    let left: Vec<_> = std::fs::read_dir(h.apps.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, vec!["onebridge".to_string()]);
+}
+
+#[tokio::test]
+async fn a_symlinked_binary_in_the_archive_is_refused() {
+    let outside = tempfile::tempdir().unwrap();
+    let script = outside.path().join("real");
+    std::fs::write(&script, format!("#!/bin/sh\necho \"onebridge {LATEST}\"\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let fake = start_fake_with(false, build_symlink_archive(&script)).await;
+    let h = harness(&fake, service_host(true), true).await;
+    *fake.sums.lock().unwrap() =
+        format!("{}  onebridge-{TARGET}.tar.gz\n", sha256_hex(&fake.archive));
+    h.updater.check().await.unwrap();
+
+    let (status, _) = h
+        .call(
+            "POST",
+            "/api/admin/update",
+            Some(json!({"version": LATEST})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let settled = h.settled().await;
+    assert_eq!(settled["state"], "failed", "{settled}");
+    assert_eq!(std::fs::read(h.binary()).unwrap(), b"old binary");
+    assert!(!h.home.join("update.json").exists());
+}
+
+#[tokio::test]
+async fn a_rollback_that_could_not_restore_the_old_binary_is_reported() {
+    let fake = start_fake(false).await;
+    let data = tempfile::tempdir().unwrap();
+    let apps = tempfile::tempdir().unwrap();
+    let store = open_store(data.path());
+    let bus = EventBus::new(store.clone(), 16);
+    let mut events = bus.subscribe();
+    let binary = apps.path().join("onebridge");
+    std::fs::write(&binary, b"new binary").unwrap();
+    std::fs::write(
+        data.path().join("update.json"),
+        json!({"from": CURRENT, "to": LATEST, "attempts": 3}).to_string(),
+    )
+    .unwrap();
+    // No onebridge.prev: the rollback cannot happen.
+    let action = ob_server::update::on_start(data.path(), &binary, LATEST).unwrap();
+    assert!(
+        matches!(action, ob_server::update::StartAction::RollbackFailed(ref error) if error.contains("onebridge.prev")),
+        "{action:?}"
+    );
+    assert_eq!(std::fs::read(&binary).unwrap(), b"new binary");
+
+    let base = fake.base.lock().unwrap().clone();
+    let updater = updater_for(
+        &base,
+        &binary,
+        data.path(),
+        LATEST,
+        service_host(true),
+        true,
+        &store,
+        &bus,
+    );
+    let status = updater.status();
+    assert_eq!(status["state"], "failed");
+    assert!(
+        status["state_error"].as_str().unwrap().contains("rollback"),
+        "{status}"
+    );
+    let failed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.kind == "update.failed" {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("an update.failed event");
+    assert_eq!(failed.data["to"], LATEST);
+    assert!(failed.data["error"].as_str().unwrap().contains("rollback"));
 }

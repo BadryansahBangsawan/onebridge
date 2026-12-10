@@ -164,6 +164,9 @@ struct Marker {
     from: String,
     to: String,
     attempts: u32,
+    /// Set when the rollback was due and failed, so the next store-backed start reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rollback_error: Option<String>,
 }
 
 /// What the binary must do after [`on_start`].
@@ -173,6 +176,9 @@ pub enum StartAction {
     Continue,
     /// `onebridge.prev` was copied back over the binary: exit with [`EXIT_CODE`] now.
     RolledBack,
+    /// The rollback was due but failed; the marker records why, and the [`Updater`] reports
+    /// it as `update.failed` once the store is open.
+    RollbackFailed(String),
 }
 
 /// Runs first at every start. A binary of the version an update installed counts the start;
@@ -187,15 +193,23 @@ pub fn on_start(home: &Path, binary: &Path, current: &str) -> io::Result<StartAc
     if marker.attempts >= MAX_ATTEMPTS {
         // Copy, then rename inside the folder: the binary path is never half written, and
         // `.prev` stays for a second try.
+        let prev = sibling(binary, ".prev");
         let staged = sibling(binary, ".rollback");
-        std::fs::copy(sibling(binary, ".prev"), &staged)?;
-        std::fs::rename(&staged, binary)?;
-        tracing::warn!(
-            from = %marker.to,
-            to = %marker.from,
-            "update never reached ready; restored the previous binary"
-        );
-        return Ok(StartAction::RolledBack);
+        let restored = std::fs::copy(&prev, &staged).and_then(|_| std::fs::rename(&staged, binary));
+        return Ok(match restored {
+            Ok(()) => StartAction::RolledBack,
+            Err(error) => {
+                let _ = std::fs::remove_file(&staged);
+                let error = format!(
+                    "rollback to {} failed: cannot restore {}: {error}",
+                    marker.from,
+                    prev.display()
+                );
+                marker.rollback_error = Some(error.clone());
+                write_marker(home, &marker)?;
+                StartAction::RollbackFailed(error)
+            }
+        });
     }
     marker.attempts += 1;
     write_marker(home, &marker)?;
@@ -325,6 +339,31 @@ impl Updater {
             }),
             restart: watch::channel(false).0,
         })
+        .report_failed_rollback()
+    }
+
+    /// A rollback that [`on_start`] could not do leaves this binary running a release that
+    /// never reached ready: say so as `update.failed` and in `state_error`, not as a normal start.
+    fn report_failed_rollback(self: Arc<Self>) -> Arc<Self> {
+        let Ok(Some(marker)) = read_marker(&self.config.home) else {
+            return self;
+        };
+        let Some(error) = marker.rollback_error else {
+            return self;
+        };
+        tracing::error!(to = %marker.to, error = %error, "update rollback failed");
+        {
+            let mut inner = self.lock();
+            inner.phase = Phase::Failed;
+            inner.phase_error = Some(error.clone());
+        }
+        self.emit(
+            Level::Error,
+            "update.failed",
+            format!("OneBridge {} never became ready and {error}", marker.to),
+            json!({"to": marker.to, "error": error}),
+        );
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -571,7 +610,10 @@ impl Updater {
             return Err(format!("cannot extract {artifact}"));
         }
         let extracted = extract.join("onebridge");
-        if !extracted.is_file() {
+        // `symlink_metadata`: a symlink named onebridge is refused, never followed.
+        let regular =
+            std::fs::symlink_metadata(&extracted).is_ok_and(|meta| meta.file_type().is_file());
+        if !regular {
             return Err(format!("{artifact} does not contain onebridge"));
         }
 
@@ -607,20 +649,32 @@ impl Updater {
             .map_err(|error| format!("database snapshot: {error}"))?;
         tracing::info!(path = %snapshot.display(), "database snapshot before the update");
 
-        let prev = sibling(binary, ".prev");
-        std::fs::copy(binary, &prev)
-            .map_err(|error| format!("cannot keep the running binary as .prev: {error}"))?;
-        std::fs::rename(&staged, binary)
-            .map_err(|error| format!("cannot swap the binary: {error}"))?;
+        // Marker first: from here on, any crash leaves a state the next start can roll back.
+        // Nothing is ever copied into the binary path; it only changes by one rename.
         let marker = Marker {
             from: self.config.current.clone(),
             to: release.version.clone(),
             attempts: 0,
+            rollback_error: None,
         };
-        if let Err(error) = write_marker(&self.config.home, &marker) {
-            // Without a marker nothing could roll a bad start back: undo the swap.
-            let _ = std::fs::copy(&prev, binary);
-            return Err(format!("cannot write the update marker: {error}"));
+        write_marker(&self.config.home, &marker)
+            .map_err(|error| format!("cannot write the update marker: {error}"))?;
+        let unmark = || {
+            let _ = std::fs::remove_file(self.config.home.join(MARKER));
+        };
+        // `.prev` through a temp file, so a failed copy never truncates the last good `.prev`.
+        let prev = sibling(binary, ".prev");
+        let prev_temp = sibling(binary, ".prev.tmp");
+        if let Err(error) =
+            std::fs::copy(binary, &prev_temp).and_then(|_| std::fs::rename(&prev_temp, &prev))
+        {
+            let _ = std::fs::remove_file(&prev_temp);
+            unmark();
+            return Err(format!("cannot keep the running binary as .prev: {error}"));
+        }
+        if let Err(error) = std::fs::rename(&staged, binary) {
+            unmark();
+            return Err(format!("cannot swap the binary: {error}"));
         }
         Ok(())
     }
@@ -907,6 +961,7 @@ mod tests {
                 from: "0.1.27".into(),
                 to: "0.1.28".into(),
                 attempts: 0,
+                rollback_error: None,
             },
         )
         .unwrap();

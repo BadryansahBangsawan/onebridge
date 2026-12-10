@@ -385,7 +385,7 @@ fn cli_layer(cli: &Cli) -> BTreeMap<&'static str, String> {
     map
 }
 
-fn home_from(
+pub(crate) fn home_from(
     cli: &BTreeMap<&'static str, String>,
     env: &BTreeMap<String, String>,
 ) -> Result<PathBuf> {
