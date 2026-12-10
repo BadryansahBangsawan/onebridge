@@ -167,7 +167,7 @@ Every item below has a test that fails without it (`crates/ob-server/tests/http.
 
 ## Latency and stability pass (round 5, 2026-12-08, v0.1.10)
 
-- The `request.commit` event data, shown as `data` on each timeline entry of `GET /api/admin/requests/{id}`, carries the stage timings `parse_ms` (JSON body), `resolve_ms` (model to target), `select_ms` (account selection and permit wait of the serving attempt only), `upstream_ms` (provider call to the first committed event) and `route_ms`, plus `attempts`. Measured overhead before the provider call is 0–1 ms and after the commit 1–4 ms.
+- The `request.commit` event data, shown as `data` on each timeline entry of `GET /api/admin/requests/{id}`, carries the stage timings `parse_ms` (JSON body), `resolve_ms` (model to target), `select_ms` (account selection and permit waits, summed over every attempt since v0.1.23), `queued_ms` (the queue-wait part of `select_ms`, v0.1.23), `failed_attempts_ms` (time in attempts that failed over, v0.1.23), `upstream_ms` (provider call to the first committed event) and `route_ms`, plus `attempts`. `route_ms` minus `upstream_ms` minus `select_ms` is no longer an unexplained gap: it is mostly `failed_attempts_ms`. Measured overhead before the provider call is 0–1 ms and after the commit 1–4 ms.
 - `scripts/latency.py` measures TTFT per provider directly, through OneBridge and through 9router, and splits OneBridge's time into before and inside the provider call from that timeline (see the README benchmark section).
 
 ## Provider health counts failing accounts (2026-12-08, v0.1.13)
