@@ -105,15 +105,6 @@ pub async fn run(cli: &Cli) -> Result<()> {
     let config = Config::load(cli, None).context("start: config")?;
     let home = Home::ensure(&config.home.value).context("start: home")?;
     let _lock = home.lock().context("start: lock")?;
-    // Before anything else: a release that keeps failing to start is rolled back here
-    // (docs/specs/self-update.md §4).
-    if let Some(binary) = current_binary() {
-        match update::on_start(home.path(), &binary, env!("CARGO_PKG_VERSION")) {
-            Ok(update::StartAction::Continue) => {}
-            Ok(update::StartAction::RolledBack) => std::process::exit(update::EXIT_CODE),
-            Err(error) => tracing::warn!(error = %error, "update marker check failed"),
-        }
-    }
     let key = key_source(&config, &home)
         .load_or_create()
         .context("start: master key")?;
@@ -447,6 +438,95 @@ async fn serve_with(config: Config, home: &Home, store: Store) -> Result<()> {
         std::process::exit(update::EXIT_CODE);
     }
     Ok(())
+}
+
+/// The update start check for `onebridge serve`, run in `main` before clap and config so a
+/// release that fails on its flags or config still counts its start
+/// (docs/specs/self-update.md §4). Any other command never counts and never rolls back.
+pub fn early_start(
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    binary: &Path,
+    version: &str,
+) -> update::StartAction {
+    let Some(home_flag) = serve_home_flag(args) else {
+        return update::StartAction::Continue;
+    };
+    let cli = home_flag
+        .map(|home| BTreeMap::from([("ONEBRIDGE_HOME", home)]))
+        .unwrap_or_default();
+    let Ok(home) = crate::config::home_from(&cli, env) else {
+        return update::StartAction::Continue;
+    };
+    if !home.join("update.json").is_file() {
+        return update::StartAction::Continue;
+    }
+    // The daemon lock, held only for the marker update: a second process never counts while
+    // a running daemon holds it, and two starts cannot both read and write the marker.
+    let Ok(file) = crate::home::open_private(&home.join(".lock")) else {
+        return update::StartAction::Continue;
+    };
+    let mut lock = fd_lock::RwLock::new(file);
+    let Ok(_guard) = lock.try_write() else {
+        return update::StartAction::Continue;
+    };
+    match update::on_start(&home, binary, version) {
+        Ok(action) => action,
+        Err(error) => {
+            eprintln!("onebridge: error: update start check failed: {error}");
+            update::StartAction::Continue
+        }
+    }
+}
+
+/// `Some(--home value)` when `args` run `serve`, named or as the default command; `None` for
+/// any other command and for `--help`/`--version`. Mirrors the global flags in `cli.rs`.
+fn serve_home_flag(args: &[String]) -> Option<Option<String>> {
+    const VALUED: &[&str] = &["--host", "--port", "--admin-key", "--tz", "--providers"];
+    let mut home = None;
+    let mut command: Option<&str> = None;
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "-h" | "--help" | "-V" | "--version" => return None,
+            "--home" => home = rest.next().cloned(),
+            flag if VALUED.contains(&flag) => {
+                rest.next();
+            }
+            flag if flag.starts_with("--home=") => {
+                home = Some(flag["--home=".len()..].to_string());
+            }
+            flag if flag.starts_with('-') => {}
+            word => {
+                command.get_or_insert(word);
+            }
+        }
+    }
+    matches!(command, None | Some("serve")).then_some(home)
+}
+
+/// Runs [`early_start`] for this process. `Some(code)` means exit now.
+pub fn start_check() -> Option<std::process::ExitCode> {
+    let binary = current_binary()?;
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    match early_start(&args, &env, &binary, env!("CARGO_PKG_VERSION")) {
+        update::StartAction::Continue => None,
+        update::StartAction::RolledBack => {
+            eprintln!(
+                "onebridge: this release never reached ready; restored onebridge.prev, exiting {} for a restart",
+                update::EXIT_CODE
+            );
+            Some(std::process::ExitCode::from(update::EXIT_CODE as u8))
+        }
+        update::StartAction::RollbackFailed(error) => {
+            // Starts anyway: the dashboard shows the error once the store is open.
+            eprintln!("onebridge: error: {error}");
+            None
+        }
+    }
 }
 
 /// The running binary, symlinks resolved so the swap replaces the real file.
@@ -1274,6 +1354,109 @@ fn utc_offset_minutes(zone: &str, now: jiff::Timestamp) -> i32 {
 mod tests {
     use super::*;
     use ob_core::Secret;
+
+    fn marker(home: &Path, attempts: u32) {
+        std::fs::write(
+            home.join("update.json"),
+            format!(r#"{{"from":"0.1.27","to":"0.1.28","attempts":{attempts}}}"#),
+        )
+        .unwrap();
+    }
+
+    fn attempts(home: &Path) -> u64 {
+        let marker: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(home.join("update.json")).unwrap()).unwrap();
+        marker["attempts"].as_u64().unwrap()
+    }
+
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    #[test]
+    fn a_serve_start_counts_before_flags_and_config_are_read() {
+        let home = tempfile::tempdir().unwrap();
+        let apps = tempfile::tempdir().unwrap();
+        let binary = apps.path().join("onebridge");
+        std::fs::write(&binary, b"new").unwrap();
+        std::fs::write(apps.path().join("onebridge.prev"), b"old").unwrap();
+        marker(home.path(), 0);
+        let h = home.path().to_str().unwrap();
+        let env = BTreeMap::new();
+
+        // A flag this release no longer understands: clap fails after the check counted.
+        let args = argv(&["onebridge", "serve", "--home", h, "--port", "not-a-port"]);
+        assert_eq!(
+            early_start(&args, &env, &binary, "0.1.28"),
+            update::StartAction::Continue
+        );
+        assert_eq!(attempts(home.path()), 1);
+        assert!(<Cli as clap::Parser>::try_parse_from(&args).is_err());
+
+        // `--home=` and a bare `onebridge` (which serves) count too.
+        let home_flag = format!("--home={h}");
+        early_start(&argv(&["onebridge", &home_flag]), &env, &binary, "0.1.28");
+        assert_eq!(attempts(home.path()), 2);
+
+        // ONEBRIDGE_HOME is the home when no flag names one.
+        let env_home = BTreeMap::from([("ONEBRIDGE_HOME".to_string(), h.to_string())]);
+        let serve = argv(&["onebridge", "--host", "127.0.0.1", "serve"]);
+        early_start(&serve, &env_home, &binary, "0.1.28");
+        assert_eq!(attempts(home.path()), 3);
+        assert_eq!(
+            early_start(&serve, &env_home, &binary, "0.1.28"),
+            update::StartAction::RolledBack,
+            "the 4th start finds 3 failed starts"
+        );
+        assert_eq!(std::fs::read(&binary).unwrap(), b"old");
+    }
+
+    #[test]
+    fn other_commands_never_count_or_roll_back() {
+        let home = tempfile::tempdir().unwrap();
+        let apps = tempfile::tempdir().unwrap();
+        let binary = apps.path().join("onebridge");
+        std::fs::write(&binary, b"new").unwrap();
+        std::fs::write(apps.path().join("onebridge.prev"), b"old").unwrap();
+        marker(home.path(), 3);
+        let h = home.path().to_str().unwrap();
+        let env = BTreeMap::new();
+        for args in [
+            vec!["onebridge", "--version", "--home", h],
+            vec!["onebridge", "-V", "--home", h],
+            vec!["onebridge", "serve", "--help", "--home", h],
+            vec!["onebridge", "keys", "list", "--home", h],
+            vec!["onebridge", "--home", h, "doctor"],
+            vec!["onebridge", "--home", h, "version"],
+        ] {
+            assert_eq!(
+                early_start(&argv(&args), &env, &binary, "0.1.28"),
+                update::StartAction::Continue,
+                "{args:?}"
+            );
+            assert_eq!(attempts(home.path()), 3, "{args:?}");
+            assert_eq!(std::fs::read(&binary).unwrap(), b"new", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_start_while_the_daemon_holds_the_lock_does_not_count() {
+        let home = tempfile::tempdir().unwrap();
+        let apps = tempfile::tempdir().unwrap();
+        let binary = apps.path().join("onebridge");
+        std::fs::write(&binary, b"new").unwrap();
+        marker(home.path(), 0);
+        let running = Home::ensure(home.path()).unwrap();
+        let _held = running.lock().unwrap();
+        let h = home.path().to_str().unwrap();
+        early_start(
+            &argv(&["onebridge", "serve", "--home", h]),
+            &BTreeMap::new(),
+            &binary,
+            "0.1.28",
+        );
+        assert_eq!(attempts(home.path()), 0);
+    }
 
     #[test]
     fn the_zone_offset_is_in_minutes() {
