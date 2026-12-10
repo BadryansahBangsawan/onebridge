@@ -279,8 +279,9 @@ struct McpKey {
     admin: bool,
 }
 
-/// `POST`/`GET`/`DELETE /mcp`. Auth mirrors `/v1`: a tunnel request is not a route at all, and
-/// the key travels in the `Authorization` header.
+/// `POST`/`GET`/`DELETE /mcp`. The key travels in the `Authorization` header as on `/v1`, but a
+/// tunnel request is never a route here, even with `ONEBRIDGE_PUBLIC_API` on (ADR 0008): the
+/// tools include admin actions.
 pub(crate) async fn handle(State(ctx): State<Ctx>, request: Request<Body>) -> Response {
     if auth::has_tunnel_header(request.headers()) {
         return envelope(

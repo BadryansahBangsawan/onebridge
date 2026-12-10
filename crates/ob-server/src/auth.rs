@@ -229,9 +229,10 @@ where
     }
 }
 
-/// The real client IP for the rate limit: `Cf-Connecting-IP` only once Cloudflare Access is
-/// configured (a direct deployment would let a client spoof the header and dodge the limit),
-/// else the socket peer.
+/// The real client IP for a rate limit: `Cf-Connecting-IP` when the caller trusts it, else the
+/// socket peer. The admin API trusts it only once Cloudflare Access is configured (a direct
+/// deployment would let a client spoof the header and dodge the limit); the public API trusts
+/// it only from a loopback peer, which is `cloudflared` on this host.
 pub(crate) fn client_ip(
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: &HeaderMap,

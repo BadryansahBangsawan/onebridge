@@ -660,6 +660,8 @@ struct HarnessOptions {
     router_config: RouterConfig,
     /// Providers whose egress the daemon took from `ONEBRIDGE_EGRESS_<PROVIDER>`.
     egress_env: Vec<String>,
+    /// `ONEBRIDGE_PUBLIC_API`: `/v1` and `/p/*/v1` answer through the tunnel.
+    public_api: bool,
 }
 
 impl Default for HarnessOptions {
@@ -679,6 +681,7 @@ impl Default for HarnessOptions {
             instance_factory: None,
             router_config: RouterConfig::default(),
             egress_env: Vec::new(),
+            public_api: false,
         }
     }
 }
@@ -748,6 +751,7 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         body_limit: 8 * 1024 * 1024,
         browser_login: options.browser_login,
         host_name: options.host_name.clone(),
+        public_api: options.public_api,
     };
     let app = ob_server::app(AppState {
         store: store.clone(),
@@ -8756,4 +8760,185 @@ async fn a_tunnel_route_cannot_lose_its_url() {
         exposed["proxy_url_hint"].is_string(),
         "the tunnel route keeps its URL: {exposed}"
     );
+}
+
+// --- public API through the tunnel (ONEBRIDGE_PUBLIC_API) ---------------------------------
+
+fn error_code(body: &[u8]) -> String {
+    let value: Value = serde_json::from_slice(body).unwrap();
+    value["error"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A request as `cloudflared` delivers it: from loopback, with the public Host and the
+/// Cloudflare headers that carry the real client address.
+fn via_tunnel(mut req: Request<Body>, client_ip: &str) -> Request<Body> {
+    let headers = req.headers_mut();
+    headers.insert(
+        header::HOST,
+        header::HeaderValue::from_static("onebridge.example.com"),
+    );
+    headers.insert(
+        "cf-connecting-ip",
+        header::HeaderValue::from_str(client_ip).unwrap(),
+    );
+    headers.insert(
+        "cf-ray",
+        header::HeaderValue::from_static("8f00000000000000-SIN"),
+    );
+    req
+}
+
+async fn public_api_harness(public_api: bool) -> Harness {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            public_api,
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    sweep(&harness).await;
+    harness
+}
+
+#[tokio::test]
+async fn without_the_public_api_flag_the_tunnel_does_not_reach_v1() {
+    let harness = public_api_harness(false).await;
+    for path in ["/v1/models", "/p/fake/v1/models"] {
+        let req = via_tunnel(
+            authorized(request(Method::GET, path), &harness.token),
+            "198.51.100.7",
+        );
+        let (status, _, body) = call(&harness.router, req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(error_code(&body), "not_found", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn the_public_api_flag_opens_v1_to_the_tunnel_with_a_key_but_not_mcp() {
+    let harness = public_api_harness(true).await;
+
+    let req = via_tunnel(
+        authorized(request(Method::GET, "/v1/models"), &harness.token),
+        "198.51.100.7",
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == "fake/model"),
+        "{value}"
+    );
+
+    let req = via_tunnel(
+        authorized(
+            json_request(
+                Method::POST,
+                "/p/fake/v1/chat/completions",
+                &chat_body("model", false, false),
+            ),
+            &harness.token,
+        ),
+        "198.51.100.7",
+    );
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    let req = via_tunnel(request(Method::GET, "/v1/models"), "198.51.100.7");
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(error_code(&body), "invalid_api_key");
+
+    // `/v1/media/{id}` is part of the public surface too: the route answers (this harness has
+    // no media store), instead of pretending not to exist.
+    let req = via_tunnel(
+        authorized(request(Method::GET, "/v1/media/missing"), &harness.token),
+        "198.51.100.7",
+    );
+    let (_, _, body) = call(&harness.router, req).await;
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_ne!(value["error"]["message"], "unknown route", "{value}");
+
+    let mcp = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let req = via_tunnel(
+        authorized(json_request(Method::POST, "/mcp", &mcp), &harness.token),
+        "198.51.100.7",
+    );
+    let (status, _, _) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "/mcp stays loopback-only");
+}
+
+#[tokio::test]
+async fn wrong_keys_through_the_tunnel_lock_out_only_their_own_address() {
+    let harness = public_api_harness(true).await;
+    let attacker = "198.51.100.7";
+
+    for attempt in 1..=5 {
+        let req = via_tunnel(
+            authorized(request(Method::GET, "/v1/models"), "ob-wrong-key"),
+            attacker,
+        );
+        let (status, _, _) = call(&harness.router, req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "attempt {attempt}");
+    }
+
+    // The sixth attempt from that address is refused before the key is looked at, even a
+    // right one.
+    let req = via_tunnel(
+        authorized(request(Method::GET, "/v1/models"), &harness.token),
+        attacker,
+    );
+    let (status, headers, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key(header::RETRY_AFTER));
+    assert_eq!(error_code(&body), "rate_limited");
+
+    // Another client behind the same tunnel, and loopback, keep working.
+    let req = via_tunnel(
+        authorized(request(Method::GET, "/v1/models"), &harness.token),
+        "203.0.113.50",
+    );
+    let (status, _, _) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let req = authorized(request(Method::GET, "/v1/models"), &harness.token);
+    let (status, _, _) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_public_api_shows_its_public_endpoint_to_the_remote_dashboard() {
+    for (public_api, expected) in [
+        (false, "http://127.0.0.1:20140/v1"),
+        (true, "https://onebridge.example.com/v1"),
+    ] {
+        let harness = public_api_harness(public_api).await;
+        let req = via_tunnel(
+            authorized(request(Method::GET, "/api/admin/capabilities"), ADMIN_KEY),
+            "198.51.100.7",
+        );
+        let (status, _, body) = call(&harness.router, req).await;
+        assert_eq!(status, StatusCode::OK);
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["api_base"], expected, "public_api={public_api}");
+    }
+
+    // On the host itself the loopback address is still the one to use.
+    let harness = public_api_harness(true).await;
+    let (_, _, body) = call(
+        &harness.router,
+        request(Method::GET, "/api/admin/capabilities"),
+    )
+    .await;
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["api_base"], "http://127.0.0.1:20140/v1");
 }

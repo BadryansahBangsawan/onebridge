@@ -6,6 +6,7 @@
 use std::{
     collections::VecDeque,
     convert::Infallible,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -14,7 +15,7 @@ use std::{
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{
         IntoResponse, Response,
@@ -42,10 +43,20 @@ const STREAM_IDLE_PING: Duration = Duration::from_secs(10);
 
 // --- authentication -----------------------------------------------------------------------
 
-fn authorize(ctx: &Ctx, headers: &HeaderMap, uri: &Uri) -> Result<Principal, Response> {
-    // `/v1`, `/p/*` and `/mcp` are loopback-only on the server (PRD §8): anything that came
-    // through the Cloudflare tunnel is not a route here.
-    if auth::has_tunnel_header(headers) {
+/// Admits a request that came through the Cloudflare tunnel only when `ONEBRIDGE_PUBLIC_API`
+/// is on (ADR 0008); otherwise `/v1` and `/p/*` are loopback-only and a tunnel request is not a
+/// route here (PRD §8). A tunnel client answers for its own address: `Cf-Connecting-IP`,
+/// trusted only from a loopback peer (`cloudflared`), so a stranger guessing keys locks out
+/// itself and not omp. Loopback stays unlimited, as it is for the admin API.
+fn tunnel_gate(
+    ctx: &Ctx,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+) -> Result<Option<IpAddr>, Response> {
+    if !auth::has_tunnel_header(headers) {
+        return Ok(None);
+    }
+    if !ctx.config.public_api {
         return Err(envelope(
             StatusCode::NOT_FOUND,
             "unknown route",
@@ -53,6 +64,33 @@ fn authorize(ctx: &Ctx, headers: &HeaderMap, uri: &Uri) -> Result<Principal, Res
             "not_found",
         ));
     }
+    let from_cloudflared = auth::peer_ip(peer).is_some_and(|ip| ip.is_loopback());
+    let ip = auth::client_ip(peer, headers, from_cloudflared);
+    if let Some(wait) = ctx.limiter.blocked_for(ip) {
+        return Err(crate::http_error::too_many_key_failures(wait));
+    }
+    Ok(Some(ip))
+}
+
+/// Resolves a presented key; a rejected one counts against the tunnel client's address.
+fn principal_for(ctx: &Ctx, token: &str, limited: Option<IpAddr>) -> Result<Principal, Response> {
+    ctx.surface.principal(token).map_err(|error| {
+        if error.status == 401
+            && let Some(ip) = limited
+        {
+            ctx.limiter.record_failure(ip);
+        }
+        api_error_response(error)
+    })
+}
+
+fn authorize(
+    ctx: &Ctx,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Result<Principal, Response> {
+    let limited = tunnel_gate(ctx, peer, headers)?;
     if uri
         .query()
         .is_some_and(|query| query.split('&').any(|pair| pair.starts_with("key=")))
@@ -72,7 +110,7 @@ fn authorize(ctx: &Ctx, headers: &HeaderMap, uri: &Uri) -> Result<Principal, Res
             "invalid_api_key",
         )
     })?;
-    ctx.surface.principal(token).map_err(api_error_response)
+    principal_for(ctx, token, limited)
 }
 
 fn api_error_response(error: ApiError) -> Response {
@@ -112,8 +150,13 @@ fn chat_error_response(error: &ChatError) -> Response {
 
 // --- models -------------------------------------------------------------------------------
 
-pub(crate) async fn list_models(State(ctx): State<Ctx>, headers: HeaderMap, uri: Uri) -> Response {
-    if let Err(response) = authorize(&ctx, &headers, &uri) {
+pub(crate) async fn list_models(
+    State(ctx): State<Ctx>,
+    auth::Peer(peer): auth::Peer,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(response) = authorize(&ctx, peer, &headers, &uri) {
         return response;
     }
     models_response(ctx.surface.router().listed_catalog(), None)
@@ -121,11 +164,12 @@ pub(crate) async fn list_models(State(ctx): State<Ctx>, headers: HeaderMap, uri:
 
 pub(crate) async fn provider_models(
     State(ctx): State<Ctx>,
+    auth::Peer(peer): auth::Peer,
     Path(provider): Path<String>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    if let Err(response) = authorize(&ctx, &headers, &uri) {
+    if let Err(response) = authorize(&ctx, peer, &headers, &uri) {
         return response;
     }
     if !ctx.surface.live_providers().contains(&provider) {
@@ -160,30 +204,33 @@ fn models_response(catalog: Vec<ob_router::CatalogEntry>, provider: Option<&str>
 
 pub(crate) async fn images(
     State(ctx): State<Ctx>,
+    auth::Peer(peer): auth::Peer,
     headers: HeaderMap,
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    media_generation(ctx, headers, uri, body, MediaKind::Image).await
+    media_generation(ctx, peer, headers, uri, body, MediaKind::Image).await
 }
 
 pub(crate) async fn videos(
     State(ctx): State<Ctx>,
+    auth::Peer(peer): auth::Peer,
     headers: HeaderMap,
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    media_generation(ctx, headers, uri, body, MediaKind::Video).await
+    media_generation(ctx, peer, headers, uri, body, MediaKind::Video).await
 }
 
 async fn media_generation(
     ctx: Ctx,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     uri: Uri,
     body: Bytes,
     kind: MediaKind,
 ) -> Response {
-    let principal = match authorize(&ctx, &headers, &uri) {
+    let principal = match authorize(&ctx, peer, &headers, &uri) {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -312,11 +359,12 @@ async fn media_generation(
 
 pub(crate) async fn media(
     State(ctx): State<Ctx>,
+    auth::Peer(peer): auth::Peer,
     Path(id): Path<String>,
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    if let Err(response) = media_access(&ctx, &headers, &uri, &id) {
+    if let Err(response) = media_access(&ctx, peer, &headers, &uri, &id) {
         return response;
     }
     let Some(store) = ctx.surface.media() else {
@@ -364,15 +412,14 @@ pub(crate) async fn media(
 
 /// An API key, an admin session cookie or a signed URL. The tunnel is never a route, and a
 /// query-string key is refused exactly like `/v1` (PRD §6, §8).
-fn media_access(ctx: &Ctx, headers: &HeaderMap, uri: &Uri, id: &str) -> Result<(), Response> {
-    if auth::has_tunnel_header(headers) {
-        return Err(envelope(
-            StatusCode::NOT_FOUND,
-            "unknown route",
-            "invalid_request_error",
-            "not_found",
-        ));
-    }
+fn media_access(
+    ctx: &Ctx,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+    uri: &Uri,
+    id: &str,
+) -> Result<(), Response> {
+    let limited = tunnel_gate(ctx, peer, headers)?;
     let query = uri.query().unwrap_or("");
     if query.split('&').any(|pair| pair.starts_with("key=")) {
         return Err(envelope(
@@ -383,11 +430,7 @@ fn media_access(ctx: &Ctx, headers: &HeaderMap, uri: &Uri, id: &str) -> Result<(
         ));
     }
     if let Some(token) = auth::bearer(headers) {
-        return ctx
-            .surface
-            .principal(token)
-            .map(|_| ())
-            .map_err(api_error_response);
+        return principal_for(ctx, token, limited).map(|_| ());
     }
     if let Some(session) = auth::session_id(headers)
         && ctx.sessions.valid(session)
@@ -438,11 +481,12 @@ fn query_param(query: &str, name: &str) -> Option<String> {
 /// as `/v1/chat/completions` (PRD §6).
 pub(crate) async fn responses(
     State(ctx): State<Ctx>,
+    auth::Peer(peer): auth::Peer,
     headers: HeaderMap,
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    let principal = match authorize(&ctx, &headers, &uri) {
+    let principal = match authorize(&ctx, peer, &headers, &uri) {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -1234,11 +1278,12 @@ impl Stream for ResponseSse {
 
 pub(crate) async fn chat(
     State(ctx): State<Ctx>,
+    auth::Peer(peer): auth::Peer,
     headers: HeaderMap,
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    let principal = match authorize(&ctx, &headers, &uri) {
+    let principal = match authorize(&ctx, peer, &headers, &uri) {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -1247,12 +1292,13 @@ pub(crate) async fn chat(
 
 pub(crate) async fn provider_chat(
     State(ctx): State<Ctx>,
+    auth::Peer(peer): auth::Peer,
     Path(provider): Path<String>,
     headers: HeaderMap,
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    let principal = match authorize(&ctx, &headers, &uri) {
+    let principal = match authorize(&ctx, peer, &headers, &uri) {
         Ok(principal) => principal,
         Err(response) => return response,
     };

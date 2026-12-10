@@ -33,6 +33,7 @@ fn config() -> ServerConfig {
         body_limit: 8 * 1024 * 1024,
         browser_login: true,
         host_name: "test-host".to_string(),
+        public_api: false,
     }
 }
 
@@ -1057,6 +1058,7 @@ async fn settings_reject_security_and_locked_keys() {
         "ONEBRIDGE_ADMIN_KEY",
         "ONEBRIDGE_MASTER_KEY_FILE",
         "ONEBRIDGE_BROWSER_LOGIN",
+        "ONEBRIDGE_PUBLIC_API",
         "ONEBRIDGE_CF_ACCESS_AUD",
         "ONEBRIDGE_CF_ACCESS_TEAM",
         "ONEBRIDGE_HOST",
