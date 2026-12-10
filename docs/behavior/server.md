@@ -355,13 +355,14 @@ Spec `docs/specs/provider-merge.md`.
 - **Transaction.** Everything, including the sources, their unsealed keys, their accounts and the id conflicts, is read and checked inside the write transaction. Every source delete and account move must change exactly 1 row, a target row that is not a source is a 409, and a second merge creates no accounts. A failed live reload, rebuild or catalog sync after the commit is logged, and the merge still answers success.
 - **Unchanged:** request history stays as recorded.
 - **After commit:** the instances are swapped, the router is rebuilt, the target's catalog is synced, and `provider.merged` is emitted. A dry run (`Store::merge_preview`) writes nothing and returns the same answer.
-- **Answer:** `{id, display, base_url, accounts[{label, from}], aliases[{from, to}], rewritten{keys, combos, auto_profiles, aliases}, warnings[]}`. The counts are rows changed.
+- **Answer:** `{id, display, base_url, accounts[{label, from}], aliases[{from, to}], rewritten{keys, combos, auto_profiles, aliases}, warnings[]}`. `accounts` lists only accounts created from a source's instance key or moved from a source other than the target. The target's own accounts stay as they are and are not listed. The counts are rows whose stored value actually changes, so a reference that already names the target is neither written nor counted.
 
 | Rule | Test |
 |---|---|
 | Errors, the dry run, the real merge, rewritten references, old names still routing, a limited key moving to the new id, and each moved key reaching the upstream | `http.rs::merging_custom_providers_keeps_old_names_keys_and_routing` |
 | Deny rules rewritten case-insensitively, with a warning | `http.rs::merging_rewrites_deny_entries_case_insensitively_and_warns` |
 | A target that is a source keeps its account names | `http.rs::merging_into_a_source_keeps_its_account_names` |
+| A target that is a source: only real changes are listed and counted | `http.rs::merging_into_a_source_counts_only_real_changes` |
 | Aliases pointing at a source are retargeted | `http.rs::merging_retargets_aliases_that_point_at_a_source` |
 | A second merge creates no duplicates; egress assignments become account routes | `store.rs::merging_providers_migrates_rows_once_and_refuses_a_second_merge` |
 
