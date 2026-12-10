@@ -72,7 +72,6 @@ export function validateProviderForm(f: ProviderForm): ProviderErrors {
 
   if (f.auth === "header" && !f.auth_header.trim())
     errors.auth_header = "Name the header that carries the key.";
-  if (f.auth !== "none" && !f.secret.trim()) errors.secret = "Enter the API key.";
   if (parseHeaderLines(f.headers).errors.length > 0) errors.headers = "Use one Name: value per line.";
   if (f.model_source === "static" && modelList(f.models).length === 0)
     errors.models = "List at least one model id, one per line.";
@@ -111,7 +110,7 @@ export function toNewProvider(f: ProviderForm): NewProviderV3 {
     base_url: f.base_url.trim().replace(/\/+$/, ""),
     auth: f.auth,
     auth_header: f.auth === "header" ? f.auth_header.trim() : undefined,
-    secret: f.auth === "none" ? undefined : f.secret.trim(),
+    secret: f.auth === "none" ? undefined : f.secret.trim() || undefined,
     headers: Object.keys(headers).length > 0 ? headers : undefined,
     model_source: f.model_source,
     models: f.model_source === "static" ? modelList(f.models) : undefined,

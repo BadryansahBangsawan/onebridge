@@ -5820,9 +5820,6 @@ fn parse_provider_input(body: Value) -> Result<ProviderInput, ApiError> {
             )));
         }
     };
-    if auth != "none" && body.secret.is_none() {
-        return Err(ApiError::invalid("secret is required for this auth kind"));
-    }
     if auth == "header" && body.auth_header.as_deref().unwrap_or("").is_empty() {
         return Err(ApiError::invalid("auth_header is required for header auth"));
     }
@@ -5866,7 +5863,13 @@ fn parse_provider_input(body: Value) -> Result<ProviderInput, ApiError> {
         base_url,
         auth: auth.to_string(),
         auth_header: body.auth_header,
-        secret: body.secret.map(Secret::new),
+        // No instance key (absent or blank) means each account calls with its own key; a blank
+        // one stored here would win over the account's key and send no Authorization at all.
+        secret: body
+            .secret
+            .map(|secret| secret.trim().to_string())
+            .filter(|secret| !secret.is_empty())
+            .map(Secret::new),
         headers: body.headers.unwrap_or_default(),
         model_source: model_source.to_string(),
         models,

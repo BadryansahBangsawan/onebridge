@@ -211,7 +211,11 @@ export function AddProviderDialog({ open, onClose }: { open: boolean; onClose: (
         )}
 
         {form.auth !== "none" && (
-          <Field label="API key (sealed with AES-256-GCM)" error={errors.secret}>
+          <Field
+            label="API key (sealed with AES-256-GCM)"
+            error={errors.secret}
+            hint="Optional. Leave empty to give each account its own key."
+          >
             {(ids) => (
               <div className="relative">
                 <KeyRound

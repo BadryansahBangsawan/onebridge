@@ -9197,3 +9197,134 @@ async fn gemini_default_effort_shows_medium_and_takes_only_known_levels() {
     let (_, providers) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
     assert_eq!(effort(&providers), json!("high"), "{providers}");
 }
+
+/// Owner request 2026-12-10 (move 9router's `hms` node with its four keys): an instance with
+/// bearer auth may leave its own key empty, so each account calls the upstream with its own
+/// key, as 9router's node with several connections did.
+#[tokio::test]
+async fn an_instance_without_its_own_key_calls_the_upstream_with_each_accounts_key() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", "/v1/models", 200)
+            .header("content-type", "application/json")
+            .chunk(r#"{"data":[{"id":"seek-free"}]}"#, 0),
+        Fixture::new("POST", "/v1/chat/completions", 200)
+            .header("content-type", "application/json")
+            .chunk(
+                r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let harness = build_harness(
+        Arc::new(TestProvider::with_model("fake", "model")),
+        HarnessOptions {
+            instance_factory: Some(Arc::new(RealFactory)),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers",
+        Some(&json!({
+            "id": "hms",
+            "base_url": upstream.base_url(),
+            "auth": "bearer",
+            "model_source": "fetch",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "hms", "name": "seek 1", "secret": "key-one"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+
+    let (status, _, body) = call(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/p/hms/v1/chat/completions",
+                &chat_body("seek-free", false, false),
+            ),
+            &harness.token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let requests = upstream.requests();
+    let auth: Vec<(&str, Option<&str>)> = requests
+        .iter()
+        .map(|r| {
+            (
+                r.path.as_str(),
+                r.headers.get("authorization").map(String::as_str),
+            )
+        })
+        .collect();
+    assert!(
+        auth.iter()
+            .any(|(path, _)| path.ends_with("/chat/completions")),
+        "{auth:?}"
+    );
+    assert!(
+        auth.iter()
+            .all(|(_, header)| *header == Some("Bearer key-one")),
+        "every upstream call carries the account's key: {auth:?}"
+    );
+
+    // The dashboard form sends an empty key as "": that is no key, so the account's key is
+    // still used instead of an empty Authorization header.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers",
+        Some(&json!({
+            "id": "hms2",
+            "base_url": upstream.base_url(),
+            "auth": "bearer",
+            "secret": "",
+            "model_source": "fetch",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "hms2", "name": "seek 2", "secret": "key-two"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let before = upstream.requests().len();
+    let (status, _, body) = call(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/p/hms2/v1/chat/completions",
+                &chat_body("seek-free", false, false),
+            ),
+            &harness.token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let later: Vec<Option<String>> = upstream.requests()[before..]
+        .iter()
+        .map(|r| r.headers.get("authorization").cloned())
+        .collect();
+    assert!(
+        !later.is_empty() && later.iter().all(|h| h.as_deref() == Some("Bearer key-two")),
+        "{later:?}"
+    );
+}

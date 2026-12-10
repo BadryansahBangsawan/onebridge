@@ -17,7 +17,14 @@ describe("validateProviderForm", () => {
     const err = validateProviderForm({ ...EMPTY_PROVIDER_FORM });
     expect(err.id).toMatch(/id/i);
     expect(err.base_url).toMatch(/URL/i);
-    expect(err.secret).toMatch(/API key/i);
+  });
+
+  it("lets the key stay empty so each account brings its own", () => {
+    expect(validateProviderForm({ ...base, secret: "" })).toEqual({});
+    expect(validateProviderForm({ ...base, auth: "header", auth_header: "X-Api-Key", secret: "" })).toEqual(
+      {},
+    );
+    expect(toNewProvider({ ...base, secret: "   " }).secret).toBeUndefined();
   });
 
   it("rejects ids that cannot be a URL path segment", () => {
