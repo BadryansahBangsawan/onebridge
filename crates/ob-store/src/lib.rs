@@ -483,6 +483,61 @@ pub struct NewProviderInstance {
     pub display: Option<String>,
 }
 
+/// Everything a merge writes, validated by the caller.
+#[derive(Clone, Debug)]
+pub struct MergeProviders {
+    /// The target row; its own instance key is always cleared.
+    pub target: NewProviderInstance,
+    pub sources: Vec<MergeSource>,
+    /// `provider.<id>.strategy` of the first source, copied to the target.
+    pub strategy: Option<serde_json::Value>,
+    /// `provider.<id>.gates` of the first source, copied to the target.
+    pub gates: Option<serde_json::Value>,
+}
+
+/// One provider folded into a merge target.
+#[derive(Clone, Debug)]
+pub struct MergeSource {
+    pub id: String,
+    pub display: String,
+    /// The source's own instance key; it becomes an account on the target.
+    pub secret: Option<Secret>,
+    /// Accounts already under the source, moved to the target.
+    pub accounts: Vec<MergeAccount>,
+}
+
+/// An account a merge moves from a source to the target.
+#[derive(Clone, Debug)]
+pub struct MergeAccount {
+    pub name: String,
+    pub label: Option<String>,
+}
+
+/// What a merge creates and rewrites; a dry run previews the same shape.
+#[derive(Clone, Debug, Default)]
+pub struct MergeOutcome {
+    pub accounts: Vec<MergeAccountOutcome>,
+    pub aliases: Vec<MergeAliasOutcome>,
+    /// API keys whose `allowed_models` changed.
+    pub rewritten_keys: usize,
+    /// Combos whose steps changed.
+    pub rewritten_combos: usize,
+    /// Auto profiles whose provider lists changed.
+    pub rewritten_auto_profiles: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct MergeAccountOutcome {
+    pub label: String,
+    pub from: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct MergeAliasOutcome {
+    pub from: String,
+    pub to: String,
+}
+
 /// Cloneable handle. Cheap to clone; all clones share one writer and one reader pool.
 #[derive(Clone)]
 pub struct Store {
@@ -2635,6 +2690,7 @@ impl Store {
 
     /// Tokens per day and provider, from the retained request rows (the daily rollup has no
     /// provider dimension, so history older than the request window is not covered here).
+    /// Rows with no provider (refused before routing) are skipped, not shown as a blank series.
     pub fn usage_days_by_provider(
         &self,
         days: u32,
@@ -2651,6 +2707,7 @@ impl Store {
                         COALESCE(SUM(tokens_in + tokens_out), 0)
                  FROM requests
                  WHERE date(ts / 1000 + ?1, 'unixepoch') >= date('now', ?2, ?3)
+                   AND COALESCE(provider, '') <> ''
                    AND (?4 IS NULL OR provider = ?4) AND (?5 IS NULL OR key_id = ?5)
                  GROUP BY day, provider ORDER BY day, provider",
             )?;
@@ -3039,6 +3096,211 @@ impl Store {
         })
     }
 
+    /// What [`Store::merge_providers`] would write, from the rows the caller read: the same
+    /// account and alias lists and the same rewrite counts, touching nothing.
+    pub fn merge_preview(&self, merge: &MergeProviders) -> Result<MergeOutcome> {
+        let mut outcome = MergeOutcome::default();
+        for source in &merge.sources {
+            if source
+                .secret
+                .as_ref()
+                .is_some_and(|secret| !secret.expose().is_empty())
+            {
+                outcome.accounts.push(MergeAccountOutcome {
+                    label: source_label(&source.display, &source.id),
+                    from: source.id.clone(),
+                });
+            }
+        }
+        for source in &merge.sources {
+            for account in &source.accounts {
+                outcome.accounts.push(MergeAccountOutcome {
+                    label: account
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| account.name.clone()),
+                    from: source.id.clone(),
+                });
+            }
+        }
+        outcome.aliases = merge
+            .sources
+            .iter()
+            .filter(|source| source.id != merge.target.id)
+            .map(|source| MergeAliasOutcome {
+                from: source.id.clone(),
+                to: merge.target.id.clone(),
+            })
+            .collect();
+        let sources: std::collections::HashSet<String> = merge
+            .sources
+            .iter()
+            .map(|source| source.id.clone())
+            .collect();
+        let (keys, combos, profiles) = self.rewrite_counts(&sources, &merge.target.id)?;
+        outcome.rewritten_keys = keys;
+        outcome.rewritten_combos = combos;
+        outcome.rewritten_auto_profiles = profiles;
+        Ok(outcome)
+    }
+
+    fn rewrite_counts(
+        &self,
+        sources: &std::collections::HashSet<String>,
+        target: &str,
+    ) -> Result<(usize, usize, usize)> {
+        self.inner.readers.with(|conn| {
+            let mut keys = 0;
+            let mut stmt = conn.prepare("SELECT allowed_models FROM api_keys")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for raw in rows {
+                let mut models = parse_string_list(&raw?);
+                if rewrite_prefixes(&mut models, sources, target) {
+                    keys += 1;
+                }
+            }
+            let mut combos = 0;
+            let mut stmt = conn.prepare("SELECT steps FROM combos")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for raw in rows {
+                let mut steps = parse_string_list(&raw?);
+                if rewrite_prefixes(&mut steps, sources, target) {
+                    combos += 1;
+                }
+            }
+            let mut profiles = 0;
+            let mut stmt =
+                conn.prepare("SELECT providers_allow, providers_deny FROM auto_profiles")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (allow, deny) = row?;
+                let mut allow = parse_string_list(&allow);
+                let mut deny = parse_string_list(&deny);
+                let allow_changed = rewrite_providers(&mut allow, sources, target);
+                let deny_changed = rewrite_providers(&mut deny, sources, target);
+                if allow_changed || deny_changed {
+                    profiles += 1;
+                }
+            }
+            Ok((keys, combos, profiles))
+        })
+    }
+
+    /// Applies a merge in one transaction: the target row (without its own key), one account
+    /// per source key, every existing source account, prefix aliases for the old names, the
+    /// rewritten key/combo/auto references, and the first source's strategy and gates.
+    pub fn merge_providers(&self, merge: MergeProviders) -> Result<MergeOutcome> {
+        let sealer = Arc::clone(&self.inner.sealer);
+        self.write(move |conn| {
+            let target_id = merge.target.id.clone();
+            let source_ids: Vec<String> = merge.sources.iter().map(|s| s.id.clone()).collect();
+            if source_ids.len() < 2 {
+                return Err(StoreError::Conflict(
+                    "a merge needs at least two sources".into(),
+                ));
+            }
+            let mut outcome = MergeOutcome::default();
+            write_target_row(conn, &merge.target)?;
+            for id in &source_ids {
+                if id != &target_id {
+                    conn.execute("DELETE FROM provider_instances WHERE id = ?1", [id])?;
+                }
+            }
+            let mut taken = account_names(conn, &target_id)?;
+            let now = db::now_ms();
+            for (index, source) in merge.sources.iter().enumerate() {
+                let Some(secret) = source
+                    .secret
+                    .as_ref()
+                    .filter(|secret| !secret.expose().is_empty())
+                else {
+                    continue;
+                };
+                let account_id = format!("acc_{}", random_text(12));
+                let name = unique_name(&source_label(&source.display, &source.id), &mut taken);
+                let sealed = sealer.seal(&format!("account:{account_id}"), secret.expose())?;
+                conn.execute(
+                    "INSERT INTO accounts (
+                        id, provider, name, identity, label, group_name, plan, priority, disabled,
+                        status, status_reason, proxy_url, secret, meta, last_used_at, created_at,
+                        updated_at
+                     ) VALUES (?1, ?2, ?3, NULL, ?4, NULL, NULL, ?5, 0, 'active', NULL, NULL,
+                        ?6, '{}', NULL, ?7, ?7)",
+                    params![
+                        account_id,
+                        target_id,
+                        name,
+                        source.display,
+                        index as i64,
+                        sealed,
+                        now
+                    ],
+                )?;
+                outcome.accounts.push(MergeAccountOutcome {
+                    label: source_label(&source.display, &source.id),
+                    from: source.id.clone(),
+                });
+            }
+            for source in &merge.sources {
+                for account in &source.accounts {
+                    let name = unique_name(&account.name, &mut taken);
+                    conn.execute(
+                        "UPDATE accounts SET provider = ?1, name = ?2, updated_at = ?3
+                         WHERE provider = ?4 AND name = ?5",
+                        params![target_id, name, now, source.id, account.name],
+                    )?;
+                    outcome.accounts.push(MergeAccountOutcome {
+                        label: account
+                            .label
+                            .clone()
+                            .unwrap_or_else(|| account.name.clone()),
+                        from: source.id.clone(),
+                    });
+                }
+            }
+            let sources: std::collections::HashSet<String> = source_ids.iter().cloned().collect();
+            let (keys, combos, profiles) = rewrite_references(conn, &sources, &target_id)?;
+            outcome.rewritten_keys = keys;
+            outcome.rewritten_combos = combos;
+            outcome.rewritten_auto_profiles = profiles;
+            for id in &source_ids {
+                if id == &target_id {
+                    continue;
+                }
+                conn.execute(
+                    "DELETE FROM aliases WHERE kind = 'prefix' AND \"from\" = ?1",
+                    [id],
+                )?;
+                conn.execute(
+                    "INSERT INTO aliases (kind, provider, \"from\", \"to\", source)
+                     VALUES ('prefix', NULL, ?1, ?2, 'user')",
+                    params![id, target_id],
+                )?;
+                outcome.aliases.push(MergeAliasOutcome {
+                    from: id.clone(),
+                    to: target_id.clone(),
+                });
+            }
+            for (suffix, value) in [("strategy", merge.strategy), ("gates", merge.gates)] {
+                let Some(value) = value else { continue };
+                conn.execute(
+                    "INSERT INTO settings (key, value, secret, updated_at)
+                     VALUES (?1, ?2, NULL, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                         value = excluded.value, updated_at = excluded.updated_at",
+                    params![
+                        format!("provider.{target_id}.{suffix}"),
+                        value.to_string(),
+                        now
+                    ],
+                )?;
+            }
+            Ok(outcome)
+        })
+    }
+
     /// Never blocks. Returns `false` and counts a drop when the channel is full.
     pub fn log_request(&self, row: RequestLog) -> bool {
         self.send_log(writer::Msg::Request(row))
@@ -3423,6 +3685,215 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// The label a merged source shows: its display name, or its id when it has none.
+fn source_label(display: &str, id: &str) -> String {
+    let display = display.trim();
+    if display.is_empty() {
+        id.to_string()
+    } else {
+        display.to_string()
+    }
+}
+
+/// Names already in use under `provider`, so a merge never breaks `UNIQUE(provider, name)`.
+fn account_names(conn: &Connection, provider: &str) -> Result<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM accounts WHERE provider = ?1")?;
+    let rows = stmt.query_map([provider], |row| row.get::<_, String>(0))?;
+    let mut names = std::collections::HashSet::new();
+    for name in rows {
+        names.insert(name?);
+    }
+    Ok(names)
+}
+
+fn unique_name(name: &str, taken: &mut std::collections::HashSet<String>) -> String {
+    let base = name.trim();
+    let base = if base.is_empty() { "account" } else { base };
+    if taken.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut index = 2u32;
+    loop {
+        let candidate = format!("{base} {index}");
+        if taken.insert(candidate.clone()) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn parse_string_list(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+/// Rewrites `<source>/<rest>` entries to `<target>/<rest>`; `true` when one changed.
+fn rewrite_prefixes(
+    values: &mut [String],
+    sources: &std::collections::HashSet<String>,
+    target: &str,
+) -> bool {
+    let mut changed = false;
+    for value in values {
+        let found = sources.iter().find(|source| {
+            value
+                .strip_prefix(source.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        });
+        let Some(source) = found else { continue };
+        let rest = &value[source.len() + 1..];
+        *value = format!("{target}/{rest}");
+        changed = true;
+    }
+    changed
+}
+
+/// Rewrites provider ids in an auto profile's allow/deny lists; `true` when one changed.
+fn rewrite_providers(
+    values: &mut [String],
+    sources: &std::collections::HashSet<String>,
+    target: &str,
+) -> bool {
+    let mut changed = false;
+    for value in values {
+        if sources.contains(value) {
+            *value = target.to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn json_list(values: &[String]) -> Result<String> {
+    Ok(serde_json::to_string(values)?)
+}
+
+/// Writes the target instance row, always clearing any instance key it had before: after a
+/// merge every credential lives on an account.
+fn write_target_row(conn: &Connection, target: &NewProviderInstance) -> Result<()> {
+    let headers = serde_json::to_string(&target.headers)?;
+    let models = serde_json::to_string(&target.models)?;
+    conn.execute(
+        "INSERT INTO provider_instances
+            (id, kind, base_url, auth_kind, auth_header, secret, headers, model_source,
+             models, mode, egress, rpm, concurrency, disabled, display)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT(id) DO UPDATE SET
+            kind = excluded.kind,
+            base_url = excluded.base_url,
+            auth_kind = excluded.auth_kind,
+            auth_header = excluded.auth_header,
+            secret = NULL,
+            headers = excluded.headers,
+            model_source = excluded.model_source,
+            models = excluded.models,
+            mode = excluded.mode,
+            egress = excluded.egress,
+            rpm = excluded.rpm,
+            concurrency = excluded.concurrency,
+            disabled = excluded.disabled,
+            display = excluded.display",
+        params![
+            target.id,
+            target.kind,
+            target.base_url,
+            target.auth_kind,
+            target.auth_header,
+            headers,
+            target.model_source,
+            models,
+            target.mode,
+            target.egress,
+            target.rpm.map(i64::from),
+            target.concurrency.map(|value| value as i64),
+            i64::from(target.disabled),
+            target.display,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Rewrites the three stored reference kinds in one connection, returning how many rows of
+/// each changed.
+fn rewrite_references(
+    conn: &Connection,
+    sources: &std::collections::HashSet<String>,
+    target: &str,
+) -> Result<(usize, usize, usize)> {
+    let mut keys = 0;
+    let mut rows = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, allowed_models FROM api_keys")?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in mapped {
+            rows.push(row?);
+        }
+    }
+    for (id, raw) in rows {
+        let mut models = parse_string_list(&raw);
+        if rewrite_prefixes(&mut models, sources, target) {
+            conn.execute(
+                "UPDATE api_keys SET allowed_models = ?2 WHERE id = ?1",
+                params![id, json_list(&models)?],
+            )?;
+            keys += 1;
+        }
+    }
+    let mut combos = 0;
+    let mut rows = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT name, steps FROM combos")?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in mapped {
+            rows.push(row?);
+        }
+    }
+    for (name, raw) in rows {
+        let mut steps = parse_string_list(&raw);
+        if rewrite_prefixes(&mut steps, sources, target) {
+            conn.execute(
+                "UPDATE combos SET steps = ?2 WHERE name = ?1",
+                params![name, json_list(&steps)?],
+            )?;
+            combos += 1;
+        }
+    }
+    let mut profiles = 0;
+    let mut rows = Vec::new();
+    {
+        let mut stmt =
+            conn.prepare("SELECT name, providers_allow, providers_deny FROM auto_profiles")?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in mapped {
+            rows.push(row?);
+        }
+    }
+    for (name, allow, deny) in rows {
+        let mut allow = parse_string_list(&allow);
+        let mut deny = parse_string_list(&deny);
+        let allow_changed = rewrite_providers(&mut allow, sources, target);
+        let deny_changed = rewrite_providers(&mut deny, sources, target);
+        if allow_changed || deny_changed {
+            conn.execute(
+                "UPDATE auto_profiles SET providers_allow = ?2, providers_deny = ?3
+                 WHERE name = ?1",
+                params![name, json_list(&allow)?, json_list(&deny)?],
+            )?;
+            profiles += 1;
+        }
+    }
+    Ok((keys, combos, profiles))
 }
 
 fn random_text(bytes: usize) -> String {

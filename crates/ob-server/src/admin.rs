@@ -74,6 +74,13 @@ pub(crate) async fn add_provider(
     result(ctx.surface.add_provider(body).await, true)
 }
 
+pub(crate) async fn merge_providers(
+    State(ctx): State<Ctx>,
+    AdminJson(body): AdminJson<Value>,
+) -> Response {
+    result(ctx.surface.merge_providers(body).await, false)
+}
+
 pub(crate) async fn patch_provider(
     State(ctx): State<Ctx>,
     Path(id): Path<String>,

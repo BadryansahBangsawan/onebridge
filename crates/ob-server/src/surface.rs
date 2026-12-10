@@ -1249,6 +1249,7 @@ impl Surface {
             stats.get(&row.id),
         );
         value["unknown_models"] = json!(row.mode);
+        value["base_url"] = json!(row.base_url);
         value
     }
 
@@ -1314,6 +1315,7 @@ impl Surface {
         json!({
             "id": id,
             "kind": kind,
+            "base_url": Value::Null,
             "display": display,
             "enabled": enabled,
             "health": health,
@@ -1453,6 +1455,197 @@ impl Surface {
         let models = self.inner.store.list_models(Some(&id))?;
         let stats = self.provider_stats_24h()?;
         Ok(self.instance_provider_json(&stored, &accounts, &models, &stats))
+    }
+
+    /// `POST /api/admin/providers/merge` (spec `provider-merge.md`): folds two or more
+    /// openai-compat providers that share one upstream into the target, in one store
+    /// transaction. `dry_run` only previews; nothing is written.
+    pub async fn merge_providers(&self, body: Value) -> Result<Value, ApiError> {
+        let body: MergeProvidersInput = serde_json::from_value(body)
+            .map_err(|error| ApiError::invalid(format!("invalid merge: {error}")))?;
+        let target_id = body.id.trim().to_string();
+        if target_id.is_empty() || target_id.contains('/') {
+            return Err(ApiError::invalid(
+                "id must be non-empty and must not contain '/'",
+            ));
+        }
+        let mut source_ids: Vec<String> = Vec::new();
+        for id in body.sources {
+            let id = id.trim().to_string();
+            if !id.is_empty() && !source_ids.contains(&id) {
+                source_ids.push(id);
+            }
+        }
+        if source_ids.len() < 2 {
+            return Err(ApiError::invalid("a merge needs at least two sources"));
+        }
+        let instances = self.inner.store.provider_instances()?;
+        let mut sources = Vec::with_capacity(source_ids.len());
+        for id in &source_ids {
+            let row = instances
+                .iter()
+                .find(|row| &row.id == id)
+                .ok_or_else(|| ApiError::invalid(format!("unknown provider `{id}`")))?;
+            if row.kind != "openai-compat" {
+                return Err(ApiError::invalid(format!(
+                    "provider `{id}` is not an openai-compat provider"
+                )));
+            }
+            sources.push(row.clone());
+        }
+        let first = &sources[0];
+        let url = |value: &str| value.trim_end_matches('/').to_string();
+        for row in &sources[1..] {
+            if url(&row.base_url) != url(&first.base_url) {
+                return Err(ApiError::invalid(format!(
+                    "providers `{}` and `{}` do not share a base URL",
+                    first.id, row.id
+                )));
+            }
+            if row.auth_kind != first.auth_kind {
+                return Err(ApiError::invalid(format!(
+                    "providers `{}` and `{}` do not share an auth kind",
+                    first.id, row.id
+                )));
+            }
+        }
+        let target_exists = instances.iter().any(|row| row.id == target_id);
+        if target_exists && !source_ids.contains(&target_id) {
+            return Err(ApiError::new(
+                409,
+                "id_conflict",
+                format!("provider id `{target_id}` is already in use"),
+            ));
+        }
+        if !target_exists && let Some(clash) = self.reserved_id(&target_id) {
+            return Err(ApiError::new(409, "id_conflict", clash));
+        }
+        let display = body
+            .display
+            .map(|display| display.trim().to_string())
+            .filter(|display| !display.is_empty())
+            .or_else(|| first.display.clone())
+            .unwrap_or_else(|| target_id.clone());
+        let accounts = self.inner.store.list_accounts()?;
+        let merge_sources: Vec<ob_store::MergeSource> = sources
+            .iter()
+            .map(|row| ob_store::MergeSource {
+                id: row.id.clone(),
+                display: row.display.clone().unwrap_or_else(|| row.id.clone()),
+                secret: row.secret.clone(),
+                accounts: accounts
+                    .iter()
+                    .filter(|account| account.provider == row.id)
+                    .map(|account| ob_store::MergeAccount {
+                        name: account.name.clone(),
+                        label: account.label.clone(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let target = NewProviderInstance {
+            id: target_id.clone(),
+            kind: "openai-compat".to_string(),
+            base_url: first.base_url.clone(),
+            auth_kind: first.auth_kind.clone(),
+            auth_header: first.auth_header.clone(),
+            secret: None,
+            headers: first.headers.clone(),
+            model_source: first.model_source.clone(),
+            models: first.models.clone(),
+            mode: first.mode.clone(),
+            egress: first.egress.clone(),
+            rpm: first.rpm,
+            concurrency: first.concurrency,
+            disabled: first.disabled,
+            display: Some(display.clone()),
+        };
+        let merge = ob_store::MergeProviders {
+            target: target.clone(),
+            sources: merge_sources,
+            strategy: self
+                .inner
+                .store
+                .setting(&format!("provider.{}.strategy", first.id))?,
+            gates: self
+                .inner
+                .store
+                .setting(&format!("provider.{}.gates", first.id))?,
+        };
+        let outcome = if body.dry_run {
+            self.inner.store.merge_preview(&merge)?
+        } else {
+            let outcome = self.inner.store.merge_providers(merge)?;
+            self.reload_merged(&source_ids, &target)?;
+            self.rebuild()?;
+            let _ = self.sync_catalog(Some(&target_id)).await;
+            self.publish_event(
+                "provider.merged",
+                format!("merged {} providers into {target_id}", source_ids.len()),
+                json!({"id": target_id, "sources": source_ids}),
+            );
+            outcome
+        };
+        Ok(json!({
+            "id": target_id,
+            "display": display,
+            "base_url": target.base_url,
+            "accounts": outcome.accounts.iter().map(|account| json!({
+                "label": account.label,
+                "from": account.from,
+            })).collect::<Vec<_>>(),
+            "aliases": outcome.aliases.iter().map(|alias| json!({
+                "from": alias.from,
+                "to": alias.to,
+            })).collect::<Vec<_>>(),
+            "rewritten": {
+                "keys": outcome.rewritten_keys,
+                "combos": outcome.rewritten_combos,
+                "auto_profiles": outcome.rewritten_auto_profiles,
+            },
+        }))
+    }
+
+    /// Swaps the live instance list for a finished merge: the sources leave, the target is
+    /// rebuilt from its stored row (now without an instance key) and serves the next request.
+    fn reload_merged(
+        &self,
+        removed: &[String],
+        target: &NewProviderInstance,
+    ) -> Result<(), ApiError> {
+        let factory =
+            self.inner.factory.as_ref().ok_or_else(|| {
+                ApiError::invalid("openai-compat providers are not available here")
+            })?;
+        let spec = InstanceSpec {
+            id: target.id.clone(),
+            base_url: target.base_url.clone(),
+            auth_kind: target.auth_kind.clone(),
+            auth_header: target.auth_header.clone(),
+            secret: None,
+            headers: target.headers.clone(),
+            model_source: target.model_source.clone(),
+            models: target.models.clone(),
+            mode: target.mode.clone(),
+            egress: target.egress.clone(),
+        };
+        let provider = factory.build(&spec)?;
+        let stored = self
+            .inner
+            .store
+            .provider_instances()?
+            .into_iter()
+            .find(|row| row.id == target.id)
+            .ok_or_else(|| ApiError::internal("instance vanished after merge"))?;
+        let mut instances = lock(&self.inner.instances);
+        instances.retain(|entry| {
+            entry.provider.id() != target.id && !removed.iter().any(|id| id == entry.provider.id())
+        });
+        instances.push(InstanceEntry {
+            row: stored,
+            provider,
+        });
+        Ok(())
     }
 
     /// `POST /api/admin/providers/test-connection`: builds the upstream from the same body
@@ -5963,6 +6156,18 @@ struct AddProvider {
     /// `passthrough` (default) or `strict`.
     #[serde(default)]
     unknown_models: Option<String>,
+}
+
+/// `POST /api/admin/providers/merge` (spec `provider-merge.md`).
+#[derive(Deserialize)]
+struct MergeProvidersInput {
+    id: String,
+    #[serde(default)]
+    display: Option<String>,
+    #[serde(default)]
+    sources: Vec<String>,
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Default, Deserialize)]

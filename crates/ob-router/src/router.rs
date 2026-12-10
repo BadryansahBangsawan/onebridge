@@ -423,18 +423,32 @@ impl Router {
             })
             .map(|runtime| runtime.provider.as_str())
             .collect();
-        self.catalog()
+        let mut listed: Vec<CatalogEntry> = self
+            .catalog()
             .into_iter()
+            .filter(|entry| entry.provider != AUTO_PROVIDER)
             .filter(|entry| {
-                entry.provider == COMBO_PROVIDER
-                    || entry.provider == AUTO_PROVIDER
-                    || serving.contains(entry.provider.as_str())
+                entry.provider == COMBO_PROVIDER || serving.contains(entry.provider.as_str())
             })
             .filter(|entry| {
                 let key = (entry.provider.clone(), entry.model.id.clone());
                 !hidden.contains(&key) && !unstable.contains(&key)
             })
-            .collect()
+            .collect();
+        // An `auto/<profile>` is virtual: it is listed only when one of its candidate models
+        // is itself listed. A fresh install advertised all four with nothing to serve them,
+        // and every call answered 502.
+        for profile in self.auto_profiles.load().iter() {
+            let served = listed.iter().any(|entry| {
+                entry.provider != COMBO_PROVIDER
+                    && provider_allowed(&profile.providers, &entry.provider)
+                    && model_meets(&entry.model, &profile.require)
+            });
+            if served {
+                listed.push(Self::auto_entry(profile));
+            }
+        }
+        listed
     }
 
     /// Models the catalog marks `gone` (PRD §5.6.2): combo steps naming them are skipped and
@@ -562,19 +576,23 @@ impl Router {
             });
         }
         for profile in self.auto_profiles.load().iter() {
-            let public_id = profile.public_id();
-            entries.push(CatalogEntry {
-                provider: AUTO_PROVIDER.to_string(),
-                model: Model {
-                    id: public_id.clone(),
-                    display: Some(profile.name.clone()),
-                    context: None,
-                    caps: Default::default(),
-                },
-                public_id,
-            });
+            entries.push(Self::auto_entry(profile));
         }
         entries
+    }
+
+    fn auto_entry(profile: &AutoProfile) -> CatalogEntry {
+        let public_id = profile.public_id();
+        CatalogEntry {
+            provider: AUTO_PROVIDER.to_string(),
+            model: Model {
+                id: public_id.clone(),
+                display: Some(profile.name.clone()),
+                context: None,
+                caps: Default::default(),
+            },
+            public_id,
+        }
     }
 
     // -----------------------------------------------------------------------------------------
