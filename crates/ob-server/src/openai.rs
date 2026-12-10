@@ -1394,7 +1394,8 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
     let account = routed.account.clone();
     let attempts = routed.attempts;
     // PRD §5.9/§10 staging: where the pre-commit time went. `select_ms` is the router's
-    // account selection plus any permit wait for the serving attempt, `upstream_ms` is the
+    // account selection plus permit waits summed over every attempt (`queued_ms` is the wait
+    // part), `failed_attempts_ms` the attempts that failed over, `upstream_ms` the serving
     // provider call up to the first answer. Both are already measured by the router, so
     // the hot path pays no extra clock reads beyond the two above. The serving attempt's
     // provider stages (`call_ms`, Gemini's `headers_ms`, `first_text_ms`, `released_ms`, ...)
@@ -1404,6 +1405,8 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
         "parse_ms": parsed.as_millis() as u64,
         "resolve_ms": resolved.saturating_sub(parsed).as_millis() as u64,
         "select_ms": routed.select_ms,
+        "queued_ms": routed.queued_ms,
+        "failed_attempts_ms": routed.failed_attempts_ms,
         "upstream_ms": routed.upstream_ms,
         "route_ms": ttft_ms,
     });

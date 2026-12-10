@@ -637,14 +637,29 @@ impl Router {
     ) -> Result<Routed, ChatError> {
         let mut budget = self.failover_policy().max_attempts.max(1);
         let requested = target.clone();
+        let mut timing = Timing::default();
         if target.provider == COMBO_PROVIDER {
             return self
-                .chat_combo(&target.model, filter, request, &mut budget, &requested)
+                .chat_combo(
+                    &target.model,
+                    filter,
+                    request,
+                    &mut budget,
+                    &requested,
+                    &mut timing,
+                )
                 .await;
         }
         if target.provider == AUTO_PROVIDER {
             return self
-                .chat_auto(&target.model, filter, request, &mut budget, &requested)
+                .chat_auto(
+                    &target.model,
+                    filter,
+                    request,
+                    &mut budget,
+                    &requested,
+                    &mut timing,
+                )
                 .await;
         }
         let mut attempts = 0usize;
@@ -655,6 +670,7 @@ impl Router {
             &mut budget,
             &requested,
             &mut attempts,
+            &mut timing,
         )
         .await
     }
@@ -669,6 +685,7 @@ impl Router {
         request: ChatRequest,
         budget: &mut usize,
         requested: &Target,
+        timing: &mut Timing,
     ) -> Result<Routed, ChatError> {
         let combos = self.combos.load_full();
         let Some(combo) = combos.iter().find(|combo| combo.name == name) else {
@@ -695,6 +712,7 @@ impl Router {
             request,
             budget,
             requested,
+            timing,
         )
         .await
     }
@@ -709,6 +727,7 @@ impl Router {
         request: ChatRequest,
         budget: &mut usize,
         requested: &Target,
+        timing: &mut Timing,
     ) -> Result<Routed, ChatError> {
         if !self
             .auto_profiles
@@ -738,6 +757,7 @@ impl Router {
             request,
             budget,
             requested,
+            timing,
         )
         .await
     }
@@ -869,6 +889,7 @@ impl Router {
         mut request: ChatRequest,
         budget: &mut usize,
         requested: &Target,
+        timing: &mut Timing,
     ) -> Result<Routed, ChatError> {
         let combos = self.combos.load_full();
         let gone = self.gone.load();
@@ -929,6 +950,7 @@ impl Router {
                     budget,
                     requested,
                     &mut attempts,
+                    timing,
                 )
                 .await;
             match result {
@@ -1061,6 +1083,10 @@ impl Router {
         });
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "request-wide budget, attempt count and timing are threaded through every step"
+    )]
     async fn chat_target(
         &self,
         target: &Target,
@@ -1069,6 +1095,7 @@ impl Router {
         budget: &mut usize,
         requested: &Target,
         attempts: &mut usize,
+        timing: &mut Timing,
     ) -> Result<Routed, ChatError> {
         let Some(provider) = self.provider(&target.provider) else {
             return Err(ChatError::new(
@@ -1142,6 +1169,8 @@ impl Router {
                     });
                 }
             };
+            timing.select += admit_started.elapsed();
+            timing.queued += admission.queued;
             let account = admission.runtime.account();
             let account_id = account.id.clone();
             tried.push(account_id.clone());
@@ -1177,10 +1206,14 @@ impl Router {
                     {
                         pin_retried = true;
                         drop(admission);
+                        timing.failed += started.elapsed();
                         tokio::time::sleep(wait).await;
+                        timing.select += wait;
+                        timing.queued += wait;
                         tried.retain(|id| id != &account_id);
                         continue;
                     }
+                    timing.failed += started.elapsed();
                     // A refusal on this account says nothing about the next one and is not a
                     // spent attempt; only the tried set bounds those tries (each account once).
                     if error.kind != Kind::Conversation {
@@ -1231,8 +1264,10 @@ impl Router {
                         account: account_id,
                         model: target.model.clone(),
                         attempts: *attempts,
-                        select_ms: started.duration_since(admit_started).as_millis() as u64,
+                        select_ms: timing.select.as_millis() as u64,
                         upstream_ms: upstream.as_millis() as u64,
+                        queued_ms: timing.queued.as_millis() as u64,
+                        failed_attempts_ms: timing.failed.as_millis() as u64,
                         stages: stages.marks(),
                         prompt: prompt.clone(),
                         stream: stream::committed(prefix, rest, admission.into_permit()),
@@ -1251,10 +1286,14 @@ impl Router {
                     {
                         pin_retried = true;
                         drop(admission);
+                        timing.failed += started.elapsed();
                         tokio::time::sleep(wait).await;
+                        timing.select += wait;
+                        timing.queued += wait;
                         tried.retain(|id| id != &account_id);
                         continue;
                     }
+                    timing.failed += started.elapsed();
                     self.emit_stream_failover(&request, &account, &error, &stages);
                     if error.kind != Kind::Conversation {
                         *budget = budget.saturating_sub(1);
@@ -2264,6 +2303,17 @@ mod affinity_tests {
         assert!(hard.len() <= 1);
         assert!(lock(&router.soft_affinity).len() <= AFFINITY_CAP);
     }
+}
+
+/// Where one request's routing time went, summed over all its attempts (and combo steps).
+#[derive(Default)]
+struct Timing {
+    /// Account selection and admission, queue waits included.
+    select: Duration,
+    /// The queue-wait part of `select`.
+    queued: Duration,
+    /// Attempts that failed before the commit point and moved on.
+    failed: Duration,
 }
 
 #[derive(Clone, Copy, Debug)]

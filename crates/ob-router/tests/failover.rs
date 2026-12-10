@@ -1124,3 +1124,56 @@ async fn an_old_ladder_step_starts_over_at_one_minute() {
         "the second failure cools for one minute again, not five"
     );
 }
+
+/// Live FreePi: `route_ms` up to 34 s while `select_ms` covered only the serving attempt's
+/// admission, so the commit event could not say where the time went. Every attempt's
+/// admission counts toward `select_ms`, the permit waits toward `queued_ms`, and attempts that
+/// failed over toward `failed_attempts_ms`; with the serving attempt's `upstream_ms` they add
+/// up to the routing time.
+#[tokio::test(start_paused = true)]
+async fn a_failover_commit_accounts_for_every_attempt() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.delay("a", Duration::from_secs(2));
+    provider.script("a", vec![start(), Err(upstream("upstream_stalled"))]);
+    provider.ok("b");
+    provider.hold("b");
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            strategy: Strategy::FillFirst,
+            concurrency: 1,
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = router_for(config, Arc::clone(&provider), &["a", "b"]);
+    // `b` is busy for 3 s: the failover waits for its slot.
+    let busy = router
+        .chat(
+            &target(),
+            &AccountFilter::Account(ob_core::AccountId("b".to_string())),
+            request(),
+        )
+        .await
+        .unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        drop(busy);
+    });
+
+    let started = tokio::time::Instant::now();
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    let route_ms = started.elapsed().as_millis() as u64;
+    release.await.unwrap();
+    assert_eq!(routed.account.0, "b");
+    assert_eq!(routed.attempts, 2);
+    assert_eq!(routed.failed_attempts_ms, 2_000, "the failed attempt on a");
+    assert_eq!(routed.queued_ms, 1_000, "b's slot freed 1 s after a failed");
+    assert_eq!(routed.select_ms, 1_000, "admission of both attempts");
+    assert_eq!(
+        routed.select_ms + routed.failed_attempts_ms + routed.upstream_ms,
+        route_ms
+    );
+}
