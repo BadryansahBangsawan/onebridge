@@ -55,7 +55,6 @@ describe("isLoginFlowKind & providerKindFor", () => {
     expect(isLoginFlowKind("gemini")).toBe(true);
     expect(isLoginFlowKind("antigravity")).toBe(true);
     expect(isLoginFlowKind("freepi")).toBe(true);
-    expect(isLoginFlowKind("freecode")).toBe(true);
     expect(isLoginFlowKind("commandcode")).toBe(false);
     expect(isLoginFlowKind("free")).toBe(false);
     expect(isLoginFlowKind("openai-compat")).toBe(false);
@@ -64,13 +63,13 @@ describe("isLoginFlowKind & providerKindFor", () => {
 
   it("maps account provider id to provider kind via the providers list so openai-compat instances never look like login flows", () => {
     const providers = [
-      makeProvider({ id: "freecode", kind: "openai-compat", display: "Custom FC", removable: true }),
+      makeProvider({ id: "freepi", kind: "openai-compat", display: "Custom FP", removable: true }),
       makeProvider({ id: "gemini", kind: "gemini", display: "Gemini" }),
       makeProvider({ id: "commandcode", kind: "commandcode", display: "Command Code" }),
     ];
 
-    expect(providerKindFor("freecode", providers)).toBe("openai-compat");
-    expect(isLoginFlowKind(providerKindFor("freecode", providers))).toBe(false);
+    expect(providerKindFor("freepi", providers)).toBe("openai-compat");
+    expect(isLoginFlowKind(providerKindFor("freepi", providers))).toBe(false);
     expect(providerKindFor("gemini", providers)).toBe("gemini");
     expect(isLoginFlowKind(providerKindFor("gemini", providers))).toBe(true);
     expect(providerKindFor("commandcode", providers)).toBe("commandcode");
@@ -107,13 +106,13 @@ describe("hasActiveModelCooldown & summarizeProviderAccounts", () => {
   });
 
   it("groups expired, paused, quarantined, exhausted, cooling, degraded, and unknown accounts independently", () => {
-    const expired = makeAccount({ id: "a1", provider: "freecode", status: "expired" });
-    const paused = makeAccount({ id: "a2", provider: "freecode", status: "paused" });
-    const quarantined = makeAccount({ id: "a3", provider: "freecode", status: "quarantined" });
-    const exhausted = makeAccount({ id: "a4", provider: "freecode", status: "exhausted" });
-    const cooling = makeAccount({ id: "a5", provider: "freecode", status: "cooling" });
-    const degraded = makeAccount({ id: "a6", provider: "freecode", status: "degraded" });
-    const active = makeAccount({ id: "a7", provider: "freecode", status: "active" });
+    const expired = makeAccount({ id: "a1", provider: "freepi", status: "expired" });
+    const paused = makeAccount({ id: "a2", provider: "freepi", status: "paused" });
+    const quarantined = makeAccount({ id: "a3", provider: "freepi", status: "quarantined" });
+    const exhausted = makeAccount({ id: "a4", provider: "freepi", status: "exhausted" });
+    const cooling = makeAccount({ id: "a5", provider: "freepi", status: "cooling" });
+    const degraded = makeAccount({ id: "a6", provider: "freepi", status: "degraded" });
+    const active = makeAccount({ id: "a7", provider: "freepi", status: "active" });
 
     const summary = summarizeProviderAccounts(
       [expired, paused, quarantined, exhausted, cooling, degraded, active],
@@ -130,10 +129,10 @@ describe("hasActiveModelCooldown & summarizeProviderAccounts", () => {
   });
 
   it("groups accounts by provider id", () => {
-    const a1 = makeAccount({ id: "a1", provider: "freecode" });
+    const a1 = makeAccount({ id: "a1", provider: "freepi" });
     const a2 = makeAccount({ id: "a2", provider: "gemini" });
     const grouped = groupAccountsByProvider([a1, a2]);
-    expect(grouped?.get("freecode")).toEqual([a1]);
+    expect(grouped?.get("freepi")).toEqual([a1]);
     expect(grouped?.get("gemini")).toEqual([a2]);
     expect(groupAccountsByProvider(undefined)).toBeNull();
   });

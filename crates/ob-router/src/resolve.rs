@@ -94,8 +94,8 @@ fn resolve_at(
                 && let Some(target) = aliases.models.get(model_id)
             {
                 // Same rule as the prefixed form below: when the alias's provider lists this
-                // very id, serve it there as-is (the bare and `freecode/` spellings of
-                // `deepseek-4.1-flash-10-17` must reach the same model).
+                // very id, serve it there as-is (the bare and prefixed spellings of an id
+                // the provider advertises must reach the same model).
                 if let Some((target_provider, _)) = target.split_once('/')
                     && !model_id.contains('/')
                 {
@@ -148,8 +148,8 @@ fn resolve_at(
             // target lives on the prefix's provider applies, so one provider's data cannot
             // silently redirect another provider's request. A model the provider's catalog
             // lists under this very id is served as-is: the alias exists for ids the catalog
-            // does not know (FreeCode advertises `deepseek-4.1-flash-10-17` itself and maps
-            // it to `free`, which its catalog hides).
+            // does not know (a provider may advertise an id itself and map it to an
+            // upstream id its catalog hides).
             if depth < MAX_ALIAS_DEPTH
                 && !in_catalog(&provider, model)
                 && let Some(target) = aliases.models.get(model)

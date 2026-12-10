@@ -180,6 +180,30 @@ impl Jar {
         changed
     }
 
+    /// Applies to this jar only what changed from `before` to `after` (a cookie set, changed
+    /// or removed). A network call works on a copy of the jar; writing that whole copy back
+    /// would undo a rotation that landed on the live jar while the call was in flight.
+    /// Returns whether this jar changed.
+    pub fn apply_delta(&mut self, before: &Jar, after: &Jar) -> bool {
+        let mut changed = false;
+        for name in ESSENTIAL_NAMES {
+            let new = after.values.get(name);
+            if before.values.get(name) == new {
+                continue;
+            }
+            match new {
+                Some(value) => {
+                    if self.values.get(name) != Some(value) {
+                        self.values.insert(name, value.clone());
+                        changed = true;
+                    }
+                }
+                None => changed |= self.values.remove(name).is_some(),
+            }
+        }
+        changed
+    }
+
     /// True when a Set-Cookie list updates a session cookie (gsb's
     /// `hasEssentialCookieUpdate`). A deletion alone does not count as a rotation.
     pub fn has_essential_update(set_cookies: &[String], now: SystemTime) -> bool {

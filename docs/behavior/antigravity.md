@@ -4,7 +4,7 @@ Direct Cloud Code path copied from 9router-go into `crates/providers/antigravity
 
 | Quirk implemented | Source (9router-go) | Test |
 |---|---|---|
-| Envelope `{project,model,userAgent:"antigravity",requestId,request}`, `requestType` omitted; chat on `daily-cloudcode-pa/v1internal:streamGenerateContent?alt=sse` and `:generateContent` for non-stream | `internal/translator/antigravity.go:94-107`, `internal/proxy/gemini.go:96-127` | `identity_headers_and_envelope`, `non_stream_generate_content` |
+| Envelope `{project,model,userAgent:"antigravity",requestId,request}`, `requestType` omitted; chat on `daily-cloudcode-pa/v1internal:streamGenerateContent?alt=sse`, also for non-stream clients since v0.1.23 (the server collects the stream) | `internal/translator/antigravity.go:94-107`, `internal/proxy/gemini.go:96-127` | `identity_headers_and_envelope`, `a_non_stream_client_uses_stream_generate_content` |
 | `requestId` = `agent/<conversation uuid>/<ms>/<trajectory uuid>/<step>`; step = `max(contents*2-1,1)`; UUIDs sha256-seeded | `antigravity_request.go:72-80,18-28` | `identity_headers_and_envelope` |
 | Deterministic numeric `sessionId`: integral id unchanged, else `-<sha256[0..8]&0x7fff…>`, blank omitted | `antigravity_request.go:50-70` | `identity_headers_and_envelope` |
 | Antigravity identity prepended to `systemInstruction` unless already present | `antigravity_request.go:…ensureAntigravityIdentity` | `identity_headers_and_envelope` |
@@ -25,7 +25,7 @@ Direct Cloud Code path copied from 9router-go into `crates/providers/antigravity
 
 ## Configuration
 
-- `ONEBRIDGE_EGRESS_ANTIGRAVITY`: provider egress (residential proxy); an account's `proxy_url` wins. `direct` only with `allow_direct` on the Mac.
+- `ONEBRIDGE_EGRESS_ANTIGRAVITY`: provider egress (residential proxy); an account's `proxy_url` wins. `direct` only with `allow_direct`: on the Mac, or where `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT=true` (2026-12-10).
 - On macOS the provider is always built, with `direct` egress unless `ONEBRIDGE_EGRESS_ANTIGRAVITY` is set, so Login with Google works while the lane is off; it serves requests only after it is enabled. On Linux (bbserver) it is built only when listed in `ONEBRIDGE_PROVIDERS` or given `ONEBRIDGE_EGRESS_ANTIGRAVITY` (test `serve::tests::antigravity_login_exists_on_the_mac_even_when_the_lane_is_off`).
 - `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`: the Antigravity CLI's OAuth client secret. It is not in the repository (secret scanners and push protection flag it); without it login and refresh fail with `oauth_client_secret_missing` before any network call. The client id defaults to the public CLI id (`ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID` overrides it).
 - `ONEBRIDGE_ANTIGRAVITY_VERSION` and the `cl`/platform values are configuration, not code.
@@ -47,7 +47,7 @@ Open: the raw appeal link has no owner-only channel yet (`ChatError` has no fiel
 
 ## Parity pass (2026-12-08, v0.1.8)
 
-- Request translation: empty contents, identity de-duplication, schema `type` keys, `tool_choice`, stop sequences and thinking budget, `json_schema` unwrap, `reasoning_effort: none`, model tier and `(suffix)` resolution.
+- Request translation: empty contents, identity de-duplication, schema `type` keys, `tool_choice`, stop sequences and thinking budget, `json_schema` unwrap, `reasoning_effort: none` (no `thinkingConfig`), model tier and `(suffix)` resolution.
 - Non-stream SAFETY/PROHIBITED candidates finish normally instead of a 502; no `Done` follows an error frame at stream EOF.
 - ToS bans and validation errors are classified on every RPC (catalog, weekly quota, onboarding); appeal URLs stay allow-listed and redacted.
 - A reactive 401 refresh is single-flight per account; the onboarded project is persisted through `CredentialSink`; a weekly bucket without `remainingFraction` but with a future reset is 0% (proto3 drops zeros); quota refresh is throttled; internal models are filtered from the catalog.
@@ -56,7 +56,7 @@ Open: the raw appeal link has no owner-only channel yet (`ChatError` has no fiel
 ## Linux host (checked 2026-12-08)
 
 - The provider itself reads no Keychain, agy profile or local file; the agy vault lease is macOS-only (`serve.rs` passes no vault off the Mac) and on a Linux host without `browser_login` Login with Google runs as the paste-back flow below (before 2026-12-09 it was refused there). The default identity is `linux`/`amd64` (platform 3).
-- To run it on bbserver it needs, in the same restart: `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`, a residential `ONEBRIDGE_EGRESS_ANTIGRAVITY` (without egress the daemon refuses to start, `egress_required`), and `antigravity` in `ONEBRIDGE_PROVIDERS`; accounts come by paste or peer, never `onebridge import --from agy` (that reads the Mac's profiles).
+- To run it on bbserver it needs, in the same restart: `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`, an `ONEBRIDGE_EGRESS_ANTIGRAVITY` (a residential proxy, or `direct` together with `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT=true` since 2026-12-10; without egress the daemon refuses to start, `egress_required`), and `antigravity` in `ONEBRIDGE_PROVIDERS`; accounts come by paste or peer, never `onebridge import --from agy` (that reads the Mac's profiles).
 - Owner decision 2026-12-08: Antigravity runs on the Mac (home egress, local agy profiles); the Mac LaunchAgent carries `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`.
 - Owner decision 2026-12-09: Antigravity also runs on bbserver, for 2 accounts added from the dashboard at onebridge.badry.engineer, with the home IP as egress (setup in the next section).
 
@@ -137,4 +137,32 @@ Live checks on bbserver with one account showed the lane could not be used from 
 - **The models are listed.** See `docs/behavior/server.md`, "Model health sweep": never-checked Antigravity models are listed while an account can serve them.
 - **The dashboard Test works on thinking models.** Its 16-token cap ended in `MAX_TOKENS` before any text, which the router treated as an empty stream and failed over. A length stop is now an answer (`docs/behavior/router.md`).
 - Not changed: omp's `9router/ag/...` entries route through 9router, which is off and has no Antigravity connection. A client that wants this lane must call OneBridge (`/v1` with `antigravity/<model>`, or `/p/antigravity/v1`).
+
+## Header timeout and cooldowns (2026-12-10)
+
+- Chat calls go straight to `daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent` with the account's OAuth token. They never go through the agy CLI or agy-acp.
+- The response-header timeout is 120 s, not the shared 30 s (`AntigravityConfig::default`, test `config::tests::the_header_timeout_bounds_a_dead_connection_not_a_thinking_model`). The upstream holds its headers until the first token, and `gemini-4-hydrogen-high` on 3K-token prompts took up to 24 s. 30 s cut it before the router's adaptive first-byte budget (2 × p95, at most 60 s) could apply. 9router-go waits 2 minutes (`DefaultResponseHeaderTimeout`).
+- A timeout no longer cools the account (`docs/behavior/router.md`, "A slow upstream does not cool the account"). Before, the only bbserver account cooled for 60 s after each one, and BMJ's requests in that window got 429 `account_cooling`.
+- Measured from bbserver on 2026-12-10 (an unauthenticated POST to `loadCodeAssist`, 5 runs each): a new TLS connection takes 0.05 s direct and 0.55–0.67 s through the home-IP tunnel `127.0.0.1:20181`. Successful `gemini-4-hydrogen-high` requests had a TTFT of 5.8 s on a short prompt and 14 s on average (24 s max) on 3K-token prompts, so most of the wait is upstream, not the tunnel. No Antigravity timing from 9router was left to compare (its request details keep a few days, and they hold no Antigravity rows).
+- 9router served `gemini-4-hydrogen-high` from 3 Antigravity accounts (1,977 successes, 2026-11-28 to 12-05) plus 5 agy-acp profiles. bbserver has one Antigravity account, so parallel clients queue on it.
+
+## Direct egress from bbserver (2026-12-10)
+
+- Owner choice: Antigravity on bbserver leaves from bbserver's own IP, not through the home-IP tunnel. This replaces the residential-egress rule of PRD decision 15 for bbserver. Risk accepted by the owner: Google may treat a datacenter IP as riskier (`VALIDATION_REQUIRED`, 403). A ban signal still pauses the lane (round 6 breaker), and going back is an env change.
+- Code: `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT=true` lets the provider accept `ONEBRIDGE_EGRESS_ANTIGRAVITY=direct` off the Mac. Without it, `direct` off the Mac is refused as before (`egress_required`). The flag comes from the CLI, the environment or `config.env`. A settings row cannot set it, and `PUT /api/admin/settings` refuses the key.
+- Rollout (not deployed yet). The binary and the env change go out in one restart, because v0.1.22 and older refuse `direct` off the Mac and the daemon would not start:
+  1. Back up `~/apps/onebridge/onebridge.env`.
+  2. Set `ONEBRIDGE_EGRESS_ANTIGRAVITY=direct` and add `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT=true`.
+  3. Run `deploy.sh bbserver` with the new version.
+  4. Check that `env:antigravity` tests `ok` with bbserver's exit IP, and that a short `antigravity/gemini-4-hydrogen-high` chat answers.
+  5. Rollback: restore the env backup and restart. The tunnel stays up until step 4 passes.
+- After the switch, nothing on bbserver uses `127.0.0.1:20181`: `egress_assignments` holds only `antigravity → env:antigravity`, and no account has a `proxy_url` on that port. The Mac LaunchAgent `engineer.badry.agy-egress-tunnel` can then be booted out. FreeCode, the only other user, is removed in v0.1.23, so the LaunchAgent and its plist (`deploy/engineer.badry.agy-egress-tunnel.plist`) are retired together.
+
+## Streaming, refresh and connections (v0.1.23)
+
+- **Always `streamGenerateContent`.** A non-stream client used to trigger `:generateContent`, so Google sent nothing until the whole answer was ready and the router's first-byte budget (2 × p95, at most 60 s) had to cover the whole answer; long answers were cut as `upstream_first_byte_timeout` after spending quota. Now every call streams upstream and the server collects the stream for a non-stream client. The stream parser also reads an error frame wrapped in `response`, so a wrapped `TOS_VIOLATION` still counts as a ban. Test `a_non_stream_client_uses_stream_generate_content`.
+- **Background token refresh.** Job `antigravity_token_refresh` runs every 5 minutes and renews accounts with less than 15 minutes of token life through the existing single-flight refresh, so no request pays the refresh and its credential save inline. It skips leased accounts (`linked_to_agy` or an agyp profile), paused accounts, and everything while the lane breaker is open. The provider is built with `AntigravityProvider::into_shared()` so the job can hold a weak handle. Test `the_refresh_job_renews_a_token_inside_the_lead_window`.
+- **Idle connections live 15 minutes** (`HttpOpts::pool_idle_timeout`, new; every other provider keeps 300 s), so a request after a quiet spell skips the TLS handshake. Test `config::tests::the_connection_pool_outlives_a_quiet_quarter_hour`.
+- **Thoughts when asked.** With reasoning parameters (`reasoning_effort` or a thinking budget) `thinkingConfig.includeThoughts` is always true, also when the client sent `include_thoughts: false`, so reasoning streams early and the router commits on it. Without reasoning parameters no `thinkingConfig` is sent, as before. Test `translate::tests::reasoning_params_always_include_thoughts`. Not covered: OpenAI `reasoning: {effort}` and Anthropic `thinking: {budget_tokens}` nested inside a chat-completions body still give no `thinkingConfig`.
+- Verify ids: every `pending-<uuid>` id is temporary, so onboarding during a verify neither saves nor caches a project for it (`onboarding_sends_client_headers_persists_project_and_skips_pending_cache`).
 

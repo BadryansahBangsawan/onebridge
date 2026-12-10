@@ -11,13 +11,14 @@ use crate::{
     error::ChatError,
     login::{LoginAttempt, LoginStart, LoginState, NewCredential},
     model::Model,
+    secret::Secret,
 };
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<ChatEvent, ChatError>> + Send>>;
 
 #[async_trait]
 pub trait Provider: Send + Sync {
-    /// `gemini`, `freecode`, `freepi`, `free`, `commandcode`, `antigravity`, or an
+    /// `gemini`, `freepi`, `free`, `commandcode`, `antigravity`, or an
     /// `openai-compat` instance id.
     fn id(&self) -> &str;
     async fn models(&self, acc: &Account) -> Result<Vec<Model>, ChatError>;
@@ -69,6 +70,14 @@ pub trait Provider: Send + Sync {
     /// (Command Code) overrides it.
     async fn check_credential(&self, _acc: &Account) -> Result<(), ChatError> {
         Ok(())
+    }
+
+    /// The credential to store after `models` verified `acc` when the provider's own copy
+    /// changed during verification (Gemini absorbs rotated cookies from `/app`). Called once
+    /// per verification, also when it failed, so a provider may drop the temporary state it
+    /// kept for `acc`. `None` stores the credential as it was submitted.
+    fn verified_secret(&self, _acc: &Account) -> Option<Secret> {
+        None
     }
 
     /// Whether `acc` is allowed to serve `model` (for example Command Code's per-account

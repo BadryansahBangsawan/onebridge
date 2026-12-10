@@ -466,11 +466,8 @@ fn generation_config(req: &ChatRequest, upstream_model: &str) -> Option<Value> {
     if let Some(tokens) = max_tokens {
         config.insert("maxOutputTokens".into(), json!(tokens));
     }
-    let include_thoughts = req
-        .extra
-        .get("include_thoughts")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    // A client that asks for reasoning gets the thoughts back: without `includeThoughts`
+    // the upstream thinks but returns no reasoning parts.
     if let Some(effort) = req.reasoning_effort.as_deref() {
         let level = match effort.trim().to_ascii_lowercase().as_str() {
             "" | "none" | "off" | "disabled" => None,
@@ -482,13 +479,13 @@ fn generation_config(req: &ChatRequest, upstream_model: &str) -> Option<Value> {
         if let Some(level) = level {
             config.insert(
                 "thinkingConfig".into(),
-                json!({"thinkingLevel": level, "includeThoughts": include_thoughts}),
+                json!({"thinkingLevel": level, "includeThoughts": true}),
             );
         }
     } else if let Some(budget) = thinking_budget {
         config.insert(
             "thinkingConfig".into(),
-            json!({"thinkingBudget": budget, "includeThoughts": include_thoughts}),
+            json!({"thinkingBudget": budget, "includeThoughts": true}),
         );
     }
     if let Some(format) = req.response_format.as_ref() {
@@ -714,4 +711,68 @@ pub fn upstream_model(requested: &str, effort: Option<&str>) -> String {
         return resolved;
     }
     model::resolve(&bare)
+}
+
+#[cfg(test)]
+mod tests {
+    use ob_core::{Message, Role};
+    use serde_json::json;
+
+    use super::*;
+
+    fn request() -> ChatRequest {
+        ChatRequest {
+            model: "gemini-4-hydrogen".to_string(),
+            messages: vec![Message {
+                role: Role::User,
+                content: json!("hi"),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }],
+            tools: None,
+            tool_choice: None,
+            max_tokens: Some(64),
+            temperature: None,
+            top_p: None,
+            stop: None,
+            response_format: None,
+            reasoning_effort: None,
+            extra: Default::default(),
+            allow_model_fallback: false,
+            conversation_key: None,
+        }
+    }
+
+    fn thinking(req: &ChatRequest) -> Option<Value> {
+        generation_config(req, "gemini-4-hydrogen")
+            .and_then(|config| config.get("thinkingConfig").cloned())
+    }
+
+    /// A client that asks for reasoning always gets the thoughts back, also when it sends
+    /// `include_thoughts: false`; without reasoning params nothing changes.
+    #[test]
+    fn reasoning_params_always_include_thoughts() {
+        let mut effort = request();
+        effort.reasoning_effort = Some("high".to_string());
+        effort.extra.insert("include_thoughts".into(), json!(false));
+        assert_eq!(
+            thinking(&effort),
+            Some(json!({"thinkingLevel": "HIGH", "includeThoughts": true}))
+        );
+
+        let mut budget = request();
+        budget.extra.insert("thinking_budget".into(), json!(1024));
+        budget.extra.insert("include_thoughts".into(), json!(false));
+        assert_eq!(
+            thinking(&budget),
+            Some(json!({"thinkingBudget": 1024, "includeThoughts": true}))
+        );
+
+        let mut off = request();
+        off.reasoning_effort = Some("none".to_string());
+        assert_eq!(thinking(&off), None);
+        assert_eq!(thinking(&request()), None);
+    }
 }

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use bytes::Bytes;
-use futures::{Stream, stream};
+use futures::Stream;
 use ob_core::{
     ChatError, ChatEvent, FinishReason, Kind, Usage,
     sse::{SseEvent, SseParser},
@@ -128,18 +128,21 @@ impl<S> StreamWithState<S> {
                 let Ok(value) = serde_json::from_str::<Value>(&data) else {
                     return;
                 };
-                if value.get("error").is_some() {
-                    let status = value
+                // Frames come bare or wrapped in `response`; an error may be either (a wrapped
+                // `TOS_VIOLATION` must still classify as a ban).
+                let payload = value.get("response").cloned().unwrap_or(value);
+                if payload.get("error").is_some() {
+                    let status = payload
                         .pointer("/error/code")
                         .and_then(Value::as_u64)
                         .unwrap_or(500) as u16;
-                    self.error = Some(crate::error::from_upstream(status, data.as_bytes()));
+                    let body = payload.to_string();
+                    self.error = Some(crate::error::from_upstream(status, body.as_bytes()));
                     // An error frame ends the turn even when upstream keeps the SSE
                     // connection open for keepalives; poll_next must not process more.
                     self.failed = true;
                     return;
                 }
-                let payload = value.get("response").cloned().unwrap_or(value);
                 self.handle_chunk(&payload);
             }
         }
@@ -216,66 +219,6 @@ impl<S> StreamWithState<S> {
     }
 }
 
-/// A finished non-stream answer, as the same event sequence a stream produces.
-pub fn events_from_response(
-    response: &Value,
-    tool_names: &HashMap<String, String>,
-) -> Vec<ChatEvent> {
-    let mut events = Vec::new();
-    let Some(candidate) = response.pointer("/candidates/0") else {
-        return events;
-    };
-    let mut calls = 0u32;
-    if let Some(parts) = candidate
-        .pointer("/content/parts")
-        .and_then(Value::as_array)
-    {
-        for part in parts {
-            if let Some(text) = part.get("text").and_then(Value::as_str) {
-                if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                    events.push(ChatEvent::Reasoning(text.to_string()));
-                } else if !text.is_empty() {
-                    events.push(ChatEvent::Delta(text.to_string()));
-                }
-            }
-            if let Some(call) = part.get("functionCall") {
-                let name = call.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = call
-                    .get("args")
-                    .cloned()
-                    .unwrap_or_else(|| Value::Object(Default::default()));
-                let id = call
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("call_{calls}"));
-                events.push(ChatEvent::ToolCall {
-                    index: calls,
-                    id: Some(id),
-                    name: Some(uncloak(name, tool_names)),
-                    arguments: args.to_string(),
-                });
-                calls += 1;
-            }
-        }
-    }
-    if let Some(metadata) = response.get("usageMetadata") {
-        events.push(ChatEvent::Usage(parse_usage(metadata)));
-    }
-    let finish = if calls > 0 {
-        FinishReason::ToolCalls
-    } else {
-        candidate
-            .get("finishReason")
-            .and_then(Value::as_str)
-            .map(parse_finish_reason)
-            .unwrap_or(FinishReason::Stop)
-    };
-    events.push(ChatEvent::Done(finish));
-    events
-}
-
 fn parse_finish_reason(reason: &str) -> FinishReason {
     match reason {
         "MAX_TOKENS" => FinishReason::Length,
@@ -305,9 +248,4 @@ fn parse_usage(metadata: &Value) -> Usage {
         cached: number("cachedContentTokenCount"),
         reasoning,
     }
-}
-
-/// A stream over already-built events.
-pub fn from_events(events: Vec<ChatEvent>) -> ob_core::EventStream {
-    Box::pin(stream::iter(events.into_iter().map(Ok)))
 }

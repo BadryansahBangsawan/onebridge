@@ -12,7 +12,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.1.22"
+version = "0.1.23"
 license = "LicenseRef-Proprietary"
 publish = false
 rust-version = "1.100"
@@ -24,7 +24,6 @@ ob-server = { path = "crates/ob-server" }
 ob-router = { path = "crates/ob-router" }
 ob-agy = { path = "crates/ob-agy" }
 ob-commandcode = { path = "crates/providers/commandcode" }
-ob-freecode = { path = "crates/providers/freecode" }
 ob-freepi = { path = "crates/providers/freepi" }
 ob-gemini = { path = "crates/providers/gemini" }
 ob-openai-compat = { path = "crates/providers/openai-compat" }
@@ -42,7 +41,6 @@ fd-lock = "4.0"
 futures = "0.3.34"
 jsonwebtoken = "12"
 keyring = "4.2"
-p256 = { version = "0.14", features = ["ecdsa"] }
 aes-gcm = "0.11"
 rand = "0.10"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json", "socks", "http2"] }

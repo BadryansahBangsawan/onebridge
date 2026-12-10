@@ -14,6 +14,8 @@ use crate::{config::ProviderPolicy, runtime::Runtime};
 /// A request that holds an account's concurrency slot. Dropping it releases the slot.
 pub(crate) struct Admission {
     pub runtime: Arc<Runtime>,
+    /// Time spent waiting in the account's queue; zero when admitted without waiting.
+    pub queued: Duration,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -81,6 +83,7 @@ pub(crate) async fn queue_admit(
     policy: &ProviderPolicy,
     deadline: Instant,
 ) -> Result<Admission, AdmitError> {
+    let started = Instant::now();
     {
         let mut state = runtime.lock_state();
         if state.waiting >= policy.max_queue {
@@ -129,7 +132,10 @@ pub(crate) async fn queue_admit(
                 }
             };
         match commit(runtime, policy, acquired) {
-            Ok(admission) => return Ok(admission),
+            Ok(mut admission) => {
+                admission.queued = started.elapsed();
+                return Ok(admission);
+            }
             // Lost the min_interval race to a request that was just admitted: wait again.
             Err((permit, AdmitError::Busy { .. })) => {
                 drop(permit);
@@ -183,6 +189,7 @@ fn commit(
     state.last_admit = Some(now);
     Ok(Admission {
         runtime: Arc::clone(runtime),
+        queued: Duration::ZERO,
         _permit: permit,
     })
 }

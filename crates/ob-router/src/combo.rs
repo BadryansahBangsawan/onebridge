@@ -122,6 +122,12 @@ impl Default for Rotations {
 }
 
 impl Rotations {
+    /// Take over another router's cursors (a rebuild keeps each combo's position).
+    pub(crate) fn copy_from(&self, other: &Rotations) {
+        let cursors = lock(&other.inner).clone();
+        *lock(&self.inner) = cursors;
+    }
+
     /// The chain in the order this request walks it, consuming one turn.
     pub(crate) fn order(&self, combo: &Combo, chain: &ComboChain) -> Vec<String> {
         if combo.mode != ComboMode::RoundRobin || chain.steps.len() <= 1 {

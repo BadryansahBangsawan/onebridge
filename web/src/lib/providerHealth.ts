@@ -1,6 +1,6 @@
 import type { Account, Provider } from "./api";
 
-const LOGIN_FLOW_KINDS = new Set(["gemini", "antigravity", "freepi", "freecode"]);
+const LOGIN_FLOW_KINDS = new Set(["gemini", "antigravity", "freepi"]);
 
 /** True for provider kinds that authenticate via OAuth, device-code, or browser sign-in. */
 export function isLoginFlowKind(kind: string | undefined): boolean {

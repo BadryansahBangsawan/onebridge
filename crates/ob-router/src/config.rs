@@ -86,7 +86,6 @@ impl ProviderPolicy {
                 policy.queue_wait = Duration::from_secs(60);
                 policy.min_interval = Duration::from_millis(1500);
             }
-            "freecode" => policy.concurrency = 2,
             "commandcode" => {
                 policy.strategy = Strategy::Priority;
                 policy.concurrency = 4;

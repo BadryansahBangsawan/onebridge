@@ -45,7 +45,8 @@ pub struct AntigravityConfig {
     /// Egress the provider must use: `direct`, or a proxy URL (`socks5h://…`). Empty means the
     /// provider does not start (PRD §5.6.1 safeguard 5).
     pub egress: Option<String>,
-    /// `direct` is allowed on the Mac instance only.
+    /// `direct` is allowed on the Mac instance, or where the operator set
+    /// `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT`.
     pub allow_direct: bool,
     /// Delay between the two `onboardUser` attempts (12 s in 9router-go); tests use 0.
     pub onboard_delay_ms: u64,
@@ -76,7 +77,14 @@ impl Default for AntigravityConfig {
             onboard_delay_ms: 12_000,
             quota_cache_ttl: std::time::Duration::from_secs(5 * 60),
             browser_command: None,
-            http: HttpOpts::default(),
+            // A thinking model holds its headers until its first token, so this bounds a dead
+            // connection, not generation (9router-go: 2 min). The router's adaptive first-byte
+            // budget (2 x p95, at most 60 s) still cuts a slow attempt sooner once measured.
+            http: HttpOpts {
+                header_timeout: std::time::Duration::from_secs(120),
+                pool_idle_timeout: std::time::Duration::from_secs(15 * 60),
+                ..HttpOpts::default()
+            },
         }
     }
 }
@@ -161,12 +169,14 @@ impl AntigravityConfig {
         let egress = self.egress.as_deref().unwrap_or("").trim();
         if egress.is_empty() {
             return Err(
-                "ONEBRIDGE_EGRESS_ANTIGRAVITY is required (residential proxy or direct on the Mac)"
-                    .to_string(),
+                "ONEBRIDGE_EGRESS_ANTIGRAVITY is required (a proxy URL, or direct)".to_string(),
             );
         }
         if egress == "direct" && !self.allow_direct {
-            return Err("direct egress is only allowed on the Mac instance".to_string());
+            return Err(
+                "direct egress needs the Mac instance or ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT"
+                    .to_string(),
+            );
         }
         Ok(egress.to_string())
     }
@@ -197,6 +207,28 @@ mod tests {
         assert_eq!(
             AntigravityConfig::default().quota_cache_ttl,
             std::time::Duration::from_secs(5 * 60)
+        );
+    }
+
+    /// A thinking model holds its response headers until its first token. 9router-go waits up
+    /// to 2 minutes ("a bound against a dead connection, not a generation budget"); 30 s cut
+    /// `gemini-4-hydrogen-high` on bbserver (2026-12-10, TTFT up to 24 s on 3K-token prompts)
+    /// before the router's adaptive first-byte budget (2 x p95, up to 60 s) could apply.
+    #[test]
+    fn the_header_timeout_bounds_a_dead_connection_not_a_thinking_model() {
+        assert_eq!(
+            AntigravityConfig::default().http.header_timeout,
+            std::time::Duration::from_secs(120)
+        );
+    }
+
+    /// Antigravity traffic is bursty: a pool dropped after the shared 5 minutes meant a new
+    /// TLS handshake through the egress on the next request. Keep it for 15 minutes.
+    #[test]
+    fn the_connection_pool_outlives_a_quiet_quarter_hour() {
+        assert_eq!(
+            AntigravityConfig::default().http.pool_idle_timeout,
+            std::time::Duration::from_secs(15 * 60)
         );
     }
 

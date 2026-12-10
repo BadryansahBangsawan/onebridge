@@ -14,7 +14,6 @@ import { LoadError, Section } from "./Section";
 const SOURCE_META: Record<string, { label: string; kind: string }> = {
   gsb: { label: "gemini-stealth-bridge", kind: "gemini" },
   freepi: { label: "freepi-bridge", kind: "freepi" },
-  freecode: { label: "freecode-bridge", kind: "freecode" },
   commandcode: { label: "Command Code", kind: "commandcode" },
   agy: { label: "agy-profiler", kind: "antigravity" },
 };

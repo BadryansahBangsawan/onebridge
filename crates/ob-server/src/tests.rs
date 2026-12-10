@@ -1059,6 +1059,7 @@ async fn settings_reject_security_and_locked_keys() {
         "ONEBRIDGE_MASTER_KEY_FILE",
         "ONEBRIDGE_BROWSER_LOGIN",
         "ONEBRIDGE_PUBLIC_API",
+        "ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT",
         "ONEBRIDGE_CF_ACCESS_AUD",
         "ONEBRIDGE_CF_ACCESS_TEAM",
         "ONEBRIDGE_HOST",

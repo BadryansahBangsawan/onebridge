@@ -6,9 +6,9 @@ const SETTINGS: BenchSettings = { nightly_budget: { freepi: 20, gemini: 0 }, hou
 
 describe("bench budget form", () => {
   it("shows every registry provider, including ones without a stored budget", () => {
-    const form = benchForm(SETTINGS, ["freepi", "gemini", "freecode"]);
+    const form = benchForm(SETTINGS, ["freepi", "gemini", "commandcode"]);
     expect(form.hour).toBe("02:00");
-    expect(form.budgets).toEqual({ freepi: "20", gemini: "0", freecode: "20" });
+    expect(form.budgets).toEqual({ freepi: "20", gemini: "0", commandcode: "20" });
   });
 
   it("keeps a stored provider that is no longer in the registry", () => {

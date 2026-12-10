@@ -139,6 +139,12 @@ fn apply_stored_egress(config: &mut Config, store: &Store) {
     }
 }
 
+/// Antigravity may leave `direct` from the Mac, whose IP is residential, or anywhere the
+/// operator set `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT` (bbserver since 2026-12-10, owner choice).
+fn antigravity_direct_allowed(config: &Config) -> bool {
+    cfg!(target_os = "macos") || config.antigravity_allow_direct.value
+}
+
 /// Expand-only migration at start: env/config egress rows (read-only), then the legacy
 /// `egress` settings and per-account proxies. Idempotent; the old settings and columns stay.
 fn prepare_egress(store: &Store, config: &Config) {
@@ -400,19 +406,6 @@ fn build_providers(
     let mut builtins: Vec<BuiltinProvider> = Vec::new();
     let mut extra_jobs: Vec<JobSpec> = Vec::new();
 
-    let freecode = ob_freecode::FreecodeProvider::new(
-        ob_freecode::FreecodeConfig {
-            http: http_for("freecode"),
-            ..ob_freecode::FreecodeConfig::default()
-        },
-        Arc::clone(&sink),
-    );
-    builtins.push(BuiltinProvider {
-        provider: Arc::new(freecode),
-        kind: "freecode".to_string(),
-        display: "FreeCode".to_string(),
-    });
-
     let auto_ad = store
         .setting("provider.freepi.settings")
         .ok()
@@ -522,10 +515,10 @@ fn build_providers(
         if let Some(egress) = config.egress.get("antigravity") {
             antigravity_config.egress = Some(egress.value.clone());
         } else if cfg!(target_os = "macos") {
-            // The owner's Mac IP is the residential egress; `direct` is allowed only there.
+            // The owner's Mac IP is the residential egress, so it goes `direct` by default.
             antigravity_config.egress = Some("direct".to_string());
         }
-        antigravity_config.allow_direct = cfg!(target_os = "macos");
+        antigravity_config.allow_direct = antigravity_direct_allowed(config);
         // Round 6: a ban signal on one account pauses the lane; the switch persists it,
         // alerts the owner and reads the owner's resume from Settings.
         let switch: Arc<dyn ob_antigravity::LaneSwitch> = Arc::new(StoreLaneSwitch {
@@ -542,7 +535,8 @@ fn build_providers(
             .with_lease(Arc::new(build_agy_lease(store)))
             .with_breaker(breaker);
         builtins.push(BuiltinProvider {
-            provider: Arc::new(antigravity),
+            // Shared, so its background token refresh job can reach it.
+            provider: antigravity.into_shared(),
             kind: "antigravity".to_string(),
             display: "Antigravity".to_string(),
         });
@@ -551,13 +545,7 @@ fn build_providers(
     for provider in &config.providers.value {
         if !matches!(
             provider.as_str(),
-            "freecode"
-                | "freepi"
-                | "commandcode"
-                | "openai-compat"
-                | "gemini"
-                | "free"
-                | "antigravity"
+            "freepi" | "commandcode" | "openai-compat" | "gemini" | "free" | "antigravity"
         ) {
             tracing::warn!(
                 provider = %provider,
@@ -1245,6 +1233,33 @@ mod tests {
         );
         assert!(parse_scope("admin").is_err());
         assert!(parse_scope("group:").is_err());
+    }
+
+    #[test]
+    fn antigravity_may_go_direct_on_the_mac_or_when_the_operator_allows_it() {
+        let config = |env: &[(&str, &str)]| {
+            Config::from_layers(
+                &crate::config::Layers {
+                    cli: std::collections::BTreeMap::new(),
+                    env: env
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                    file: std::collections::BTreeMap::new(),
+                    settings: None,
+                },
+                PathBuf::from("/tmp/home"),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            antigravity_direct_allowed(&config(&[])),
+            cfg!(target_os = "macos")
+        );
+        assert!(antigravity_direct_allowed(&config(&[(
+            "ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT",
+            "true"
+        )])));
     }
 
     #[test]

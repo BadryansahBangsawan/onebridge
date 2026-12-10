@@ -203,11 +203,12 @@ pub(crate) async fn logout(
 /// Environment settings that control security or where the process listens/reads. The generic
 /// key/value route has no typed schema yet, so it must never write these in plaintext or let
 /// a client flip a fail-closed flag (PRD §5.11, §5.12, §8).
-const LOCKED_SETTING_PREFIXES: [&str; 8] = [
+const LOCKED_SETTING_PREFIXES: [&str; 9] = [
     "ONEBRIDGE_ADMIN_KEY",
     "ONEBRIDGE_MASTER_KEY_FILE",
     "ONEBRIDGE_BROWSER_LOGIN",
     "ONEBRIDGE_PUBLIC_API",
+    "ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT",
     "ONEBRIDGE_CF_ACCESS_",
     "ONEBRIDGE_HOST",
     "ONEBRIDGE_PORT",

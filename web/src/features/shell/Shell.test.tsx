@@ -187,9 +187,9 @@ describe("HostSwitch in Sidebar", () => {
       if (path === "/api/admin/providers") {
         return jsonReply([
           {
-            id: "freecode",
-            kind: "freecode",
-            display: "FreeCode",
+            id: "commandcode",
+            kind: "commandcode",
+            display: "Command Code",
             enabled: true,
             health: "down",
             accounts_ready: 0,
@@ -197,7 +197,7 @@ describe("HostSwitch in Sidebar", () => {
             accounts_disabled: 0,
             accounts_total: 1,
             models: 12,
-            endpoint: "/p/freecode/v1",
+            endpoint: "/p/commandcode/v1",
             strategy: "rotate",
             gates: { rpm: 0, concurrency: 2, queue_wait_ms: 30000, min_interval_ms: 0 },
             settings: {},
@@ -244,7 +244,7 @@ describe("HostSwitch in Sidebar", () => {
         return jsonReply([
           {
             id: "acc-fc-1",
-            provider: "freecode",
+            provider: "commandcode",
             name: "fc-main",
             label: "",
             group: "",
@@ -312,15 +312,15 @@ describe("HostSwitch in Sidebar", () => {
 
     await waitFor(() => expect(screen.getByText("2 of 3 healthy")).toBeTruthy());
     expect(screen.getByText("2/3")).toBeTruthy();
-    expect(screen.getByTitle("FreeCode · Down")).toBeTruthy();
+    expect(screen.getByTitle("Command Code · Down")).toBeTruthy();
     expect(screen.getByTitle("FreePi · Healthy")).toBeTruthy();
-    // FreePi has a chosen profile avatar (kitsune + #7DD3FC); FreeCode keeps its stock logo.
+    // FreePi has a chosen profile avatar (kitsune + #7DD3FC); Command Code keeps its stock logo.
     const freepiLink = screen.getByTitle("FreePi · Healthy");
     const kitsuneSvg = freepiLink.querySelector('svg[data-avatar="kitsune"]');
     expect(kitsuneSvg).toBeTruthy();
     expect(freepiLink.innerHTML.toLowerCase()).toContain("#7dd3fc");
-    const freecodeLink = screen.getByTitle("FreeCode · Down");
-    expect(freecodeLink.querySelector("img")).toBeTruthy();
+    const commandcodeLink = screen.getByTitle("Command Code · Down");
+    expect(commandcodeLink.querySelector("img")).toBeTruthy();
     expect(container.querySelectorAll('svg[data-avatar="kitsune"]')).toHaveLength(1);
     expect(screen.getByTitle("Free lane · Healthy")).toBeTruthy();
   });

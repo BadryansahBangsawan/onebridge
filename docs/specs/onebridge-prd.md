@@ -711,7 +711,7 @@ Perkiraan dihitung untuk owner + agent paruh waktu: total sekitar 7–9 minggu s
 
 ## 13. Keputusan (owner, 2026-12-06 dan 2026-12-07)
 
-1. **freecode di bbserver**: OneBridge bbserver memakai egress proxy per provider (`ONEBRIDGE_EGRESS_FREECODE`, SOCKS lewat Mac), supaya dashboard tetap satu. Mac tetap menjadi jalur keluar freecode.
+1. **freecode di bbserver** (dihapus v0.1.23, 2026-12-10: owner memilih menghapus FreeCode seluruhnya karena upstream menolak inference dari IP bbserver; lihat `docs/behavior/freecode.md`): OneBridge bbserver memakai egress proxy per provider (`ONEBRIDGE_EGRESS_FREECODE`, SOCKS lewat Mac), supaya dashboard tetap satu. Mac tetap menjadi jalur keluar freecode.
 2. **agy**: modul `ob-agy` hanya di Mac dulu. Koneksi 9router `agcpy`/`ag` di bbserver sudah dihapus (§5.7), jadi tidak ada yang perlu dipindah. Model Antigravity di `/v1` lewat provider `antigravity` (keputusan 15).
 3. **Fitur OFM lain** (token saver, Headroom, account channel): tidak dibawa.
 4. **Port**: `20140`, berdampingan dengan service lama selama migrasi.
@@ -725,7 +725,7 @@ Perkiraan dihitung untuk owner + agent paruh waktu: total sekitar 7–9 minggu s
 12. **MCP**: server MCP penuh di `/mcp` (§6.2) dengan tool baca/ubah terpisah lewat scope key; aksi berisiko tetap hanya di dashboard.
 13. **Fitur tambahan**: model `auto/*`, notifikasi model baru, benchmark terjadwal, ramalan kuota (§5.16, M3 dan M6), dan custom system prompt per model/combo/auto/provider (§5.16, M3).
 14. **Tambah akun dipermudah (2026-12-07)**: Gemini dan Antigravity lewat Login with Google, FreePi lewat Sign in with GitHub, semuanya dari dashboard (§5.6.3). Command Code tetap memakai alur bawaannya (API key/impor CLI); freecode tetap device code.
-15. **Antigravity jalur langsung (2026-12-07)**: provider `antigravity` memakai cara 9router-go (API Cloud Code langsung, tanpa spawn `agy`) dengan aturan aman agyp dan pengaman tambahan (§5.6.1); hanya akun cadangan; egress residensial lewat Mac wajib, proxy mati = request ditolak. Risiko ToS diterima owner (§11).
+15. **Antigravity jalur langsung (2026-12-07)**: provider `antigravity` memakai cara 9router-go (API Cloud Code langsung, tanpa spawn `agy`) dengan aturan aman agyp dan pengaman tambahan (§5.6.1); hanya akun cadangan; egress residensial lewat Mac wajib, proxy mati = request ditolak. Risiko ToS diterima owner (§11). Diubah 2026-12-10 (pilihan owner): di bbserver Antigravity keluar langsung dari IP bbserver dengan `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT=true`; tanpa flag itu `direct` di luar Mac tetap ditolak (`docs/behavior/antigravity.md`).
 16. **FreePi multi-akun (2026-12-07)**: banyak akun FreePi per instance dengan state per akun, pemilihan akun idle dulu, dan cooldown sesuai cakupan error (§5.6.1).
 17. **Perbaikan hasil scan bridge lama (2026-12-07)**: commit point reasoning, admission atomik, timeout per fase, clamp `Retry-After`, SSRF `image_url`, fail-closed, dan perbaikan per provider di §5.6.1, §5.8–§5.10, §6, §8 menjadi requirement.
 18. **Latensi dan FreePi fill-first (2026-12-07)**: latensi serendah mungkin jadi tujuan jalur request (§5.9.1); reasoning diteruskan tanpa ditahan; FreePi memakai satu akun sampai habis, dengan pinjam akun idle saat akun utama sibuk (§5.9).

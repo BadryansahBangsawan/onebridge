@@ -34,11 +34,45 @@ pub(crate) struct Cooldown {
     pub until: Instant,
     /// Ladder index already consumed; the next failure moves one step down.
     pub step: usize,
+    /// False for a fixed pause that did not consume a ladder step: the next ladder failure
+    /// uses `step` itself instead of the one after it.
+    pub consumed: bool,
     /// Upstream error code that opened the cooldown, for the dashboard.
     pub reason: Option<String>,
     /// FreePi `daily_cap`: only paid models stop; `free_unlimited` models keep running
     /// (PRD §5.6.1).
     pub bypass_free_unlimited: bool,
+}
+
+/// How a failed attempt cools its account+model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cooling {
+    /// No cooldown (the upstream was slow or silent); `last_fail` is still recorded.
+    None,
+    /// The next step of the cooldown ladder (or the upstream's `retry_after`).
+    Ladder,
+    /// A fixed pause that leaves the ladder step where it was.
+    Fixed(Duration),
+}
+
+/// The ladder index the next failure uses. An entry whose cooldown ended more than its own
+/// step length ago is history: the ladder starts over. Only a success cleared it before, so
+/// one failure a day still climbed to the 24 h step.
+fn next_step(previous: Option<&Cooldown>, ladder: &[Duration], now: Instant) -> usize {
+    let Some(previous) = previous else {
+        return 0;
+    };
+    let length = ladder
+        .get(previous.step.min(ladder.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(Duration::from_secs(60));
+    if previous.until + length <= now {
+        0
+    } else if previous.consumed {
+        previous.step + 1
+    } else {
+        previous.step
+    }
 }
 
 /// Upstream codes whose cooldown covers the whole account, not just the requested model.
@@ -69,6 +103,8 @@ pub(crate) struct State {
     pub last_fail: Option<Instant>,
     /// Requests waiting for a concurrency slot; capped by `ProviderPolicy::max_queue`.
     pub waiting: usize,
+    /// Slots the semaphore is sized for (`ProviderPolicy::concurrency`).
+    pub concurrency: usize,
     /// Position in the account snapshot, used by fill-first and rotate.
     pub order: usize,
     /// Time-decayed EWMA of this account's time to first token (PRD §5.9.1).
@@ -77,6 +113,9 @@ pub(crate) struct State {
     /// Health only; selection never reads it.
     pub fail_streak: u32,
     pub fail_streak_at: Option<Instant>,
+    /// Models this account refused as missing from its own catalog (`model_not_found` with
+    /// `Kind::Conversation`), until when. Selection skips the account for them.
+    pub misses: HashMap<String, Instant>,
 }
 
 /// Time constant of the TTFT EWMA: a sample an hour old weighs `e^-1` of a fresh one.
@@ -94,6 +133,12 @@ const MAX_SAMPLES: usize = 256;
 const FAILING_STREAK: u32 = 3;
 /// The streak stops counting once its newest failure is this old.
 const FAILING_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// How long a per-account catalog miss keeps the account out of selection for that model.
+/// The account may gain the model later (tier change, catalog rollout), so it is retried.
+const MODEL_MISS_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Upstream code of a per-account catalog miss.
+const MODEL_NOT_FOUND: &str = "model_not_found";
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TtftEwma {
@@ -127,6 +172,8 @@ pub(crate) struct View {
     pub startable: bool,
     /// Lowest 1 h time-to-first-token EWMA; `None` until the account commits an answer.
     pub ttft_ewma: Option<Duration>,
+    /// The account refused this model as missing from its catalog within the last 6 h.
+    pub misses_model: bool,
 }
 
 impl Runtime {
@@ -149,10 +196,12 @@ impl Runtime {
                 last_used: None,
                 last_fail: None,
                 waiting: 0,
+                concurrency: concurrency.max(1),
                 order,
                 ttft: None,
                 fail_streak: 0,
                 fail_streak_at: None,
+                misses: HashMap::new(),
             }),
         }
     }
@@ -175,6 +224,36 @@ impl Runtime {
 
     pub(crate) fn set_order(&self, order: usize) {
         lock(&self.state).order = order;
+    }
+
+    /// Resize the concurrency semaphore in place, so requests running on the old size keep
+    /// their permits counted. Shrinking forgets free slots at once and takes the rest back as
+    /// running requests release them (needs a Tokio runtime; without one the extra slots stay
+    /// until the next resize).
+    pub(crate) fn resize(&self, concurrency: usize) {
+        let concurrency = concurrency.max(1);
+        let current = {
+            let mut state = lock(&self.state);
+            std::mem::replace(&mut state.concurrency, concurrency)
+        };
+        if concurrency > current {
+            self.permits.add_permits(concurrency - current);
+            return;
+        }
+        let excess = current - concurrency;
+        let owed = excess - self.permits.forget_permits(excess);
+        if owed == 0 {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let permits = Arc::clone(&self.permits);
+        handle.spawn(async move {
+            if let Ok(permit) = permits.acquire_many_owned(owed as u32).await {
+                permit.forget();
+            }
+        });
     }
 
     pub(crate) fn set_quota(&self, quota: Quota) {
@@ -264,6 +343,7 @@ impl Runtime {
             ttft_ewma: state
                 .ttft
                 .map(|ttft| Duration::from_secs_f64(ttft.mean_secs)),
+            misses_model: state.misses.get(model).is_some_and(|until| *until > now),
         }
     }
 
@@ -289,22 +369,32 @@ impl Runtime {
     }
 
     /// Record one failed attempt. Returns the cooldown snapshot for stall rollback and the
-    /// status change that must be emitted and persisted. `cool` is false for a failure that
-    /// says nothing about the account (an empty stream): the attempt is still remembered in
-    /// `last_fail`, but the model is not parked for the ladder.
+    /// status change that must be emitted and persisted. `cooling` is [`Cooling::None`] for a
+    /// failure that says nothing about the account (an empty stream): the attempt is still
+    /// remembered in `last_fail`, but the model is not parked for the ladder.
     pub(crate) fn apply_failure(
         self: &Arc<Self>,
         model: &str,
         err: &ChatError,
         ladder: &[Duration],
         rate_limit_max: Duration,
-        cool: bool,
+        cooling: Cooling,
         now: Instant,
     ) -> (Option<FailureSnapshot>, Option<StatusChange>) {
         let mut state = lock(&self.state);
         // A conversation refusal says nothing about this account's health: it must not
-        // demote the account in fill-first, touch a cooldown or change its status.
+        // demote the account in fill-first, touch a cooldown or change its status. A model
+        // missing from this account's own catalog is remembered, so the next request for it
+        // goes to an account that has it (live Gemini: one account refused a model 32 times).
         if err.kind == Kind::Conversation {
+            if err
+                .code
+                .as_deref()
+                .is_some_and(|code| code.eq_ignore_ascii_case(MODEL_NOT_FOUND))
+            {
+                state.misses.retain(|_, until| *until > now);
+                state.misses.insert(model.to_string(), now + MODEL_MISS_TTL);
+            }
             return (None, None);
         }
         let previous_fail = state.last_fail;
@@ -316,8 +406,28 @@ impl Runtime {
         };
         let snapshot = if matches!(err.kind, Kind::Quota | Kind::RateLimit | Kind::Upstream) {
             let previous = state.cooldowns.get(model).cloned();
-            if cool {
-                let step = previous.as_ref().map_or(0, |c| c.step + 1);
+            if let Cooling::Fixed(pause) = cooling {
+                // Keep the step (and whether it was consumed) for the next ladder failure.
+                let (step, consumed) = previous
+                    .as_ref()
+                    .filter(|_| next_step(previous.as_ref(), ladder, now) != 0)
+                    .map_or((0, false), |c| (c.step, c.consumed));
+                let until = previous
+                    .as_ref()
+                    .map_or(now + pause, |c| c.until.max(now + pause));
+                state.cooldowns.insert(
+                    model.to_string(),
+                    Cooldown {
+                        until,
+                        step,
+                        consumed,
+                        reason: err.code.clone(),
+                        bypass_free_unlimited: false,
+                    },
+                );
+            }
+            if cooling == Cooling::Ladder {
+                let step = next_step(previous.as_ref(), ladder, now);
                 let ladder_step = ladder
                     .get(step.min(ladder.len().saturating_sub(1)))
                     .copied()
@@ -333,6 +443,7 @@ impl Runtime {
                     Cooldown {
                         until: now + duration,
                         step,
+                        consumed: true,
                         reason: err.code.clone(),
                         bypass_free_unlimited: false,
                     },
@@ -359,6 +470,7 @@ impl Runtime {
                     state.account_cooldown = Some(Cooldown {
                         until: now + duration,
                         step,
+                        consumed: true,
                         reason: err.code.clone(),
                         bypass_free_unlimited,
                     });
@@ -373,7 +485,7 @@ impl Runtime {
                 model: model.to_string(),
                 previous,
                 previous_fail,
-                cooled: cool,
+                cooled: cooling != Cooling::None,
             })
         } else {
             None
@@ -465,6 +577,7 @@ impl Runtime {
         state.fail_streak_at = None;
         state.last_used = Some(now);
         state.cooldowns.remove(model);
+        state.misses.remove(model);
         // A success ends the fill-first demotion window too; otherwise a healthy primary
         // keeps losing to idle siblings until the old failure ages out.
         state.last_fail = None;

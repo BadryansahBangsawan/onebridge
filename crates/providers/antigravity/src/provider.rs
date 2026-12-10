@@ -2,15 +2,15 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
-    time::Instant,
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use ob_core::{
-    Account, AccountId, AccountLease, ChatError, ChatEvent, ChatRequest, CredentialSink,
-    EventStream, Kind, Model, Provider, Quota,
+    Account, AccountId, AccountLease, AccountStatus, ChatError, ChatRequest, CredentialSink,
+    EventStream, Job, JobSpec, Kind, Model, Provider, Quota,
     http::{self, HttpOpts},
 };
 use serde_json::Value;
@@ -26,6 +26,12 @@ use crate::{
 const MODEL_MISS_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 /// An empty onboarding answer is cached for this long (9router `projectNoCacheTTL`).
 const PROJECT_MISS_TTL_MS: i64 = 10 * 60 * 1000;
+
+/// The background token refresh runs this often and renews a token with less than
+/// `REFRESH_JOB_LEAD_MS` left, ahead of the 10-minute request lead, so no request refreshes
+/// inline and waits for the credential save.
+const REFRESH_JOB_EVERY: Duration = Duration::from_secs(5 * 60);
+const REFRESH_JOB_LEAD_MS: i64 = 15 * 60 * 1000;
 
 /// Maximum entries kept in a rotation chain's lineage sets (index 0 stays pinned to the
 /// original stored snapshot so long-lived stale snapshots never replay revoked tokens).
@@ -109,6 +115,11 @@ pub struct AntigravityProvider {
     /// the static alias table (live 2026-12-09: `gemini-3-flash` was rewritten to a 404 id).
     catalogs: Mutex<HashMap<AccountId, HashSet<String>>>,
     pub(crate) login: login::LoginStore,
+    /// The routed accounts (`retain_accounts`), for the background token refresh.
+    live: Mutex<Vec<Account>>,
+    /// Set by [`AntigravityProvider::into_shared`]; the scheduler's jobs hold the provider
+    /// through it. Empty for a provider that was never shared, which then has no jobs.
+    this: Weak<AntigravityProvider>,
 }
 
 impl AntigravityProvider {
@@ -132,6 +143,8 @@ impl AntigravityProvider {
             model_misses: Mutex::new(HashMap::new()),
             catalogs: Mutex::new(HashMap::new()),
             login: Default::default(),
+            live: Mutex::new(Vec::new()),
+            this: Weak::new(),
         };
         // Building the provider client now proves the egress URL is valid.
         provider.client_for_proxy(Some(&egress))?;
@@ -157,6 +170,15 @@ impl AntigravityProvider {
 
     pub fn config(&self) -> &AntigravityConfig {
         &self.config
+    }
+
+    /// The provider as the server holds it. Its scheduled jobs (`Provider::jobs`) need this
+    /// shared handle; build the provider with the `with_*` calls first.
+    pub fn into_shared(self) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
+            ..self
+        })
     }
 
     /// Checked immediately before every upstream call: the lane is open and the account is
@@ -222,7 +244,7 @@ impl AntigravityProvider {
         if chosen == "direct" && !self.config.allow_direct {
             return Err(ChatError::new(
                 Kind::BadRequest,
-                "Antigravity direct egress is only allowed on the Mac",
+                "Antigravity direct egress needs the Mac instance or ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT",
             )
             .with_code("egress_required"));
         }
@@ -262,6 +284,60 @@ impl AntigravityProvider {
         http::prune_stale_clients(&mut clients);
         clients.insert(key, client.clone());
         Ok(client)
+    }
+
+    /// Renews every routed account's token that has less than `REFRESH_JOB_LEAD_MS` left.
+    /// Leased and paused accounts are left alone, as is everything while the lane is paused.
+    async fn refresh_due_tokens(&self) {
+        let accounts = self
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for account in accounts {
+            // Re-read per account: a lease or pause can land while an earlier refresh runs.
+            let still_routed = self
+                .live
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|live| live.id == account.id);
+            if !still_routed
+                || account.status == AccountStatus::Paused
+                || self.is_leased(&account)
+                || self.breaker.check().is_err()
+            {
+                continue;
+            }
+            let Ok(stored) = Credential::from_account(&account) else {
+                continue;
+            };
+            // The newest token this provider holds for the stored snapshot.
+            let current = self
+                .refreshed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&account.id)
+                .filter(|cached| cached.matches_snapshot(&stored))
+                .map(|cached| cached.credential.clone())
+                .unwrap_or(stored);
+            let due = current.access_token.trim().is_empty()
+                || (current.expires_at_ms > 0
+                    && current.expires_at_ms - REFRESH_JOB_LEAD_MS <= credential::now_ms());
+            if !due || !current.can_refresh() {
+                continue;
+            }
+            let Ok(client) = self.client_for(account.proxy_url.as_deref()) else {
+                continue;
+            };
+            // Still inside the request lead's margin, so `refresh` would hand the cached token
+            // back; naming it as the one to replace forces the POST, as a manual rotation does.
+            let replace = current.access_token.clone();
+            let result = self
+                .refresh(&account, &current, &client, Some(&replace))
+                .await;
+            let _ = self.watch(&account, result);
+        }
     }
 
     fn account_lock(&self, id: &AccountId) -> Arc<tokio::sync::Mutex<()>> {
@@ -313,7 +389,7 @@ impl AntigravityProvider {
         let _guard = lock.lock().await;
         self.gate(account)?;
         let now = credential::now_ms();
-        let is_pending = account.id.0 == "pending";
+        let is_pending = is_pending(&account.id);
 
         let cached = if is_pending {
             None
@@ -463,7 +539,7 @@ impl AntigravityProvider {
     ) -> Result<Credential, ChatError> {
         let credential = Credential::from_account(account)?;
         let now = credential::now_ms();
-        let cached = if account.id.0 != "pending" {
+        let cached = if !is_pending(&account.id) {
             self.refreshed
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -566,7 +642,7 @@ impl AntigravityProvider {
         {
             return Ok(project.to_string());
         }
-        let is_pending = account.id.0 == "pending";
+        let is_pending = is_pending(&account.id);
         if !is_pending && let Some(hit) = self.cached_project(&account.id) {
             return hit;
         }
@@ -669,22 +745,17 @@ impl AntigravityProvider {
         translate::upstream_model(requested, effort)
     }
 
-    fn chat_url(&self, stream: bool) -> String {
-        if stream {
-            format!(
-                "{}/v1internal:streamGenerateContent?alt=sse",
-                self.config.chat_base
-            )
-        } else {
-            format!("{}/v1internal:generateContent", self.config.chat_base)
-        }
+    fn chat_url(&self) -> String {
+        format!(
+            "{}/v1internal:streamGenerateContent?alt=sse",
+            self.config.chat_base
+        )
     }
 
     fn request_headers(
         &self,
         request: reqwest::RequestBuilder,
         token: &str,
-        stream: bool,
     ) -> reqwest::RequestBuilder {
         request
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
@@ -692,14 +763,7 @@ impl AntigravityProvider {
             .header(reqwest::header::USER_AGENT, self.config.user_agent())
             .header("X-Client-Name", "antigravity")
             .header("X-Client-Version", &self.config.version)
-            .header(
-                reqwest::header::ACCEPT,
-                if stream {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                },
-            )
+            .header(reqwest::header::ACCEPT, "text/event-stream")
     }
 
     /// Sends one chat body and returns the 200 response, applying the two upstream retries:
@@ -711,7 +775,6 @@ impl AntigravityProvider {
         credential: &Credential,
         client: &reqwest::Client,
         body: &Value,
-        stream: bool,
     ) -> Result<reqwest::Response, ChatError> {
         let mut token = self.access_token(account, credential, client, None).await?;
         let mut current = body.clone();
@@ -720,11 +783,7 @@ impl AntigravityProvider {
         loop {
             self.gate(account)?;
             let request = self
-                .request_headers(
-                    client.post(self.chat_url(stream)).json(&current),
-                    &token,
-                    stream,
-                )
+                .request_headers(client.post(self.chat_url()).json(&current), &token)
                 .build()
                 .map_err(http::from_reqwest_error)?;
             let response =
@@ -759,11 +818,7 @@ impl AntigravityProvider {
                 let replaced = translate::replace_thought_signatures(&current);
                 self.gate(account)?;
                 let request = self
-                    .request_headers(
-                        client.post(self.chat_url(stream)).json(&replaced),
-                        &token,
-                        stream,
-                    )
+                    .request_headers(client.post(self.chat_url()).json(&replaced), &token)
                     .build()
                     .map_err(http::from_reqwest_error)?;
                 let retry = http::send_with_header_timeout(
@@ -825,7 +880,7 @@ impl Provider for AntigravityProvider {
             let available = self
                 .fetch_available_with_refresh(account, &mut credential, &client, &project, false)
                 .await?;
-            if account.id.0 != "pending"
+            if !is_pending(&account.id)
                 && !self.config.quota_cache_ttl.is_zero()
                 && !available.quota.is_empty()
             {
@@ -842,7 +897,7 @@ impl Provider for AntigravityProvider {
                         ),
                     );
             }
-            if account.id.0 != "pending" {
+            if !is_pending(&account.id) {
                 self.catalogs
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -884,13 +939,11 @@ impl Provider for AntigravityProvider {
                 .with_status(404));
             }
             let built = translate::build(&req, &upstream_model, &project, credential::now_ms());
-            let wants_stream = req
-                .extra
-                .get("stream")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            // Always the streaming RPC, also for a non-stream client (the server collects the
+            // stream): `generateContent` sends nothing until the whole answer exists, so a long
+            // answer ran into the router's first-byte budget and was cut.
             let response = match self
-                .send_chat(account, &credential, &client, &built.body, wants_stream)
+                .send_chat(account, &credential, &client, &built.body)
                 .await
             {
                 Ok(response) => response,
@@ -903,50 +956,15 @@ impl Provider for AntigravityProvider {
                     return Err(error);
                 }
             };
-
-            if wants_stream {
-                let raw = Box::pin(
-                    response
-                        .bytes_stream()
-                        .map(|chunk| chunk.map_err(http::from_reqwest_error)),
-                );
-                let bytes = http::with_idle_timeout(raw, self.config.http.idle_timeout);
-                let pumped: EventStream =
-                    Box::pin(stream::pump(bytes, upstream_model, built.tool_names));
-                return Ok(pumped);
-            }
-
-            let text = tokio::time::timeout(self.config.http.idle_timeout, response.text())
-                .await
-                .map_err(|_| ChatError::new(Kind::Upstream, "Antigravity answer body timed out"))?
-                .map_err(http::from_reqwest_error)?;
-            let mut value: Value = serde_json::from_str(&text)
-                .map_err(|_| ChatError::new(Kind::Upstream, "Antigravity answer is not JSON"))?;
-            if let Some(inner) = value.get("response").cloned() {
-                value = inner;
-            }
-            if value.get("error").is_some() {
-                let status = value
-                    .pointer("/error/code")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(500) as u16;
-                let error_json = value.to_string();
-                return Err(error::from_upstream(status, error_json.as_bytes()));
-            }
-            let mut events = vec![ChatEvent::Start {
-                served_model: upstream_model,
-            }];
-            events.extend(stream::events_from_response(&value, &built.tool_names));
-            if !events
-                .iter()
-                .any(|event| matches!(event, ChatEvent::Done(_)))
-            {
-                return Err(ChatError::new(
-                    Kind::Upstream,
-                    "Antigravity answered without a candidate",
-                ));
-            }
-            Ok(stream::from_events(events))
+            let raw = Box::pin(
+                response
+                    .bytes_stream()
+                    .map(|chunk| chunk.map_err(http::from_reqwest_error)),
+            );
+            let bytes = http::with_idle_timeout(raw, self.config.http.idle_timeout);
+            let pumped: EventStream =
+                Box::pin(stream::pump(bytes, upstream_model, built.tool_names));
+            Ok(pumped)
         }
         .await;
         self.watch(account, result)
@@ -956,7 +974,7 @@ impl Provider for AntigravityProvider {
     async fn quota(&self, account: &Account) -> Result<Quota, ChatError> {
         let result = async {
             self.gate(account)?;
-            let is_pending = account.id.0 == "pending";
+            let is_pending = is_pending(&account.id);
             if !is_pending && !self.config.quota_cache_ttl.is_zero() {
                 let cached = self
                     .quota_cache
@@ -1007,6 +1025,10 @@ impl Provider for AntigravityProvider {
     }
 
     fn retain_accounts(&self, live: &[Account]) {
+        *self
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = live.to_vec();
         let live: HashSet<AccountId> = live.iter().map(|acc| acc.id.clone()).collect();
         self.refresh_locks
             .lock()
@@ -1041,6 +1063,41 @@ impl Provider for AntigravityProvider {
     fn login(&self) -> Option<&dyn ob_core::provider::Loginer> {
         Some(self)
     }
+
+    fn jobs(&self) -> Vec<JobSpec> {
+        if self.this.strong_count() == 0 {
+            return Vec::new();
+        }
+        vec![JobSpec {
+            name: "antigravity_token_refresh",
+            every: REFRESH_JOB_EVERY,
+            timeout: Duration::from_secs(120),
+            job: Arc::new(RefreshJob {
+                provider: self.this.clone(),
+            }),
+        }]
+    }
+}
+
+/// The scheduler's handle on the background token refresh.
+struct RefreshJob {
+    provider: Weak<AntigravityProvider>,
+}
+
+#[async_trait]
+impl Job for RefreshJob {
+    async fn run(&self) -> Result<(), ChatError> {
+        if let Some(provider) = self.provider.upgrade() {
+            provider.refresh_due_tokens().await;
+        }
+        Ok(())
+    }
+}
+
+/// The server verifies a credential under a temporary `pending-<uuid>` id before any account
+/// row exists: nothing is cached or saved for it.
+fn is_pending(id: &AccountId) -> bool {
+    id.0 == "pending" || id.0.starts_with("pending-")
 }
 
 fn quota_reset_passed(quota: &Quota, now_ms: i64) -> bool {

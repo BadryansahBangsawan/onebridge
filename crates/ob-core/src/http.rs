@@ -25,6 +25,9 @@ pub struct HttpOpts {
     /// Longest silence while reading a body.
     pub idle_timeout: Duration,
     pub user_agent: Option<String>,
+    /// How long an idle pooled connection is kept. A provider whose clients come back less
+    /// often than this would otherwise pay a new TLS handshake on the next request.
+    pub pool_idle_timeout: Duration,
 }
 
 impl Default for HttpOpts {
@@ -35,6 +38,7 @@ impl Default for HttpOpts {
             header_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(120),
             user_agent: None,
+            pool_idle_timeout: Duration::from_secs(300),
         }
     }
 }
@@ -82,9 +86,9 @@ pub fn client(opts: &HttpOpts) -> Result<reqwest::Client, reqwest::Error> {
         .connect_timeout(opts.connect_timeout)
         .tcp_nodelay(true)
         // A warm connection must outlive a thinking pause (usually far under 90 s, but a
-        // long tool call can exceed it). Keep the pool for 5 minutes and prove it is alive
-        // with TCP and HTTP/2 keep-alives while idle.
-        .pool_idle_timeout(Duration::from_secs(300))
+        // long tool call can exceed it). Keep the pool (5 minutes by default) and prove it is
+        // alive with TCP and HTTP/2 keep-alives while idle.
+        .pool_idle_timeout(opts.pool_idle_timeout)
         .pool_max_idle_per_host(8)
         .tcp_keepalive(Some(Duration::from_secs(30)))
         .http2_keep_alive_interval(Duration::from_secs(30))
@@ -123,7 +127,8 @@ pub async fn send_with_header_timeout(
                 "upstream sent no response headers within {}ms",
                 header_timeout.as_millis()
             ),
-        )),
+        )
+        .with_code("header_timeout")),
     }
 }
 
@@ -347,6 +352,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, Kind::Upstream);
         assert!(error.message.contains("no response headers"));
+        // A named code lets the router tell a slow upstream from a broken account.
+        assert_eq!(error.code.as_deref(), Some("header_timeout"));
     }
 
     #[tokio::test]

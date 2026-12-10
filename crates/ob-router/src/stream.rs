@@ -15,8 +15,14 @@ pub struct Routed {
     pub model: String,
     /// Accounts tried for this request, the successful one included.
     pub attempts: usize,
-    /// Milliseconds spent selecting and admitting the serving attempt (permit wait included).
+    /// Milliseconds spent selecting and admitting accounts, summed over every attempt of the
+    /// request (combo and `auto/*` steps included), permit waits included.
     pub select_ms: u64,
+    /// The part of `select_ms` spent waiting in an account queue for a slot or the minimum
+    /// gap, plus a pinned conversation's wait for its own account.
+    pub queued_ms: u64,
+    /// Milliseconds spent in attempts that failed before the commit point and moved on.
+    pub failed_attempts_ms: u64,
     /// Milliseconds from the provider call to the commit event (first answer).
     pub upstream_ms: u64,
     /// Where the serving attempt's provider time went, in milliseconds after the provider

@@ -7,7 +7,6 @@
 
 mod agy;
 mod commandcode;
-mod freecode;
 mod freepi;
 mod gsb;
 mod util;
@@ -153,7 +152,6 @@ pub fn survey(options: &Options) -> Vec<SourceSurvey> {
                 .count();
             let path = match source {
                 Source::Gsb => gsb::survey_path(options),
-                Source::Freecode => freecode::survey_path(options),
                 Source::Freepi => freepi::survey_path(options),
                 Source::Commandcode => commandcode::survey_path(options),
                 Source::Agy => agy::survey_path(options),
@@ -295,7 +293,6 @@ pub fn run(store: Option<&Store>, options: &Options) -> Result<Report> {
 fn plan_source(source: Source, options: &Options) -> Vec<Planned> {
     match source {
         Source::Gsb => gsb::plan(options),
-        Source::Freecode => freecode::plan(options),
         Source::Freepi => freepi::plan(options),
         Source::Commandcode => commandcode::plan(options),
         Source::Agy => agy::plan(options),
@@ -783,40 +780,6 @@ mod tests {
     }
 
     #[test]
-    fn freecode_credentials_and_installation_are_imported() {
-        let fixture = Fixture::new();
-        fixture.write(
-            ".freecode-bridge/credentials.json",
-            r#"{
-                "clientID": "freecode-cli",
-                "dpopPrivJWK": "{\"kty\":\"EC\",\"crv\":\"P-256\"}",
-                "accessToken": "access",
-                "refreshToken": "refresh-marker",
-                "expiresAt": "2027-01-01T00:00:00Z"
-            }"#,
-        );
-        let installation = format!("h1_{}", "a".repeat(64));
-        fixture.write(
-            ".freecode-bridge/installation.json",
-            &format!(r#"{{"id":"{installation}"}}"#),
-        );
-
-        run(
-            Some(&fixture.store),
-            &fixture.options(Some(Source::Freecode)),
-        )
-        .unwrap();
-        let accounts = fixture.store.load_accounts().unwrap();
-        assert_eq!(accounts.len(), 1);
-        assert_eq!(accounts[0].provider, "freecode");
-        assert_eq!(accounts[0].name, "default");
-        let credential = ob_freecode::FreecodeCredential::parse(&accounts[0].secret).unwrap();
-        assert_eq!(credential.refresh_token, "refresh-marker");
-        let row = fixture.accounts().pop().unwrap();
-        assert_eq!(row.meta["installation"], installation);
-    }
-
-    #[test]
     fn commandcode_imports_auth_and_cpa_files_once() {
         let fixture = Fixture::new();
         let key = "user_key_ONE";
@@ -1017,17 +980,17 @@ mod tests {
             r#"{"email":"alpha@example.com","cookies":"SID=one"}"#,
         );
         fixture.write(
-            ".freecode-bridge/credentials.json",
-            r#"{"dpopPrivJWK":"jwk","refreshToken":"refresh"}"#,
+            ".commandcode/auth.json",
+            r#"{"COMMANDCODE_API_KEY":"user_key_ONE"}"#,
         );
         run(
             Some(&fixture.store),
-            &fixture.options(Some(Source::Freecode)),
+            &fixture.options(Some(Source::Commandcode)),
         )
         .unwrap();
         let rows = fixture.accounts();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].provider, "freecode");
+        assert_eq!(rows[0].provider, "commandcode");
     }
 
     #[test]

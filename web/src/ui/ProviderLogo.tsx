@@ -1,6 +1,5 @@
 import antigravityLogo from "../assets/logos/antigravity.png";
 import commandcodeLogo from "../assets/logos/commandcode.png";
-import freecodeLogo from "../assets/logos/freecode.png";
 import freepiLogo from "../assets/logos/freepi.png";
 import geminiLogo from "../assets/logos/gemini.png";
 import kiloLogo from "../assets/logos/kilo.png";
@@ -16,7 +15,6 @@ const FRAMED_LOGO: Record<string, { src: string; insetClass: string }> = {
 
 const FULL_LOGO: Record<string, string> = {
   freepi: freepiLogo,
-  freecode: freecodeLogo,
 };
 
 /** Brand tile matching Pairdraw v2 logos, with ProviderAvatar templates/uploads/initials for custom or profiled providers. */

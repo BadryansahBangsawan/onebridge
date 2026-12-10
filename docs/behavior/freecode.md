@@ -1,5 +1,7 @@
 # freecode provider behaviour
 
+> **Removed in v0.1.23 (2026-12-10).** The owner removed FreeCode: the upstream refused inference from bbserver's IP (403 `device_verification_required`, 0 of 3 requests in 3 days succeeded), and the home-IP tunnel it needed is retired. The crate, import source, dashboard entries and the `freecode` row of `ONEBRIDGE_PROVIDERS` are gone; migration `0012_remove_freecode.sql` deletes its configuration (accounts, models, aliases, provider instance, probes, egress, settings, prompts) and keeps request, event, usage and bench history. The rest of this file is history.
+
 Copied from `freecode-bridge` (Go, `remake-to-one-bridge/freecode-bridge`) into `crates/providers/freecode`. Each row names the old bridge source and the test that pins it.
 
 | Quirk implemented | Source | Test that pins it |

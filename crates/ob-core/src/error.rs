@@ -566,7 +566,7 @@ mod tests {
         }
 
         // Normal long URLs without secret segments stay readable for diagnosis.
-        let url = "POST https://api.freecode.sh/api/workspace/inference/v1/messages failed";
+        let url = "POST https://api.example.com/api/workspace/inference/v1/messages failed";
         assert_eq!(redact_message(url, 300), url);
     }
 

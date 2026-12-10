@@ -37,14 +37,7 @@ pub mod egress;
 const LOGIN_INTERVAL_MS: u64 = 2000;
 /// Provider ids this build ships (`onebridge/src/serve.rs` builds them). `openai-compat` is a
 /// crate, not a lane, so it is not here.
-const BUILTIN_PROVIDER_IDS: [&str; 6] = [
-    "gemini",
-    "freecode",
-    "freepi",
-    "free",
-    "commandcode",
-    "antigravity",
-];
+const BUILTIN_PROVIDER_IDS: [&str; 5] = ["gemini", "freepi", "free", "commandcode", "antigravity"];
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The catalog sync and the model health sweep that follows it (PRD §5.6.2).
 const CATALOG_SYNC_EVERY: Duration = crate::health::HEALTH_WINDOW;
@@ -58,7 +51,7 @@ const POOL_ETA_HORIZON_MS: i64 = 3_600_000;
 /// FreePi ad impression for an account used in the last half hour (PRD §5.10).
 const FREEPI_AD_EVERY: Duration = Duration::from_secs(10 * 60);
 
-/// One provider the binary built from config. `kind` is the crate family (`freecode`,
+/// One provider the binary built from config. `kind` is the crate family (`gemini`,
 /// `freepi`, `commandcode`, …); the id may differ for openai-compat instances, but built-ins
 /// always use their kind.
 pub struct BuiltinProvider {
@@ -654,6 +647,9 @@ impl Surface {
         for entry in lock(&self.inner.instances).iter() {
             retain(&entry.provider);
         }
+        // Permits held by running streams, cooldowns, pins and pauses carry over; a fresh
+        // router would let a concurrency-1 account admit a second request at once.
+        router.inherit(&self.inner.router.load());
         router.set_accounts(accounts);
         for id in &live {
             router.set_catalog(id, self.inner.store.router_models(id)?);
@@ -1255,8 +1251,8 @@ impl Surface {
     ) -> Value {
         let mine: Vec<&AccountRow> = accounts.iter().filter(|row| row.provider == id).collect();
         // The free lane serves without an account row; its shared account still counts.
-        // A provider refreshes a passed access-token expiry on use (freecode and antigravity
-        // both refresh before the token lapses), so expiry alone is not a reason to drop it.
+        // A provider refreshes a passed access-token expiry on use (antigravity
+        // refreshes before the token lapses), so expiry alone is not a reason to drop it.
         // Per-model cooldowns do not count either: one cooling model leaves the account usable.
         let router = self.router();
         let blocked = |account: &AccountId| router.account_blocked(account);
@@ -2114,8 +2110,11 @@ impl Surface {
             .provider(&verify.provider)
             .ok_or_else(|| ApiError::invalid(format!("unknown provider `{}`", verify.provider)))?;
         let is_commandcode = verify.provider == "commandcode";
+        // A unique id per verification: two concurrent verifies must not share a provider's
+        // per-account state (Gemini's jar, its rotation gate), and a provider can tell a
+        // temporary account from a stored one by the `pending-` prefix.
         let account = Account {
-            id: AccountId("pending".to_string()),
+            id: AccountId(format!("pending-{}", uuid::Uuid::new_v4())),
             provider: verify.provider.clone(),
             name: verify.name.clone(),
             label: verify.label.clone(),
@@ -2132,8 +2131,8 @@ impl Surface {
         // asks an endpoint that answers 401 before body validation; the catalog then seeds
         // the initial selection so a dashboard-added key is usable at once.
         let checked = tokio::time::timeout(verify.timeout, async {
-            // Every provider gets its own credential proof first (FreePi /me, FreeCode
-            // funded-models, Command Code key check); the default is Ok for providers
+            // Every provider gets its own credential proof first (FreePi /me,
+            // Command Code key check); the default is Ok for providers
             // whose models call is the proof.
             provider.check_credential(&account).await?;
             if is_commandcode {
@@ -2149,8 +2148,11 @@ impl Surface {
                 "credential_rejected",
                 "the upstream did not answer in time",
             )
-        })?;
-        let models = checked.map_err(|error| {
+        });
+        // Asked on every outcome so the provider drops its temporary state; on success it is
+        // the credential to store (Gemini's `/app` may have rotated the pasted cookies).
+        let verified_secret = provider.verified_secret(&account);
+        let models = checked?.map_err(|error| {
             ApiError::new(
                 400,
                 "credential_rejected",
@@ -2182,7 +2184,7 @@ impl Surface {
             group: verify.group,
             plan: verify.plan,
             proxy_url: verify.proxy_url,
-            secret: verify.secret,
+            secret: verified_secret.unwrap_or(verify.secret),
             meta,
         })?;
         // Only the owner's explicit override is stored; a plan preset is derived at routing time

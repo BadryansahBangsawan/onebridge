@@ -14,7 +14,7 @@ const PROFILE: AutoProfile = {
   name: "auto/coding",
   required: { tools: true, vision: false, reasoning: false, min_context: 200000 },
   allow_providers: ["freepi", "gemini"],
-  deny_providers: ["freecode"],
+  deny_providers: ["commandcode"],
   weights: { success: 0.5, ttft: 0.3, bench: 0.2 },
   candidates: [{ model: "freepi/deepseek-v4.1-flash", score: 87.5 }],
   seed: true,
@@ -28,7 +28,7 @@ describe("auto profile form", () => {
       name: "auto/coding",
       required: { tools: true, vision: false, reasoning: false, min_context: 200000 },
       allow_providers: ["freepi", "gemini"],
-      deny_providers: ["freecode"],
+      deny_providers: ["commandcode"],
       weights: { success: 0.5, ttft: 0.3, bench: 0.2 },
     });
   });
@@ -38,12 +38,12 @@ describe("auto profile form", () => {
       ...emptyAutoForm(),
       name: "auto/fast",
       allow: " freepi, gemini, freepi ,, ",
-      deny: "freecode, gemini",
+      deny: "commandcode, gemini",
       wSuccess: "1",
     };
     const body = toAutoProfileBody(form);
     expect(body.allow_providers).toEqual(["freepi", "gemini"]);
-    expect(body.deny_providers).toEqual(["freecode", "gemini"]);
+    expect(body.deny_providers).toEqual(["commandcode", "gemini"]);
   });
 
   it("rejects a duplicate name when creating but allows keeping its own name", () => {

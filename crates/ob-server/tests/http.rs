@@ -619,7 +619,7 @@ impl ImportRunner for FakeImport {
     async fn sources(&self) -> Result<Value, String> {
         Ok(json!({"sources": [
             {"id": "gsb", "path": "/tmp/gsb", "found": true, "accounts": 2},
-            {"id": "freecode", "path": "/tmp/freecode", "found": false, "accounts": 0},
+            {"id": "freepi", "path": "/tmp/freepi", "found": false, "accounts": 0},
         ]}))
     }
 
@@ -6184,20 +6184,18 @@ async fn patching_account_priority_is_accepted_and_stored() {
     assert_eq!(account["priority"], 7, "{account}");
 }
 
-/// v0.1.21 feature 2: the seeded alias `deepseek-4.1-flash-10-17 -> free` (migration 0003)
-/// must not rewrite an id FreeCode advertises in its own catalog; the provider maps it to
-/// its upstream id itself. Before the fix the admin test resolved it to `freecode/free`,
-/// which the catalog hides, and failed with "model `free` is not in the provider catalog".
+/// v0.1.21 feature 2: a seeded model alias (migration 0003 `gemini-auto ->
+/// gemini-adapts-to-your-needs`) must not rewrite an id the provider advertises in its own
+/// catalog; the provider maps it to its upstream id itself. Before the fix the admin test
+/// resolved it to the alias target, which the catalog hides, and failed with "model ... is
+/// not in the provider catalog".
 #[tokio::test]
-async fn model_test_of_an_advertised_freecode_alias_reaches_the_provider() {
-    let provider = Arc::new(TestProvider::with_model(
-        "freecode",
-        "deepseek-4.1-flash-10-17",
-    ));
+async fn model_test_of_an_advertised_alias_reaches_the_provider() {
+    let provider = Arc::new(TestProvider::with_model("gemini", "gemini-auto"));
     let harness = build_harness(
         provider.clone(),
         HarnessOptions {
-            accounts: vec![account("freecode", "a", 0, None)],
+            accounts: vec![account("gemini", "a", 0, None)],
             ..HarnessOptions::default()
         },
     )
@@ -6206,7 +6204,7 @@ async fn model_test_of_an_advertised_freecode_alias_reaches_the_provider() {
         &harness,
         Method::POST,
         "/api/admin/models/test",
-        Some(&json!({"model": "freecode/deepseek-4.1-flash-10-17"})),
+        Some(&json!({"model": "gemini/gemini-auto"})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
@@ -6216,32 +6214,26 @@ async fn model_test_of_an_advertised_freecode_alias_reaches_the_provider() {
             .last_request()
             .expect("the provider was called")
             .model,
-        "deepseek-4.1-flash-10-17"
+        "gemini-auto"
     );
 }
 
-/// The same FreeCode id must work in every spelling, also in strict mode where the router
+/// The same advertised id must work in every spelling, also in strict mode where the router
 /// refuses ids the catalog does not list: bare and prefixed on `/v1` (chat and admin test)
-/// and on `/p/freecode/v1`. The seeded alias pointed the bare id at the hidden `free`.
+/// and on `/p/gemini/v1`. The seeded alias pointed the bare id at its hidden target.
 #[tokio::test]
-async fn an_advertised_freecode_alias_works_bare_prefixed_and_per_provider_in_strict_mode() {
-    let provider = Arc::new(TestProvider::with_model(
-        "freecode",
-        "deepseek-4.1-flash-10-17",
-    ));
+async fn an_advertised_alias_works_bare_prefixed_and_per_provider_in_strict_mode() {
+    let provider = Arc::new(TestProvider::with_model("gemini", "gemini-auto"));
     let harness = build_harness(
         provider.clone(),
         HarnessOptions {
-            accounts: vec![account("freecode", "a", 0, None)],
-            settings: vec![("provider.freecode.mode", json!("strict"))],
+            accounts: vec![account("gemini", "a", 0, None)],
+            settings: vec![("provider.gemini.mode", json!("strict"))],
             ..HarnessOptions::default()
         },
     )
     .await;
-    for model in [
-        "deepseek-4.1-flash-10-17",
-        "freecode/deepseek-4.1-flash-10-17",
-    ] {
+    for model in ["gemini-auto", "gemini/gemini-auto"] {
         let (status, value) = admin_call(
             &harness,
             Method::POST,
@@ -6255,24 +6247,21 @@ async fn an_advertised_freecode_alias_works_bare_prefixed_and_per_provider_in_st
         assert_eq!(status, StatusCode::OK, "{model}: {body}");
         assert_eq!(
             provider.last_request().unwrap().model,
-            "deepseek-4.1-flash-10-17",
+            "gemini-auto",
             "{model}"
         );
     }
     let req = authorized(
         json_request(
             Method::POST,
-            "/p/freecode/v1/chat/completions",
-            &chat_body("deepseek-4.1-flash-10-17", false, false),
+            "/p/gemini/v1/chat/completions",
+            &chat_body("gemini-auto", false, false),
         ),
         &harness.token,
     );
     let (status, _, body) = call(&harness.router, req).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(
-        provider.last_request().unwrap().model,
-        "deepseek-4.1-flash-10-17"
-    );
+    assert_eq!(provider.last_request().unwrap().model, "gemini-auto");
 }
 
 #[tokio::test]
