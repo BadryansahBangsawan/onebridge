@@ -9497,3 +9497,334 @@ async fn a_model_list_never_refreshes_a_google_account_catalog() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(catalog_polls(&provider), before);
 }
+
+/// Spec `provider-merge.md` §3: an upstream that was one provider per key becomes one
+/// provider with one account per key, while every old model name keeps routing.
+#[tokio::test]
+async fn merging_custom_providers_keeps_old_names_keys_and_routing() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", "/v1/models", 200)
+            .header("content-type", "application/json")
+            .chunk(r#"{"data":[{"id":"seek-free"}]}"#, 0),
+        Fixture::new("POST", "/v1/chat/completions", 200)
+            .header("content-type", "application/json")
+            .chunk(
+                r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let harness = build_harness(
+        Arc::new(TestProvider::with_model("fake", "model")),
+        HarnessOptions {
+            instance_factory: Some(Arc::new(RealFactory)),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let source_ids = ["fp1", "fp2", "fp3", "fp4"];
+    for (index, id) in source_ids.iter().enumerate() {
+        let (status, value) = admin_call(
+            &harness,
+            Method::POST,
+            "/api/admin/providers",
+            Some(&json!({
+                "id": id,
+                "display": format!("pengujilabs{index}@gmail.com"),
+                "base_url": upstream.base_url(),
+                "auth": "bearer",
+                "secret": format!("key-{index}"),
+                "model_source": "static",
+                "models": ["seek-free"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        assert_eq!(value["base_url"], json!(upstream.base_url()), "{value}");
+    }
+    sweep(&harness).await;
+
+    // A provider of its own at the same URL: its id is taken, so a merge cannot use it.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers",
+        Some(&json!({
+            "id": "solo",
+            "base_url": upstream.base_url(),
+            "auth": "bearer",
+            "model_source": "static",
+            "models": ["seek-free"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+
+    // An account already under a source moves to the target with it.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "fp3", "name": "extra", "secret": "extra-key"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+
+    // References that name a source: a key, a combo and an auto profile.
+    let (status, created) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/keys",
+        Some(&json!({
+            "name": "limited",
+            "scopes": [{"kind": "pool"}],
+            "allowed_models": ["fp1/*"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let limited = created["token"].as_str().unwrap().to_string();
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/combos/fast",
+        Some(&json!({"mode": "fallback", "steps": ["fp2/seek-free"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, profile) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/auto-profiles/auto%2Fmerged",
+        Some(&json!({"allow_providers": ["fp3"], "weights": {"success": 1.0}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+
+    // Errors: one source, a different URL, and an id another provider owns.
+    let (status, error) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers/merge",
+        Some(&json!({"id": "fpall", "sources": ["fp1"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers",
+        Some(&json!({
+            "id": "elsewhere",
+            "base_url": "http://127.0.0.1:1",
+            "auth": "bearer",
+            "model_source": "static",
+            "models": ["seek-free"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let (status, error) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers/merge",
+        Some(&json!({"id": "fpall", "sources": ["fp1", "elsewhere"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    let (status, error) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers/merge",
+        Some(&json!({"id": "solo", "sources": ["fp1", "fp2"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+
+    let merge_body = json!({
+        "id": "fpall",
+        "display": "freepi",
+        "sources": ["fp1", "fp2", "fp3", "fp4"],
+        "dry_run": true,
+    });
+    let (status, preview) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers/merge",
+        Some(&merge_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["id"], "fpall");
+    assert_eq!(preview["display"], "freepi");
+    assert_eq!(preview["base_url"], json!(upstream.base_url()));
+    assert_eq!(
+        preview["accounts"],
+        json!([
+            {"label": "pengujilabs0@gmail.com", "from": "fp1"},
+            {"label": "pengujilabs1@gmail.com", "from": "fp2"},
+            {"label": "pengujilabs2@gmail.com", "from": "fp3"},
+            {"label": "pengujilabs3@gmail.com", "from": "fp4"},
+            {"label": "extra", "from": "fp3"},
+        ]),
+        "{preview}"
+    );
+    assert_eq!(
+        preview["aliases"],
+        json!([
+            {"from": "fp1", "to": "fpall"},
+            {"from": "fp2", "to": "fpall"},
+            {"from": "fp3", "to": "fpall"},
+            {"from": "fp4", "to": "fpall"},
+        ]),
+        "{preview}"
+    );
+    assert_eq!(
+        preview["rewritten"],
+        json!({"keys": 1, "combos": 1, "auto_profiles": 1}),
+        "{preview}"
+    );
+    // A dry run writes nothing.
+    let (_, providers) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
+    let rows = providers.as_array().unwrap();
+    assert!(rows.iter().any(|row| row["id"] == "fp1"), "{providers}");
+    assert!(rows.iter().all(|row| row["id"] != "fpall"), "{providers}");
+
+    let mut real = merge_body.clone();
+    real["dry_run"] = json!(false);
+    let (status, merged) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers/merge",
+        Some(&real),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+    assert_eq!(merged, preview, "the real merge answers what it previewed");
+    let (_, providers) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
+    let rows = providers.as_array().unwrap();
+    let target = rows
+        .iter()
+        .find(|row| row["id"] == "fpall")
+        .unwrap_or_else(|| panic!("the target is listed: {providers}"));
+    assert_eq!(target["display"], "freepi");
+    assert_eq!(target["kind"], "openai-compat");
+    assert_eq!(target["base_url"], json!(upstream.base_url()));
+    for id in source_ids {
+        assert!(
+            rows.iter().all(|row| row["id"] != id),
+            "{id} is gone: {providers}"
+        );
+    }
+    assert!(
+        rows.iter()
+            .filter(|row| row["kind"] != "openai-compat")
+            .all(|row| row["base_url"].is_null()),
+        "built-ins answer base_url null: {providers}"
+    );
+
+    let (_, accounts) = admin_call(&harness, Method::GET, "/api/admin/accounts", None).await;
+    let under: Vec<&Value> = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["provider"] == "fpall")
+        .collect();
+    assert_eq!(under.len(), 5, "{accounts}");
+
+    // The rewritten references.
+    let (_, keys) = admin_call(&harness, Method::GET, "/api/admin/keys", None).await;
+    let key = keys
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "limited")
+        .unwrap_or_else(|| panic!("{keys}"));
+    assert_eq!(key["allowed_models"], json!(["fpall/*"]), "{key}");
+    let (_, combos) = admin_call(&harness, Method::GET, "/api/admin/combos", None).await;
+    let fast = combos
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "fast")
+        .unwrap_or_else(|| panic!("{combos}"));
+    assert_eq!(fast["steps"][0]["model"], "fpall/seek-free", "{fast}");
+    let (_, profiles) = admin_call(&harness, Method::GET, "/api/admin/auto-profiles", None).await;
+    let profile = profiles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "auto/merged")
+        .unwrap_or_else(|| panic!("{profiles}"));
+    assert_eq!(profile["allow_providers"], json!(["fpall"]), "{profile}");
+
+    // `<source>/<model>` still routes, through the prefix alias.
+    sweep(&harness).await;
+    let (status, _, body) = call(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/v1/chat/completions",
+                &chat_body("fp1/seek-free", false, false),
+            ),
+            &harness.token,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // A key limited to `<source>/*` now lists and calls `<id>/*`.
+    let listed = listed_ids_with(&harness, "/v1/models", &limited).await;
+    assert!(
+        listed.contains(&"fpall/seek-free".to_string()),
+        "{listed:?}"
+    );
+    let (status, _, body) = call(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/v1/chat/completions",
+                &chat_body("fpall/seek-free", false, false),
+            ),
+            &limited,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    // Every upstream call carries one of the moved account keys, never an instance key.
+    let auth: Vec<String> = upstream
+        .requests()
+        .iter()
+        .filter(|request| request.path.ends_with("/chat/completions"))
+        .filter_map(|request| request.headers.get("authorization").cloned())
+        .collect();
+    assert!(!auth.is_empty(), "no upstream call was made");
+    let keys = [
+        "Bearer key-0",
+        "Bearer key-1",
+        "Bearer key-2",
+        "Bearer key-3",
+        "Bearer extra-key",
+    ];
+    assert!(
+        auth.iter().all(|header| keys.contains(&header.as_str())),
+        "{auth:?}"
+    );
+}
+
+async fn listed_ids_with(harness: &Harness, path: &str, token: &str) -> Vec<String> {
+    let req = authorized(request(Method::GET, path), token);
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    value["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap().to_string())
+        .collect()
+}

@@ -337,6 +337,7 @@ fn build(ctx: Ctx) -> Router {
             "/api/admin/providers",
             get(admin::list_providers).post(admin::add_provider),
         )
+        .route("/api/admin/providers/merge", post(admin::merge_providers))
         .route(
             "/api/admin/providers/{id}",
             get(admin::get_provider)
