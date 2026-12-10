@@ -10093,3 +10093,181 @@ async fn merging_retargets_aliases_that_point_at_a_source() {
         .unwrap_or_else(|| panic!("{aliases}"));
     assert_eq!(foo["to"], "fpall/seek-free", "{foo}");
 }
+
+/// Review fixes 2: when the target is one of the sources, its own accounts neither move nor
+/// get created, and references that already name the target are not counted as rewrites.
+#[tokio::test]
+async fn merging_into_a_source_counts_only_real_changes() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", "/v1/models", 200)
+            .header("content-type", "application/json")
+            .chunk(r#"{"data":[{"id":"seek-free"}]}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let harness = build_harness(
+        Arc::new(TestProvider::with_model("fake", "model")),
+        HarnessOptions {
+            instance_factory: Some(Arc::new(RealFactory)),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    for (id, display, secret) in [("fp1", "first", "key-0"), ("fp2", "second", "key-1")] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::POST,
+            "/api/admin/providers",
+            Some(&json!({
+                "id": id,
+                "display": display,
+                "base_url": upstream.base_url(),
+                "auth": "bearer",
+                "secret": secret,
+                "model_source": "static",
+                "models": ["seek-free"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+    }
+    // The target already holds an account, and an alias already points at it.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "fp1", "name": "main", "secret": "main-key"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    for (from, to) in [("old", "fp1"), ("legacy", "fp2")] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::POST,
+            "/api/admin/aliases",
+            Some(&json!({"kind": "prefix", "from": from, "to": to})),
+        )
+        .await;
+        assert!(status.is_success(), "{value}");
+    }
+    // Rows that name only the target must not count either.
+    for body in
+        [json!({"name": "target-only", "scopes": [{"kind": "pool"}], "allowed_models": ["fp1/*"]})]
+    {
+        let (status, value) =
+            admin_call(&harness, Method::POST, "/api/admin/keys", Some(&body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+    }
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/combos/solo",
+        Some(&json!({"mode": "fallback", "steps": ["fp1/seek-free"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, profile) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/auto-profiles/auto%2Ftarget",
+        Some(&json!({"allow_providers": ["fp1"], "weights": {"success": 1.0}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+
+    // References that name both sources: only the fp2 half is a real rewrite.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/keys",
+        Some(&json!(
+            {
+            "name": "both",
+            "scopes": [{"kind": "pool"}],
+            "allowed_models": ["fp1/*", "fp2/*"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    let (status, _) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/combos/fast",
+        Some(&json!({
+            "mode": "fallback",
+            "steps": ["fp1/seek-free", "fp2/seek-free"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, profile) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/auto-profiles/auto%2Fmerged",
+        Some(&json!({"allow_providers": ["fp1", "fp2"], "weights": {"success": 1.0}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{profile}");
+
+    let body = json!({"id": "fp1", "sources": ["fp1", "fp2"], "dry_run": true});
+    let (status, preview) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers/merge",
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(
+        preview["accounts"],
+        json!([
+            {"label": "first", "from": "fp1"},
+            {"label": "second", "from": "fp2"},
+        ]),
+        "the target's own account is neither created nor moved: {preview}"
+    );
+    assert_eq!(
+        preview["rewritten"],
+        json!({"keys": 1, "combos": 1, "auto_profiles": 1, "aliases": 1}),
+        "only fp2's half changes: {preview}"
+    );
+
+    let mut real = body.clone();
+    real["dry_run"] = json!(false);
+    let (status, merged) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers/merge",
+        Some(&real),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+    assert_eq!(merged, preview);
+    let (_, accounts) = admin_call(&harness, Method::GET, "/api/admin/accounts", None).await;
+    let under: Vec<&Value> = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["provider"] == "fp1")
+        .collect();
+    assert_eq!(under.len(), 3, "{accounts}");
+    assert!(
+        under.iter().any(|row| row["name"] == "main"),
+        "the target's account is untouched: {accounts}"
+    );
+    let (_, aliases) = admin_call(&harness, Method::GET, "/api/admin/aliases", None).await;
+    let rows = aliases.as_array().unwrap();
+    let old = rows
+        .iter()
+        .find(|row| row["from"] == "old")
+        .unwrap_or_else(|| panic!("{aliases}"));
+    assert_eq!(
+        old["to"], "fp1",
+        "an alias already at the target is untouched: {old}"
+    );
+    let legacy = rows
+        .iter()
+        .find(|row| row["from"] == "legacy")
+        .unwrap_or_else(|| panic!("{aliases}"));
+    assert_eq!(legacy["to"], "fp1", "{legacy}");
+}
