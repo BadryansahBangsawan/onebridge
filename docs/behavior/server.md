@@ -280,3 +280,74 @@ Owner request 2026-12-10: model lists should update on their own, the way 9route
 ## Per-account keys on custom providers (v0.1.25)
 
 - `POST /api/admin/providers` no longer needs `secret` for `bearer` or `header` auth. With no instance key, each account on the instance calls the upstream with its own key (`ob-openai-compat` already fell back to the account secret), the way a 9router node holds several API keys. A blank or whitespace `secret` counts as none: stored as `""` it would win over the account's key and send no `Authorization` header. Test `http.rs::an_instance_without_its_own_key_calls_the_upstream_with_each_accounts_key`.
+
+## Dashboard self-update (v0.1.26)
+
+Spec `docs/specs/self-update.md`. Code `crates/ob-server/src/update.rs`, wired in `crates/onebridge/src/serve.rs`.
+
+- **Check.**
+  - The `update_check` job reads GitHub's latest release of `BadryansahBangsawan/onebridge` every 6 h, plus once 30 s after start (no token, 10 s timeout).
+  - Only a strictly newer semver counts. A failed check keeps the last good result and sets `check_error`.
+  - `GET /api/admin/update?refresh=1` forces a check, at most once per 60 s. The first newer version seen emits `update.available`.
+- **Install.** `POST /api/admin/update` `{"version":"x.y.z"}` answers 202 and works in the background:
+  1. Downloads the target's tarball and `SHA256SUMS` (256 MiB cap, 5 min per download) into `.onebridge-update/` next to the binary, and verifies the checksum before anything is written next to the binary.
+  2. Extracts with the system `tar` and checks that `onebridge.new --version` prints the release version.
+  3. Snapshots the database with `Store::backup`. The name is `backups/onebridge-YYYYMMDD.db`, so an update replaces that day's nightly snapshot.
+  4. Copies the binary to `onebridge.prev`, renames `onebridge.new` over it and writes the marker `~/.onebridge/update.json` (`from`, `to`, `attempts`). If the marker cannot be written, the swap is undone.
+  5. Shuts down gracefully and exits 75. systemd (`Restart=on-failure`) and launchd (`KeepAlive.SuccessfulExit=false`) start it again.
+
+  Any failure sets `state` to `failed` with `state_error`, leaves the running binary unchanged and emits `update.failed`.
+
+  A second POST while one runs gets 409 `update_in_progress`. A version other than the latest newer release gets 409 `update_not_available`.
+- **Rollback.**
+  - Each start of version `to` counts an attempt. A start that finds 3 attempts already made restores `onebridge.prev` and exits 75, so the new version gets 3 real tries.
+  - The version that reaches ready deletes the marker and emits `update.applied` (`from`, `to`) or `update.rolled_back`. In `update.rolled_back`, `from` is the version that failed and `to` the one that came back.
+  - A binary that crashes before its start check never counts and is never rolled back.
+  - The database snapshot is never restored automatically. To restore it by hand: stop the service, copy `~/.onebridge/backups/onebridge-YYYYMMDD.db` over `onebridge.db`, start it.
+- **When install is supported.** All of these must hold:
+  - it runs under systemd (`INVOCATION_ID`) or under launchd on macOS (parent pid 1);
+  - the target is `x86_64-unknown-linux-gnu` or `aarch64-apple-darwin`;
+  - the binary's folder is writable;
+  - `ONEBRIDGE_SELF_UPDATE` is not `false`.
+
+  Otherwise `install.supported` is `false`, with the reason, and `install.command` gives the `deploy/deploy.sh` line.
+- **bbserver.** `deploy/onebridge.service` gains `ReadWritePaths=/home/admin/apps/onebridge`. That folder holds `master.key` and `onebridge.env`, which the service can now write too. It also gains `StartLimitIntervalSec=60` and `StartLimitBurst=10`, so three failed starts plus the rollback stay within systemd's start limit. The unit change needs one copy plus `daemon-reload` on the next manual deploy.
+- **Not proven live.** The restart through systemd or launchd and a real GitHub download were not run in tests. The fake-GitHub tests cover everything up to the exit request.
+
+| Rule | Test |
+|---|---|
+| Only a strictly newer release counts | `update.rs::only_a_strictly_newer_release_counts`, `tests/update.rs::the_running_version_or_an_older_one_is_not_an_update` |
+| A failed check keeps the cached result; refresh is limited | `tests/update.rs::a_newer_release_is_reported_and_a_failed_check_keeps_it` |
+| A checksum mismatch leaves the binary unchanged | `tests/update.rs::a_checksum_mismatch_aborts_and_leaves_the_binary_unchanged` |
+| A swap keeps `.prev`, writes the marker and the snapshot, and asks for a restart | `tests/update.rs::an_install_swaps_the_binary_keeps_prev_writes_the_marker_and_asks_for_a_restart` |
+| Rollback after 3 starts that never reached ready; it is reported once ready | `update.rs::three_starts_that_never_reach_ready_bring_the_old_binary_back`, `tests/update.rs::a_rolled_back_start_that_reaches_ready_reports_the_rollback` |
+| One install at a time; only the latest newer version | `tests/update.rs::a_second_post_while_one_runs_gets_409`, `::only_the_latest_newer_release_can_be_installed` |
+| Unsupported outside a service manager, or with the switch off | `update.rs::install_needs_a_service_manager_a_target_a_writable_folder_and_the_switch`, `tests/update.rs::install_is_refused_outside_a_service_manager_and_with_the_switch_off`, `config.rs::self_update_is_on_unless_the_operator_turns_it_off` |
+
+## Merge custom providers (v0.1.26)
+
+Spec `docs/specs/provider-merge.md`.
+
+- **List.** `GET /api/admin/providers` entries carry `base_url`: the instance URL for `openai-compat`, `null` for every other kind.
+- **Validation.** `POST /api/admin/providers/merge` `{id, display?, sources[], dry_run?}` checks:
+  - 400 when there are fewer than 2 sources, a source is unknown or not `openai-compat`, or the sources differ in `base_url` (trailing `/` ignored) or auth kind;
+  - 409 `id_conflict` when `id` is a built-in, an instance that is not a source, or a configured or stored prefix alias. `fp` is the built-in alias for `freepi`, so `fp1`…`fp4` need another id, such as `fpall`.
+- **The merge.** `Store::merge_providers` does it in one write transaction:
+  - the target row takes the first source's settings, with no instance key;
+  - each source's instance key becomes an account, sealed as an account secret, labelled with the source's display name, with priorities in source order;
+  - existing source accounts move over, renamed if a name collides;
+  - `<source>/` is rewritten to `<id>/` in API keys' `allowed_models`, combo steps and auto-profile allow/deny lists;
+  - every source that disappears gets a prefix alias to `<id>`, so `fp1/<model>` keeps routing;
+  - `provider.<id>.strategy` and `.gates` are copied from the first source;
+  - the source rows are deleted.
+- **What does not move:** request history stays as recorded. A source's `provider.<source>.settings`, profile avatar and egress assignment rows do not move.
+- **After commit:** the instances are swapped, the router is rebuilt, the target's catalog is synced, and `provider.merged` is emitted. A dry run (`Store::merge_preview`) writes nothing and returns the same answer.
+- **Answer:** `{id, display, base_url, accounts[{label, from}], aliases[{from, to}], rewritten{keys, combos, auto_profiles}}`. The counts are rows changed.
+
+| Rule | Test |
+|---|---|
+| Errors, the dry run, the real merge, rewritten references, old names still routing, a limited key moving to the new id, and each moved key reaching the upstream | `http.rs::merging_custom_providers_keeps_old_names_keys_and_routing` |
+
+## Usage with refused requests (v0.1.26)
+
+A request refused before routing (for example 403 `model_not_allowed` from a key's `allowed_models`) is stored with `provider` NULL. Before v0.1.26, `usage_days_by_provider` read that column into a `String`, so `GET /api/admin/usage` answered 500 (`Invalid column type Null ... name: provider`) and the Usage page did not load. Rows whose provider is NULL or empty are now left out of the per-provider series, since they spent no provider tokens. Every other query over `requests` already coalesced the column. Test `http.rs::usage_skips_requests_without_a_provider` (500 on the old code).

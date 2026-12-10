@@ -29,3 +29,7 @@ Limits: `Mode::Strict` is enforced by the router, not the provider; `Retry-After
 - A frame whose `delta` (or, in a whole JSON answer, `message`) is JSON null or not an object counts as absent, so the other field is read (OFM `choice.delta ?? choice.message`). Tests `streaming.rs::a_null_or_scalar_delta_falls_back_to_message`, `::a_json_completion_with_a_null_message_falls_back_to_delta`.
 - Usage: held until `Done`; the last usage frame wins (above).
 - Overhead: the crate adds no upstream round trip; live numbers are in the README benchmark section.
+
+## One instance per upstream (v0.1.26)
+
+Instances created before v0.1.25 needed their key on the instance, so one upstream with four keys became four instances (`fp1`…`fp4`). `POST /api/admin/providers/merge` (`docs/behavior/server.md`, "Merge custom providers") folds instances with the same `base_url` and auth kind into one instance. Each old instance key becomes an account key, so the router fails over and rotates between them. `<old id>/<model>` keeps routing through a prefix alias. The dashboard groups such instances under their host, with a Merge button.
