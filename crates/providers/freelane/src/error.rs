@@ -34,15 +34,20 @@ pub(crate) fn map_upstream(status: u16, headers: &HeaderMap, body: &[u8]) -> Cha
     } else if status == 402 {
         Kind::Quota
     } else if status == 401 || status == 403 {
-        Kind::Auth
+        // No credential to expire: the lane's one shared account must stay usable. A 401/403
+        // that is not about the region means the model needs a paid key (as `map_kilo`).
+        Kind::BadRequest
     } else if matches!(status, 400 | 404 | 413 | 422) {
         Kind::BadRequest
     } else {
         Kind::Upstream
     };
 
+    let paid_auth = kind == Kind::BadRequest && matches!(status, 401 | 403);
     let code = if region {
         Some("region_unavailable".to_string())
+    } else if paid_auth {
+        Some("paid_model_auth_required".to_string())
     } else if lower.contains("freeusagelimiterror") {
         code.or_else(|| Some("free_usage_limit".to_string()))
     } else if status == 429 {
@@ -147,7 +152,9 @@ fn code_of(value: &Value) -> Option<String> {
                 node.get(*field)
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|code| !code.is_empty())
+                    // `"type":"error"` only says the body is an error; the nested
+                    // `error.type`/`error.code` names which one.
+                    .filter(|code| !code.is_empty() && !code.eq_ignore_ascii_case("error"))
                     .map(str::to_string)
             })
     })
@@ -353,5 +360,39 @@ mod tests {
             br#"{"error":{"type":"error","message":"slow down"}}"#,
         );
         assert_eq!(error.retry_after, Some(MAX_RETRY_AFTER));
+    }
+
+    /// The free lane has one shared account and no credential: an OpenCode 401/403 that is
+    /// not about the region means the model needs a paid key. As `Kind::Auth` it marked the
+    /// lane's only account expired until the next rebuild.
+    #[test]
+    fn an_opencode_401_or_403_is_a_paid_model_not_an_expired_account() {
+        for status in [401, 403] {
+            let error = map_upstream(
+                status,
+                &HeaderMap::new(),
+                br#"{"error":{"type":"AuthError","message":"api key required"}}"#,
+            );
+            assert_eq!(error.kind, Kind::BadRequest, "HTTP {status}");
+            assert_eq!(error.code.as_deref(), Some("paid_model_auth_required"));
+        }
+    }
+
+    /// Live free lane: the generic code `error` 8 times in three days. Anthropic-style bodies
+    /// say `"type":"error"` at the top and the real type inside `error`.
+    #[test]
+    fn the_nested_error_type_wins_over_a_generic_top_level_error() {
+        let error = map_upstream(
+            500,
+            &HeaderMap::new(),
+            br#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        );
+        assert_eq!(error.code.as_deref(), Some("overloaded_error"));
+
+        let error = map_stream_error(&serde_json::json!({
+            "type": "error",
+            "error": {"code": "server_error", "message": "boom"},
+        }));
+        assert_eq!(error.code.as_deref(), Some("server_error"));
     }
 }
