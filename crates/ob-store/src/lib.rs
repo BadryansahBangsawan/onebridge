@@ -2635,6 +2635,7 @@ impl Store {
 
     /// Tokens per day and provider, from the retained request rows (the daily rollup has no
     /// provider dimension, so history older than the request window is not covered here).
+    /// Rows with no provider (refused before routing) are skipped, not shown as a blank series.
     pub fn usage_days_by_provider(
         &self,
         days: u32,
@@ -2651,6 +2652,7 @@ impl Store {
                         COALESCE(SUM(tokens_in + tokens_out), 0)
                  FROM requests
                  WHERE date(ts / 1000 + ?1, 'unixepoch') >= date('now', ?2, ?3)
+                   AND COALESCE(provider, '') <> ''
                    AND (?4 IS NULL OR provider = ?4) AND (?5 IS NULL OR key_id = ?5)
                  GROUP BY day, provider ORDER BY day, provider",
             )?;

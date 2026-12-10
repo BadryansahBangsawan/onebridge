@@ -5709,6 +5709,36 @@ async fn usage_filters_by_key_and_reports_previous_period_and_performance() {
     assert_eq!(usage["totals"]["requests"], 5, "{usage}");
 }
 
+/// A request refused before routing (403 `model_not_allowed`) is logged with no provider.
+/// The per-provider series must skip it instead of failing on the NULL column.
+#[tokio::test]
+async fn usage_skips_requests_without_a_provider() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let now = now_ms();
+    let mut refused = fixed_request("refused", now, "some-model");
+    refused.provider = None;
+    refused.served_model = None;
+    refused.routed_model = None;
+    refused.status = 403;
+    refused.error_code = Some("model_not_allowed".to_string());
+    let mut patched = fixed_request("patched", now, "other-model");
+    patched.provider = Some(String::new());
+    assert!(harness.store.log_request(refused));
+    assert!(harness.store.log_request(patched));
+    wait_rows(&harness, 2).await;
+
+    let (status, usage) = admin_call(&harness, Method::GET, "/api/admin/usage?days=7", None).await;
+    assert_eq!(status, StatusCode::OK, "{usage}");
+    let daily = usage["daily_by_provider"].as_array().unwrap();
+    assert!(
+        daily
+            .iter()
+            .all(|row| !row["provider"].as_str().unwrap_or("").is_empty()),
+        "daily_by_provider = {daily:?}"
+    );
+}
+
 #[tokio::test]
 async fn provider_stats_include_uptime_and_the_antigravity_block() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
