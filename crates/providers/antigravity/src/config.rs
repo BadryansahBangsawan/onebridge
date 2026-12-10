@@ -45,7 +45,8 @@ pub struct AntigravityConfig {
     /// Egress the provider must use: `direct`, or a proxy URL (`socks5h://…`). Empty means the
     /// provider does not start (PRD §5.6.1 safeguard 5).
     pub egress: Option<String>,
-    /// `direct` is allowed on the Mac instance only.
+    /// `direct` is allowed on the Mac instance, or where the operator set
+    /// `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT`.
     pub allow_direct: bool,
     /// Delay between the two `onboardUser` attempts (12 s in 9router-go); tests use 0.
     pub onboard_delay_ms: u64,
@@ -167,12 +168,14 @@ impl AntigravityConfig {
         let egress = self.egress.as_deref().unwrap_or("").trim();
         if egress.is_empty() {
             return Err(
-                "ONEBRIDGE_EGRESS_ANTIGRAVITY is required (residential proxy or direct on the Mac)"
-                    .to_string(),
+                "ONEBRIDGE_EGRESS_ANTIGRAVITY is required (a proxy URL, or direct)".to_string(),
             );
         }
         if egress == "direct" && !self.allow_direct {
-            return Err("direct egress is only allowed on the Mac instance".to_string());
+            return Err(
+                "direct egress needs the Mac instance or ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT"
+                    .to_string(),
+            );
         }
         Ok(egress.to_string())
     }

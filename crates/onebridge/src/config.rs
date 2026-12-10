@@ -112,6 +112,7 @@ const SETTINGS_NEVER: &[&str] = &[
     "ONEBRIDGE_MASTER_KEY_FILE",
     "ONEBRIDGE_BROWSER_LOGIN",
     "ONEBRIDGE_PUBLIC_API",
+    "ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT",
     "ONEBRIDGE_CF_ACCESS_AUD",
     "ONEBRIDGE_CF_ACCESS_TEAM",
     "ONEBRIDGE_HOST",
@@ -158,6 +159,9 @@ pub struct Config {
     /// `/v1` and `/p/{provider}/v1` through the Cloudflare tunnel (ADR 0008); off unless the
     /// environment, CLI or `config.env` says so, never from a settings row.
     pub public_api: Value<bool>,
+    /// Antigravity may use `direct` egress off the Mac, from a datacenter IP (owner choice
+    /// 2026-12-10). Environment, CLI or `config.env` only; empty or unknown is off.
+    pub antigravity_allow_direct: Value<bool>,
 }
 
 impl Config {
@@ -246,6 +250,10 @@ impl Config {
         let public_api = parsed(layers, "ONEBRIDGE_PUBLIC_API", false, |s| {
             Ok(parse_bool(&s))
         })?;
+        let antigravity_allow_direct =
+            parsed(layers, "ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT", false, |s| {
+                Ok(parse_bool(&s))
+            })?;
 
         let config = Config {
             home: Value::new(home, home_origin(layers)),
@@ -267,6 +275,7 @@ impl Config {
             record_dir,
             browser_login,
             public_api,
+            antigravity_allow_direct,
         };
         config.validate()?;
         Ok(config)
@@ -822,6 +831,35 @@ NOT_A_SETTING
         )
         .unwrap();
         assert!(!unreadable.public_api.value);
+    }
+
+    /// Owner choice 2026-12-10: Antigravity on bbserver leaves from bbserver's own IP. Off the
+    /// Mac that is a datacenter IP (PRD decision 15 asked for a residential one), so it takes an
+    /// operator setting; a dashboard settings row cannot turn it on.
+    #[test]
+    fn direct_antigravity_egress_off_the_mac_needs_the_environment() {
+        let home = || PathBuf::from("/tmp/home");
+        let off = Config::from_layers(&layers(&[], &[], &[], &BTreeMap::new()), home()).unwrap();
+        assert!(!off.antigravity_allow_direct.value);
+
+        let on = Config::from_layers(
+            &layers(
+                &[],
+                &[],
+                &[("ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT", "true")],
+                &BTreeMap::new(),
+            ),
+            home(),
+        )
+        .unwrap();
+        assert!(on.antigravity_allow_direct.value);
+
+        let settings = BTreeMap::from([(
+            "ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT".to_string(),
+            "true".to_string(),
+        )]);
+        let from_settings = Config::from_layers(&layers(&[], &[], &[], &settings), home()).unwrap();
+        assert!(!from_settings.antigravity_allow_direct.value);
     }
 
     #[test]

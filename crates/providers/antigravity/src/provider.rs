@@ -222,7 +222,7 @@ impl AntigravityProvider {
         if chosen == "direct" && !self.config.allow_direct {
             return Err(ChatError::new(
                 Kind::BadRequest,
-                "Antigravity direct egress is only allowed on the Mac",
+                "Antigravity direct egress needs the Mac instance or ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT",
             )
             .with_code("egress_required"));
         }
