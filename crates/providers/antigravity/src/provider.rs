@@ -9,8 +9,8 @@ use std::{
 use async_trait::async_trait;
 use futures::StreamExt;
 use ob_core::{
-    Account, AccountId, AccountLease, ChatError, ChatEvent, ChatRequest, CredentialSink,
-    EventStream, Kind, Model, Provider, Quota,
+    Account, AccountId, AccountLease, ChatError, ChatRequest, CredentialSink, EventStream, Kind,
+    Model, Provider, Quota,
     http::{self, HttpOpts},
 };
 use serde_json::Value;
@@ -669,22 +669,17 @@ impl AntigravityProvider {
         translate::upstream_model(requested, effort)
     }
 
-    fn chat_url(&self, stream: bool) -> String {
-        if stream {
-            format!(
-                "{}/v1internal:streamGenerateContent?alt=sse",
-                self.config.chat_base
-            )
-        } else {
-            format!("{}/v1internal:generateContent", self.config.chat_base)
-        }
+    fn chat_url(&self) -> String {
+        format!(
+            "{}/v1internal:streamGenerateContent?alt=sse",
+            self.config.chat_base
+        )
     }
 
     fn request_headers(
         &self,
         request: reqwest::RequestBuilder,
         token: &str,
-        stream: bool,
     ) -> reqwest::RequestBuilder {
         request
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
@@ -692,14 +687,7 @@ impl AntigravityProvider {
             .header(reqwest::header::USER_AGENT, self.config.user_agent())
             .header("X-Client-Name", "antigravity")
             .header("X-Client-Version", &self.config.version)
-            .header(
-                reqwest::header::ACCEPT,
-                if stream {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                },
-            )
+            .header(reqwest::header::ACCEPT, "text/event-stream")
     }
 
     /// Sends one chat body and returns the 200 response, applying the two upstream retries:
@@ -711,7 +699,6 @@ impl AntigravityProvider {
         credential: &Credential,
         client: &reqwest::Client,
         body: &Value,
-        stream: bool,
     ) -> Result<reqwest::Response, ChatError> {
         let mut token = self.access_token(account, credential, client, None).await?;
         let mut current = body.clone();
@@ -720,11 +707,7 @@ impl AntigravityProvider {
         loop {
             self.gate(account)?;
             let request = self
-                .request_headers(
-                    client.post(self.chat_url(stream)).json(&current),
-                    &token,
-                    stream,
-                )
+                .request_headers(client.post(self.chat_url()).json(&current), &token)
                 .build()
                 .map_err(http::from_reqwest_error)?;
             let response =
@@ -759,11 +742,7 @@ impl AntigravityProvider {
                 let replaced = translate::replace_thought_signatures(&current);
                 self.gate(account)?;
                 let request = self
-                    .request_headers(
-                        client.post(self.chat_url(stream)).json(&replaced),
-                        &token,
-                        stream,
-                    )
+                    .request_headers(client.post(self.chat_url()).json(&replaced), &token)
                     .build()
                     .map_err(http::from_reqwest_error)?;
                 let retry = http::send_with_header_timeout(
@@ -884,13 +863,11 @@ impl Provider for AntigravityProvider {
                 .with_status(404));
             }
             let built = translate::build(&req, &upstream_model, &project, credential::now_ms());
-            let wants_stream = req
-                .extra
-                .get("stream")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            // Always the streaming RPC, also for a non-stream client (the server collects the
+            // stream): `generateContent` sends nothing until the whole answer exists, so a long
+            // answer ran into the router's first-byte budget and was cut.
             let response = match self
-                .send_chat(account, &credential, &client, &built.body, wants_stream)
+                .send_chat(account, &credential, &client, &built.body)
                 .await
             {
                 Ok(response) => response,
@@ -903,50 +880,15 @@ impl Provider for AntigravityProvider {
                     return Err(error);
                 }
             };
-
-            if wants_stream {
-                let raw = Box::pin(
-                    response
-                        .bytes_stream()
-                        .map(|chunk| chunk.map_err(http::from_reqwest_error)),
-                );
-                let bytes = http::with_idle_timeout(raw, self.config.http.idle_timeout);
-                let pumped: EventStream =
-                    Box::pin(stream::pump(bytes, upstream_model, built.tool_names));
-                return Ok(pumped);
-            }
-
-            let text = tokio::time::timeout(self.config.http.idle_timeout, response.text())
-                .await
-                .map_err(|_| ChatError::new(Kind::Upstream, "Antigravity answer body timed out"))?
-                .map_err(http::from_reqwest_error)?;
-            let mut value: Value = serde_json::from_str(&text)
-                .map_err(|_| ChatError::new(Kind::Upstream, "Antigravity answer is not JSON"))?;
-            if let Some(inner) = value.get("response").cloned() {
-                value = inner;
-            }
-            if value.get("error").is_some() {
-                let status = value
-                    .pointer("/error/code")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(500) as u16;
-                let error_json = value.to_string();
-                return Err(error::from_upstream(status, error_json.as_bytes()));
-            }
-            let mut events = vec![ChatEvent::Start {
-                served_model: upstream_model,
-            }];
-            events.extend(stream::events_from_response(&value, &built.tool_names));
-            if !events
-                .iter()
-                .any(|event| matches!(event, ChatEvent::Done(_)))
-            {
-                return Err(ChatError::new(
-                    Kind::Upstream,
-                    "Antigravity answered without a candidate",
-                ));
-            }
-            Ok(stream::from_events(events))
+            let raw = Box::pin(
+                response
+                    .bytes_stream()
+                    .map(|chunk| chunk.map_err(http::from_reqwest_error)),
+            );
+            let bytes = http::with_idle_timeout(raw, self.config.http.idle_timeout);
+            let pumped: EventStream =
+                Box::pin(stream::pump(bytes, upstream_model, built.tool_names));
+            Ok(pumped)
         }
         .await;
         self.watch(account, result)

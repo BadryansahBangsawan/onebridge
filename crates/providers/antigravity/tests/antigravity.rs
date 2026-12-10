@@ -12,7 +12,6 @@ use ob_core::{
 use serde_json::{Value, json};
 
 const STREAM: &str = "/v1internal:streamGenerateContent?alt=sse";
-const GENERATE: &str = "/v1internal:generateContent";
 
 fn sse(body: &str) -> String {
     body.to_string()
@@ -252,13 +251,12 @@ async fn reasoning_usage_and_finish_reason() {
     ));
 }
 
+/// A non-stream client still gets `streamGenerateContent` upstream (the server collects the
+/// stream into one answer). `generateContent` sends nothing until the whole answer exists, so
+/// a long non-stream answer ran into the router's first-byte budget and was cut.
 #[tokio::test]
-async fn non_stream_generate_content() {
-    let upstream =
-        ob_core::testkit::FakeUpstream::start(vec![Fixture::new("POST", GENERATE, 200).chunk(
-            std::fs::read_to_string("tests/fixtures/generate.json").unwrap(),
-            0,
-        )])
+async fn a_non_stream_client_uses_stream_generate_content() {
+    let upstream = ob_core::testkit::FakeUpstream::start(vec![stream_fixture()])
         .await
         .unwrap();
     let provider = make_provider(&upstream).await;
@@ -271,14 +269,24 @@ async fn non_stream_generate_content() {
             .unwrap(),
     )
     .await;
-    assert!(matches!(events[0], ChatEvent::Start { .. }));
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, ChatEvent::Delta(text) if text == "Non-stream answer"))
+    assert_eq!(upstream.requests()[0].path, STREAM);
+    assert_eq!(
+        upstream.requests()[0]
+            .headers
+            .get("accept")
+            .map(String::as_str),
+        Some("text/event-stream")
     );
+    assert!(matches!(events[0], ChatEvent::Start { .. }));
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            ChatEvent::Delta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "Hello world");
     assert!(matches!(events.last(), Some(ChatEvent::Done(_))));
-    assert_eq!(upstream.requests()[0].path, GENERATE);
 }
 
 #[tokio::test]
@@ -1058,10 +1066,12 @@ fn upstream_model_resolves_reasoning_tiers_and_parenthesized_suffixes() {
 #[tokio::test]
 async fn non_stream_handles_empty_parts_safety_block_and_reasoning_token_details() {
     let upstream = ob_core::testkit::FakeUpstream::start(vec![
-        Fixture::new("POST", GENERATE, 200).chunk(
-            r#"{"response":{"candidates":[{"finishReason":"PROHIBITED_CONTENT"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":0,"candidatesTokenDetails":[{"reasoningTokens":4}]}}}"#,
-            0,
-        ),
+        Fixture::new("POST", STREAM, 200)
+            .header("content-type", "text/event-stream")
+            .chunk(
+                sse("data: {\"response\":{\"candidates\":[{\"finishReason\":\"PROHIBITED_CONTENT\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":0,\"candidatesTokenDetails\":[{\"reasoningTokens\":4}]}}}\n\n"),
+                0,
+            ),
     ])
     .await
     .unwrap();
@@ -2028,7 +2038,9 @@ async fn quota_429_with_reset_metadata_skips_fold_retry_and_maps_to_quota() {
 async fn wrapped_non_stream_error_preserves_structured_classification() {
     let body = r#"{"response":{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com","metadata":{"appeal_url":"https://forms.gle/wrapped-tok"}}]}}}"#;
     let upstream = ob_core::testkit::FakeUpstream::start(vec![
-        Fixture::new("POST", GENERATE, 200).chunk(body, 0),
+        Fixture::new("POST", STREAM, 200)
+            .header("content-type", "text/event-stream")
+            .chunk(format!("data: {body}\n\n"), 0),
     ])
     .await
     .unwrap();
@@ -2036,11 +2048,18 @@ async fn wrapped_non_stream_error_preserves_structured_classification() {
     let mut req = chat_request("m");
     req.extra.insert("stream".into(), json!(false));
 
-    let err = provider
+    // Non-stream clients are served from the stream: the error is its first item.
+    let mut stream = provider
         .chat(&make_account(&credential("tok", 3_600_000)), req)
         .await
-        .err()
-        .expect("wrapped error must fail");
+        .expect("the stream opens");
+    let err = loop {
+        match stream.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(_)) => continue,
+            None => panic!("wrapped error must fail"),
+        }
+    };
     assert_eq!(err.kind, Kind::Banned);
     assert_eq!(
         err.code.as_deref(),
