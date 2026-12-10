@@ -46,7 +46,6 @@ function makeProvider(id: string, kind = id, display = id): Provider {
 }
 
 const DEFAULT_PROVIDERS: Provider[] = [
-  makeProvider("freecode", "freecode", "FreeCode"),
   makeProvider("freepi", "freepi", "FreePi"),
   makeProvider("commandcode", "commandcode", "Command Code"),
   makeProvider("gemini", "gemini", "Gemini"),
@@ -173,7 +172,7 @@ describe("AddAccountDialog", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1), { timeout: 2000 });
   });
 
-  it("shows freecode device_code and preserves user input with a clear message on failure", async () => {
+  it("shows FreePi device_code and preserves user input with a clear message on failure", async () => {
     let pollCount = 0;
     vi.stubGlobal(
       "fetch",
@@ -182,10 +181,10 @@ describe("AddAccountDialog", () => {
         if (path === "/api/admin/login/start" && init?.method === "POST") {
           return jsonReply(200, {
             id: "fc-1",
-            provider: "freecode",
+            provider: "freepi",
             flow: "device_code",
             user_code: "BRAW2EDC",
-            verification_url: "https://freecode.sh/activate?user_code=BRAW2EDC",
+            verification_url: "https://github.com/login/device?user_code=BRAW2EDC",
             confirm_code: null,
             connect_url: null,
             message: null,
@@ -207,14 +206,14 @@ describe("AddAccountDialog", () => {
     );
 
     renderDialog();
-    fireEvent.click(screen.getByRole("button", { name: "freecode" }));
+    fireEvent.click(screen.getByRole("button", { name: "FreePi" }));
     fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "fc-work" } });
     fireEvent.change(screen.getByLabelText(/^Group/i), { target: { value: "team" } });
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to FreeCode" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to FreePi" }));
 
     await waitFor(() => expect(screen.getByText("BRAW2EDC")).toBeTruthy());
     expect(screen.getByRole("link", { name: /Open verification page/i }).getAttribute("href")).toBe(
-      "https://freecode.sh/activate?user_code=BRAW2EDC",
+      "https://github.com/login/device?user_code=BRAW2EDC",
     );
 
     await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/Access denied by user/), {
@@ -374,10 +373,10 @@ describe("AddAccountDialog", () => {
         if (path === "/api/admin/login/start" && init?.method === "POST") {
           return jsonReply(200, {
             id: "fc-exp",
-            provider: "freecode",
+            provider: "freepi",
             flow: "device_code",
             user_code: "EXPIRE01",
-            verification_url: "https://freecode.sh/activate?user_code=EXPIRE01",
+            verification_url: "https://github.com/login/device?user_code=EXPIRE01",
             expires_at_ms: Date.now() + 60_000,
             interval_ms: 500,
           });
@@ -390,9 +389,9 @@ describe("AddAccountDialog", () => {
     );
 
     renderDialog();
-    fireEvent.click(screen.getByRole("button", { name: "freecode" }));
+    fireEvent.click(screen.getByRole("button", { name: "FreePi" }));
     fireEvent.change(screen.getByLabelText(/Account name/i), { target: { value: "fc-exp-name" } });
-    fireEvent.click(screen.getByRole("button", { name: "Sign in to FreeCode" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign in to FreePi" }));
 
     await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/This attempt expired/i));
     expect((screen.getByLabelText(/Account name/i) as HTMLInputElement).value).toBe("fc-exp-name");
@@ -766,11 +765,11 @@ describe("AddAccountDialog", () => {
   it("uses API key only for an openai-compat instance even when its id collides with a built-in login-flow name", async () => {
     const customProviders: Provider[] = [
       makeProvider("gemini", "gemini", "Gemini"),
-      makeProvider("freecode", "openai-compat", "Custom Proxy"),
+      makeProvider("freepi", "openai-compat", "Custom Proxy"),
     ];
     const expiredCustom: Account = {
       id: "acc-cust-1",
-      provider: "freecode",
+      provider: "freepi",
       name: "cust-main",
       label: "Custom",
       group: "",

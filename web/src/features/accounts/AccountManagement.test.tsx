@@ -423,14 +423,14 @@ describe("AccountCard", () => {
     const now = 1_700_000_000_000;
     const onRelogin = vi.fn();
     const expiredFc: Account = {
-      ...makeAccount("a-fc", "fc-main", "freecode"),
+      ...makeAccount("a-fc", "fc-main", "freepi"),
       status: "expired",
       status_reason: "",
     };
     const { rerender } = render(
       <AccountCard
         account={expiredFc}
-        providerKind="freecode"
+        providerKind="freepi"
         selected={false}
         onSelect={() => {}}
         onManage={() => {}}
@@ -444,7 +444,7 @@ describe("AccountCard", () => {
     fireEvent.click(screen.getByRole("button", { name: "Re-login" }));
     expect(onRelogin).toHaveBeenCalledTimes(1);
 
-    // Custom openai-compat whose provider id happens to be "freecode" must never get Re-login.
+    // Custom openai-compat whose provider id happens to be "freepi" must never get Re-login.
     rerender(
       <AccountCard
         account={expiredFc}
@@ -513,7 +513,7 @@ describe("AccountCard", () => {
 
     const onResume = vi.fn();
     const pausedAcc: Account = {
-      ...makeAccount("a-paused", "PausedOne", "freecode"),
+      ...makeAccount("a-paused", "PausedOne", "freepi"),
       status: "paused",
       status_reason: "",
     };
@@ -725,12 +725,12 @@ describe("AccountsPage", () => {
       "fetch",
       vi.fn(async (path: string, init?: RequestInit) => {
         if (path === "/api/admin/accounts") {
-          return jsonReply(200, [{ ...makeAccount("a-p", "PausedFC", "freecode"), status: "paused" }]);
+          return jsonReply(200, [{ ...makeAccount("a-p", "PausedFC", "freepi"), status: "paused" }]);
         }
         if (path === "/api/admin/providers") return jsonReply(200, []);
         if (path === "/api/admin/accounts/a-p" && init?.method === "PATCH") {
           patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
-          return jsonReply(200, { ...makeAccount("a-p", "PausedFC", "freecode"), status: "active" });
+          return jsonReply(200, { ...makeAccount("a-p", "PausedFC", "freepi"), status: "active" });
         }
         return jsonReply(404);
       }),
@@ -754,17 +754,17 @@ describe("AccountsPage", () => {
     await waitFor(() => expect(patchBody).toEqual({ status: "active" }));
   });
 
-  it("maps account provider id to provider kind on AccountsPage so an openai-compat instance named freecode never gets Log in", async () => {
+  it("maps account provider id to provider kind on AccountsPage so an openai-compat instance named freepi never gets Log in", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (path: string) => {
         if (path === "/api/admin/accounts") {
-          return jsonReply(200, [{ ...makeAccount("a-cust", "CustomFC", "freecode"), status: "expired" }]);
+          return jsonReply(200, [{ ...makeAccount("a-cust", "CustomFC", "freepi"), status: "expired" }]);
         }
         if (path === "/api/admin/providers") {
           return jsonReply(200, [
             {
-              id: "freecode",
+              id: "freepi",
               kind: "openai-compat",
               display: "Custom Proxy",
               enabled: true,
@@ -774,7 +774,7 @@ describe("AccountsPage", () => {
               accounts_disabled: 0,
               accounts_total: 1,
               models: 1,
-              endpoint: "/p/freecode/v1",
+              endpoint: "/p/freepi/v1",
               strategy: "rotate",
               gates: { rpm: 0, concurrency: 2, queue_wait_ms: 30000, min_interval_ms: 0 },
               settings: {},
