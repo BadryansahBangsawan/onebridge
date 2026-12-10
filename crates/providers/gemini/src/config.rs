@@ -31,6 +31,9 @@ pub struct GeminiConfig {
     pub bootstrap_ttl: Duration,
     /// gsb caches the model catalog for 10 minutes (`client.go:41`).
     pub catalog_ttl: Duration,
+    /// How often the warm job runs. It renews a token or catalog once its age passes the TTL
+    /// minus two of these intervals, so a request never finds either expired.
+    pub warm_every: Duration,
     pub header_timeout: Duration,
     pub idle_timeout: Duration,
     /// gsb's no-frame watchdog for a StreamGenerate that never yields a candidate.
@@ -69,6 +72,7 @@ impl Default for GeminiConfig {
             locale: "en".to_string(),
             bootstrap_ttl: Duration::from_secs(20 * 60),
             catalog_ttl: Duration::from_secs(10 * 60),
+            warm_every: Duration::from_secs(5 * 60),
             header_timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(120),
             no_frame_timeout: Duration::from_secs(180),

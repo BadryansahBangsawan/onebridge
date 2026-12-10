@@ -280,6 +280,9 @@ async fn the_warm_job_refreshes_a_stale_catalog_and_a_fresh_one_costs_nothing() 
         rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
         rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
         catalog_ttl: Duration::from_millis(50),
+        // The warm job renews two ticks ahead of expiry; a tick scaled to this TTL keeps a
+        // fresh cache fresh for the job.
+        warm_every: Duration::from_millis(5),
         initial_req_id: Some(100_000),
         ..Default::default()
     };
@@ -442,6 +445,9 @@ async fn the_warm_job_reuses_a_catalog_refreshed_while_it_waited_for_the_lock() 
         rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
         rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
         catalog_ttl: Duration::from_millis(50),
+        // The warm job renews two ticks ahead of expiry; a tick scaled to this TTL keeps a
+        // fresh cache fresh for the job.
+        warm_every: Duration::from_millis(5),
         initial_req_id: Some(100_000),
         ..Default::default()
     };
@@ -2609,4 +2615,68 @@ async fn a_slow_credential_save_does_not_delay_the_stream() {
     let saves = sink.wait_for(1).await;
     assert_eq!(saves.len(), 1, "the renewed jar is still saved");
     assert!(saves[0].1.contains("__Secure-1PSIDTS=renewed"));
+}
+
+/// Live `prepared_ms` p95 568 ms: the warm job refreshed only entries already expired, and
+/// only for accounts that already had state, so the first request after expiry or after a
+/// restart paid `/app` and the catalog inline. It now renews ahead (age past TTL minus two
+/// ticks) and warms every routed account, without ever sending a turn.
+#[tokio::test]
+async fn the_warm_job_renews_tokens_before_expiry() {
+    let upstream = FakeUpstream::start(vec![app_fixture(), models_fixture_at(200_000)])
+        .await
+        .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        bootstrap_ttl: Duration::from_millis(400),
+        warm_every: Duration::from_millis(100),
+        initial_req_id: Some(100_000),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let used = account_with("acct-used", cookie_for("used"));
+    let fresh_restart = account_with("acct-restart", cookie_for("restart"));
+    provider.models(&used).await.unwrap();
+    provider.retain_accounts(&[used.clone(), fresh_restart.clone()]);
+    // Still valid for a chat (250 ms < 400 ms), but inside the two-tick lead (> 200 ms).
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_warm")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
+
+    let app_cookies = cookies_sent_to(&upstream, "/app");
+    assert_eq!(
+        app_cookies
+            .iter()
+            .filter(|cookie| cookie.contains("v-used-"))
+            .count(),
+        2,
+        "the used account's token is renewed before it expires"
+    );
+    assert_eq!(
+        app_cookies
+            .iter()
+            .filter(|cookie| cookie.contains("v-restart-"))
+            .count(),
+        1,
+        "an account with no state yet is warmed too"
+    );
+    assert_eq!(
+        cookies_sent_to(&upstream, "rpcids=otAQ7b")
+            .iter()
+            .filter(|cookie| cookie.contains("v-restart-"))
+            .count(),
+        1,
+        "its catalog is warmed as well"
+    );
+    assert_eq!(count_requests(&upstream, "StreamGenerate"), 0);
 }
