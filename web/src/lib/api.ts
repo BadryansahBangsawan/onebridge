@@ -103,6 +103,40 @@ export interface Provider {
   /** 24-hour request stats (excluding benchmark traffic). */
   stats_24h?: ProviderStats24h;
   profile?: ProviderProfile;
+  /** Upstream base URL for `openai-compat` providers; null for built-in providers. */
+  base_url?: string | null;
+}
+
+export interface MergeProvidersBody {
+  id: string;
+  display?: string;
+  sources: string[];
+  dry_run?: boolean;
+}
+
+export interface MergeAccountPreview {
+  label: string;
+  from: string;
+}
+
+export interface MergeAliasPreview {
+  from: string;
+  to: string;
+}
+
+export interface MergeRewrittenCounts {
+  keys: number;
+  combos: number;
+  auto_profiles: number;
+}
+
+export interface MergeProvidersResponse {
+  id: string;
+  display: string;
+  base_url: string;
+  accounts: MergeAccountPreview[];
+  aliases: MergeAliasPreview[];
+  rewritten: MergeRewrittenCounts;
 }
 
 export interface NewProvider {
@@ -873,6 +907,8 @@ export const api = {
       request<TestResult>("POST", `/api/admin/providers/${enc(id)}/test`, model ? { model } : {}),
     testAll: (providers?: string[]) =>
       request<TestAllResponse>("POST", "/api/admin/test-all", providers ? { providers } : {}),
+    merge: (body: MergeProvidersBody) =>
+      request<MergeProvidersResponse>("POST", "/api/admin/providers/merge", body),
   },
   accounts: {
     list: (filters: AccountFilters = {}) =>

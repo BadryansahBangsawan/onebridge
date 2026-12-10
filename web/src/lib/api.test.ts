@@ -355,4 +355,43 @@ describe("api", () => {
       }),
     ]);
   });
+
+  it("posts dry-run and real provider merge requests", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
+      reply(200, {
+        id: "fp",
+        display: "freepi",
+        base_url: "https://inference.freepi.ai/v1",
+        accounts: [],
+        aliases: [],
+        rewritten: { keys: 0, combos: 0, auto_profiles: 0 },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.providers.merge({
+      id: "fp",
+      display: "freepi",
+      sources: ["fp1", "fp2"],
+      dry_run: true,
+    });
+    expect(fetchMock.mock.calls[0]).toEqual([
+      "/api/admin/providers/merge",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ id: "fp", display: "freepi", sources: ["fp1", "fp2"], dry_run: true }),
+      }),
+    ]);
+
+    await api.providers.merge({
+      id: "freepi-pool",
+      display: "freepi",
+      sources: ["fp1", "fp2"],
+    });
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      id: "freepi-pool",
+      display: "freepi",
+      sources: ["fp1", "fp2"],
+    });
+  });
 });
