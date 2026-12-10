@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, GitMerge, Loader2 } from "lucide-react";
+import { AlertTriangle, ArrowRight, GitMerge, Loader2 } from "lucide-react";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { api, type MergeProvidersResponse } from "../../lib/api";
 import { providerTitle } from "../../lib/entities";
@@ -9,8 +9,7 @@ import { Dialog } from "../../ui/Dialog";
 import { Field, TextInput } from "../../ui/Fields";
 import {
   classifyMergeError,
-  defaultTargetId,
-  firstHostLabel,
+  defaultMergeDefaults,
   type MergeErrorField,
   type ProviderGroup,
   validateMergeForm,
@@ -55,10 +54,12 @@ function MergeForm({
 }) {
   const qc = useQueryClient();
   const initialIds = group.providers.map((p) => p.id);
+  const initialDefaults = defaultMergeDefaults(group.providers, group.baseUrl);
   const [selectedIds, setSelectedIds] = useState<string[]>(initialIds);
-  const [id, setId] = useState<string>(() => defaultTargetId(initialIds, group.baseUrl));
+  const [id, setId] = useState<string>(initialDefaults.id);
   const [idTouched, setIdTouched] = useState(false);
-  const [display, setDisplay] = useState<string>(() => firstHostLabel(group.baseUrl));
+  const [display, setDisplay] = useState<string>(initialDefaults.display);
+  const [displayTouched, setDisplayTouched] = useState(false);
 
   const [preview, setPreview] = useState<MergeProvidersResponse | null>(null);
   const [previewError, setPreviewError] = useState<{ field: MergeErrorField; message: string } | null>(null);
@@ -154,8 +155,13 @@ function MergeForm({
       if (nextSet.has(sourceId)) nextSet.delete(sourceId);
       else nextSet.add(sourceId);
       const ordered = group.providers.map((p) => p.id).filter((pid) => nextSet.has(pid));
-      if (!idTouched && ordered.length >= 2) {
-        setId(defaultTargetId(ordered, group.baseUrl));
+      if (ordered.length >= 2) {
+        const nextDefaults = defaultMergeDefaults(
+          group.providers.filter((p) => nextSet.has(p.id)),
+          group.baseUrl,
+        );
+        if (!idTouched) setId(nextDefaults.id);
+        if (!displayTouched) setDisplay(nextDefaults.display);
       }
       return ordered;
     });
@@ -185,7 +191,7 @@ function MergeForm({
   return (
     <form id="merge-providers-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
       <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-        <Field label="Target id" error={idError} hint="Used as the model prefix, e.g. fp/*.">
+        <Field label="Target id" error={idError} hint={`Used as the model prefix: ${trimmedId || "<id>"}/*`}>
           {(ids) => (
             <TextInput
               {...ids}
@@ -206,7 +212,10 @@ function MergeForm({
             <TextInput
               {...ids}
               value={display}
-              onChange={(e) => setDisplay(e.target.value)}
+              onChange={(e) => {
+                setDisplayTouched(true);
+                setDisplay(e.target.value);
+              }}
               placeholder="freepi"
               autoComplete="off"
             />
@@ -328,10 +337,34 @@ function MergeForm({
                   {preview.rewritten.auto_profiles === 1 ? "auto profile" : "auto profiles"}
                 </strong>
               </span>
+              {preview.rewritten.aliases !== undefined && (
+                <span>
+                  <strong className="font-semibold text-fg">
+                    {preview.rewritten.aliases} {preview.rewritten.aliases === 1 ? "alias" : "aliases"}
+                  </strong>
+                </span>
+              )}
             </div>
           </div>
         )}
       </div>
+
+      {preview?.warnings && preview.warnings.length > 0 && (
+        <div
+          role="note"
+          aria-label="Merge warnings"
+          className="rounded-xl border border-warn/30 bg-warn/10 px-3.5 py-2.5 text-xs text-warn"
+        >
+          <ul className="flex flex-col gap-1.5">
+            {preview.warnings.map((warning) => (
+              <li key={warning} className="flex items-start gap-2 leading-relaxed">
+                <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden />
+                <span>{warning}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {formError && (
         <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">

@@ -209,12 +209,15 @@ export function SystemSection({
 
 function HostRow({ label, hint, value }: { label: string; hint?: string; value: string }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 sm:px-[22px]">
-      <div className="min-w-0 flex-1">
+    <div className="flex flex-col gap-1.5 px-5 py-3.5 sm:flex-row sm:items-baseline sm:justify-between sm:gap-6 sm:px-[22px]">
+      <div className="min-w-0 sm:max-w-[52%]">
         <dt className="text-[13.5px] font-medium text-fg">{label}</dt>
         {hint && <p className="mt-0.5 text-xs text-fg-3">{hint}</p>}
       </div>
-      <dd className="max-w-full truncate font-mono text-[12.5px] text-fg-2 num" title={value}>
+      <dd
+        className="min-w-0 flex-1 break-all font-mono text-[12.5px] text-fg-2 num sm:text-right"
+        title={value}
+      >
         {value}
       </dd>
     </div>
@@ -541,8 +544,8 @@ function UpdatesSection() {
                     In-dashboard update is unavailable{installReason ? `: ${installReason}` : "."}
                   </p>
                   {installCommand && (
-                    <div className="flex items-center justify-between gap-2 rounded-[10px] border border-line-2 bg-well px-3 py-2">
-                      <pre className="min-w-0 flex-1 overflow-x-auto font-mono text-xs text-fg-2 num">
+                    <div className="flex items-start justify-between gap-2 rounded-[10px] border border-line-2 bg-well px-3 py-2">
+                      <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all font-mono text-xs leading-relaxed text-fg-2 num">
                         {installCommand}
                       </pre>
                       <Button
@@ -550,6 +553,7 @@ function UpdatesSection() {
                         variant="secondary"
                         onClick={() => void copyCmd.copy(installCommand)}
                         aria-label="Copy install command"
+                        className="shrink-0"
                       >
                         {copyCmd.state === "copied" ? (
                           <Check size={13} className="text-ok" />

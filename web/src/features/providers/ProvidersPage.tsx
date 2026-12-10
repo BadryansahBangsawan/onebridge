@@ -379,9 +379,9 @@ export function ProvidersPage() {
                 <section
                   key={entry.key}
                   aria-label={`${entry.host} provider group`}
-                  className="flex flex-col gap-2.5"
+                  className="flex flex-col gap-2.5 rounded-[22px] border border-line bg-panel-2/40 p-3 sm:p-3.5"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-2xl border border-line bg-panel-2/60 px-4 py-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-1.5 pt-0.5 pb-1">
                     <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
                       <Globe size={14} className="shrink-0 text-fg-3" aria-hidden />
                       <h2 className="truncate font-mono text-[13px] font-semibold text-fg">{entry.host}</h2>
@@ -404,7 +404,7 @@ export function ProvidersPage() {
                       Merge
                     </Button>
                   </div>
-                  <div className="flex flex-col gap-3">{entry.providers.map(renderCustomRow)}</div>
+                  <div className="flex flex-col gap-2.5">{entry.providers.map(renderCustomRow)}</div>
                 </section>
               );
             })

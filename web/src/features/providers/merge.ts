@@ -33,15 +33,62 @@ export function hostOfUrl(raw: string): string {
   }
 }
 
-export function firstHostLabel(raw: string): string {
+const TWO_PART_SLDS = new Set([
+  "co",
+  "com",
+  "net",
+  "org",
+  "gov",
+  "edu",
+  "ac",
+  "or",
+  "go",
+  "sch",
+  "mil",
+  "ne",
+  "gr",
+]);
+
+function hostnameOf(raw: string): string {
   try {
-    const host = new URL(raw).hostname;
-    return host.split(".")[0] ?? "";
+    return new URL(raw).hostname;
   } catch {
     const stripped = raw.replace(/^[a-z]+:\/\//i, "").split("/")[0] ?? "";
-    const hostname = stripped.split(":")[0] ?? "";
-    return hostname.split(".")[0] ?? "";
+    if (stripped.startsWith("[")) {
+      const end = stripped.indexOf("]");
+      return end >= 0 ? stripped.slice(0, end + 1) : stripped;
+    }
+    return stripped.split(":")[0] ?? "";
   }
+}
+
+function isIpOrLocalhost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (!lower) return true;
+  if (lower === "localhost" || lower.endsWith(".localhost")) return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(lower)) return true;
+  if (lower.includes(":") || lower.startsWith("[")) return true;
+  return false;
+}
+
+/** Label immediately before the public suffix (e.g. `inference.freepi.ai` → `freepi`), or `null` for IPs/localhost. */
+export function registrableLabel(raw: string): string | null {
+  const hostname = hostnameOf(raw);
+  if (isIpOrLocalhost(hostname)) return null;
+  const labels = hostname.split(".").filter(Boolean);
+  if (labels.length === 0) return null;
+  if (labels.length === 1) return labels[0] ?? null;
+  const tld = (labels[labels.length - 1] ?? "").toLowerCase();
+  const sld = (labels[labels.length - 2] ?? "").toLowerCase();
+  if (labels.length >= 3 && tld.length === 2 && TWO_PART_SLDS.has(sld)) {
+    return labels[labels.length - 3] ?? null;
+  }
+  return labels[labels.length - 2] ?? null;
+}
+
+function firstHostLabel(raw: string): string {
+  const hostname = hostnameOf(raw);
+  return hostname.split(".")[0] ?? "";
 }
 
 function longestCommonPrefix(values: string[]): string {
@@ -59,7 +106,7 @@ function longestCommonPrefix(values: string[]): string {
 
 /**
  * Computes the default target provider id: common prefix of source ids without trailing digits,
- * falling back to the first label of the host when that prefix is empty.
+ * falling back to the registrable host label when that prefix is empty.
  */
 export function defaultTargetId(sourceIds: string[], baseUrl: string): string {
   const stems = sourceIds.map((id) => id.trim().toLowerCase().replace(/\d+$/, ""));
@@ -69,10 +116,42 @@ export function defaultTargetId(sourceIds: string[], baseUrl: string): string {
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "");
   if (common) return common;
-  return firstHostLabel(baseUrl)
+  return (registrableLabel(baseUrl) ?? firstHostLabel(baseUrl))
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "");
+}
+
+/** Label before the public suffix for domain hosts, or the target id for IP addresses and localhost. */
+export function defaultDisplayName(baseUrl: string, targetId: string): string {
+  return registrableLabel(baseUrl) || targetId;
+}
+
+/**
+ * Computes initial target id and display name for a merge group.
+ * If a source already holds accounts (`accounts_total > 0`), default to that merged provider's id and display.
+ */
+export function defaultMergeDefaults(
+  providers: ProviderV3[],
+  baseUrl: string,
+): { id: string; display: string } {
+  let existingMerged: ProviderV3 | null = null;
+  for (const p of providers) {
+    if (p.accounts_total > 0 && (!existingMerged || p.accounts_total > existingMerged.accounts_total)) {
+      existingMerged = p;
+    }
+  }
+  if (existingMerged) {
+    return {
+      id: existingMerged.id,
+      display: existingMerged.display || existingMerged.id,
+    };
+  }
+  const id = defaultTargetId(
+    providers.map((p) => p.id),
+    baseUrl,
+  );
+  return { id, display: defaultDisplayName(baseUrl, id) };
 }
 
 /** Groups 2+ `openai-compat` providers that share a normalized `base_url`; singles stay ungrouped. */
