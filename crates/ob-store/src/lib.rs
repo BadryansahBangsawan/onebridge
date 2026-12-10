@@ -3096,6 +3096,7 @@ impl Store {
             if changed == 0 {
                 return Err(StoreError::NotFound(id));
             }
+            delete_catalog(conn, &id)?;
             Ok(())
         })
     }
@@ -3169,6 +3170,7 @@ impl Store {
                         "provider `{id}` changed during the merge"
                     )));
                 }
+                delete_catalog(conn, id)?;
             }
             let assignments = merge_assignments(conn, &merge.sources)?;
             let mut taken = account_names(conn, &merge.id)?;
@@ -4488,5 +4490,13 @@ fn drop_model_links(conn: &Connection, provider: &str, model: &str) -> Result<()
          WHERE model = ?2 AND account_id IN (SELECT id FROM accounts WHERE provider = ?1)",
         params![provider, model],
     )?;
+    Ok(())
+}
+
+/// A removed provider's catalog and model probes go with it, so the Models page and `/v1/models`
+/// never list a provider that no longer exists. Model overrides stay: they are the user's own.
+fn delete_catalog(conn: &Connection, provider: &str) -> Result<()> {
+    conn.execute("DELETE FROM models WHERE provider = ?1", [provider])?;
+    conn.execute("DELETE FROM probe_reports WHERE provider = ?1", [provider])?;
     Ok(())
 }
