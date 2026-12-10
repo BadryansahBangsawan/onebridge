@@ -160,11 +160,11 @@ fn migrations_apply_once_and_file_modes_are_0600() {
         })
         .expect("count")
     };
-    assert_eq!(count(&db), 12);
+    assert_eq!(count(&db), 13);
 
     let (store, _) = open_store(dir.path());
     store.close().expect("close");
-    assert_eq!(count(&db), 12, "reopen must not re-apply migrations");
+    assert_eq!(count(&db), 13, "reopen must not re-apply migrations");
 }
 
 #[test]
@@ -442,6 +442,91 @@ fn api_keys_verify_constant_time_style_and_revoke() {
         store.list_api_keys().expect("list")[0]
             .revoked_at_ms
             .is_some()
+    );
+}
+
+/// Per-key model access (spec `key-model-access.md`): the list travels with the key through
+/// verify, list, replace and rotate; a key the previous binary inserted (no column value)
+/// allows every model; a list that cannot be read denies every model instead of opening up.
+#[test]
+fn api_key_model_access_round_trips_and_fails_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (store, db) = open_store(dir.path());
+    let allowed = vec!["gemini/*".to_string(), "!gemini/gemini-4-neon".to_string()];
+    let (key, token) = store
+        .create_api_key_with_models("limited", vec![Scope::Pool], allowed.clone())
+        .expect("create key");
+    let token_text = token.expose_str().expect("utf8 token").to_owned();
+    assert_eq!(key.allowed_models, allowed);
+    let verified = store
+        .verify_api_key(&token_text)
+        .expect("verify")
+        .expect("match");
+    assert_eq!(verified.allowed_models, allowed);
+
+    let replaced = store
+        .set_api_key_models(&key.id, vec!["freepi/glm-5.3-flash".to_string()])
+        .expect("replace");
+    assert_eq!(replaced.allowed_models, vec!["freepi/glm-5.3-flash"]);
+    assert_eq!(
+        store.list_api_keys().expect("list")[0].allowed_models,
+        vec!["freepi/glm-5.3-flash"]
+    );
+    let (rotated, _) = store.rotate_api_key(&key.id).expect("rotate");
+    assert_eq!(
+        rotated.allowed_models,
+        vec!["freepi/glm-5.3-flash"],
+        "rotate keeps the access list"
+    );
+    assert!(matches!(
+        store.set_api_key_models("key_missing", Vec::new()),
+        Err(ob_store::StoreError::NotFound(_))
+    ));
+
+    let (open, _) = store
+        .create_api_key("open", vec![Scope::Pool])
+        .expect("create");
+    assert!(
+        open.allowed_models.is_empty(),
+        "a plain key allows every model"
+    );
+    store.revoke_api_key(&open.id).expect("revoke");
+    assert!(matches!(
+        store.set_api_key_models(&open.id, Vec::new()),
+        Err(ob_store::StoreError::NotFound(_))
+    ));
+    store.close().expect("close");
+
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open db");
+        // The previous binary inserts without the column.
+        conn.execute(
+            "INSERT INTO api_keys (id, name, hash, scopes, created_at)
+             VALUES ('key_old', 'old', x'00', '[{\"kind\":\"pool\"}]', 1)",
+            [],
+        )
+        .expect("old insert");
+        conn.execute(
+            "UPDATE api_keys SET allowed_models = 'not json' WHERE id = ?1",
+            [&key.id],
+        )
+        .expect("corrupt");
+    }
+    let (store, _) = open_store(dir.path());
+    let keys = store.list_api_keys().expect("list");
+    let old = keys
+        .iter()
+        .find(|row| row.id == "key_old")
+        .expect("old key");
+    assert!(old.allowed_models.is_empty());
+    let corrupt = keys
+        .iter()
+        .find(|row| row.id == key.id)
+        .expect("corrupt key");
+    assert_eq!(
+        corrupt.allowed_models,
+        vec!["!*"],
+        "unreadable list denies all"
     );
 }
 

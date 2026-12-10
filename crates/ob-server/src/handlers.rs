@@ -273,6 +273,23 @@ pub(crate) struct KeyBody {
     name: String,
     #[serde(default)]
     scopes: Vec<Scope>,
+    #[serde(default)]
+    allowed_models: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KeyPatch {
+    allowed_models: Vec<String>,
+}
+
+fn invalid_models(message: String) -> Response {
+    envelope(
+        StatusCode::BAD_REQUEST,
+        &message,
+        "invalid_request_error",
+        "invalid_allowed_models",
+    )
 }
 
 pub(crate) async fn list_keys(State(ctx): State<Ctx>) -> Result<Json<Vec<ApiKey>>, Response> {
@@ -309,9 +326,10 @@ pub(crate) async fn create_key(
             "invalid_request",
         ));
     }
+    let allowed_models = crate::access::normalize(body.allowed_models).map_err(invalid_models)?;
     let (key, token) = &ctx
         .store
-        .create_api_key(body.name.trim(), body.scopes)
+        .create_api_key_with_models(body.name.trim(), body.scopes, allowed_models)
         .map_err(store_error)?;
     // The plaintext token leaves the process exactly once, in this response.
     let token = token
@@ -334,6 +352,19 @@ pub(crate) async fn rotate_key(
         .expose_str()
         .ok_or_else(|| store_error(StoreError::Seal))?;
     Ok(Json(json!({"key": key, "token": token})))
+}
+
+/// Replaces a key's model list (spec `key-model-access.md`); `[]` allows every model again.
+pub(crate) async fn patch_key(
+    State(ctx): State<Ctx>,
+    Path(id): Path<String>,
+    AdminJson(body): AdminJson<KeyPatch>,
+) -> Result<Json<ApiKey>, Response> {
+    let allowed_models = crate::access::normalize(body.allowed_models).map_err(invalid_models)?;
+    ctx.store
+        .set_api_key_models(&id, allowed_models)
+        .map(Json)
+        .map_err(store_error)
 }
 
 pub(crate) async fn revoke_key(

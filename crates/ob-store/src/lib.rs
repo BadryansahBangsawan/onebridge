@@ -111,10 +111,17 @@ pub struct ApiKey {
     pub id: String,
     pub name: String,
     pub scopes: Vec<Scope>,
+    /// Model patterns this key may call (spec `key-model-access.md`); empty allows every model.
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
     pub created_at_ms: i64,
     pub last_used_at_ms: Option<i64>,
     pub revoked_at_ms: Option<i64>,
 }
+
+/// Stored form of a key's model list that could not be read: a deny entry matching every
+/// model, so a damaged row narrows the key to nothing instead of opening it.
+pub const DENY_ALL_MODELS: &str = "!*";
 
 /// One row of the request log: metadata only, never prompt text.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -857,25 +864,38 @@ impl Store {
 
     /// Creates a key and returns it with the plaintext token, shown once (`ob_<random>`).
     pub fn create_api_key(&self, name: &str, scopes: Vec<Scope>) -> Result<(ApiKey, Secret)> {
+        self.create_api_key_with_models(name, scopes, Vec::new())
+    }
+
+    /// Creates a key limited to `allowed_models` in the same write, so a key meant to be
+    /// limited never exists unlimited.
+    pub fn create_api_key_with_models(
+        &self,
+        name: &str,
+        scopes: Vec<Scope>,
+        allowed_models: Vec<String>,
+    ) -> Result<(ApiKey, Secret)> {
         let token = format!("ob_{}", random_text(32));
         let hash = Sha256::digest(token.as_bytes()).to_vec();
         let id = format!("key_{}", random_text(12));
         let name = name.to_owned();
         let scopes_json = serde_json::to_string(&scopes)?;
+        let models_json = serde_json::to_string(&allowed_models)?;
         let now = db::now_ms();
         let key = ApiKey {
             id: id.clone(),
             name: name.clone(),
             scopes: scopes.clone(),
+            allowed_models,
             created_at_ms: now,
             last_used_at_ms: None,
             revoked_at_ms: None,
         };
         self.write(move |conn| {
             conn.execute(
-                "INSERT INTO api_keys (id, name, hash, scopes, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, name, hash, scopes_json, now],
+                "INSERT INTO api_keys (id, name, hash, scopes, allowed_models, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, name, hash, scopes_json, models_json, now],
             )?;
             Ok(())
         })?;
@@ -890,17 +910,19 @@ impl Store {
         let hash = Sha256::digest(token.as_bytes()).to_vec();
         let now = db::now_ms();
         let key = self.write(move |conn| {
-            let row: Option<(String, String)> = conn
+            let row: Option<(String, String, String)> = conn
                 .query_row(
-                    "SELECT name, scopes FROM api_keys WHERE id = ?1 AND revoked_at IS NULL",
+                    "SELECT name, scopes, allowed_models FROM api_keys
+                     WHERE id = ?1 AND revoked_at IS NULL",
                     [&id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            let Some((name, scopes_json)) = row else {
+            let Some((name, scopes_json, models_json)) = row else {
                 return Err(StoreError::NotFound(id));
             };
             let scopes: Vec<Scope> = serde_json::from_str(&scopes_json).unwrap_or_default();
+            let allowed_models = parse_allowed_models(&models_json);
             conn.execute(
                 "UPDATE api_keys SET hash = ?2, created_at = ?3, last_used_at = NULL
                  WHERE id = ?1",
@@ -910,12 +932,47 @@ impl Store {
                 id,
                 name,
                 scopes,
+                allowed_models,
                 created_at_ms: now,
                 last_used_at_ms: None,
                 revoked_at_ms: None,
             })
         })?;
         Ok((key, Secret::new(token)))
+    }
+
+    /// Replaces a live key's model list (empty allows every model); revoked or unknown keys
+    /// are `NotFound`. The caller validates the entries.
+    pub fn set_api_key_models(&self, id: &str, allowed_models: Vec<String>) -> Result<ApiKey> {
+        let id = id.to_owned();
+        let models_json = serde_json::to_string(&allowed_models)?;
+        self.write(move |conn| {
+            let changed = conn.execute(
+                "UPDATE api_keys SET allowed_models = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+                params![id, models_json],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(id));
+            }
+            let raw = conn.query_row(
+                "SELECT id, name, scopes, allowed_models, created_at, last_used_at, revoked_at
+                 FROM api_keys WHERE id = ?1",
+                [&id],
+                |row| {
+                    Ok(RawApiKey {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        scopes: row.get(2)?,
+                        allowed_models: row.get(3)?,
+                        created_at: row.get(4)?,
+                        last_used_at: row.get(5)?,
+                        revoked_at: row.get(6)?,
+                        hash: Vec::new(),
+                    })
+                },
+            )?;
+            raw.into_key()
+        })
     }
 
     /// Looks a token up by its SHA-256 hash, compared in constant time. Revoked keys never
@@ -927,7 +984,8 @@ impl Store {
         let digest = Sha256::digest(token.as_bytes());
         let raw = self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, name, scopes, created_at, last_used_at, revoked_at, hash
+                "SELECT id, name, scopes, allowed_models, created_at, last_used_at, revoked_at,
+                        hash
                  FROM api_keys WHERE revoked_at IS NULL",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -935,10 +993,11 @@ impl Store {
                     id: row.get(0)?,
                     name: row.get(1)?,
                     scopes: row.get(2)?,
-                    created_at: row.get(3)?,
-                    last_used_at: row.get(4)?,
-                    revoked_at: row.get(5)?,
-                    hash: row.get(6)?,
+                    allowed_models: row.get(3)?,
+                    created_at: row.get(4)?,
+                    last_used_at: row.get(5)?,
+                    revoked_at: row.get(6)?,
+                    hash: row.get(7)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -964,7 +1023,7 @@ impl Store {
     pub fn list_api_keys(&self) -> Result<Vec<ApiKey>> {
         self.inner.readers.with(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, name, scopes, created_at, last_used_at, revoked_at
+                "SELECT id, name, scopes, allowed_models, created_at, last_used_at, revoked_at
                  FROM api_keys ORDER BY created_at, id",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -972,9 +1031,10 @@ impl Store {
                     id: row.get(0)?,
                     name: row.get(1)?,
                     scopes: row.get(2)?,
-                    created_at: row.get(3)?,
-                    last_used_at: row.get(4)?,
-                    revoked_at: row.get(5)?,
+                    allowed_models: row.get(3)?,
+                    created_at: row.get(4)?,
+                    last_used_at: row.get(5)?,
+                    revoked_at: row.get(6)?,
                     hash: Vec::new(),
                 })
             })?;
@@ -3513,6 +3573,7 @@ struct RawApiKey {
     id: String,
     name: String,
     scopes: String,
+    allowed_models: String,
     created_at: i64,
     last_used_at: Option<i64>,
     revoked_at: Option<i64>,
@@ -3525,11 +3586,17 @@ impl RawApiKey {
             id: self.id,
             name: self.name,
             scopes: serde_json::from_str(&self.scopes)?,
+            allowed_models: parse_allowed_models(&self.allowed_models),
             created_at_ms: self.created_at,
             last_used_at_ms: self.last_used_at,
             revoked_at_ms: self.revoked_at,
         })
     }
+}
+
+/// Reads a stored model list; one that is not a JSON array of strings denies every model.
+fn parse_allowed_models(json: &str) -> Vec<String> {
+    serde_json::from_str(json).unwrap_or_else(|_| vec![DENY_ALL_MODELS.to_string()])
 }
 
 fn health_event_row((ts, data): (i64, String)) -> (i64, String) {

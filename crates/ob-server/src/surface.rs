@@ -231,6 +231,8 @@ impl From<ChatError> for ApiError {
 pub struct Principal {
     pub key_id: String,
     pub filter: AccountFilter,
+    /// Model patterns the key may call (`crate::access`); empty allows every model.
+    pub allowed_models: Vec<String>,
 }
 
 /// One login attempt tracked by the server; the provider's secrets stay inside the provider.
@@ -946,6 +948,7 @@ impl Surface {
         Ok(Principal {
             key_id: key.id,
             filter,
+            allowed_models: key.allowed_models,
         })
     }
 

@@ -662,6 +662,8 @@ struct HarnessOptions {
     egress_env: Vec<String>,
     /// `ONEBRIDGE_PUBLIC_API`: `/v1` and `/p/*/v1` answer through the tunnel.
     public_api: bool,
+    /// The test key's model list (spec `key-model-access.md`); empty allows every model.
+    allowed_models: Vec<String>,
 }
 
 impl Default for HarnessOptions {
@@ -682,6 +684,7 @@ impl Default for HarnessOptions {
             router_config: RouterConfig::default(),
             egress_env: Vec::new(),
             public_api: false,
+            allowed_models: Vec::new(),
         }
     }
 }
@@ -742,7 +745,9 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
     })
     .await
     .expect("surface");
-    let (_, token) = store.create_api_key("test", options.scopes).unwrap();
+    let (_, token) = store
+        .create_api_key_with_models("test", options.scopes, options.allowed_models.clone())
+        .unwrap();
     let token = token.expose_str().unwrap().to_string();
     let config = ServerConfig {
         bind: "127.0.0.1:20140".parse().unwrap(),
@@ -8930,4 +8935,220 @@ async fn a_public_api_shows_its_public_endpoint_to_the_remote_dashboard() {
     .await;
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["api_base"], "http://127.0.0.1:20140/v1");
+}
+
+// --- per-key model access (spec key-model-access.md) ---------------------------------------
+
+/// Polls the request log for a row with this error code (the writer batches for a second).
+async fn wait_for_error_code(harness: &Harness, code: &str) -> Value {
+    for _ in 0..50 {
+        let (_, value) = admin_call(harness, Method::GET, "/api/admin/requests", None).await;
+        if let Some(item) = value["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["error_code"] == code))
+        {
+            return item.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no request row with error code {code}");
+}
+
+async fn post_as(harness: &Harness, path: &str, body: &Value) -> (StatusCode, String) {
+    let req = authorized(json_request(Method::POST, path, body), &harness.token);
+    let (status, _, bytes) = call(&harness.router, req).await;
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A key limited to some models (9router's key allowlist) is refused every other model with
+/// 403 before routing, on every entry point, and its model lists show only what it may call.
+#[tokio::test]
+async fn a_key_limited_to_some_models_cannot_call_or_list_the_others() {
+    let provider = Arc::new(TestProvider::with_models("fake", &["model", "other"]));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            allowed_models: vec!["FAKE/Model".to_string()],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = chat(&harness, chat_body("fake/other", false, false)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("model_not_allowed"), "{body}");
+    assert!(body.contains("fake/other"), "{body}");
+    let refusal = wait_for_error_code(&harness, "model_not_allowed").await;
+    assert_eq!(refusal["http_status"], 403, "{refusal}");
+    assert_eq!(refusal["model"], "fake/other", "{refusal}");
+
+    // A model that does not exist is refused the same way: a limited key learns nothing
+    // about the catalog beyond its list.
+    let (status, body) = chat(&harness, chat_body("fake/missing", false, false)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // `/p/<provider>`: a bare id counts as `<provider>/<id>`.
+    let (status, body) = post_as(
+        &harness,
+        "/p/fake/v1/chat/completions",
+        &chat_body("model", false, false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post_as(
+        &harness,
+        "/p/fake/v1/chat/completions",
+        &chat_body("other", false, false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let responses = |model: &str| json!({"model": model, "input": "hi", "max_output_tokens": 16});
+    let (status, body) = post_as(&harness, "/v1/responses", &responses("fake/other")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = post_as(&harness, "/v1/responses", &responses("fake/model")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    sweep(&harness).await;
+    assert_eq!(listed_ids(&harness, "/v1/models").await, vec!["fake/model"]);
+    assert_eq!(
+        listed_ids(&harness, "/p/fake/v1/models").await,
+        vec!["model"]
+    );
+}
+
+/// `*` spans `/`, a list of deny entries allows everything else, and a combo is matched by
+/// its own name: allowing it allows the models it routes to.
+#[tokio::test]
+async fn wildcards_deny_entries_and_combos_follow_the_allowlist_rules() {
+    let provider = Arc::new(TestProvider::with_models("fake", &["model", "other"]));
+    let harness = build_harness(
+        provider.clone(),
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            allowed_models: vec!["!fake/other".to_string()],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = chat(&harness, chat_body("fake/other", false, false)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            allowed_models: vec!["*OTH*".to_string(), "combo:pair".to_string()],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let (status, combo) = admin_call(
+        &harness,
+        Method::PUT,
+        "/api/admin/combos/pair",
+        Some(&json!({"mode": "fallback", "steps": ["fake/model"], "force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{combo}");
+    let (status, body) = chat(&harness, chat_body("fake/other", false, false)).await;
+    assert_eq!(status, StatusCode::OK, "`*` spans the slash: {body}");
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = chat(&harness, chat_body("combo:pair", false, false)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the combo is allowed by name: {body}"
+    );
+    sweep(&harness).await;
+    let mut listed = listed_ids(&harness, "/v1/models").await;
+    listed.sort();
+    assert_eq!(listed, vec!["combo:pair", "fake/other"]);
+}
+
+/// The admin API sets the list at creation and replaces it later; rotate keeps it; bad lists
+/// are a 400 and an unknown key a 404.
+#[tokio::test]
+async fn admin_keys_carry_and_replace_the_model_list() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    let (status, created) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/keys",
+        Some(&json!({
+            "name": "limited",
+            "scopes": [{"kind": "pool"}],
+            "allowed_models": [" fake/model ", "FAKE/MODEL", "gemini/*"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        created["key"]["allowed_models"],
+        json!(["fake/model", "gemini/*"]),
+        "trimmed, case-insensitive duplicates dropped"
+    );
+    let id = created["key"]["id"].as_str().unwrap().to_string();
+
+    let path = format!("/api/admin/keys/{id}");
+    let (status, patched) = admin_call(
+        &harness,
+        Method::PATCH,
+        &path,
+        Some(&json!({"allowed_models": ["!fake/model"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["allowed_models"], json!(["!fake/model"]));
+
+    let (status, rotated) =
+        admin_call(&harness, Method::POST, &format!("{path}/rotate"), None).await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    assert_eq!(rotated["key"]["allowed_models"], json!(["!fake/model"]));
+
+    let (status, keys) = admin_call(&harness, Method::GET, "/api/admin/keys", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let row = keys
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|key| key["id"] == id.as_str())
+        .unwrap();
+    assert_eq!(row["allowed_models"], json!(["!fake/model"]));
+
+    let too_many: Vec<String> = (0..201).map(|n| format!("fake/m{n}")).collect();
+    for bad in [
+        json!([" "]),
+        json!(["x".repeat(201)]),
+        json!(too_many),
+        json!("fake/model"),
+    ] {
+        let (status, body) = admin_call(
+            &harness,
+            Method::PATCH,
+            &path,
+            Some(&json!({"allowed_models": bad})),
+        )
+        .await;
+        assert!(
+            status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY,
+            "{status} {body}"
+        );
+    }
+    let (status, _) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/keys/key_missing",
+        Some(&json!({"allowed_models": []})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

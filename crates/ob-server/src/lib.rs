@@ -36,6 +36,7 @@ use tracing::Level;
 use crate::http_error::envelope;
 use crate::surface::egress;
 
+pub mod access;
 mod admin;
 mod auth;
 pub mod auto;
@@ -326,7 +327,10 @@ fn build(ctx: Ctx) -> Router {
             "/api/admin/keys",
             get(handlers::list_keys).post(handlers::create_key),
         )
-        .route("/api/admin/keys/{id}", delete(handlers::revoke_key))
+        .route(
+            "/api/admin/keys/{id}",
+            delete(handlers::revoke_key).patch(handlers::patch_key),
+        )
         .route("/api/admin/keys/{id}/rotate", post(handlers::rotate_key))
         .route("/api/admin/stream", get(handlers::stream))
         .route(
