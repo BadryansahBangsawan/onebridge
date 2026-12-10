@@ -90,9 +90,15 @@ pub struct Host {
 
 impl Host {
     pub fn detect() -> Self {
-        let systemd = std::env::var_os("INVOCATION_ID").is_some_and(|value| !value.is_empty());
+        let invocation_id = std::env::var("INVOCATION_ID").ok();
+        let xpc_service_name = std::env::var("XPC_SERVICE_NAME").ok();
         Self {
-            service_manager: systemd || launchd(),
+            service_manager: under_service_manager(
+                invocation_id.as_deref(),
+                cfg!(target_os = "macos"),
+                parent_pid(),
+                xpc_service_name.as_deref(),
+            ),
             target: published_target(),
             deploy_target: if cfg!(target_os = "macos") {
                 "mac"
@@ -103,14 +109,31 @@ impl Host {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn launchd() -> bool {
-    std::os::unix::process::parent_id() == 1
+/// systemd sets `INVOCATION_ID`. On macOS a launchd job has parent pid 1 and its label in
+/// `XPC_SERVICE_NAME`; a terminal's `nohup` child is reparented to pid 1 too, but inherits
+/// `XPC_SERVICE_NAME=0` (or an `application.*` name from an app), and nothing restarts it.
+fn under_service_manager(
+    invocation_id: Option<&str>,
+    macos: bool,
+    parent_pid: u32,
+    xpc_service_name: Option<&str>,
+) -> bool {
+    if invocation_id.is_some_and(|id| !id.is_empty()) {
+        return true;
+    }
+    let launchd_job = xpc_service_name
+        .is_some_and(|name| !name.is_empty() && name != "0" && !name.starts_with("application."));
+    macos && parent_pid == 1 && launchd_job
 }
 
-#[cfg(not(target_os = "macos"))]
-fn launchd() -> bool {
-    false
+#[cfg(unix)]
+fn parent_pid() -> u32 {
+    std::os::unix::process::parent_id()
+}
+
+#[cfg(not(unix))]
+fn parent_pid() -> u32 {
+    0
 }
 
 fn published_target() -> Option<&'static str> {
@@ -899,6 +922,38 @@ mod tests {
             target: Some("x86_64-unknown-linux-gnu"),
             deploy_target: "bbserver",
         }
+    }
+
+    #[test]
+    fn only_systemd_or_a_real_launchd_job_counts_as_a_service_manager() {
+        // systemd, on any OS value.
+        assert!(under_service_manager(Some("abc123"), false, 4242, None));
+        assert!(!under_service_manager(Some(""), false, 1, None));
+        assert!(!under_service_manager(
+            None,
+            false,
+            1,
+            Some("dev.onebridge")
+        ));
+        // launchd: parent pid 1 and a job label.
+        assert!(under_service_manager(None, true, 1, Some("dev.onebridge")));
+        // A terminal's nohup child, reparented to pid 1.
+        assert!(!under_service_manager(None, true, 1, Some("0")));
+        assert!(!under_service_manager(None, true, 1, None));
+        assert!(!under_service_manager(None, true, 1, Some("")));
+        assert!(!under_service_manager(
+            None,
+            true,
+            1,
+            Some("application.com.apple.Terminal.1234")
+        ));
+        // A label but a live parent: started from something else.
+        assert!(!under_service_manager(
+            None,
+            true,
+            4242,
+            Some("dev.onebridge")
+        ));
     }
 
     #[test]
