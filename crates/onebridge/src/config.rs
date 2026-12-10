@@ -119,8 +119,9 @@ const SETTINGS_NEVER: &[&str] = &[
     "ONEBRIDGE_PORT",
     "ONEBRIDGE_HOME",
 ];
-/// Every built-in provider except `antigravity`, which is opt-in (PRD §5.12).
-pub const DEFAULT_PROVIDERS: &[&str] = &["gemini", "freepi", "free", "commandcode"];
+/// Every built-in provider. Antigravity was opt-in (PRD §5.12) until 2026-12-10, when the
+/// owner asked for it to work out of the box like FreePi.
+pub const DEFAULT_PROVIDERS: &[&str] = &["gemini", "freepi", "free", "commandcode", "antigravity"];
 
 #[derive(Clone, Debug)]
 pub struct R2Config {
@@ -159,8 +160,9 @@ pub struct Config {
     /// `/v1` and `/p/{provider}/v1` through the Cloudflare tunnel (ADR 0008); off unless the
     /// environment, CLI or `config.env` says so, never from a settings row.
     pub public_api: Value<bool>,
-    /// Antigravity may use `direct` egress off the Mac, from a datacenter IP (owner choice
-    /// 2026-12-10). Environment, CLI or `config.env` only; empty or unknown is off.
+    /// Antigravity may use `direct` egress, also off the Mac from a datacenter IP. On by
+    /// default since 2026-12-10 (owner: no setup, like FreePi); `false` from the environment,
+    /// CLI or `config.env` forbids it, and a settings row cannot change it.
     pub antigravity_allow_direct: Value<bool>,
 }
 
@@ -251,7 +253,7 @@ impl Config {
             Ok(parse_bool(&s))
         })?;
         let antigravity_allow_direct =
-            parsed(layers, "ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT", false, |s| {
+            parsed(layers, "ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT", true, |s| {
                 Ok(parse_bool(&s))
             })?;
 
@@ -833,33 +835,34 @@ NOT_A_SETTING
         assert!(!unreadable.public_api.value);
     }
 
-    /// Owner choice 2026-12-10: Antigravity on bbserver leaves from bbserver's own IP. Off the
-    /// Mac that is a datacenter IP (PRD decision 15 asked for a residential one), so it takes an
-    /// operator setting; a dashboard settings row cannot turn it on.
+    /// Owner request 2026-12-10: Antigravity needs no setup, so direct egress is allowed by
+    /// default on every host. The operator can still forbid it from the environment
+    /// (`false`); a dashboard settings row cannot change it either way.
     #[test]
-    fn direct_antigravity_egress_off_the_mac_needs_the_environment() {
+    fn direct_antigravity_egress_is_allowed_unless_the_operator_forbids_it() {
         let home = || PathBuf::from("/tmp/home");
-        let off = Config::from_layers(&layers(&[], &[], &[], &BTreeMap::new()), home()).unwrap();
-        assert!(!off.antigravity_allow_direct.value);
+        let default =
+            Config::from_layers(&layers(&[], &[], &[], &BTreeMap::new()), home()).unwrap();
+        assert!(default.antigravity_allow_direct.value);
 
-        let on = Config::from_layers(
+        let off = Config::from_layers(
             &layers(
                 &[],
                 &[],
-                &[("ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT", "true")],
+                &[("ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT", "false")],
                 &BTreeMap::new(),
             ),
             home(),
         )
         .unwrap();
-        assert!(on.antigravity_allow_direct.value);
+        assert!(!off.antigravity_allow_direct.value);
 
         let settings = BTreeMap::from([(
             "ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT".to_string(),
-            "true".to_string(),
+            "false".to_string(),
         )]);
         let from_settings = Config::from_layers(&layers(&[], &[], &[], &settings), home()).unwrap();
-        assert!(!from_settings.antigravity_allow_direct.value);
+        assert!(from_settings.antigravity_allow_direct.value);
     }
 
     #[test]
@@ -883,14 +886,16 @@ NOT_A_SETTING
         assert!(!cfg.browser_login.value);
     }
 
+    /// Owner request 2026-12-10: Antigravity works out of the box like FreePi, so a fresh
+    /// install lists it with no `ONEBRIDGE_PROVIDERS`.
     #[test]
-    fn providers_default_excludes_antigravity() {
+    fn providers_default_includes_antigravity() {
         let cfg = Config::from_layers(
             &layers(&[], &[], &[], &BTreeMap::new()),
             PathBuf::from("/tmp/home"),
         )
         .unwrap();
-        assert!(!cfg.providers.value.iter().any(|p| p == "antigravity"));
+        assert!(cfg.providers.value.iter().any(|p| p == "antigravity"));
         assert!(cfg.providers.value.iter().any(|p| p == "gemini"));
 
         let cfg = Config::from_layers(

@@ -9,11 +9,21 @@
 use ob_core::http::HttpOpts;
 
 /// Public OAuth client id of the Antigravity desktop app (the same id ships in 9router-go).
-/// The matching client secret is configuration (`ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`),
-/// so no secret-shaped literal lives in the repository; without it login and refresh fail
-/// with `oauth_client_secret_missing` before any network call.
+/// The matching client secret comes from `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET` at run
+/// time, or else from `BUILT_IN_CLIENT_SECRET`; no secret-shaped literal lives in the
+/// repository. Without either, login and refresh fail with `oauth_client_secret_missing`
+/// before any network call.
 pub const PUBLIC_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+
+/// The client secret the release build embeds from its CI secret
+/// (`ONEBRIDGE_BUILD_ANTIGRAVITY_CLIENT_SECRET`, `.github/workflows/release.yml`), so a release
+/// binary logs in with no setup (owner 2026-12-10: like FreePi). Empty in a local build.
+pub const BUILT_IN_CLIENT_SECRET: &str =
+    match option_env!("ONEBRIDGE_BUILD_ANTIGRAVITY_CLIENT_SECRET") {
+        Some(secret) => secret,
+        None => "",
+    };
 
 /// Scopes of the Antigravity CLI login.
 pub const SCOPES: &[&str] = &[
@@ -67,7 +77,7 @@ impl Default for AntigravityConfig {
             oauth_authorization_url: "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
             oauth_token_url: "https://oauth2.googleapis.com/token".to_string(),
             client_id: PUBLIC_CLIENT_ID.to_string(),
-            client_secret: String::new(),
+            client_secret: BUILT_IN_CLIENT_SECRET.trim().to_string(),
             version: "1.5.9".to_string(),
             cl: "1021519450".to_string(),
             os_type: "linux".to_string(),
@@ -91,8 +101,8 @@ impl Default for AntigravityConfig {
 
 impl AntigravityConfig {
     /// Reads the owner-facing environment. `ONEBRIDGE_EGRESS_ANTIGRAVITY` is the provider
-    /// egress; the OAuth client id defaults to the public CLI id; the client secret must come from
-    /// `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`.
+    /// egress; the OAuth client id defaults to the public CLI id; the client secret comes from
+    /// `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`, else the release build's built-in one.
     pub fn from_env() -> Self {
         Self::from_lookup(|key| std::env::var(key).ok())
     }

@@ -139,10 +139,19 @@ fn apply_stored_egress(config: &mut Config, store: &Store) {
     }
 }
 
-/// Antigravity may leave `direct` from the Mac, whose IP is residential, or anywhere the
-/// operator set `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT` (bbserver since 2026-12-10, owner choice).
+/// Antigravity may leave `direct` from the Mac, whose IP is residential, and anywhere else
+/// unless the operator set `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT=false` (default on since
+/// 2026-12-10, owner: no setup, like FreePi).
 fn antigravity_direct_allowed(config: &Config) -> bool {
     cfg!(target_os = "macos") || config.antigravity_allow_direct.value
+}
+
+/// `ONEBRIDGE_EGRESS_ANTIGRAVITY` when set, otherwise `direct` on every host.
+fn antigravity_egress(config: &Config) -> String {
+    config
+        .egress
+        .get("antigravity")
+        .map_or_else(|| "direct".to_string(), |egress| egress.value.clone())
 }
 
 /// Expand-only migration at start: env/config egress rows (read-only), then the legacy
@@ -508,21 +517,17 @@ fn build_providers(
         display: "Free lane".to_string(),
     });
 
-    // Antigravity must not serve without a residential egress off the Mac (PRD §5.6.1
-    // safeguard 5), and it is not in the default provider list. Build it when asked for, and
-    // on the Mac build it anyway: adding an account through Login with Google must work even
-    // though the lane is off (login ≠ serving inference, PRD §5.6.3). Building it does not
-    // enable it; `rebuild` adds a provider to the router only while it is enabled.
+    // Antigravity is in the default provider list and goes `direct` unless an egress is set
+    // (owner 2026-12-10: no setup, like FreePi; PRD §5.6.1 safeguard 5 is now the operator's
+    // `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT=false`). Build it when listed, and on the Mac build
+    // it anyway: adding an account through Login with Google must work even though the lane
+    // is off (login ≠ serving inference, PRD §5.6.3). Building it does not enable it; `rebuild`
+    // adds a provider to the router only while it is enabled.
     let antigravity_requested = config.providers.value.iter().any(|id| id == "antigravity")
         || config.egress.contains_key("antigravity");
     if antigravity_requested || cfg!(target_os = "macos") {
         let mut antigravity_config = ob_antigravity::AntigravityConfig::from_env();
-        if let Some(egress) = config.egress.get("antigravity") {
-            antigravity_config.egress = Some(egress.value.clone());
-        } else if cfg!(target_os = "macos") {
-            // The owner's Mac IP is the residential egress, so it goes `direct` by default.
-            antigravity_config.egress = Some("direct".to_string());
-        }
+        antigravity_config.egress = Some(antigravity_egress(config));
         antigravity_config.allow_direct = antigravity_direct_allowed(config);
         // Round 6: a ban signal on one account pauses the lane; the switch persists it,
         // alerts the owner and reads the owner's resume from Settings.
@@ -1241,7 +1246,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_may_go_direct_on_the_mac_or_when_the_operator_allows_it() {
+    fn antigravity_goes_direct_unless_the_operator_forbids_it_off_the_mac() {
         let config = |env: &[(&str, &str)]| {
             Config::from_layers(
                 &crate::config::Layers {
@@ -1257,14 +1262,59 @@ mod tests {
             )
             .unwrap()
         };
+        assert!(antigravity_direct_allowed(&config(&[])));
         assert_eq!(
-            antigravity_direct_allowed(&config(&[])),
+            antigravity_direct_allowed(&config(&[("ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT", "false")])),
             cfg!(target_os = "macos")
         );
-        assert!(antigravity_direct_allowed(&config(&[(
-            "ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT",
-            "true"
-        )])));
+    }
+
+    /// Owner request 2026-12-10: a fresh install on any host builds Antigravity with direct
+    /// egress and no environment, so its login and lane are there like FreePi's.
+    #[test]
+    fn a_default_install_builds_antigravity_on_any_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let config = Config::from_layers(
+            &crate::config::Layers {
+                cli: std::collections::BTreeMap::new(),
+                env: std::collections::BTreeMap::new(),
+                file: std::collections::BTreeMap::new(),
+                settings: None,
+            },
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        assert_eq!(antigravity_egress(&config), "direct");
+
+        struct NoSink;
+        #[async_trait::async_trait]
+        impl CredentialSink for NoSink {
+            async fn save(
+                &self,
+                _account: &AccountId,
+                _secret: Secret,
+                _meta_patch: Option<serde_json::Value>,
+            ) -> Result<(), ChatError> {
+                Ok(())
+            }
+        }
+        let media_store = Arc::new(ob_server::media::MediaStore::new(
+            dir.path().join("media"),
+            store.derive_key(b"test:media"),
+            1024,
+            Duration::from_secs(60),
+        ));
+        let media: Arc<dyn ob_gemini::media::MediaStore> =
+            Arc::new(GeminiMediaStore { store: media_store });
+        let events = Arc::new(EventBus::new(store.clone(), 16));
+        let built = build_providers(&config, &store, Arc::new(NoSink), events, media).unwrap();
+        assert!(
+            built
+                .builtins
+                .iter()
+                .any(|builtin| builtin.provider.id() == "antigravity")
+        );
     }
 
     #[test]
@@ -1514,7 +1564,11 @@ mod tests {
         let config = Config::from_layers(
             &crate::config::Layers {
                 cli: std::collections::BTreeMap::new(),
-                env: std::collections::BTreeMap::new(),
+                // The lane is off: an operator list without antigravity.
+                env: std::collections::BTreeMap::from([(
+                    "ONEBRIDGE_PROVIDERS".to_string(),
+                    "gemini".to_string(),
+                )]),
                 file: std::collections::BTreeMap::new(),
                 settings: None,
             },
