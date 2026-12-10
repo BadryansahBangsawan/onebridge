@@ -160,6 +160,7 @@ pub(crate) async fn list_models(
         Ok(principal) => principal,
         Err(response) => return response,
     };
+    ctx.surface.refresh_stale_catalogs(None);
     models_response(ctx.surface.router().listed_catalog(), None, &principal)
 }
 
@@ -182,6 +183,7 @@ pub(crate) async fn provider_models(
             "provider_not_available",
         );
     }
+    ctx.surface.refresh_stale_catalogs(Some(&provider));
     models_response(
         ctx.surface.router().listed_catalog(),
         Some(&provider),
