@@ -25,7 +25,7 @@ Direct Cloud Code path copied from 9router-go into `crates/providers/antigravity
 
 ## Configuration
 
-- `ONEBRIDGE_EGRESS_ANTIGRAVITY`: provider egress (residential proxy); an account's `proxy_url` wins. `direct` only with `allow_direct` on the Mac.
+- `ONEBRIDGE_EGRESS_ANTIGRAVITY`: provider egress (residential proxy); an account's `proxy_url` wins. `direct` only with `allow_direct`: on the Mac, or where `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT=true` (2026-12-10).
 - On macOS the provider is always built, with `direct` egress unless `ONEBRIDGE_EGRESS_ANTIGRAVITY` is set, so Login with Google works while the lane is off; it serves requests only after it is enabled. On Linux (bbserver) it is built only when listed in `ONEBRIDGE_PROVIDERS` or given `ONEBRIDGE_EGRESS_ANTIGRAVITY` (test `serve::tests::antigravity_login_exists_on_the_mac_even_when_the_lane_is_off`).
 - `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`: the Antigravity CLI's OAuth client secret. It is not in the repository (secret scanners and push protection flag it); without it login and refresh fail with `oauth_client_secret_missing` before any network call. The client id defaults to the public CLI id (`ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID` overrides it).
 - `ONEBRIDGE_ANTIGRAVITY_VERSION` and the `cl`/platform values are configuration, not code.
@@ -56,7 +56,7 @@ Open: the raw appeal link has no owner-only channel yet (`ChatError` has no fiel
 ## Linux host (checked 2026-12-08)
 
 - The provider itself reads no Keychain, agy profile or local file; the agy vault lease is macOS-only (`serve.rs` passes no vault off the Mac) and on a Linux host without `browser_login` Login with Google runs as the paste-back flow below (before 2026-12-09 it was refused there). The default identity is `linux`/`amd64` (platform 3).
-- To run it on bbserver it needs, in the same restart: `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`, a residential `ONEBRIDGE_EGRESS_ANTIGRAVITY` (without egress the daemon refuses to start, `egress_required`), and `antigravity` in `ONEBRIDGE_PROVIDERS`; accounts come by paste or peer, never `onebridge import --from agy` (that reads the Mac's profiles).
+- To run it on bbserver it needs, in the same restart: `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`, an `ONEBRIDGE_EGRESS_ANTIGRAVITY` (a residential proxy, or `direct` together with `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT=true` since 2026-12-10; without egress the daemon refuses to start, `egress_required`), and `antigravity` in `ONEBRIDGE_PROVIDERS`; accounts come by paste or peer, never `onebridge import --from agy` (that reads the Mac's profiles).
 - Owner decision 2026-12-08: Antigravity runs on the Mac (home egress, local agy profiles); the Mac LaunchAgent carries `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_SECRET`.
 - Owner decision 2026-12-09: Antigravity also runs on bbserver, for 2 accounts added from the dashboard at onebridge.badry.engineer, with the home IP as egress (setup in the next section).
 
@@ -145,3 +145,16 @@ Live checks on bbserver with one account showed the lane could not be used from 
 - A timeout no longer cools the account (`docs/behavior/router.md`, "A slow upstream does not cool the account"). Before, the only bbserver account cooled for 60 s after each one, and BMJ's requests in that window got 429 `account_cooling`.
 - Measured from bbserver on 2026-12-10 (an unauthenticated POST to `loadCodeAssist`, 5 runs each): a new TLS connection takes 0.05 s direct and 0.55–0.67 s through the home-IP tunnel `127.0.0.1:20181`. Successful `gemini-4-hydrogen-high` requests had a TTFT of 5.8 s on a short prompt and 14 s on average (24 s max) on 3K-token prompts, so most of the wait is upstream, not the tunnel. No Antigravity timing from 9router was left to compare (its request details keep a few days, and they hold no Antigravity rows).
 - 9router served `gemini-4-hydrogen-high` from 3 Antigravity accounts (1,977 successes, 2026-11-28 to 12-05) plus 5 agy-acp profiles. bbserver has one Antigravity account, so parallel clients queue on it.
+
+## Direct egress from bbserver (2026-12-10)
+
+- Owner choice: Antigravity on bbserver leaves from bbserver's own IP, not through the home-IP tunnel. This replaces the residential-egress rule of PRD decision 15 for bbserver. Risk accepted by the owner: Google may treat a datacenter IP as riskier (`VALIDATION_REQUIRED`, 403). A ban signal still pauses the lane (round 6 breaker), and going back is an env change.
+- Code: `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT=true` lets the provider accept `ONEBRIDGE_EGRESS_ANTIGRAVITY=direct` off the Mac. Without it, `direct` off the Mac is refused as before (`egress_required`). The flag comes from the CLI, the environment or `config.env`. A settings row cannot set it, and `PUT /api/admin/settings` refuses the key.
+- Rollout (not deployed yet). The binary and the env change go out in one restart, because v0.1.22 and older refuse `direct` off the Mac and the daemon would not start:
+  1. Back up `~/apps/onebridge/onebridge.env`.
+  2. Set `ONEBRIDGE_EGRESS_ANTIGRAVITY=direct` and add `ONEBRIDGE_ANTIGRAVITY_ALLOW_DIRECT=true`.
+  3. Run `deploy.sh bbserver` with the new version.
+  4. Check that `env:antigravity` tests `ok` with bbserver's exit IP, and that a short `antigravity/gemini-4-hydrogen-high` chat answers.
+  5. Rollback: restore the env backup and restart. The tunnel stays up until step 4 passes.
+- After the switch, nothing on bbserver uses `127.0.0.1:20181`: `egress_assignments` holds only `antigravity → env:antigravity`, and no account has a `proxy_url` on that port. The Mac LaunchAgent `engineer.badry.agy-egress-tunnel` can then be booted out. Its plist stays in `deploy/` for a FreeCode re-login, which is blocked from bbserver's IP (ADR 0008).
+
