@@ -1,8 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Activity, GitBranch, Plug, Plus, X } from "lucide-react";
+import { Activity, GitBranch, GitMerge, Globe, Plug, Plus, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { type Account, api, type Provider, type TestAllItem } from "../../lib/api";
+import {
+  type Account,
+  api,
+  type MergeProvidersResponse,
+  type Provider,
+  type TestAllItem,
+} from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
 import { groupAccountsByProvider } from "../../lib/providerHealth";
 import { accountsQuery, providersQuery } from "../../lib/queries";
@@ -17,6 +23,8 @@ import { AddAccountDialog, type AddedAccountInfo } from "../accounts/AddAccountD
 import { useShell } from "../shell/ShellContext";
 import { AddProviderDialog } from "./AddProviderDialog";
 import type { ProviderV3 } from "./api";
+import { MergeProvidersDialog } from "./MergeProvidersDialog";
+import { groupCustomProviders, type ProviderGroup } from "./merge";
 import { CustomProviderRow, ProviderCard } from "./ProviderCard";
 import { ProviderSettingsDialog } from "./ProviderSettingsDialog";
 
@@ -35,6 +43,12 @@ export function ProvidersPage() {
   const [deleting, setDeleting] = useState<Provider | null>(null);
   const [reloginTarget, setReloginTarget] = useState<{ account: Account; kind: string } | null>(null);
   const [addedNotice, setAddedNotice] = useState<AddedAccountInfo | null>(null);
+  const [mergingGroup, setMergingGroup] = useState<ProviderGroup | null>(null);
+  const [mergedNotice, setMergedNotice] = useState<{
+    id: string;
+    display: string;
+    count: number;
+  } | null>(null);
   const [resumingProviderId, setResumingProviderId] = useState<string | null>(null);
   const [resumeErrors, setResumeErrors] = useState<Record<string, string>>({});
   const [testAllRun, setTestAllRun] = useState(0);
@@ -49,6 +63,8 @@ export function ProvidersPage() {
     setDeleting(null);
     setReloginTarget(null);
     setAddedNotice(null);
+    setMergingGroup(null);
+    setMergedNotice(null);
     setResumingProviderId(null);
     setResumeErrors({});
     setTestResults({});
@@ -122,6 +138,12 @@ export function ProvidersPage() {
 
   const list = (providers.data ?? []) as ProviderV3[];
   const customProviders = list.filter((p) => p.removable || p.kind === "openai-compat");
+  const customEntries = useMemo(() => groupCustomProviders(customProviders), [customProviders]);
+  const lastCustomId = useMemo(() => {
+    const last = customEntries[customEntries.length - 1];
+    if (!last) return null;
+    return last.kind === "group" ? (last.providers[last.providers.length - 1]?.id ?? null) : last.provider.id;
+  }, [customEntries]);
   const builtinProviders = list.filter((p) => !p.removable && p.kind !== "openai-compat");
 
   const headerActions = (
@@ -255,6 +277,27 @@ export function ProvidersPage() {
         </div>
       )}
 
+      {mergedNotice && (
+        <div
+          role="status"
+          className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-ok/25 bg-ok/10 px-3.5 py-2.5 text-[13px] text-ok"
+        >
+          <span>
+            Merged <span className="font-semibold num">{mergedNotice.count}</span> providers into{" "}
+            <span className="font-semibold">{mergedNotice.display || mergedNotice.id}</span> (
+            <span className="font-mono">{mergedNotice.id}/*</span>).
+          </span>
+          <button
+            type="button"
+            onClick={() => setMergedNotice(null)}
+            aria-label="Dismiss merge notice"
+            className="grid size-6 shrink-0 place-items-center rounded-md text-ok/80 hover:bg-ok/15 hover:text-ok"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {testSummary && (
         <div
           role="status"
@@ -305,25 +348,64 @@ export function ProvidersPage() {
 
       {list.length > 0 && (
         <div className="mt-4 flex flex-col gap-3">
-          {customProviders.length > 0 ? (
-            customProviders.map((p, idx) => {
-              const ext = testResults[p.id];
+          {customEntries.length > 0 ? (
+            customEntries.map((entry) => {
+              const renderCustomRow = (p: ProviderV3) => {
+                const ext = testResults[p.id];
+                return (
+                  <CustomProviderRow
+                    key={p.id}
+                    provider={p}
+                    accounts={accountsByProvider ? (accountsByProvider.get(p.id) ?? []) : undefined}
+                    now={now}
+                    externalTest={ext ? { run: testAllRun, item: ext } : null}
+                    onConfigure={() => setConfiguring(p)}
+                    onDelete={() => setDeleting(p)}
+                    onAddCustom={() => setAdding(true)}
+                    showAddButton={p.id === lastCustomId}
+                    onReloginAccount={(account) => setReloginTarget({ account, kind: p.kind })}
+                    onResumeAccounts={(targets) => resumeAccounts.mutate({ providerId: p.id, targets })}
+                    resuming={resumingProviderId === p.id}
+                    resumeError={resumeErrors[p.id] ?? null}
+                  />
+                );
+              };
+
+              if (entry.kind === "single") {
+                return renderCustomRow(entry.provider);
+              }
+
               return (
-                <CustomProviderRow
-                  key={p.id}
-                  provider={p}
-                  accounts={accountsByProvider ? (accountsByProvider.get(p.id) ?? []) : undefined}
-                  now={now}
-                  externalTest={ext ? { run: testAllRun, item: ext } : null}
-                  onConfigure={() => setConfiguring(p)}
-                  onDelete={() => setDeleting(p)}
-                  onAddCustom={() => setAdding(true)}
-                  showAddButton={idx === customProviders.length - 1}
-                  onReloginAccount={(account) => setReloginTarget({ account, kind: p.kind })}
-                  onResumeAccounts={(targets) => resumeAccounts.mutate({ providerId: p.id, targets })}
-                  resuming={resumingProviderId === p.id}
-                  resumeError={resumeErrors[p.id] ?? null}
-                />
+                <section
+                  key={entry.key}
+                  aria-label={`${entry.host} provider group`}
+                  className="flex flex-col gap-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-2xl border border-line bg-panel-2/60 px-4 py-2.5">
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+                      <Globe size={14} className="shrink-0 text-fg-3" aria-hidden />
+                      <h2 className="truncate font-mono text-[13px] font-semibold text-fg">{entry.host}</h2>
+                      <span className="text-xs text-fg-3 num">
+                        {entry.providers.length} {entry.providers.length === 1 ? "provider" : "providers"}
+                      </span>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() =>
+                        setMergingGroup({
+                          host: entry.host,
+                          baseUrl: entry.baseUrl,
+                          providers: entry.providers,
+                        })
+                      }
+                    >
+                      <GitMerge size={13} />
+                      Merge
+                    </Button>
+                  </div>
+                  <div className="flex flex-col gap-3">{entry.providers.map(renderCustomRow)}</div>
+                </section>
               );
             })
           ) : (
@@ -360,6 +442,13 @@ export function ProvidersPage() {
         />
       )}
       <ProviderSettingsDialog provider={configuring} onClose={() => setConfiguring(null)} />
+      <MergeProvidersDialog
+        group={mergingGroup}
+        onClose={() => setMergingGroup(null)}
+        onMerged={(res: MergeProvidersResponse, count: number) =>
+          setMergedNotice({ id: res.id, display: res.display, count })
+        }
+      />
       <ConfirmDialog
         open={deleting !== null}
         onClose={() => setDeleting(null)}
