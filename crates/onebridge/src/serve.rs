@@ -535,7 +535,8 @@ fn build_providers(
             .with_lease(Arc::new(build_agy_lease(store)))
             .with_breaker(breaker);
         builtins.push(BuiltinProvider {
-            provider: Arc::new(antigravity),
+            // Shared, so its background token refresh job can reach it.
+            provider: antigravity.into_shared(),
             kind: "antigravity".to_string(),
             display: "Antigravity".to_string(),
         });

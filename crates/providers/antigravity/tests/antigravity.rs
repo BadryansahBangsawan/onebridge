@@ -2502,3 +2502,59 @@ fn param_raw<'a>(query: &'a str, name: &str) -> &'a str {
         })
         .unwrap()
 }
+
+/// Without a background job one request about every 50 minutes refreshed the OAuth token
+/// inline and waited for the credential save. The job renews a token with less than 15
+/// minutes left, and leaves alone a token with time to spare and an account leased to agy.
+#[tokio::test]
+async fn the_refresh_job_renews_a_token_inside_the_lead_window() {
+    let upstream =
+        ob_core::testkit::FakeUpstream::start(vec![Fixture::new("POST", "/token", 200).chunk(
+            r#"{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}"#,
+            0,
+        )])
+        .await
+        .unwrap();
+    let sink = shared_sink();
+    let provider = make_provider(&upstream)
+        .await
+        .with_credential_sink(sink.clone())
+        .into_shared();
+    let with_id = |id: &str, secret: String| {
+        let mut account = make_account(&secret);
+        account.id = AccountId(id.to_string());
+        account
+    };
+    // 12 minutes left: valid for a request (10-minute lead), inside the job's 15.
+    let due = with_id("acc-due", credential("old", 12 * 60_000));
+    let later = with_id("acc-later", credential("later", 60 * 60_000));
+    let mut leased = with_id("acc-leased", credential("leased", 12 * 60_000));
+    leased.meta["linked_to_agy"] = json!(true);
+    provider.retain_accounts(&[due, later, leased]);
+
+    let spec = provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "antigravity_token_refresh")
+        .expect("the refresh job is scheduled");
+    assert_eq!(spec.every, std::time::Duration::from_secs(5 * 60));
+    spec.job.run().await.unwrap();
+
+    let token_calls = || {
+        upstream
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/token")
+            .count()
+    };
+    assert_eq!(token_calls(), 1, "only the due account is refreshed");
+    {
+        let saved = sink.saved.lock().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].0, AccountId("acc-due".to_string()));
+        assert!(saved[0].1.contains("\"refresh_token\":\"rotated\""));
+    }
+    // The renewed token has an hour left: the next tick spends nothing.
+    spec.job.run().await.unwrap();
+    assert_eq!(token_calls(), 1);
+}
