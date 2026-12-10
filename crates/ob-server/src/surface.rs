@@ -220,6 +220,7 @@ impl From<StoreError> for ApiError {
         match error {
             StoreError::NotFound(what) => Self::not_found(what),
             StoreError::Conflict(message) => Self::new(409, "conflict", message),
+            StoreError::Invalid(message) => Self::invalid(message),
             other => {
                 tracing::error!(error = %other, "store request failed");
                 Self::internal("internal server error")
@@ -1526,58 +1527,23 @@ impl Surface {
             .filter(|display| !display.is_empty())
             .or_else(|| first.display.clone())
             .unwrap_or_else(|| target_id.clone());
-        let accounts = self.inner.store.list_accounts()?;
-        let merge_sources: Vec<ob_store::MergeSource> = sources
-            .iter()
-            .map(|row| ob_store::MergeSource {
-                id: row.id.clone(),
-                display: row.display.clone().unwrap_or_else(|| row.id.clone()),
-                secret: row.secret.clone(),
-                accounts: accounts
-                    .iter()
-                    .filter(|account| account.provider == row.id)
-                    .map(|account| ob_store::MergeAccount {
-                        name: account.name.clone(),
-                        label: account.label.clone(),
-                    })
-                    .collect(),
-            })
-            .collect();
-        let target = NewProviderInstance {
-            id: target_id.clone(),
-            kind: "openai-compat".to_string(),
-            base_url: first.base_url.clone(),
-            auth_kind: first.auth_kind.clone(),
-            auth_header: first.auth_header.clone(),
-            secret: None,
-            headers: first.headers.clone(),
-            model_source: first.model_source.clone(),
-            models: first.models.clone(),
-            mode: first.mode.clone(),
-            egress: first.egress.clone(),
-            rpm: first.rpm,
-            concurrency: first.concurrency,
-            disabled: first.disabled,
-            display: Some(display.clone()),
-        };
         let merge = ob_store::MergeProviders {
-            target: target.clone(),
-            sources: merge_sources,
-            strategy: self
-                .inner
-                .store
-                .setting(&format!("provider.{}.strategy", first.id))?,
-            gates: self
-                .inner
-                .store
-                .setting(&format!("provider.{}.gates", first.id))?,
+            id: target_id.clone(),
+            display: display.clone(),
+            sources: source_ids.clone(),
         };
         let outcome = if body.dry_run {
             self.inner.store.merge_preview(&merge)?
         } else {
             let outcome = self.inner.store.merge_providers(merge)?;
-            self.reload_merged(&source_ids, &target)?;
-            self.rebuild()?;
+            // The database is merged. A live reload, router rebuild or catalog sync that fails
+            // is logged, never reported as a failure the owner would retry.
+            if let Err(error) = self.reload_merged(&source_ids, &target_id) {
+                tracing::error!(error = %error.message, "reloading the merged provider failed");
+            }
+            if let Err(error) = self.rebuild() {
+                tracing::error!(error = %error.message, "rebuilding after a merge failed");
+            }
             let _ = self.sync_catalog(Some(&target_id)).await;
             self.publish_event(
                 "provider.merged",
@@ -1589,7 +1555,7 @@ impl Surface {
         Ok(json!({
             "id": target_id,
             "display": display,
-            "base_url": target.base_url,
+            "base_url": outcome.base_url,
             "accounts": outcome.accounts.iter().map(|account| json!({
                 "label": account.label,
                 "from": account.from,
@@ -1598,48 +1564,46 @@ impl Surface {
                 "from": alias.from,
                 "to": alias.to,
             })).collect::<Vec<_>>(),
+            "warnings": outcome.warnings,
             "rewritten": {
                 "keys": outcome.rewritten_keys,
                 "combos": outcome.rewritten_combos,
                 "auto_profiles": outcome.rewritten_auto_profiles,
+                "aliases": outcome.rewritten_aliases,
             },
         }))
     }
 
     /// Swaps the live instance list for a finished merge: the sources leave, the target is
     /// rebuilt from its stored row (now without an instance key) and serves the next request.
-    fn reload_merged(
-        &self,
-        removed: &[String],
-        target: &NewProviderInstance,
-    ) -> Result<(), ApiError> {
-        let factory =
-            self.inner.factory.as_ref().ok_or_else(|| {
-                ApiError::invalid("openai-compat providers are not available here")
-            })?;
-        let spec = InstanceSpec {
-            id: target.id.clone(),
-            base_url: target.base_url.clone(),
-            auth_kind: target.auth_kind.clone(),
-            auth_header: target.auth_header.clone(),
-            secret: None,
-            headers: target.headers.clone(),
-            model_source: target.model_source.clone(),
-            models: target.models.clone(),
-            mode: target.mode.clone(),
-            egress: target.egress.clone(),
-        };
-        let provider = factory.build(&spec)?;
+    fn reload_merged(&self, removed: &[String], target_id: &str) -> Result<(), ApiError> {
         let stored = self
             .inner
             .store
             .provider_instances()?
             .into_iter()
-            .find(|row| row.id == target.id)
+            .find(|row| row.id == target_id)
             .ok_or_else(|| ApiError::internal("instance vanished after merge"))?;
+        let spec = InstanceSpec {
+            id: stored.id.clone(),
+            base_url: stored.base_url.clone(),
+            auth_kind: stored.auth_kind.clone(),
+            auth_header: stored.auth_header.clone(),
+            secret: stored.secret.clone(),
+            headers: stored.headers.clone(),
+            model_source: stored.model_source.clone(),
+            models: stored.models.clone(),
+            mode: stored.mode.clone(),
+            egress: stored.egress.clone(),
+        };
+        let factory =
+            self.inner.factory.as_ref().ok_or_else(|| {
+                ApiError::invalid("openai-compat providers are not available here")
+            })?;
+        let provider = factory.build(&spec)?;
         let mut instances = lock(&self.inner.instances);
         instances.retain(|entry| {
-            entry.provider.id() != target.id && !removed.iter().any(|id| id == entry.provider.id())
+            entry.provider.id() != target_id && !removed.iter().any(|id| id == entry.provider.id())
         });
         instances.push(InstanceEntry {
             row: stored,
