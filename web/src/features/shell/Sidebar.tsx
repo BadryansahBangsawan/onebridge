@@ -14,6 +14,7 @@ import {
   peersQuery,
   providersQuery,
   systemQuery,
+  updateQuery,
 } from "../../lib/queries";
 import { type StreamStatus, subscribeRequests } from "../../lib/stream";
 import { Sparkline } from "../../ui/Chart";
@@ -171,6 +172,8 @@ function Nav({
   const models = useQuery(modelsQuery);
   const keys = useQuery(keysQuery);
   const overview = useQuery(overviewQuery);
+  const update = useQuery(updateQuery);
+  const hasUpdate = update.data?.has_update === true;
 
   const healthyCount = providers.data?.filter((p) => p.health === "healthy").length ?? 0;
   const totalProviders = providers.data?.length ?? 0;
@@ -226,6 +229,16 @@ function Nav({
       const activeKeys = keys.data.filter((k) => k.revoked_at_ms === null).length;
       return <span className="text-[11px] text-fg-3 num">{activeKeys}</span>;
     }
+    if (to === "/settings" && hasUpdate) {
+      return (
+        <span
+          role="img"
+          aria-label="Update available"
+          title="Update available"
+          className="inline-block size-2 rounded-full bg-lime shadow-[0_0_8px_rgb(212_255_58/0.75)]"
+        />
+      );
+    }
     return null;
   }
 
@@ -250,8 +263,20 @@ function Nav({
                     to={item.to}
                     onClick={onNavigate}
                     activeOptions={{ exact: item.to === "/" }}
-                    title={collapsed ? item.label : undefined}
-                    aria-label={collapsed ? item.label : undefined}
+                    title={
+                      collapsed
+                        ? item.to === "/settings" && hasUpdate
+                          ? `${item.label} · Update available`
+                          : item.label
+                        : undefined
+                    }
+                    aria-label={
+                      collapsed
+                        ? item.to === "/settings" && hasUpdate
+                          ? `${item.label} · Update available`
+                          : item.label
+                        : undefined
+                    }
                     className={`group relative flex h-[38px] items-center gap-2.5 rounded-[11px] text-[13px] text-fg-2 transition-colors duration-150 hover:bg-panel-2 hover:text-fg data-[status=active]:font-semibold data-[status=active]:text-fg ${
                       !pathname ? "data-[status=active]:bg-lime/[0.07]" : ""
                     } ${collapsed ? "justify-center" : "pr-2.5 pl-1"}`}
@@ -284,6 +309,13 @@ function Nav({
                     {!collapsed && <span className="relative z-10 flex-1 truncate">{item.label}</span>}
                     {!collapsed && (
                       <span className="relative z-10 shrink-0">{renderBadge(item.to, active)}</span>
+                    )}
+                    {collapsed && item.to === "/settings" && hasUpdate && (
+                      <span
+                        role="img"
+                        aria-label="Update available"
+                        className="absolute top-1.5 right-2.5 z-10 size-2 rounded-full bg-lime ring-2 ring-bg"
+                      />
                     )}
                   </Link>
                 </li>

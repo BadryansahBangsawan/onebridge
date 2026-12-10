@@ -642,6 +642,32 @@ export interface SystemInfo {
   doctor: DoctorCheck[];
 }
 
+export type UpdateState = "idle" | "downloading" | "restarting" | "failed";
+
+export interface UpdateInstallInfo {
+  supported: boolean;
+  reason?: string | null;
+  command?: string | null;
+}
+
+export interface UpdateStatus {
+  current: string;
+  latest: string | null;
+  has_update: boolean;
+  release_url: string | null;
+  published_at: string | null;
+  checked_at_ms: number | null;
+  check_error: string | null;
+  install: UpdateInstallInfo;
+  state: UpdateState;
+  state_error: string | null;
+}
+
+export interface UpdateStartResponse {
+  state: UpdateState;
+  to: string;
+}
+
 export interface SettingsMap {
   retention: RetentionSettings;
   egress: EgressSettings;
@@ -958,6 +984,11 @@ export const api = {
     telegramTest: () => request<{ ok: boolean; error?: string }>("POST", "/api/admin/telegram/test"),
   },
   system: () => request<SystemInfo>("GET", "/api/admin/system"),
+  update: {
+    get: (refresh = false) =>
+      request<UpdateStatus>("GET", `/api/admin/update${query({ refresh: refresh ? "1" : undefined })}`),
+    apply: (version: string) => request<UpdateStartResponse>("POST", "/api/admin/update", { version }),
+  },
   peers: {
     list: async () => (await request<Peer[]>("GET", "/api/admin/peers")).map(normalizePeer),
     create: async (body: NewPeer) => normalizePeer(await request<Peer>("POST", "/api/admin/peers", body)),

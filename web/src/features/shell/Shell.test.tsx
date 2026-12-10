@@ -324,6 +324,77 @@ describe("HostSwitch in Sidebar", () => {
     expect(container.querySelectorAll('svg[data-avatar="kitsune"]')).toHaveLength(1);
     expect(screen.getByTitle("Free lane · Healthy")).toBeTruthy();
   });
+
+  it("shows an accessible Update available dot on Settings when has_update is true, including when collapsed", async () => {
+    let hasUpdate = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = String(input);
+      if (path === "/api/admin/update") {
+        return jsonReply({
+          current: "0.1.27",
+          latest: hasUpdate ? "0.1.28" : "0.1.27",
+          has_update: hasUpdate,
+          release_url: "https://github.com/BadryansahBangsawan/onebridge/releases/tag/v0.1.28",
+          published_at: null,
+          checked_at_ms: 1_765_500_000_000,
+          check_error: null,
+          install: { supported: true },
+          state: "idle",
+          state_error: null,
+        });
+      }
+      if (path === "/api/admin/overview") {
+        return jsonReply({
+          today: { requests: 0, tokens: 0, error_rate: 0, ttft_p50_ms: null },
+          per_minute: [],
+          providers: [],
+          attention: [],
+          activity: [],
+        });
+      }
+      if (path === "/api/admin/system") {
+        return jsonReply({ version: "0.1.27", uptime_s: 10, home: "/tmp", db_size_bytes: 0, doctor: [] });
+      }
+      return jsonReply([]);
+    });
+
+    const renderSidebar = (collapsed: boolean) => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      return render(
+        <QueryClientProvider client={qc}>
+          <ShellContext.Provider
+            value={{
+              caps: LOCAL_CAPS,
+              localCaps: LOCAL_CAPS,
+              stream: "live",
+              openDrawer: () => {},
+              openCommand: () => {},
+            }}
+          >
+            <Sidebar collapsed={collapsed} pathname="/" />
+          </ShellContext.Provider>
+        </QueryClientProvider>,
+      );
+    };
+
+    renderSidebar(false);
+    expect(await screen.findByLabelText("Update available")).toBeTruthy();
+    const settingsLink = screen.getByRole("link", { name: /Settings/i });
+    expect(settingsLink.getAttribute("href")).toBe("/settings");
+    expect(settingsLink.querySelector('[aria-label="Update available"]')).toBeTruthy();
+
+    cleanup();
+    renderSidebar(true);
+    expect(await screen.findByLabelText("Update available")).toBeTruthy();
+    const collapsedLink = screen.getByRole("link", { name: /Settings/i });
+    expect(collapsedLink.querySelector('[aria-label="Update available"]')).toBeTruthy();
+
+    cleanup();
+    hasUpdate = false;
+    renderSidebar(false);
+    await waitFor(() => expect(screen.getByRole("link", { name: /Settings/i })).toBeTruthy());
+    await waitFor(() => expect(screen.queryByLabelText("Update available")).toBeNull());
+  });
 });
 
 describe("PeerDownBanner", () => {

@@ -333,4 +333,26 @@ describe("api", () => {
       account_id: "acc-fp-1",
     });
   });
+
+  it("reads self-update status with optional refresh and posts update apply", async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
+      reply(200, { current: "0.1.27", latest: "0.1.28", has_update: true }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.update.get();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/admin/update");
+
+    await api.update.get(true);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/admin/update?refresh=1");
+
+    await api.update.apply("0.1.28");
+    expect(fetchMock.mock.calls[2]).toEqual([
+      "/api/admin/update",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ version: "0.1.28" }),
+      }),
+    ]);
+  });
 });

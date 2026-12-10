@@ -92,6 +92,12 @@ export function settingQuery<K extends SettingsKey>(key: K) {
 
 export const systemQuery = queryOptions({ queryKey: ["system"], queryFn: api.system });
 
+export const updateQuery = queryOptions({
+  queryKey: ["update"],
+  queryFn: () => api.update.get(),
+  staleTime: 60_000,
+});
+
 export const autoProfilesQuery = queryOptions({
   queryKey: ["auto-profiles"],
   queryFn: api.autoProfiles.list,
