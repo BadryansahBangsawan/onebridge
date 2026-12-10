@@ -186,7 +186,7 @@ Every item below has a test that fails without it (`crates/ob-server/tests/http.
 - Cost: at most one tiny request per listed or unknown model without real traffic in the last 2 h, per sweep (about 12 sweeps a day), through every gate of the provider.
 - Antigravity (round 8, 2026-12-09): the lane is still never probed, but its never-checked (`unknown`) models are listed while at least one account can serve the provider and hidden again when none can (`Store::set_unchecked_model_listed`); a model with a real verdict keeps it. Before, every Antigravity model stayed hidden from `/v1/models` until it had traffic, and clients could not pick one. Tests `antigravity_models_are_never_probed_and_listed_from_the_catalog`, `unchecked_antigravity_models_hide_when_no_account_is_usable`.
 - Tests (`ob-server/tests/http.rs`): `a_new_model_is_hidden_until_its_first_pass`, `two_failed_sweeps_in_a_row_hide_a_listed_model`, `a_model_not_found_answer_hides_a_model_at_once_and_one_pass_shows_it_again`, `a_model_scoped_limit_skips_only_that_model`, `an_account_wide_limit_changes_nothing_and_stops_the_provider_for_the_sweep`, `antigravity_models_are_never_probed_and_pass_on_real_traffic`, `real_traffic_counts_as_a_pass_and_skips_the_probe`, `probes_skip_banned_paused_and_leased_accounts`, `probes_go_through_the_provider_gates`, `probe_calls_stay_out_of_usage_auto_stats_and_provider_health`, `the_dashboard_still_lists_hidden_models_with_their_health`, `a_model_the_catalog_dropped_stays_hidden_until_it_passes_again`; `tests.rs::the_catalog_sync_and_health_sweep_run_every_two_hours`; `ob-store tests/store.rs::models_never_checked_are_hidden_by_migration_0010_until_they_pass`; web `catalog.test.ts`, `ModelsPage.test.tsx`.
-- Not covered: models of a newly added account or provider wait for the next sweep (up to 2 h) unless the owner presses Sync catalog. The `model_not_found` verdict comes from the router's final error; since the round 6 router fix a catalog miss while siblings cool ends as a 429 (no verdict), so only a miss on every usable account hides the model.
+- Not covered: models of a newly added account or provider wait for the next sweep (up to 2 h) unless the owner presses Sync catalog. Since v0.1.25 a model list sweeps a provider whose live refresh found new models (see Live catalog refresh); Gemini and Antigravity still wait. The `model_not_found` verdict comes from the router's final error; since the round 6 router fix a catalog miss while siblings cool ends as a 429 (no verdict), so only a miss on every usable account hides the model.
 
 ## Antigravity polling (round 6, 2026-12-08, v0.1.14)
 
@@ -265,3 +265,18 @@ Code: `crates/ob-server/src/access.rs` (matching), `openai.rs` (`resolve_permitt
 - The key row is already read on every request, so the check adds no query.
 - MCP tools (`test_model` and the rest) are not limited by the list: an MCP key is an admin-side scope.
 
+
+## Live catalog refresh (v0.1.25)
+
+Owner request 2026-12-10: model lists should update on their own, the way 9router's live catalog does (`9router-go internal/handlers/chat/live_catalog.go`: 5-minute cache per credential, stale catalog served while one background refresh runs).
+
+- `GET /v1/models` and `GET /p/<id>/v1/models` call `Surface::refresh_stale_catalogs`. A live provider whose catalog was last fetched more than `LIVE_CATALOG_TTL` (5 min) ago gets one background `sync_models` for that provider. The response is built at once from the catalog the router has, so a client never waits on an upstream.
+- Each catalog fetch (start-time sync, the 2-hour job, Sync catalog, an account added, a live refresh) records its time per provider. The time is set before the refresh task starts, so concurrent lists start one refresh, not one each. A failed fetch keeps the last catalog and waits the full TTL before the next try.
+- When the refresh adds a model, that provider's health sweep runs, so the model is listed after its first passing probe (minutes) instead of at the next 2-hour sweep. A refresh that adds nothing sends no probe.
+- Gemini and Antigravity (`CATALOG_SYNC_ONLY`) are never refreshed this way: a catalog call on a Google account can be linked to it and spends it. They keep the 2-hour job and the Sync catalog button.
+- Tests (`ob-server/tests/http.rs`): `a_model_list_refreshes_a_stale_catalog_once_in_the_background` (stale list, five concurrent lists, one upstream catalog call, the new model listed after its sweep), `a_model_list_never_refreshes_a_google_account_catalog`.
+- Not covered: a provider nobody lists models for is still refreshed only by the 2-hour job.
+
+## Per-account keys on custom providers (v0.1.25)
+
+- `POST /api/admin/providers` no longer needs `secret` for `bearer` or `header` auth. With no instance key, each account on the instance calls the upstream with its own key (`ob-openai-compat` already fell back to the account secret), the way a 9router node holds several API keys. A blank or whitespace `secret` counts as none: stored as `""` it would win over the account's key and send no `Authorization` header. Test `http.rs::an_instance_without_its_own_key_calls_the_upstream_with_each_accounts_key`.
