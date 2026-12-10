@@ -22,7 +22,7 @@ Owner request 2026-12-10: limit which models an API key may call, copied from 9r
    - Validation: at most 200 entries, each 1–200 characters. Entries are trimmed and case-insensitive duplicates are dropped; anything else is a 400.
 6. **Dashboard, Keys page**:
    - a "Model access" section in the create dialog and in a new "Edit access" dialog on each key;
-   - a searchable picker over the published models and combos;
+   - a searchable picker over the published models, combos and auto profiles;
    - chips with ×, and the empty state "Every model is allowed";
    - "Add a pattern" with the `*` and `!` hint.
    - Each key row shows "All models" or "N models".
@@ -37,4 +37,4 @@ Owner request 2026-12-10: limit which models an API key may call, copied from 9r
    - filtered model lists;
    - web: picker, chips, pattern, edit;
    - Gemini: the default applies only without a client effort.
-9. **Out of scope**: 9router's plans, budgets and rate limits per key, and a deny-all key (revoke the key instead).
+9. **Out of scope**: 9router's plans, budgets and rate limits per key, a deny-all key (revoke the key instead), and limits on MCP tools (an MCP key is an admin-side scope).

@@ -138,7 +138,7 @@ Every item below has a test that fails without it (`crates/ob-server/tests/http.
 
 **Runtime**
 - System prompts are chosen per attempt after model resolution (`ob_router::PromptHook`): the target model's prompt, then the requested combo/auto, then the step's provider. A failover to another model in a combo gets that model's prompt; `Routed.prompt` records the id and version used.
-- `Provider::apply_settings` applies provider settings without a restart (FreePi `auto_ad`, free-lane `probe_enabled`).
+- `Provider::apply_settings` applies provider settings without a restart (FreePi `auto_ad`, free-lane `probe_enabled`, Gemini `default_effort`). Gemini's stored settings are also applied at startup.
 - A key with several group/account scopes routes to any of them (`AccountFilter::Scopes`).
 - Usage days, the rollup and the nightly bench use the `ONEBRIDGE_TZ` offset.
 - The rollup job prunes `events` older than `retention.events_days` (legacy `retention_days` still read).
@@ -248,3 +248,20 @@ Code: `crates/ob-server/src/openai.rs` (`tunnel_gate`, `principal_for`), `crates
 
 - The limiter is the admin limiter (`RateLimiter`, same window and map cap). Admin failures through the tunnel are keyed by the socket peer unless Cloudflare Access is configured, so the two never share a bucket for a remote address.
 - Known limit: Cloudflare's proxy read timeout (100–125 s) applies to the time before response headers. OneBridge sends headers with the first delta, so a non-streamed answer slower than that ends in `524` at Cloudflare.
+
+## Per-key model access (v0.1.24)
+
+Code: `crates/ob-server/src/access.rs` (matching), `openai.rs` (`resolve_permitted`, `models_response`), `handlers.rs` (`create_key`, `patch_key`), `crates/ob-store` (`api_keys.allowed_models`, migration `0013_key_model_access`). Spec: `docs/specs/key-model-access.md`, copied from 9router's key model access (owner request 2026-12-10).
+
+| Behaviour | Source | Proof (tests) |
+|---|---|---|
+| A key's `allowed_models` is a JSON array; empty allows every model (every key created before v0.1.24). Entries match case-insensitively; `*` matches any run of characters, `/` included; `!x` or `-x` denies, and a deny match wins; a list of only deny entries allows everything else | 9router `modelpattern.go` | `access::tests` (13 unit tests) |
+| A request is matched by the model as typed (without `@think=`), `<provider>/<typed>` on `/p/<provider>`, and the resolved target: `<provider>/<model>`, `combo:<name>` or `auto/<name>`. Allowing a combo or an `auto/*` profile allows whatever it routes to | spec §3 | `wildcards_deny_entries_and_combos_follow_the_allowlist_rules` |
+| `/v1/chat/completions`, `/v1/responses`, `/p/<provider>/v1/chat/completions` and image and video generation answer `403 model_not_allowed` (`permission_error`, "This API key is not allowed to use model X") before routing, also for an unknown model the key may not name; the refusal is logged as a failed request | spec §4 | `a_key_limited_to_some_models_cannot_call_or_list_the_others` |
+| `/v1/models` and `/p/<provider>/v1/models` list only the models the key may call | spec §4 | same test |
+| A stored list that cannot be parsed reads as `["!*"]`: the key may call nothing until the list is saved again | fail closed | `api_key_model_access_round_trips_and_fails_closed` |
+| `POST /api/admin/keys` takes `allowed_models`; `PATCH /api/admin/keys/{id} {"allowed_models": [...]}` replaces it (404 for an unknown or revoked key; a body that is not `{"allowed_models": [string, ...]}`, an unknown field included, is `400 invalid_request`); rotate keeps it; the key list returns it. Entries are trimmed and case-insensitive duplicates dropped; more than 200 entries, an empty entry or one over 200 characters → `400 invalid_allowed_models` | spec §5 | `admin_keys_carry_and_replace_the_model_list` |
+
+- The key row is already read on every request, so the check adds no query.
+- MCP tools (`test_model` and the rest) are not limited by the list: an MCP key is an admin-side scope.
+
