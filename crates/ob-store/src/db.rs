@@ -51,6 +51,10 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
         "0012_remove_freecode",
         include_str!("../migrations/0012_remove_freecode.sql"),
     ),
+    (
+        "0013_key_model_access",
+        include_str!("../migrations/0013_key_model_access.sql"),
+    ),
 ];
 
 pub(crate) fn now_ms() -> i64 {

@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { KeyRound, Plus, RotateCw, Trash2 } from "lucide-react";
+import { KeyRound, ListFilter, Plus, RotateCw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import type { ApiKey } from "../../lib/api";
 import { formatAgo, formatDate, formatDateTime } from "../../lib/format";
@@ -7,6 +7,8 @@ import { keysQuery } from "../../lib/queries";
 import { Button } from "../../ui/Button";
 import { Empty, ErrorState, Skeleton } from "../../ui/States";
 import { CreateKeyDialog } from "./CreateKeyDialog";
+import { EditKeyAccessDialog } from "./EditKeyAccessDialog";
+import { accessLabel } from "./ModelAccessField";
 import { RevokeKeyDialog } from "./RevokeKeyDialog";
 import { RotateKeyDialog } from "./RotateKeyDialog";
 import { scopeLabel } from "./scopes";
@@ -30,6 +32,7 @@ export function KeysPanel({
   const [creating, setCreating] = useState(false);
   const [rotating, setRotating] = useState<ApiKey | null>(null);
   const [revoking, setRevoking] = useState<ApiKey | null>(null);
+  const [editing, setEditing] = useState<ApiKey | null>(null);
   const [showRevoked, setShowRevoked] = useState(false);
   const revokedCount = keys.data?.filter((k) => k.revoked_at_ms !== null).length ?? 0;
   const activeCount = (keys.data?.length ?? 0) - revokedCount;
@@ -121,7 +124,7 @@ export function KeysPanel({
                     revoked ? "opacity-55" : ""
                   }`}
                 >
-                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                  <div className="flex min-w-0 flex-1 basis-full items-center gap-2.5 sm:basis-0">
                     <span
                       className={`grid size-[32px] shrink-0 place-items-center rounded-[10px] ${
                         revoked ? "bg-raise text-fg-3" : "bg-lime/12 text-lime"
@@ -131,11 +134,12 @@ export function KeysPanel({
                     </span>
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-[13.5px] font-semibold text-fg">{k.name}</p>
-                      <p
-                        className="truncate font-mono text-[11.5px] text-fg-3 num"
-                        title={`Created ${formatDate(k.created_at_ms)}`}
-                      >
-                        ob_••••{k.id.slice(-4)}
+                      <p className="truncate text-[11.5px] text-fg-3">
+                        <span className="font-mono num" title={`Created ${formatDate(k.created_at_ms)}`}>
+                          ob_••••{k.id.slice(-4)}
+                        </span>
+                        <span aria-hidden> · </span>
+                        <span>{accessLabel(k.allowed_models)}</span>
                       </p>
                     </div>
                   </div>
@@ -151,7 +155,8 @@ export function KeysPanel({
                     ))}
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-2.5">
+                  {/* Phones: status and actions get their own line under the name. */}
+                  <div className="flex w-full items-center justify-between gap-2.5 pl-[42px] sm:w-auto sm:shrink-0 sm:pl-0">
                     <div className="text-right text-xs text-fg-3 num">
                       {revoked ? (
                         <span>{lastUsed}</span>
@@ -168,6 +173,15 @@ export function KeysPanel({
                     </div>
                     {!revoked && (
                       <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setEditing(k)}
+                          aria-label={`Edit model access for ${k.name}`}
+                          title="Model access"
+                          className="grid size-8 place-items-center rounded-[10px] border border-line bg-panel text-fg-2 transition-colors hover:border-line-3 hover:bg-raise hover:text-fg"
+                        >
+                          <ListFilter size={14} />
+                        </button>
                         <button
                           type="button"
                           onClick={() => setRotating(k)}
@@ -209,6 +223,7 @@ export function KeysPanel({
       {!onRequestCreate && <CreateKeyDialog open={creating} onClose={() => setCreating(false)} />}
       <RotateKeyDialog apiKey={rotating} onClose={() => setRotating(null)} />
       <RevokeKeyDialog apiKey={revoking} onClose={() => setRevoking(null)} />
+      <EditKeyAccessDialog key={editing?.id ?? "closed"} apiKey={editing} onClose={() => setEditing(null)} />
     </section>
   );
 }

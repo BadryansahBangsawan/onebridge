@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Ctx, auth,
+    Ctx, access, auth,
     http_error::envelope,
     surface::{ApiError, Principal, now_ms},
 };
@@ -156,10 +156,11 @@ pub(crate) async fn list_models(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    if let Err(response) = authorize(&ctx, peer, &headers, &uri) {
-        return response;
-    }
-    models_response(ctx.surface.router().listed_catalog(), None)
+    let principal = match authorize(&ctx, peer, &headers, &uri) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
+    models_response(ctx.surface.router().listed_catalog(), None, &principal)
 }
 
 pub(crate) async fn provider_models(
@@ -169,9 +170,10 @@ pub(crate) async fn provider_models(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    if let Err(response) = authorize(&ctx, peer, &headers, &uri) {
-        return response;
-    }
+    let principal = match authorize(&ctx, peer, &headers, &uri) {
+        Ok(principal) => principal,
+        Err(response) => return response,
+    };
     if !ctx.surface.live_providers().contains(&provider) {
         return envelope(
             StatusCode::NOT_FOUND,
@@ -180,13 +182,26 @@ pub(crate) async fn provider_models(
             "provider_not_available",
         );
     }
-    models_response(ctx.surface.router().listed_catalog(), Some(&provider))
+    models_response(
+        ctx.surface.router().listed_catalog(),
+        Some(&provider),
+        &principal,
+    )
 }
 
-fn models_response(catalog: Vec<ob_router::CatalogEntry>, provider: Option<&str>) -> Response {
+fn models_response(
+    catalog: Vec<ob_router::CatalogEntry>,
+    provider: Option<&str>,
+    principal: &Principal,
+) -> Response {
     let data: Vec<Value> = catalog
         .into_iter()
         .filter(|entry| provider.is_none_or(|id| entry.provider == id))
+        // A limited key lists only what it may call (spec `key-model-access.md`).
+        .filter(|entry| {
+            principal.allowed_models.is_empty()
+                || access::allowed(&principal.allowed_models, &access::entry_candidates(entry))
+        })
         .map(|entry| {
             let id = provider.map_or(entry.public_id.clone(), |_| entry.model.id.clone());
             json!({
@@ -234,7 +249,6 @@ async fn media_generation(
         Ok(principal) => principal,
         Err(response) => return response,
     };
-    let _ = principal;
     let value: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(error) => {
@@ -275,8 +289,14 @@ async fn media_generation(
     }
     let target = match resolve_target(&ctx, &Entry::V1, model) {
         Ok(target) => target,
+        Err(_) if !model_permitted(&principal, &Entry::V1, model, None) => {
+            return model_not_allowed(model);
+        }
         Err(error) => return chat_error_response(&error),
     };
+    if !model_permitted(&principal, &Entry::V1, model, Some(&target)) {
+        return model_not_allowed(model);
+    }
     if target.provider != "gemini" {
         return api_error_response(ApiError::new(
             400,
@@ -519,22 +539,16 @@ pub(crate) async fn responses(
     let mut request = incoming.request;
     request.conversation_key = conversation_key(&request, &principal.key_id);
     request.allow_model_fallback = true;
-    let target = match resolve_target(&ctx, &Entry::V1, &client_model) {
+    let target = match resolve_permitted(
+        &ctx,
+        &request_id,
+        &principal,
+        &Entry::V1,
+        &client_model,
+        started,
+    ) {
         Ok(target) => target,
-        Err(error) => {
-            log_failed(
-                &ctx,
-                &request_id,
-                &principal,
-                None,
-                None,
-                &client_model,
-                chat_error_status(&error),
-                &error.envelope_code(),
-                started.elapsed(),
-            );
-            return chat_error_response(&error);
-        }
+        Err(response) => return response,
     };
     request.extra.insert(
         crate::surface::REQUEST_ID_EXTRA.to_string(),
@@ -1346,23 +1360,11 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
     request.allow_model_fallback = true;
 
     // Resolve after the alias pass; the router owns aliases now (PRD §5.6.2).
-    let target = match resolve_target(ctx, &entry, &client_model) {
-        Ok(target) => target,
-        Err(error) => {
-            log_failed(
-                ctx,
-                &request_id,
-                &principal,
-                None,
-                None,
-                &client_model,
-                chat_error_status(&error),
-                &error.envelope_code(),
-                started.elapsed(),
-            );
-            return chat_error_response(&error);
-        }
-    };
+    let target =
+        match resolve_permitted(ctx, &request_id, &principal, &entry, &client_model, started) {
+            Ok(target) => target,
+            Err(response) => return response,
+        };
     let resolved = started.elapsed();
 
     let router = ctx.surface.router();
@@ -1594,6 +1596,88 @@ fn parse_incoming(value: Value) -> Result<Incoming, ApiError> {
 
 fn resolve_target(ctx: &Ctx, entry: &Entry, client_model: &str) -> Result<Target, ChatError> {
     ctx.surface.router().resolve(entry.clone(), client_model)
+}
+
+/// Per-key model access (spec `key-model-access.md`): whether the key may call this model.
+/// Before resolution (`target` is `None`) only the typed names count, so a limited key cannot
+/// probe which models exist.
+fn model_permitted(
+    principal: &Principal,
+    entry: &Entry,
+    client_model: &str,
+    target: Option<&Target>,
+) -> bool {
+    if principal.allowed_models.is_empty() {
+        return true;
+    }
+    let provider = match entry {
+        Entry::Provider(provider) => Some(provider.as_str()),
+        Entry::V1 => None,
+    };
+    access::allowed(
+        &principal.allowed_models,
+        &access::request_candidates(client_model, provider, target),
+    )
+}
+
+const MODEL_NOT_ALLOWED: &str = "model_not_allowed";
+
+fn model_not_allowed(client_model: &str) -> Response {
+    envelope(
+        StatusCode::FORBIDDEN,
+        &format!("This API key is not allowed to use model \"{client_model}\""),
+        "permission_error",
+        MODEL_NOT_ALLOWED,
+    )
+}
+
+/// Resolves the request's model and checks the key may call it; `Err` is the logged refusal.
+fn resolve_permitted(
+    ctx: &Ctx,
+    request_id: &str,
+    principal: &Principal,
+    entry: &Entry,
+    client_model: &str,
+    started: Instant,
+) -> Result<Target, Response> {
+    let refused = || {
+        log_failed(
+            ctx,
+            request_id,
+            principal,
+            None,
+            None,
+            client_model,
+            StatusCode::FORBIDDEN.as_u16(),
+            MODEL_NOT_ALLOWED,
+            started.elapsed(),
+        );
+        model_not_allowed(client_model)
+    };
+    let target = match resolve_target(ctx, entry, client_model) {
+        Ok(target) => target,
+        Err(error) => {
+            if !model_permitted(principal, entry, client_model, None) {
+                return Err(refused());
+            }
+            log_failed(
+                ctx,
+                request_id,
+                principal,
+                None,
+                None,
+                client_model,
+                chat_error_status(&error),
+                &error.envelope_code(),
+                started.elapsed(),
+            );
+            return Err(chat_error_response(&error));
+        }
+    };
+    if !model_permitted(principal, entry, client_model, Some(&target)) {
+        return Err(refused());
+    }
+    Ok(target)
 }
 
 fn chat_error_status(error: &ChatError) -> u16 {

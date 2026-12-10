@@ -449,6 +449,10 @@ fn build_providers(
         )
         .map_err(|error| anyhow::anyhow!("gemini provider: {error}"))?,
     );
+    // The dashboard's `default_effort` survives a restart (PATCH applies it live).
+    if let Some(settings) = store.setting("provider.gemini.settings").ok().flatten() {
+        gemini.apply_settings(&settings);
+    }
     builtins.push(BuiltinProvider {
         provider: gemini.clone(),
         kind: "gemini".to_string(),

@@ -301,8 +301,15 @@ fn normalize_effort(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Gemini's `Assistant_Lamda_ThinkingLevel` enum: low=1, medium=4, high=2.
-pub fn thinking_level(effort: Option<&str>, inline_think: Option<&str>, model: &ModelInfo) -> i32 {
+/// Gemini's `Assistant_Lamda_ThinkingLevel` enum: low=1, medium=4, high=2. The inline
+/// `@think=` wins, then the client's effort, then `configured` (the dashboard's
+/// `default_effort`), then the level the model advertises.
+pub fn thinking_level(
+    effort: Option<&str>,
+    inline_think: Option<&str>,
+    configured: Option<&str>,
+    model: &ModelInfo,
+) -> i32 {
     let Some(levels) = model.thinking_levels.as_ref() else {
         // No policy means the model cannot think; a requested level has no wire value.
         return 1;
@@ -318,6 +325,7 @@ pub fn thinking_level(effort: Option<&str>, inline_think: Option<&str>, model: &
     let requested = inline_think
         .and_then(normalize_effort)
         .or_else(|| effort.and_then(normalize_effort))
+        .or_else(|| configured.and_then(normalize_effort))
         .unwrap_or(default);
     let chosen = if levels.iter().any(|level| level == requested) {
         requested
@@ -632,21 +640,49 @@ mod tests {
     fn thinking_levels_follow_the_registry_policy() {
         let mut m = model();
         assert_eq!(
-            thinking_level(None, None, &m),
+            thinking_level(None, None, None, &m),
             4,
             "medium is the advertised default"
         );
-        assert_eq!(thinking_level(Some("high"), None, &m), 2);
+        assert_eq!(thinking_level(Some("high"), None, None, &m), 2);
         assert_eq!(
-            thinking_level(Some("low"), Some("high"), &m),
+            thinking_level(Some("low"), Some("high"), None, &m),
             2,
             "inline wins"
         );
-        assert_eq!(thinking_level(Some("bogus"), None, &m), 4);
+        assert_eq!(thinking_level(Some("bogus"), None, None, &m), 4);
         m.thinking_levels = Some(vec!["low".into()]);
-        assert_eq!(thinking_level(Some("high"), None, &m), 1);
+        assert_eq!(thinking_level(Some("high"), None, None, &m), 1);
         m.thinking_levels = None;
-        assert_eq!(thinking_level(Some("high"), None, &m), 1);
+        assert_eq!(thinking_level(Some("high"), None, None, &m), 1);
+    }
+
+    #[test]
+    fn the_configured_default_applies_only_without_a_client_effort() {
+        let mut m = model();
+        assert_eq!(thinking_level(None, None, Some("high"), &m), 2);
+        assert_eq!(thinking_level(None, None, Some("low"), &m), 1);
+        assert_eq!(
+            thinking_level(Some("low"), None, Some("high"), &m),
+            1,
+            "a client effort wins"
+        );
+        assert_eq!(
+            thinking_level(None, Some("medium"), Some("high"), &m),
+            4,
+            "an inline effort wins"
+        );
+        assert_eq!(
+            thinking_level(Some("bogus"), None, Some("high"), &m),
+            2,
+            "an unknown client effort falls back to the configured default"
+        );
+        m.thinking_levels = Some(vec!["low".into()]);
+        assert_eq!(
+            thinking_level(None, None, Some("high"), &m),
+            1,
+            "a level the model lacks falls back to what it advertises"
+        );
     }
 
     #[test]
