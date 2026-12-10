@@ -29,6 +29,12 @@ import { Toggle } from "../../ui/Toggle";
 import { type ProviderV3, providersApi, type UnknownModelsMode } from "./api";
 
 const STRATEGIES: Strategy[] = ["rotate", "lru", "priority", "fill-first", "sticky"];
+
+/** Gemini's `default_effort` setting (docs/specs/key-model-access.md §7). */
+type Effort = "low" | "medium" | "high";
+const EFFORTS: Effort[] = ["low", "medium", "high"];
+const EFFORT_LABEL: Record<Effort, string> = { low: "Low", medium: "Medium", high: "High" };
+const effortOf = (value: unknown): Effort => (value === "low" || value === "high" ? value : "medium");
 type GateKey = "rpm" | "concurrency" | "queue_wait_ms" | "min_interval_ms";
 const GATE_LABEL: Record<GateKey, string> = {
   rpm: "Requests / minute",
@@ -175,6 +181,9 @@ function SettingsForm({
   const [unknownModels, setUnknownModels] = useState<UnknownModelsMode>(initialUnknown);
   const autoAd = provider.settings.auto_ad === true;
   const [autoAdOn, setAutoAdOn] = useState(autoAd);
+  const isGemini = provider.kind === "gemini";
+  const initialEffort = effortOf(provider.settings.default_effort);
+  const [effort, setEffort] = useState<Effort>(initialEffort);
 
   // Antigravity reserve % (moved from Settings -> Configure).
   const agySetting = useQuery({ ...settingQuery("agy"), enabled: isAgy });
@@ -219,6 +228,7 @@ function SettingsForm({
     (strategy === "sticky" && reserve !== (provider.gates.reserve_percent ?? 5)) ||
     (provider.kind === "openai-compat" && unknownModels !== initialUnknown) ||
     (provider.kind === "freepi" && autoAdOn !== autoAd) ||
+    (isGemini && effort !== initialEffort) ||
     (isAgy && agyTouched && agyReserve !== initialAgyReserve);
 
   dirtyRef.current = isDirty;
@@ -258,6 +268,7 @@ function SettingsForm({
         ...(profileChanged ? { profile: { avatar, color } } : {}),
         ...(provider.kind === "openai-compat" ? { unknown_models: unknownModels } : {}),
         ...(provider.kind === "freepi" ? { settings: { ...provider.settings, auto_ad: autoAdOn } } : {}),
+        ...(isGemini ? { settings: { ...provider.settings, default_effort: effort } } : {}),
       });
 
       // 3. Save Antigravity reserve % via settings/agy if changed.
@@ -624,6 +635,23 @@ function SettingsForm({
                   ]}
                 />
               </div>
+            )}
+
+            {isGemini && (
+              <Field
+                label="Default effort"
+                hint="Thinking level when a client sends no reasoning effort. A request's own effort or @think= still wins."
+              >
+                {(ids) => (
+                  <Select {...ids} value={effort} onChange={(e) => setEffort(e.target.value as Effort)}>
+                    {EFFORTS.map((level) => (
+                      <option key={level} value={level}>
+                        {EFFORT_LABEL[level]}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              </Field>
             )}
 
             {provider.kind === "freepi" && (

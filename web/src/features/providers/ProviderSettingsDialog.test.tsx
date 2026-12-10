@@ -63,6 +63,34 @@ function renderDialog(provider: Provider | null, onClose = vi.fn()) {
 }
 
 describe("ProviderSettingsDialog", () => {
+  it("sets Gemini's default thinking effort and keeps its other settings", async () => {
+    let patchBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers/gemini" && init?.method === "PATCH") {
+          patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(200, makeProvider({ id: "gemini" }));
+        }
+        return jsonReply(404);
+      }),
+    );
+    const onClose = vi.fn();
+    renderDialog(makeProvider({ id: "gemini", settings: { default_effort: "medium", keep: 1 } }), onClose);
+
+    const effort = screen.getByLabelText("Default effort") as HTMLSelectElement;
+    expect(effort.value).toBe("medium");
+    fireEvent.change(effort, { target: { value: "high" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(patchBody).toMatchObject({ settings: { default_effort: "high", keep: 1 } });
+  });
+
+  it("shows no effort setting for providers other than Gemini", () => {
+    renderDialog(makeProvider({ id: "freepi" }));
+    expect(screen.queryByLabelText("Default effort")).toBeNull();
+  });
+
   it("supports keyboard arrow navigation in the avatar grid, color swatches, and saves profile", async () => {
     let patchBody: Record<string, unknown> | null = null;
     vi.stubGlobal(
