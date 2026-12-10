@@ -1278,6 +1278,10 @@ impl Surface {
             // The provider crate's default, shown before the owner changes it.
             settings["auto_ad"] = json!(true);
         }
+        if id == "gemini" && settings.get("default_effort").is_none() {
+            // The level Gemini models advertise, used while the owner sets none.
+            settings["default_effort"] = json!("medium");
+        }
         let model_count = models
             .iter()
             .filter(|row| row.provider == id && row.offered())
@@ -1560,6 +1564,17 @@ impl Surface {
             .is_some_and(|settings| !settings.is_object())
         {
             return Err(ApiError::invalid("settings must be an object"));
+        }
+        if id == "gemini"
+            && let Some(effort) = body
+                .settings
+                .as_ref()
+                .and_then(|settings| settings.get("default_effort"))
+            && !matches!(effort.as_str(), Some("low" | "medium" | "high"))
+        {
+            return Err(ApiError::invalid(
+                "default_effort must be low, medium or high",
+            ));
         }
         let profile = body
             .profile

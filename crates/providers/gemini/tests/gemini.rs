@@ -1853,6 +1853,45 @@ async fn expired_catalog_cache_refreshes_on_next_chat() {
     assert_eq!(model_hdr[12], 2);
 }
 
+/// Spec `key-model-access.md` §7: the dashboard's `default_effort` replaces the advertised
+/// medium when the client sends no effort. Owner question 2026-12-10: "default effortnya kita
+/// bisa atur dimana?" (it was fixed at medium).
+#[tokio::test]
+async fn the_default_effort_setting_sets_the_thinking_level_without_a_client_effort() {
+    let mut payload = models_payload();
+    payload.as_array_mut().unwrap()[17] = json!([115]);
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        Fixture::new("POST", batch_path("otAQ7b", 200_000), 200)
+            .chunk(batch_body("otAQ7b", &payload), 0),
+        stream_fixture(
+            300_000,
+            &answer_inner("pong", "", true, "954c0abcba24364", "4 Hydrogen"),
+        ),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(upstream.base_url(), GeminiDeps::default());
+    provider.apply_settings(&json!({"default_effort": "high"}));
+    let account = account(cookie());
+    let _ = collect(
+        provider
+            .chat(&account, normal_request("gemini-4-hydrogen"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let stream = upstream
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "POST" && r.path.starts_with(STREAM_PATH))
+        .unwrap();
+    let model_hdr: Value =
+        serde_json::from_str(stream.headers.get("x-goog-ext-525001261-jspb").unwrap()).unwrap();
+    let slots = model_hdr.as_array().unwrap();
+    assert_eq!(slots[slots.len() - 2], 2, "high = 2: {model_hdr}");
+}
+
 #[tokio::test]
 async fn stream_generate_request_matches_gsb_wire_format_field_by_field() {
     let mut payload = models_payload();

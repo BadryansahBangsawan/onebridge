@@ -103,6 +103,9 @@ struct Inner {
     /// The routed accounts themselves, so the warm job can prepare one that has no state yet
     /// (after a restart, or one the router has not picked so far).
     live_accounts: Mutex<Vec<Account>>,
+    /// `provider.gemini.settings.default_effort` (`low`/`medium`/`high`): the thinking level
+    /// when a client sends no effort; `None` keeps the level the model advertises.
+    default_effort: RwLock<Option<String>>,
 }
 
 struct LoginRuntime {
@@ -404,6 +407,7 @@ impl GeminiProvider {
                 savers: Mutex::new(HashMap::new()),
                 live: Mutex::new(None),
                 live_accounts: Mutex::new(Vec::new()),
+                default_effort: RwLock::new(None),
             }),
         })
     }
@@ -1064,9 +1068,16 @@ impl GeminiProvider {
             prompt_start,
             prompt_start > 0,
         );
+        let configured = self
+            .inner
+            .default_effort
+            .read()
+            .ok()
+            .and_then(|effort| effort.clone());
         let think_level = request::thinking_level(
             req.reasoning_effort.as_deref(),
             inline_think.as_deref(),
+            configured.as_deref(),
             &model,
         );
         let uuid = uuid::Uuid::new_v4().to_string().to_ascii_uppercase();
@@ -1272,6 +1283,18 @@ impl GeminiProvider {
 impl Provider for GeminiProvider {
     fn id(&self) -> &str {
         "gemini"
+    }
+
+    /// `default_effort`: `low`, `medium` or `high`; anything else restores the advertised level.
+    fn apply_settings(&self, settings: &Value) {
+        let effort = settings
+            .get("default_effort")
+            .and_then(Value::as_str)
+            .filter(|effort| matches!(*effort, "low" | "medium" | "high"))
+            .map(str::to_string);
+        if let Ok(mut slot) = self.inner.default_effort.write() {
+            *slot = effort;
+        }
     }
 
     async fn rotate_credential(&self, acc: &Account) -> Result<(), ChatError> {

@@ -9152,3 +9152,48 @@ async fn admin_keys_carry_and_replace_the_model_list() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// Spec `key-model-access.md` §7: Gemini's `default_effort` setting shows `medium` until set,
+/// takes `low`, `medium` or `high`, and refuses anything else without saving it.
+#[tokio::test]
+async fn gemini_default_effort_shows_medium_and_takes_only_known_levels() {
+    let provider = Arc::new(TestProvider::with_model("gemini", "gemini-4-carbon"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("gemini", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    let effort = |providers: &Value| {
+        providers
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "gemini")
+            .map(|row| row["settings"]["default_effort"].clone())
+            .unwrap()
+    };
+    let (_, providers) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
+    assert_eq!(effort(&providers), json!("medium"), "{providers}");
+
+    let (status, body) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/providers/gemini",
+        Some(&json!({"settings": {"default_effort": "turbo"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = admin_call(
+        &harness,
+        Method::PATCH,
+        "/api/admin/providers/gemini",
+        Some(&json!({"settings": {"default_effort": "high"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, providers) = admin_call(&harness, Method::GET, "/api/admin/providers", None).await;
+    assert_eq!(effort(&providers), json!("high"), "{providers}");
+}
