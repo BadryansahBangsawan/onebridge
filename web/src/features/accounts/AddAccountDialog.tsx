@@ -86,15 +86,6 @@ const BUILTIN_CHOICES: ProviderChoice[] = [
     accentRadio: "border-[6px] border-[#2dd4bf]",
   },
   {
-    id: "freecode",
-    kind: "freecode",
-    label: "freecode",
-    accentBorder: "border-[1.5px] border-[#f472b6]",
-    accentBg: "bg-[#f472b6]/[0.08]",
-    accentIcon: "bg-[#f472b6]/12 text-[#f472b6]",
-    accentRadio: "border-[6px] border-[#f472b6]",
-  },
-  {
     id: "antigravity",
     kind: "antigravity",
     label: "agy",
@@ -115,7 +106,7 @@ const BUILTIN_CHOICES: ProviderChoice[] = [
 ];
 
 // Built-in providers enabled by default on the server (used only while /api/admin/providers loads).
-const DEFAULT_ENABLED_BUILTINS = new Set(["gemini", "freepi", "freecode", "commandcode"]);
+const DEFAULT_ENABLED_BUILTINS = new Set(["gemini", "freepi", "commandcode"]);
 
 /** Antigravity finishes Google sign-in from any browser (the dashboard takes the pasted
  * redirect address); Gemini needs the Chrome window on the OneBridge host. */
@@ -127,7 +118,7 @@ function defaultMethodFor(providerId: string, browserLogin: boolean, commandcode
   if (providerId === "gemini" || providerId === "antigravity") {
     return browserLoginFor(providerId, browserLogin) ? "browser" : "paste";
   }
-  if (providerId === "freepi" || providerId === "freecode") {
+  if (providerId === "freepi") {
     return "login";
   }
   if (providerId === "commandcode" && commandcodeLogin) {
@@ -313,7 +304,7 @@ export function AddAccountDialog({
   useEffect(() => {
     if (!open || session) return;
     const isGoogleKind = selectedKind === "gemini" || selectedKind === "antigravity";
-    const isFlowKind = selectedKind === "freepi" || selectedKind === "freecode";
+    const isFlowKind = selectedKind === "freepi";
     const isCommandCodeLogin = selectedKind === "commandcode" && commandcodeLoginEnabled;
     if (isGoogleKind && method === "browser" && !browserLoginFor(selectedKind, caps.browser_login)) {
       setMethod("paste");
@@ -358,7 +349,7 @@ export function AddAccountDialog({
 
   const choice = allChoices.find((c) => c.id === provider) ?? DEFAULT_CHOICE;
   const isGoogle = selectedKind === "gemini" || selectedKind === "antigravity";
-  const isFlow = selectedKind === "freepi" || selectedKind === "freecode";
+  const isFlow = selectedKind === "freepi";
   const isCommandCodeWithLogin = selectedKind === "commandcode" && commandcodeLoginEnabled;
   const isKey = !isGoogle && !isFlow && !isCommandCodeWithLogin;
   const canBrowser = browserLoginFor(selectedKind, caps.browser_login);

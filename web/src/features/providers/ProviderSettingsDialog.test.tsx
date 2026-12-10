@@ -107,9 +107,9 @@ describe("ProviderSettingsDialog", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (path: string, init?: RequestInit) => {
-        if (path === "/api/admin/providers/freecode" && init?.method === "PATCH") {
+        if (path === "/api/admin/providers/freepi" && init?.method === "PATCH") {
           patches.push(JSON.parse(String(init.body)) as Record<string, unknown>);
-          return jsonReply(200, makeProvider({ id: "freecode", display: "Free Code" }));
+          return jsonReply(200, makeProvider({ id: "freepi", display: "Free Pi" }));
         }
         return jsonReply(404);
       }),
@@ -118,8 +118,8 @@ describe("ProviderSettingsDialog", () => {
     const onClose = vi.fn();
     renderDialog(
       makeProvider({
-        id: "freecode",
-        display: "Free Code",
+        id: "freepi",
+        display: "Free Pi",
         gates: { rpm: null, concurrency: 2, queue_wait_ms: 30000, min_interval_ms: 0 },
       }),
       onClose,

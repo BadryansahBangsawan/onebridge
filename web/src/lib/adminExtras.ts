@@ -37,7 +37,7 @@ export type SystemInfoWithServer = SystemInfo & {
   server?: ServerConfigInfo;
 };
 
-export type ImportSourceId = "gsb" | "freecode" | "freepi" | "commandcode" | "agy";
+export type ImportSourceId = "gsb" | "freepi" | "commandcode" | "agy";
 
 export interface ImportSource {
   id: ImportSourceId | string;

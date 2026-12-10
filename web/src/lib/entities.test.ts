@@ -5,7 +5,7 @@ import { accountTitle } from "./entities";
 function account(patch: Partial<Account>): Account {
   return {
     id: "acc_1",
-    provider: "freecode",
+    provider: "freepi",
     name: "work@example.com",
     label: "",
     group: "",
@@ -29,6 +29,6 @@ describe("accountTitle", () => {
   });
 
   it("shortens a bare upstream id to the provider and its first block", () => {
-    expect(accountTitle(account({ name: "483d79f4-3047-47e6-a3ba-87398a718dfd" }))).toBe("FreeCode 483d79f4");
+    expect(accountTitle(account({ name: "483d79f4-3047-47e6-a3ba-87398a718dfd" }))).toBe("FreePi 483d79f4");
   });
 });

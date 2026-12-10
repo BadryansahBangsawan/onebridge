@@ -24,7 +24,7 @@ pub enum LoginFlow {
     /// that does not load, and the operator pastes that address back (Antigravity on a host
     /// without a display).
     Redirect { auth_url: String },
-    /// Device code (freecode).
+    /// Device code (FreePi via GitHub).
     DeviceCode {
         verification_uri: String,
         user_code: String,

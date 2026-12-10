@@ -280,6 +280,9 @@ async fn the_warm_job_refreshes_a_stale_catalog_and_a_fresh_one_costs_nothing() 
         rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
         rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
         catalog_ttl: Duration::from_millis(50),
+        // The warm job renews two ticks ahead of expiry; a tick scaled to this TTL keeps a
+        // fresh cache fresh for the job.
+        warm_every: Duration::from_millis(5),
         initial_req_id: Some(100_000),
         ..Default::default()
     };
@@ -442,6 +445,9 @@ async fn the_warm_job_reuses_a_catalog_refreshed_while_it_waited_for_the_lock() 
         rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
         rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
         catalog_ttl: Duration::from_millis(50),
+        // The warm job renews two ticks ahead of expiry; a tick scaled to this TTL keeps a
+        // fresh cache fresh for the job.
+        warm_every: Duration::from_millis(5),
         initial_req_id: Some(100_000),
         ..Default::default()
     };
@@ -2311,4 +2317,366 @@ async fn an_account_whose_catalog_lacks_a_siblings_model_does_not_support_it() {
     // No account has it: the upstream keeps answering 404 model_not_found.
     assert!(provider.account_supports_model(&lacking, "gemini-does-not-exist"));
     assert!(provider.account_supports_model(&lacking, ""));
+}
+
+/// Records every credential save. `delay` makes each save slow; saves numbered from
+/// `fail_from` (0-based) fail, the way the live store answered NotFound for `pending`.
+#[derive(Default)]
+struct RecordingSink {
+    saves: std::sync::Mutex<Vec<(String, String)>>,
+    attempts: std::sync::atomic::AtomicUsize,
+    delay: Duration,
+    fail_from: Option<usize>,
+}
+
+#[async_trait]
+impl CredentialSink for RecordingSink {
+    async fn save(
+        &self,
+        account: &AccountId,
+        secret: Secret,
+        _meta_patch: Option<Value>,
+    ) -> Result<(), ob_core::ChatError> {
+        let attempt = self
+            .attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
+        if self.fail_from.is_some_and(|from| attempt >= from) {
+            return Err(ob_core::ChatError::new(Kind::Upstream, "store unavailable"));
+        }
+        self.saves.lock().unwrap().push((
+            account.0.clone(),
+            String::from_utf8(secret.expose().to_vec()).unwrap(),
+        ));
+        Ok(())
+    }
+}
+
+impl RecordingSink {
+    fn saves(&self) -> Vec<(String, String)> {
+        self.saves.lock().unwrap().clone()
+    }
+
+    /// Waits for `count` successful saves; a background saver finishes on its own time.
+    async fn wait_for(&self, count: usize) -> Vec<(String, String)> {
+        for _ in 0..300 {
+            if self.saves.lock().unwrap().len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.saves()
+    }
+}
+
+#[derive(Default)]
+struct RecordingEvents {
+    kinds: std::sync::Mutex<Vec<String>>,
+}
+
+impl ob_core::EventSink for RecordingEvents {
+    fn emit(&self, event: ob_core::Event) {
+        self.kinds.lock().unwrap().push(event.kind);
+    }
+}
+
+impl RecordingEvents {
+    fn kinds(&self) -> Vec<String> {
+        self.kinds.lock().unwrap().clone()
+    }
+}
+
+fn cookies_sent_to(upstream: &FakeUpstream, needle: &str) -> Vec<String> {
+    upstream
+        .requests()
+        .iter()
+        .filter(|request| request.path.contains(needle))
+        .map(|request| request.headers.get("cookie").cloned().unwrap_or_default())
+        .collect()
+}
+
+/// Live bbserver: 14 `credential.save_failed` "rotated gemini cookies could not be saved", all
+/// for `account_id = 'pending'`, and the store then kept the pasted jar whose
+/// `__Secure-1PSIDTS` `/app` had already rotated. A verify account must save nothing, hand the
+/// rotated jar back through `verified_secret`, and leave no state that counts as a sibling.
+#[tokio::test]
+async fn verify_keeps_the_rotated_jar_and_saves_nothing_for_pending() {
+    let sink = Arc::new(RecordingSink::default());
+    let events = Arc::new(RecordingEvents::default());
+    let upstream = FakeUpstream::start(vec![
+        app_fixture().header(
+            "set-cookie",
+            "__Secure-1PSIDTS=rotated-at-app; Path=/; Secure",
+        ),
+        models_fixture(),
+        models_fixture_without_lite_at(200_000),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(
+        upstream.base_url(),
+        GeminiDeps {
+            sink: Some(sink.clone()),
+            events: Some(events.clone()),
+            ..Default::default()
+        },
+    );
+    let pending = account_with("pending-7f3c", cookie());
+    provider.models(&pending).await.expect("verify");
+    let lacking = account_with("acct-lacking", cookie_for("lacking"));
+    provider.models(&lacking).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let verified = provider
+        .verified_secret(&pending)
+        .expect("the provider hands back its jar");
+    let verified = verified.expose_str().unwrap().to_string();
+    assert!(
+        verified.contains("__Secure-1PSIDTS=rotated-at-app"),
+        "the rotated jar is what gets stored"
+    );
+    let saved_ids: Vec<String> = sink.saves().into_iter().map(|(id, _)| id).collect();
+    assert!(
+        saved_ids.iter().all(|id| !id.starts_with("pending")),
+        "a verify account is never saved: {saved_ids:?}"
+    );
+    assert!(
+        events
+            .kinds()
+            .iter()
+            .all(|kind| kind != "credential.save_failed"),
+        "{:?}",
+        events.kinds()
+    );
+    assert!(
+        provider.account_supports_model(&lacking, "gemini-lite"),
+        "the dropped verify state is no sibling catalog"
+    );
+}
+
+/// Live bbserver: `AccountState::sync` compared the router's secret with the one `sync` itself
+/// last set, so after a saved rotation every router rebuild replaced the live jar with the
+/// store copy and dropped tokens and catalog; when a later save failed, the stale store copy
+/// replaced the newer live jar. A rebuild must keep the live jar, tokens and catalog.
+#[tokio::test]
+async fn a_router_rebuild_keeps_the_live_jar_tokens_and_catalog() {
+    let answer: Value =
+        serde_json::from_str(include_str!("fixtures/stream_answer_inner.json")).unwrap();
+    // The first save (the `/app` rotation) lands; every later one fails.
+    let sink = Arc::new(RecordingSink {
+        fail_from: Some(1),
+        ..Default::default()
+    });
+    let upstream = FakeUpstream::start(vec![
+        app_fixture().header("set-cookie", "__Secure-1PSIDTS=v1; Path=/; Secure"),
+        models_fixture(),
+        stream_fixture(300_000, &answer).header("set-cookie", "__Secure-1PSIDTS=v2; Path=/"),
+        stream_fixture(400_000, &answer),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(
+        upstream.base_url(),
+        GeminiDeps {
+            sink: Some(sink.clone()),
+            ..Default::default()
+        },
+    );
+    let original = account(cookie());
+    provider.models(&original).await.unwrap();
+    let saves = sink.wait_for(1).await;
+    assert_eq!(saves.len(), 1);
+    assert!(saves[0].1.contains("__Secure-1PSIDTS=v1"));
+
+    // The router rebuilt from the store: the account now carries the saved v1 jar.
+    let rebuilt = account(saves[0].1.clone());
+    collect(
+        provider
+            .chat(&rebuilt, normal_request("gemini-4-hydrogen"))
+            .await
+            .expect("first chat"),
+    )
+    .await;
+    // The v2 save failed, so another rebuild still hands the provider the v1 jar.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    collect(
+        provider
+            .chat(&rebuilt, normal_request("gemini-4-hydrogen"))
+            .await
+            .expect("second chat"),
+    )
+    .await;
+
+    assert_eq!(count_requests(&upstream, "/app"), 1, "tokens were kept");
+    assert_eq!(
+        count_requests(&upstream, "rpcids=otAQ7b"),
+        1,
+        "the catalog was kept"
+    );
+    let sent = cookies_sent_to(&upstream, "StreamGenerate");
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent[1].contains("__Secure-1PSIDTS=v2"),
+        "the live jar outlives a stale store copy"
+    );
+}
+
+/// The bootstrap copied the whole jar, awaited `/app`, then wrote the copy back: a rotation
+/// that landed meanwhile was lost (last writer wins). Only `/app`'s own changes may apply.
+#[tokio::test]
+async fn a_rotation_during_bootstrap_is_not_overwritten() {
+    let answer: Value =
+        serde_json::from_str(include_str!("fixtures/stream_answer_inner.json")).unwrap();
+    let upstream = FakeUpstream::start(vec![
+        app_fixture()
+            .header("set-cookie", "SIDCC=from-app; Path=/")
+            .header_delay(300),
+        models_fixture(),
+        Fixture::new("POST", "/RotateCookies", 200)
+            .header("set-cookie", "__Secure-1PSIDTS=from-rotation"),
+        stream_fixture(300_000, &answer),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(
+        upstream.base_url(),
+        GeminiDeps {
+            sink: Some(Arc::new(RecordingSink::default())),
+            ..Default::default()
+        },
+    );
+    let account = account(cookie());
+    let bootstrap = {
+        let provider = provider.clone();
+        let account = account.clone();
+        tokio::spawn(async move { provider.models(&account).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    provider.rotate_account(&account).await.expect("rotate");
+    bootstrap.await.unwrap().expect("bootstrap");
+
+    collect(
+        provider
+            .chat(&account, normal_request("gemini-4-hydrogen"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let sent = cookies_sent_to(&upstream, "StreamGenerate");
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].contains("__Secure-1PSIDTS=from-rotation"),
+        "the rotation survives the bootstrap"
+    );
+    assert!(
+        sent[0].contains("SIDCC=from-app"),
+        "the bootstrap's own change applies"
+    );
+}
+
+/// The request path awaited the credential save after StreamGenerate's headers and before it
+/// returned the stream, so a slow store delayed every turn that renewed a cookie.
+#[tokio::test]
+async fn a_slow_credential_save_does_not_delay_the_stream() {
+    let answer: Value =
+        serde_json::from_str(include_str!("fixtures/stream_answer_inner.json")).unwrap();
+    let sink = Arc::new(RecordingSink {
+        delay: Duration::from_millis(1500),
+        ..Default::default()
+    });
+    let upstream = FakeUpstream::start(vec![
+        app_fixture(),
+        models_fixture(),
+        stream_fixture(300_000, &answer).header("set-cookie", "__Secure-1PSIDTS=renewed; Path=/"),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(
+        upstream.base_url(),
+        GeminiDeps {
+            sink: Some(sink.clone()),
+            ..Default::default()
+        },
+    );
+    let account = account(cookie());
+    provider.models(&account).await.unwrap();
+
+    let started = std::time::Instant::now();
+    let stream = provider
+        .chat(&account, normal_request("gemini-4-hydrogen"))
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    collect(stream).await;
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "the stream waited {elapsed:?} for the save"
+    );
+    let saves = sink.wait_for(1).await;
+    assert_eq!(saves.len(), 1, "the renewed jar is still saved");
+    assert!(saves[0].1.contains("__Secure-1PSIDTS=renewed"));
+}
+
+/// Live `prepared_ms` p95 568 ms: the warm job refreshed only entries already expired, and
+/// only for accounts that already had state, so the first request after expiry or after a
+/// restart paid `/app` and the catalog inline. It now renews ahead (age past TTL minus two
+/// ticks) and warms every routed account, without ever sending a turn.
+#[tokio::test]
+async fn the_warm_job_renews_tokens_before_expiry() {
+    let upstream = FakeUpstream::start(vec![app_fixture(), models_fixture_at(200_000)])
+        .await
+        .unwrap();
+    let config = GeminiConfig {
+        base_url: upstream.base_url().to_string(),
+        rotate_post_url: format!("{}/RotateCookies", upstream.base_url()),
+        rotate_page_url: format!("{}/RotateCookiesPage", upstream.base_url()),
+        bootstrap_ttl: Duration::from_millis(400),
+        warm_every: Duration::from_millis(100),
+        initial_req_id: Some(100_000),
+        ..Default::default()
+    };
+    let provider = GeminiProvider::new(config, GeminiDeps::default()).unwrap();
+    let used = account_with("acct-used", cookie_for("used"));
+    let fresh_restart = account_with("acct-restart", cookie_for("restart"));
+    provider.models(&used).await.unwrap();
+    provider.retain_accounts(&[used.clone(), fresh_restart.clone()]);
+    // Still valid for a chat (250 ms < 400 ms), but inside the two-tick lead (> 200 ms).
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    provider
+        .jobs()
+        .into_iter()
+        .find(|spec| spec.name == "gemini_warm")
+        .unwrap()
+        .job
+        .run()
+        .await
+        .unwrap();
+
+    let app_cookies = cookies_sent_to(&upstream, "/app");
+    assert_eq!(
+        app_cookies
+            .iter()
+            .filter(|cookie| cookie.contains("v-used-"))
+            .count(),
+        2,
+        "the used account's token is renewed before it expires"
+    );
+    assert_eq!(
+        app_cookies
+            .iter()
+            .filter(|cookie| cookie.contains("v-restart-"))
+            .count(),
+        1,
+        "an account with no state yet is warmed too"
+    );
+    assert_eq!(
+        cookies_sent_to(&upstream, "rpcids=otAQ7b")
+            .iter()
+            .filter(|cookie| cookie.contains("v-restart-"))
+            .count(),
+        1,
+        "its catalog is warmed as well"
+    );
+    assert_eq!(count_requests(&upstream, "StreamGenerate"), 0);
 }

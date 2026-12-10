@@ -24,10 +24,10 @@ pub mod time;
 pub mod toolbridge;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -35,7 +35,7 @@ use std::{
 use async_trait::async_trait;
 use ob_core::{
     Account, AccountId, ChatError, ChatRequest, CredentialSink, Event, EventSink, EventStream, Job,
-    JobSpec, Kind, Level, Model, Provider, Quota, stages,
+    JobSpec, Kind, Level, Model, Provider, Quota, Secret, stages,
 };
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -96,9 +96,13 @@ struct Inner {
     sessions: Arc<SessionCache>,
     login: Mutex<Option<LoginRuntime>>,
     accounts: Mutex<HashMap<AccountId, Arc<AccountState>>>,
+    savers: Mutex<HashMap<AccountId, Arc<SaveSlot>>>,
     /// The accounts the server routes (`Provider::retain_accounts`); `None` until the first
     /// call. Cookie rotation skips every account outside it.
     live: Mutex<Option<HashSet<AccountId>>>,
+    /// The routed accounts themselves, so the warm job can prepare one that has no state yet
+    /// (after a restart, or one the router has not picked so far).
+    live_accounts: Mutex<Vec<Account>>,
 }
 
 struct LoginRuntime {
@@ -123,11 +127,169 @@ struct AccountState {
     catalog_lock: tokio::sync::Mutex<()>,
     next_rotate_due: Mutex<Option<Instant>>,
     req_id: AtomicI64,
+    /// Secrets this provider held for the account (the one it was built from and every jar
+    /// it handed to the saver), newest last. A router rebuild that brings one of them back is
+    /// a stale store copy (a failed or in-flight save), not a new credential.
+    known: Mutex<VecDeque<Secret>>,
 }
 
-/// How often the warm job re-checks the per-account caches. It only spends a request when one
-/// is actually stale, so the interval bounds staleness rather than upstream traffic.
-const WARM_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How many earlier secrets an account remembers for [`AccountState::sync`].
+const KNOWN_SECRETS: usize = 16;
+
+/// The newest jar waiting to be saved for one account. Every writer hands its credential
+/// here; one save at a time (`gate`) writes the newest generation, so an older jar can never
+/// land after a newer one, and a failed save stays pending until the next attempt.
+#[derive(Default)]
+struct SaveSlot {
+    gate: tokio::sync::Mutex<()>,
+    latest: Mutex<Option<(u64, Credential)>>,
+    next: AtomicU64,
+    saved: AtomicU64,
+}
+
+impl SaveSlot {
+    fn unsaved(&self) -> bool {
+        self.latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(generation, _)| *generation > self.saved.load(Ordering::SeqCst))
+    }
+}
+
+/// `verify_and_upsert` checks a credential under a temporary `pending-<uuid>` id before any
+/// account row exists. Nothing is saved for it and its state never counts as a sibling.
+fn is_pending(id: &AccountId) -> bool {
+    id.0.starts_with("pending-") || id.0 == "pending"
+}
+
+/// Hands `credential` to the account's saver as its newest jar. Call it while holding the
+/// credential write lock the snapshot came from, so hand-off order is change order.
+/// Returns whether a save is due; a verify account (`pending-*`) is never saved.
+fn hand_off(
+    inner: &Inner,
+    state: &AccountState,
+    account: &AccountId,
+    credential: &Credential,
+) -> bool {
+    if is_pending(account) || inner.sink.is_none() {
+        return false;
+    }
+    state.remember(credential.to_secret());
+    let slot = Arc::clone(
+        inner
+            .savers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(account.clone())
+            .or_default(),
+    );
+    let mut latest = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = slot.next.fetch_add(1, Ordering::SeqCst) + 1;
+    *latest = Some((generation, credential.clone()));
+    true
+}
+
+/// Writes the account's newest unsaved jar. One save per account at a time, and a generation
+/// already saved is skipped, so an older jar never lands after a newer one. On success the
+/// account snapshot takes the saved secret, which is what the store hands back on the next
+/// router rebuild. A failure stays pending for the next attempt.
+async fn save_latest(inner: &Inner, account: &AccountId) -> Result<(), ChatError> {
+    let Some(sink) = inner.sink.clone() else {
+        return Ok(());
+    };
+    let slot = inner
+        .savers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(account)
+        .cloned();
+    let Some(slot) = slot else {
+        return Ok(());
+    };
+    let _one_at_a_time = slot.gate.lock().await;
+    let newest = slot
+        .latest
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some((generation, credential)) = newest else {
+        return Ok(());
+    };
+    if generation <= slot.saved.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let secret = credential.to_secret();
+    match sink.save(account, secret.clone(), None).await {
+        Ok(()) => {
+            slot.saved.fetch_max(generation, Ordering::SeqCst);
+            let state = inner
+                .accounts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(account)
+                .cloned();
+            if let Some(state) = state {
+                state
+                    .account
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .secret = secret;
+            }
+            Ok(())
+        }
+        Err(error) => {
+            emit(
+                inner,
+                Level::Warn,
+                "credential.save_failed",
+                account,
+                "rotated gemini cookies could not be saved",
+                json!({ "error": error.message, "code": error.code }),
+            );
+            Err(error)
+        }
+    }
+}
+
+/// Retries every routed account whose newest jar is not saved yet.
+async fn retry_unsaved(inner: &Inner) {
+    let slots: Vec<(AccountId, Arc<SaveSlot>)> = inner
+        .savers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(id, slot)| (id.clone(), Arc::clone(slot)))
+        .collect();
+    for (account, slot) in slots {
+        if slot.unsaved() && live_now(inner, &account) {
+            let _ = save_latest(inner, &account).await;
+        }
+    }
+}
+
+/// The cached `/app` tokens when they are younger than `max_age`.
+fn fresh_tokens(state: &AccountState, max_age: Duration) -> Option<Tokens> {
+    let cached = state.tokens.read().unwrap_or_else(|e| e.into_inner());
+    let fetched = *state.tokens_at.lock().unwrap_or_else(|e| e.into_inner());
+    if let (Some(tokens), Some(fetched)) = (cached.as_ref(), fetched)
+        && fetched.elapsed() < max_age
+    {
+        return Some(tokens.clone());
+    }
+    None
+}
+
+/// The long-lived session cookie: a different value means a different sign-in.
+fn session_identity(credential: &Credential) -> (Option<String>, Option<String>) {
+    let jar = &credential.jar;
+    (
+        jar.get("__Secure-1PSID")
+            .or_else(|| jar.get("SID"))
+            .map(str::to_string),
+        credential.email.clone(),
+    )
+}
 
 pub(crate) fn default_initial_req_id() -> i64 {
     let nanos = SystemTime::now()
@@ -156,27 +318,61 @@ impl AccountState {
             catalog_lock: tokio::sync::Mutex::new(()),
             next_rotate_due: Mutex::new(None),
             req_id: AtomicI64::new(seed),
+            known: Mutex::new(VecDeque::from([account.secret.clone()])),
         })
     }
 
-    /// Replaces the account snapshot when the router saved a new secret (re-import, login) or
-    /// changed egress. Cached tokens belong to the old jar and are dropped.
-    fn sync(&self, account: &Account) -> Result<(), ChatError> {
-        let secret_changed = {
-            let stored = self.account.read().unwrap_or_else(|e| e.into_inner());
-            stored.secret != account.secret || stored.proxy_url != account.proxy_url
-        };
-        if !secret_changed {
-            *self.account.write().unwrap_or_else(|e| e.into_inner()) = account.clone();
-            return Ok(());
+    fn remember(&self, secret: Secret) {
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        if known.contains(&secret) {
+            return;
         }
-        let credential = Credential::from_account(account)?;
-        credential.jar.require_core()?;
-        *self.account.write().unwrap_or_else(|e| e.into_inner()) = account.clone();
-        *self.credential.write().unwrap_or_else(|e| e.into_inner()) = credential;
-        *self.tokens.write().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.tokens_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = None;
+        if known.len() >= KNOWN_SECRETS {
+            known.pop_front();
+        }
+        known.push_back(secret);
+    }
+
+    /// Takes the router's account snapshot. The live jar is replaced only by a credential this
+    /// provider never held (a re-login or import); a secret it held before is the store's
+    /// copy of a jar that has since moved on (a save failed or is still in flight). Tokens and
+    /// the catalog belong to the session and the egress: they are dropped only when the proxy
+    /// or the signed-in session changed.
+    fn sync(&self, account: &Account) -> Result<(), ChatError> {
+        let (same_secret, proxy_changed, held_secret) = {
+            let stored = self.account.read().unwrap_or_else(|e| e.into_inner());
+            (
+                stored.secret == account.secret,
+                stored.proxy_url != account.proxy_url,
+                stored.secret.clone(),
+            )
+        };
+        let new_credential = !same_secret
+            && !self
+                .known
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&account.secret);
+        let mut snapshot = account.clone();
+        let mut session_changed = false;
+        if new_credential {
+            let credential = Credential::from_account(account)?;
+            credential.jar.require_core()?;
+            session_changed = {
+                let live = self.credential.read().unwrap_or_else(|e| e.into_inner());
+                session_identity(&live) != session_identity(&credential)
+            };
+            *self.credential.write().unwrap_or_else(|e| e.into_inner()) = credential;
+            self.remember(account.secret.clone());
+        } else {
+            snapshot.secret = held_secret;
+        }
+        *self.account.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        if proxy_changed || session_changed {
+            *self.tokens.write().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.tokens_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         Ok(())
     }
 
@@ -205,7 +401,9 @@ impl GeminiProvider {
                 login: Mutex::new(None),
                 sessions: Arc::new(SessionCache::new(session_ttl, session_max_entries)),
                 accounts: Mutex::new(HashMap::new()),
+                savers: Mutex::new(HashMap::new()),
                 live: Mutex::new(None),
+                live_accounts: Mutex::new(Vec::new()),
             }),
         })
     }
@@ -232,19 +430,26 @@ impl GeminiProvider {
         Ok(state)
     }
 
-    async fn persist(&self, account: &AccountId, credential: &Credential) {
-        let Some(sink) = &self.inner.sink else {
-            return;
+    /// Saves the account's newest jar in the background: the request path never waits on the
+    /// store. A failed save stays pending and the warm job retries it.
+    fn save_in_background(&self, account: &AccountId) {
+        let inner = Arc::clone(&self.inner);
+        let account = account.clone();
+        tokio::spawn(async move {
+            let _ = save_latest(&inner, &account).await;
+        });
+    }
+
+    /// Applies what one network call changed in its working copy (`before` -> `after`) to the
+    /// live jar and saves the result in the background.
+    fn absorb(&self, state: &AccountState, account: &AccountId, before: &Jar, after: &Jar) {
+        let save = {
+            let mut credential = state.credential.write().unwrap_or_else(|e| e.into_inner());
+            credential.jar.apply_delta(before, after)
+                && hand_off(&self.inner, state, account, &credential)
         };
-        if let Err(error) = sink.save(account, credential.to_secret(), None).await {
-            emit(
-                &self.inner,
-                Level::Warn,
-                "credential.save_failed",
-                account,
-                "rotated gemini cookies could not be saved",
-                json!({ "error": error.message }),
-            );
+        if save {
+            self.save_in_background(account);
         }
     }
 
@@ -255,13 +460,26 @@ impl GeminiProvider {
         account_id: &AccountId,
         state: &AccountState,
     ) -> Result<Tokens, ChatError> {
-        if let Some(tokens) = self.fresh_tokens(state) {
+        self.tokens_within(client, account_id, state, self.inner.config.bootstrap_ttl)
+            .await
+    }
+
+    /// Bootstrap tokens, reusing a token younger than `max_age` (the TTL for a request, less
+    /// for the warm job, which renews ahead of expiry).
+    async fn tokens_within(
+        &self,
+        client: &Client,
+        account_id: &AccountId,
+        state: &AccountState,
+        max_age: Duration,
+    ) -> Result<Tokens, ChatError> {
+        if let Some(tokens) = fresh_tokens(state, max_age) {
             return Ok(tokens);
         }
         // One `/app` handshake per account at a time: a second cold caller waits for the first
         // instead of repeating the round trip (and a rotation behind the 60 s sentinel gate).
         let _refreshing = state.tokens_lock.lock().await;
-        if let Some(tokens) = self.fresh_tokens(state) {
+        if let Some(tokens) = fresh_tokens(state, max_age) {
             return Ok(tokens);
         }
         let (mut jar, auth_user, bl_override) = {
@@ -272,6 +490,7 @@ impl GeminiProvider {
                 credential.bl_override.clone(),
             )
         };
+        let before = jar.clone();
         let result = bootstrap_with_rotate(
             client,
             &self.inner.config,
@@ -284,9 +503,10 @@ impl GeminiProvider {
             }),
         )
         .await?;
-        let snapshot = {
+        let save = {
             let mut credential = state.credential.write().unwrap_or_else(|e| e.into_inner());
-            credential.jar = jar;
+            // Only `/app`'s own changes: a rotation may have landed on the live jar meanwhile.
+            let changed = credential.jar.apply_delta(&before, &jar);
             if credential.email.is_none() {
                 credential.email = result.email;
             }
@@ -299,24 +519,12 @@ impl GeminiProvider {
             }
             *state.tokens.write().unwrap_or_else(|e| e.into_inner()) = Some(result.tokens.clone());
             *state.tokens_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-            result.cookies_changed.then(|| credential.clone())
+            changed && hand_off(&self.inner, state, account_id, &credential)
         };
-        if let Some(snapshot) = snapshot {
-            self.persist(account_id, &snapshot).await;
+        if save {
+            self.save_in_background(account_id);
         }
         Ok(result.tokens)
-    }
-
-    /// The cached `/app` tokens when they are younger than `bootstrap_ttl`.
-    fn fresh_tokens(&self, state: &AccountState) -> Option<Tokens> {
-        let cached = state.tokens.read().unwrap_or_else(|e| e.into_inner());
-        let fetched = *state.tokens_at.lock().unwrap_or_else(|e| e.into_inner());
-        if let (Some(tokens), Some(fetched)) = (cached.as_ref(), fetched)
-            && fetched.elapsed() < self.inner.config.bootstrap_ttl
-        {
-            return Some(tokens.clone());
-        }
-        None
     }
 
     fn invalidate_tokens(&self, state: &AccountState) {
@@ -343,7 +551,13 @@ impl GeminiProvider {
             return Ok(models.clone());
         }
         let catalog = self
-            .fetch_catalog(client, account, state, tokens, true)
+            .fetch_catalog(
+                client,
+                account,
+                state,
+                tokens,
+                Some(self.inner.config.catalog_ttl),
+            )
             .await?;
         Ok(catalog)
     }
@@ -354,20 +568,21 @@ impl GeminiProvider {
         account: &Account,
         state: &AccountState,
         tokens: &Tokens,
-        // Reuse a cached catalog filled while this caller waited for the gate. A forced
-        // refresh (`models()`, the dashboard sync) always goes to the upstream.
-        reuse: bool,
+        // Reuse a cached catalog younger than this, filled while this caller waited for the
+        // gate. A forced refresh (`models()`, the dashboard sync) passes `None` and always
+        // goes to the upstream.
+        reuse_within: Option<Duration>,
     ) -> Result<Vec<ModelInfo>, ChatError> {
         // One catalog RPC per account at a time; a caller that waited re-reads the cache the
         // winner just filled instead of sending a second `otAQ7b`.
         let _fetching = state.catalog_lock.lock().await;
-        if reuse
+        if let Some(max_age) = reuse_within
             && let Some((fetched, models)) = state
                 .catalog
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-            && fetched.elapsed() < self.inner.config.catalog_ttl
+            && fetched.elapsed() < max_age
             && !models.is_empty()
         {
             return Ok(models.clone());
@@ -376,7 +591,7 @@ impl GeminiProvider {
             let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
             (credential.jar.clone(), credential.auth_user)
         };
-        let before = jar.header();
+        let mut before = jar.clone();
         let models = match fetch_models(
             client,
             &self.inner.config,
@@ -396,6 +611,7 @@ impl GeminiProvider {
                     let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
                     (credential.jar.clone(), credential.auth_user)
                 };
+                before = next_jar.clone();
                 jar = next_jar;
                 fetch_models(
                     client,
@@ -409,14 +625,7 @@ impl GeminiProvider {
             }
             Err(error) => return Err(error),
         };
-        if jar.header() != before {
-            let snapshot = {
-                let mut credential = state.credential.write().unwrap_or_else(|e| e.into_inner());
-                credential.jar = jar;
-                credential.clone()
-            };
-            self.persist(&account.id, &snapshot).await;
-        }
+        self.absorb(state, &account.id, &before, &jar);
         *state.catalog.write().unwrap_or_else(|e| e.into_inner()) =
             Some((Instant::now(), models.clone()));
         Ok(models)
@@ -439,8 +648,16 @@ impl GeminiProvider {
             &account.id.0,
             ob_core::http::proxy_from_account(account.proxy_url.as_deref()),
         )?;
-        let mut credential = Credential::from_account(account)?;
-        let before = credential.jar.header();
+        // Rotate the live jar (the store copy may be behind it), on a working copy whose
+        // changes are applied back as a delta.
+        let state = self.state(account)?;
+        let before = state
+            .credential
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .jar
+            .clone();
+        let mut jar = before.clone();
         // A manual click must not be swallowed by the 60 s sentinel gate.
         self.inner.rotator.allow_now(account.id.0.as_str());
         let now = Instant::now();
@@ -452,7 +669,7 @@ impl GeminiProvider {
                 &self.inner.config.rotate_post_url,
                 &self.inner.config.rotate_page_url,
                 account.id.0.as_str(),
-                &mut credential.jar,
+                &mut jar,
                 now,
             )
             .await?;
@@ -470,10 +687,20 @@ impl GeminiProvider {
                     .with_retry_after(rotation.retry_after.unwrap_or(Duration::from_secs(30))),
             );
         }
-        let changed = rotation.rotated || credential.jar.header() != before;
+        let changed = rotation.rotated || jar != before;
         if changed {
-            if let Some(sink) = &self.inner.sink {
-                sink.save(&account.id, credential.to_secret(), None)
+            *state
+                .next_rotate_due
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(now + rotation.next_interval);
+            let save = {
+                let mut credential = state.credential.write().unwrap_or_else(|e| e.into_inner());
+                credential.jar.apply_delta(&before, &jar);
+                hand_off(&self.inner, &state, &account.id, &credential)
+            };
+            // The owner clicked: wait for the save and report a failure.
+            if save {
+                save_latest(&self.inner, &account.id)
                     .await
                     .map_err(|error| {
                         ChatError::new(
@@ -482,20 +709,6 @@ impl GeminiProvider {
                         )
                         .with_code("save_failed")
                     })?;
-            }
-            let state = self
-                .inner
-                .accounts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&account.id)
-                .cloned();
-            if let Some(state) = state {
-                *state.credential.write().unwrap_or_else(|e| e.into_inner()) = credential.clone();
-                *state
-                    .next_rotate_due
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(now + rotation.next_interval);
             }
         }
         Ok(())
@@ -987,19 +1200,15 @@ impl GeminiProvider {
             .filter_map(|value| value.to_str().ok().map(str::to_string))
             .collect();
         if !set_cookies.is_empty() {
-            let snapshot = {
+            let save = {
                 let mut credential = state.credential.write().unwrap_or_else(|e| e.into_inner());
-                if credential
+                credential
                     .jar
                     .absorb_set_cookie(&set_cookies, SystemTime::now())
-                {
-                    Some(credential.clone())
-                } else {
-                    None
-                }
+                    && hand_off(&self.inner, &state, &account.id, &credential)
             };
-            if let Some(snapshot) = snapshot {
-                self.persist(&account.id, &snapshot).await;
+            if save {
+                self.save_in_background(&account.id);
             }
         }
 
@@ -1074,7 +1283,7 @@ impl Provider for GeminiProvider {
         let client = self.client(account)?;
         let tokens = self.tokens(&client, &account.id, &state).await?;
         let catalog = self
-            .fetch_catalog(&client, account, &state, &tokens, false)
+            .fetch_catalog(&client, account, &state, &tokens, None)
             .await?;
         Ok(catalog.iter().map(ModelInfo::to_model).collect())
     }
@@ -1087,7 +1296,7 @@ impl Provider for GeminiProvider {
             let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
             (credential.jar.clone(), credential.auth_user)
         };
-        let before = jar.header();
+        let mut before = jar.clone();
         let quota = match fetch_quota(
             &client,
             &self.inner.config,
@@ -1106,6 +1315,7 @@ impl Provider for GeminiProvider {
                     let credential = state.credential.read().unwrap_or_else(|e| e.into_inner());
                     (credential.jar.clone(), credential.auth_user)
                 };
+                before = next_jar.clone();
                 jar = next_jar;
                 fetch_quota(
                     &client,
@@ -1119,14 +1329,7 @@ impl Provider for GeminiProvider {
             }
             Err(error) => return Err(error),
         };
-        if jar.header() != before {
-            let snapshot = {
-                let mut credential = state.credential.write().unwrap_or_else(|e| e.into_inner());
-                credential.jar = jar;
-                credential.clone()
-            };
-            self.persist(&account.id, &snapshot).await;
-        }
+        self.absorb(&state, &account.id, &before, &jar);
         Ok(quota)
     }
 
@@ -1174,13 +1377,45 @@ impl Provider for GeminiProvider {
         }
         !accounts
             .iter()
-            .any(|(id, other)| id != &account.id && lists(other) == Some(true))
+            .any(|(id, other)| id != &account.id && !is_pending(id) && lists(other) == Some(true))
+    }
+
+    /// The jar after verification: `/app` may have rotated `__Secure-1PSIDTS`, and the pasted
+    /// one is then already stale. A verify account's state is dropped here so it never counts
+    /// as a sibling catalog and its rotation gate is forgotten.
+    fn verified_secret(&self, account: &Account) -> Option<Secret> {
+        let state = {
+            let mut accounts = self
+                .inner
+                .accounts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if is_pending(&account.id) {
+                accounts.remove(&account.id)
+            } else {
+                accounts.get(&account.id).cloned()
+            }
+        }?;
+        if is_pending(&account.id) {
+            self.inner.rotator.allow_now(&account.id.0);
+        }
+        let secret = state
+            .credential
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_secret();
+        Some(secret)
     }
 
     /// A paused, disabled or deleted account must never be rotated: two rotators on one
     /// cookie jar (an imported gsb account while gemini-stealth-bridge still runs) log the
     /// account out.
     fn retain_accounts(&self, live: &[Account]) {
+        *self
+            .inner
+            .live_accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = live.to_vec();
         let live: HashSet<AccountId> = live.iter().map(|acc| acc.id.clone()).collect();
         let live_names: HashSet<String> = live.iter().map(|id| id.0.clone()).collect();
         self.inner.clients.retain_accounts(&live_names);
@@ -1189,6 +1424,12 @@ impl Provider for GeminiProvider {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|id, _| live.contains(id));
+        // A slot with an unsaved jar stays so a resumed account can still save it.
+        self.inner
+            .savers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, slot| live.contains(id) || slot.unsaved());
         *self.inner.live.lock().unwrap_or_else(|e| e.into_inner()) = Some(live);
     }
 
@@ -1204,7 +1445,7 @@ impl Provider for GeminiProvider {
             },
             JobSpec {
                 name: "gemini_warm",
-                every: WARM_EVERY,
+                every: self.inner.config.warm_every,
                 timeout: Duration::from_secs(60),
                 job: Arc::new(WarmJob {
                     provider: self.clone(),
@@ -1456,18 +1697,19 @@ impl Job for RotateJob {
                     continue;
                 }
             };
-            let mut credential = state
+            let before = state
                 .credential
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
+                .jar
                 .clone();
+            let mut jar = before.clone();
             // Re-read the routed set here, not once at the top of the run: the previous
             // account's rotation can take seconds and a pause that lands in that window must
             // leave this jar alone (`docs/behavior/gemini.md`, "Paused accounts").
             if !live_now(&self.inner, &id) {
                 continue;
             }
-            let before = credential.jar.header();
             let rotation = self
                 .inner
                 .rotator
@@ -1476,7 +1718,7 @@ impl Job for RotateJob {
                     &self.inner.config.rotate_post_url,
                     &self.inner.config.rotate_page_url,
                     account.id.0.as_str(),
-                    &mut credential.jar,
+                    &mut jar,
                     now,
                 )
                 .await;
@@ -1486,23 +1728,19 @@ impl Job for RotateJob {
                         .next_rotate_due
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = Some(now + rotation.next_interval);
-                    let changed = rotation.rotated || credential.jar.header() != before;
+                    let changed = rotation.rotated || jar != before;
                     if changed {
-                        *state.credential.write().unwrap_or_else(|e| e.into_inner()) =
-                            credential.clone();
-                        let sink = self.inner.sink.clone();
-                        if let Some(sink) = sink
-                            && let Err(error) =
-                                sink.save(&account.id, credential.to_secret(), None).await
-                        {
-                            emit(
-                                &self.inner,
-                                Level::Warn,
-                                "credential.save_failed",
-                                &account.id,
-                                &error.message,
-                                json!({ "code": error.code }),
-                            );
+                        // Only the rotation's own changes: a turn may have renewed a cookie
+                        // on the live jar while the rotation was in flight.
+                        let save = {
+                            let mut credential =
+                                state.credential.write().unwrap_or_else(|e| e.into_inner());
+                            credential.jar.apply_delta(&before, &jar);
+                            hand_off(&self.inner, &state, &account.id, &credential)
+                        };
+                        if save {
+                            // A failure is reported by `save_latest` and retried later.
+                            let _ = save_latest(&self.inner, &account.id).await;
                         }
                     }
                     match rotation.status {
@@ -1555,8 +1793,11 @@ impl Job for RotateJob {
 
 /// The scheduler job that keeps the two cold-start round trips off the chat hot path: the
 /// `/app` token (gsb `PrewarmXSRF`) and the `otAQ7b` catalog (gsb refreshes the registry in the
-/// background). It only spends a request when the cache is actually stale, and it never fails
-/// the whole job: an expired account is the quota/chat path's verdict to report.
+/// background). It visits every routed account, also one with no state yet (after a restart),
+/// and renews a token or catalog once its age passes the TTL minus two ticks, so a request
+/// never finds either expired (live `prepared_ms` p95 was 568 ms when it waited for expiry).
+/// It never sends a turn, and it never fails the whole job: an expired account is the
+/// quota/chat path's verdict to report.
 struct WarmJob {
     provider: GeminiProvider,
 }
@@ -1565,48 +1806,52 @@ struct WarmJob {
 impl Job for WarmJob {
     async fn run(&self) -> Result<(), ChatError> {
         let inner = &self.provider.inner;
-        let states: Vec<Arc<AccountState>> = inner
-            .accounts
+        retry_unsaved(inner).await;
+        let lead = inner.config.warm_every.saturating_mul(2);
+        let tokens_max_age = inner.config.bootstrap_ttl.saturating_sub(lead);
+        let catalog_max_age = inner.config.catalog_ttl.saturating_sub(lead);
+        let accounts: Vec<Account> = inner
+            .live_accounts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for state in states {
-            let account = state
-                .account
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            .clone();
+        for account in accounts {
             // Same rule as the rotate job, re-read per account: a pause that lands while an
             // earlier account's `/app` or catalog call is in flight must leave this jar alone
             // (`docs/behavior/gemini.md`, "Paused accounts").
             if !live_now(inner, &account.id) {
                 continue;
             }
+            let Ok(state) = self.provider.state(&account) else {
+                continue;
+            };
             let Ok(client) = self.provider.client(&account) else {
                 continue;
             };
-            let Ok(tokens) = self.provider.tokens(&client, &account.id, &state).await else {
+            let Ok(tokens) = self
+                .provider
+                .tokens_within(&client, &account.id, &state, tokens_max_age)
+                .await
+            else {
                 continue;
             };
             if !live_now(inner, &account.id) {
                 continue;
             }
-            let stale = state
+            let due = state
                 .catalog
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .is_none_or(|(fetched, models)| {
-                    fetched.elapsed() >= inner.config.catalog_ttl || models.is_empty()
+                    fetched.elapsed() >= catalog_max_age || models.is_empty()
                 });
-            if stale {
-                // `reuse`: a chat that held `catalog_lock` while this job reached the gate has
-                // already filled the cache, so the job must not send a second `otAQ7b`.
+            if due {
+                // A chat that held `catalog_lock` while this job reached the gate has already
+                // filled the cache, so the job must not send a second `otAQ7b`.
                 let _ = self
                     .provider
-                    .fetch_catalog(&client, &account, &state, &tokens, true)
+                    .fetch_catalog(&client, &account, &state, &tokens, Some(catalog_max_age))
                     .await;
             }
         }

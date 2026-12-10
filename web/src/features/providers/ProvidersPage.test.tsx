@@ -107,8 +107,8 @@ describe("ProvidersPage", () => {
             stats_24h: { requests: 3104, errors: 43, success_rate: 0.986, ttft_p50_ms: 1200 },
           }),
           makeProvider({
-            id: "freecode",
-            display: "freecode",
+            id: "commandcode",
+            display: "Command Code",
             stats_24h: { requests: 0, errors: 0, success_rate: null, ttft_p50_ms: null },
           }),
         ]);
@@ -158,7 +158,7 @@ describe("ProvidersPage", () => {
         return jsonReply(200, [
           makeProvider({ id: "gemini", display: "Gemini Web" }),
           makeProvider({ id: "freepi", display: "FreePi", accounts_ready: 0, accounts_total: 0 }),
-          makeProvider({ id: "freecode", display: "freecode", enabled: false }),
+          makeProvider({ id: "commandcode", display: "Command Code", enabled: false }),
         ]);
       }
       if (path === "/api/admin/combos") return jsonReply(200, []);
@@ -182,7 +182,7 @@ describe("ProvidersPage", () => {
               error: "no_active_account",
             },
             // An older server sends no `skipped`: a disabled provider still is not a failure.
-            { provider: "freecode", ok: false, model: null, latency_ms: null, error: "disabled" },
+            { provider: "commandcode", ok: false, model: null, latency_ms: null, error: "disabled" },
           ],
         });
       }
@@ -238,7 +238,7 @@ describe("ProvidersPage", () => {
     await waitFor(() => expect(patchBody).toEqual({ settings: { auto_ad: false } }));
   });
 
-  it("renders server Down 0 of 1 for expired FreeCode with Re-login and keeps shared Free lane Healthy", async () => {
+  it("renders server Down 0 of 1 for expired FreePi with Re-login and keeps shared Free lane Healthy", async () => {
     let loginStartBody: Record<string, unknown> | null = null;
     vi.stubGlobal(
       "fetch",
@@ -246,9 +246,9 @@ describe("ProvidersPage", () => {
         if (path === "/api/admin/providers") {
           return jsonReply(200, [
             makeProvider({
-              id: "freecode",
-              kind: "freecode",
-              display: "FreeCode",
+              id: "freepi",
+              kind: "freepi",
+              display: "FreePi",
               enabled: true,
               health: "down",
               accounts_ready: 0,
@@ -276,7 +276,7 @@ describe("ProvidersPage", () => {
           return jsonReply(200, [
             makeAccount({
               id: "acc-fc-1",
-              provider: "freecode",
+              provider: "freepi",
               name: "fc-main",
               status: "expired",
               status_reason: "no_active_account",
@@ -289,11 +289,11 @@ describe("ProvidersPage", () => {
           loginStartBody = JSON.parse(String(init.body)) as Record<string, unknown>;
           return jsonReply(200, {
             id: "fc-relogin-1",
-            provider: "freecode",
+            provider: "freepi",
             flow: "device_code",
             account_id: "acc-fc-1",
             user_code: "ABCD-1234",
-            verification_url: "https://freecode.sh/activate?user_code=ABCD-1234",
+            verification_url: "https://github.com/login/device?user_code=ABCD-1234",
             expires_at_ms: Date.now() + 300_000,
             interval_ms: 5000,
           });
@@ -315,10 +315,8 @@ describe("ProvidersPage", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Re-login/i }));
     await waitFor(() => expect(screen.getByRole("heading", { name: "Log in again" })).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: /Sign in to freecode/i }));
-    await waitFor(() =>
-      expect(loginStartBody).toMatchObject({ provider: "freecode", account_id: "acc-fc-1" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: /Sign in to FreePi/i }));
+    await waitFor(() => expect(loginStartBody).toMatchObject({ provider: "freepi", account_id: "acc-fc-1" }));
   });
 
   it("keeps a provider Healthy with a per-model cooling note, shows both Re-login and Resume when expired + paused coexist, and honors server blocked/disabled counts", async () => {
@@ -349,7 +347,7 @@ describe("ProvidersPage", () => {
               accounts_total: 2,
             }),
             makeProvider({
-              id: "freecode",
+              id: "antigravity",
               kind: "openai-compat",
               display: "Custom Proxy",
               removable: true,
@@ -374,7 +372,7 @@ describe("ProvidersPage", () => {
               cooldown_until_ms: Date.now() + 120_000,
               cooldown_reason: "rate_limited",
             }),
-            makeAccount({ id: "acc-custom-1", provider: "freecode", name: "cust-1", status: "expired" }),
+            makeAccount({ id: "acc-custom-1", provider: "antigravity", name: "cust-1", status: "expired" }),
           ]);
         }
         if (path === "/api/admin/combos") return jsonReply(200, []);
@@ -402,7 +400,7 @@ describe("ProvidersPage", () => {
     expect(screen.getByText("2 of 2 accounts ready")).toBeTruthy();
     expect(screen.getByText(/1 cooling \(model\)/i)).toBeTruthy();
 
-    // Custom openai-compat whose id is "freecode" -> Update key (never Re-login), plus disabled count.
+    // Custom openai-compat whose id is "antigravity" -> Update key (never Re-login), plus disabled count.
     expect(screen.getByRole("button", { name: /^Update key$/i })).toBeTruthy();
     expect(screen.getByText(/1 disabled/i)).toBeTruthy();
 

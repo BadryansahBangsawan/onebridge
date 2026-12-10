@@ -22,7 +22,6 @@ ob-store.workspace = true
 ob-agy.workspace = true
 ob-antigravity.workspace = true
 ob-commandcode.workspace = true
-ob-freecode.workspace = true
 ob-freelane.workspace = true
 ob-freepi.workspace = true
 ob-gemini.workspace = true

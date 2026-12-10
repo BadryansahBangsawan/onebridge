@@ -47,6 +47,10 @@ pub(crate) const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0010_hide_unchecked_models.sql"),
     ),
     ("0011_egress", include_str!("../migrations/0011_egress.sql")),
+    (
+        "0012_remove_freecode",
+        include_str!("../migrations/0012_remove_freecode.sql"),
+    ),
 ];
 
 pub(crate) fn now_ms() -> i64 {

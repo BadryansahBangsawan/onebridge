@@ -62,7 +62,7 @@ describe("RoutingPage", () => {
               mode: "fallback",
               stickiness: 0,
               steps: [
-                { model: "freecode/gpt-5.5", gone: false },
+                { model: "commandcode/gpt-5.5", gone: false },
                 { model: "freepi/glm-5.3-flash", gone: false },
               ],
               step_over: ["quota", "rate_limit", "capacity", "server_error"],
@@ -72,7 +72,7 @@ describe("RoutingPage", () => {
                 clients: 2,
                 last_step_over: {
                   ts_ms: 1_700_000_000_000,
-                  from: "freecode/gpt-5.5",
+                  from: "commandcode/gpt-5.5",
                   to: "freepi/glm-5.3-flash",
                   code: "quota",
                 },
@@ -100,8 +100,8 @@ describe("RoutingPage", () => {
         if (input === "/api/admin/models") {
           return jsonReply(200, [
             {
-              id: "freecode/gpt-5.5",
-              provider: "freecode",
+              id: "commandcode/gpt-5.5",
+              provider: "commandcode",
               upstream_id: "gpt-5.5",
               display: "GPT-5.5",
               context: 200_000,

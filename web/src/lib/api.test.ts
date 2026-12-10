@@ -109,10 +109,10 @@ describe("api", () => {
       reply(200, { id: "l1", state: "pending", target_peer: "p1" }),
     );
     vi.stubGlobal("fetch", fetchMock);
-    await api.loginFlows.start({ provider: "freecode", label: "work", target_peer: "p1" });
+    await api.loginFlows.start({ provider: "freepi", label: "work", target_peer: "p1" });
     expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/admin/login/start");
     expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
-      provider: "freecode",
+      provider: "freepi",
       label: "work",
       target_peer: "p1",
     });

@@ -2131,25 +2131,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ob-freecode"
-version = "0.1.22"
-dependencies = [
- "async-trait",
- "base64",
- "bytes",
- "futures",
- "ob-core",
- "p256",
- "rand",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "ob-freelane"
 version = "0.1.22"
 dependencies = [
@@ -2307,7 +2288,6 @@ dependencies = [
  "ob-antigravity",
  "ob-commandcode",
  "ob-core",
- "ob-freecode",
  "ob-freelane",
  "ob-freepi",
  "ob-gemini",

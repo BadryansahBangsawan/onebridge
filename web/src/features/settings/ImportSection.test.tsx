@@ -35,7 +35,7 @@ describe("ImportSection", () => {
           sources: [
             { id: "gsb", path: "~/.gemini-stealth-bridge", found: true, accounts: 2 },
             { id: "freepi", path: "~/.free-pi/agent/credentials.json", found: true, accounts: 1 },
-            { id: "freecode", path: "~/.freecode-bridge", found: false, accounts: 0 },
+            { id: "agy", path: "~/.agy-profiler", found: false, accounts: 0 },
           ],
         });
       }
@@ -46,7 +46,7 @@ describe("ImportSection", () => {
             { provider: "gemini", name: "default", updated: false },
             { provider: "gemini", name: "work", updated: true },
           ],
-          skipped: [{ source: "freecode", reason: "Directory not found" }],
+          skipped: [{ source: "agy", reason: "Directory not found" }],
         });
       }
       return json({});
@@ -57,7 +57,7 @@ describe("ImportSection", () => {
     expect(await screen.findByText("gemini-stealth-bridge")).toBeTruthy();
     expect(screen.getByText(/2 accounts/)).toBeTruthy();
     expect(screen.getByText(/1 account/)).toBeTruthy();
-    expect(screen.queryByText("freecode-bridge")).toBeNull();
+    expect(screen.queryByText("agy-profiler")).toBeNull();
     expect(screen.getByText(/1 other source was not found/i)).toBeTruthy();
 
     // Per-source import sends { sources: ["gsb"] }

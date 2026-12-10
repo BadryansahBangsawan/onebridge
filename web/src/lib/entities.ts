@@ -3,7 +3,6 @@ import type { Account, AccountStatus, Health, Model, ModelCaps, Provider, Strate
 
 const KIND_LABEL: Record<string, string> = {
   gemini: "Gemini",
-  freecode: "FreeCode",
   freepi: "FreePi",
   free: "Free lane",
   commandcode: "Command Code",
@@ -13,7 +12,6 @@ const KIND_LABEL: Record<string, string> = {
 
 const KIND_COLOR: Record<string, string> = {
   gemini: "#7aa2ff",
-  freecode: "#f472b6",
   freepi: "#2dd4bf",
   free: "#a78bfa",
   commandcode: "#fb923c",
@@ -36,7 +34,7 @@ export function providerTitle(p: Provider): string {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** The label, else the name; an upstream id with no email (FreeCode's `sub`) reads as "FreeCode 483d79f4". */
+/** The label, else the name; an upstream id with no email (an OAuth `sub`) reads as "FreePi 483d79f4". */
 export function accountTitle(a: Account): string {
   if (a.label) return a.label;
   return UUID.test(a.name) ? `${kindLabel(a.provider)} ${a.name.slice(0, 8)}` : a.name;

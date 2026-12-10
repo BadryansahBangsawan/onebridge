@@ -377,7 +377,7 @@ function ProfileForm({
                   {...ids}
                   value={form.deny}
                   onChange={(e) => set("deny", e.target.value)}
-                  placeholder="freecode"
+                  placeholder="freepi"
                   autoComplete="off"
                   spellCheck={false}
                   className="font-mono num"
