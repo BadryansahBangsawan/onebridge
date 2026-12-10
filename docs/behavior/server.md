@@ -346,13 +346,24 @@ Spec `docs/specs/provider-merge.md`.
   - every source that disappears gets a prefix alias to `<id>`, so `fp1/<model>` keeps routing;
   - `provider.<id>.strategy` and `.gates` are copied from the first source;
   - the source rows are deleted.
-- **What does not move:** request history stays as recorded. A source's `provider.<source>.settings`, profile avatar and egress assignment rows do not move.
+- **What else moves or changes (review fixes):**
+  - Deny entries (`!x`, `-x`) are rewritten too, and matching is case-insensitive, as in `access::matches`. Because a deny on one source now covers every merged key, the answer lists it under `warnings`.
+  - Each created or moved account takes its source's egress assignment as an account-level `egress_route` (when it has none), and the source assignment rows are deleted, so traffic keeps its tunnel or proxy.
+  - Existing prefix aliases pointing at a source, and model aliases whose target starts with `<source>/`, are retargeted and counted in `rewritten.aliases`.
+  - `model_overrides` move to the target; the first source wins a conflict. Static `models` lists are unioned. The target is disabled only if every source was. The sources' profile and avatar settings are deleted.
+  - When the target id is one of the sources, its own accounts keep their names.
+- **Transaction.** Everything, including the sources, their unsealed keys, their accounts and the id conflicts, is read and checked inside the write transaction. Every source delete and account move must change exactly 1 row, a target row that is not a source is a 409, and a second merge creates no accounts. A failed live reload, rebuild or catalog sync after the commit is logged, and the merge still answers success.
+- **Unchanged:** request history stays as recorded.
 - **After commit:** the instances are swapped, the router is rebuilt, the target's catalog is synced, and `provider.merged` is emitted. A dry run (`Store::merge_preview`) writes nothing and returns the same answer.
-- **Answer:** `{id, display, base_url, accounts[{label, from}], aliases[{from, to}], rewritten{keys, combos, auto_profiles}}`. The counts are rows changed.
+- **Answer:** `{id, display, base_url, accounts[{label, from}], aliases[{from, to}], rewritten{keys, combos, auto_profiles, aliases}, warnings[]}`. The counts are rows changed.
 
 | Rule | Test |
 |---|---|
 | Errors, the dry run, the real merge, rewritten references, old names still routing, a limited key moving to the new id, and each moved key reaching the upstream | `http.rs::merging_custom_providers_keeps_old_names_keys_and_routing` |
+| Deny rules rewritten case-insensitively, with a warning | `http.rs::merging_rewrites_deny_entries_case_insensitively_and_warns` |
+| A target that is a source keeps its account names | `http.rs::merging_into_a_source_keeps_its_account_names` |
+| Aliases pointing at a source are retargeted | `http.rs::merging_retargets_aliases_that_point_at_a_source` |
+| A second merge creates no duplicates; egress assignments become account routes | `store.rs::merging_providers_migrates_rows_once_and_refuses_a_second_merge` |
 
 ## Usage with refused requests (v0.1.26)
 
