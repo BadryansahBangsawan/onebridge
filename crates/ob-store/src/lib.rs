@@ -3757,7 +3757,7 @@ fn merge_outcome(plan: &MergePlan) -> MergeOutcome {
         for account in plan
             .accounts
             .iter()
-            .filter(|account| account.provider == instance.id)
+            .filter(|account| account.provider == instance.id && instance.id != plan.id)
         {
             outcome.accounts.push(MergeAccountOutcome {
                 label: account
@@ -3950,7 +3950,9 @@ fn rewritten_prefix(
             .strip_prefix(&source.to_ascii_lowercase())
             .is_some_and(|tail| tail.starts_with('/'))
     })?;
-    Some(format!("{target}{}", &value[source.len()..]))
+    let rewritten = format!("{target}{}", &value[source.len()..]);
+    // A source equal to the target rewrites to the same value: that is not a change.
+    (rewritten != value).then_some(rewritten)
 }
 
 /// Like [`rewritten_prefix`], but a leading access deny marker (`!` or `-`) survives and is
@@ -3996,7 +3998,7 @@ fn rewrite_providers(
 ) -> bool {
     let mut changed = false;
     for value in values {
-        if sources.contains(value) {
+        if sources.contains(value) && value != target {
             *value = target.to_string();
             changed = true;
         }
@@ -4038,7 +4040,7 @@ fn retarget_alias(
     target: &str,
 ) -> Option<String> {
     match kind {
-        "prefix" if sources.contains(to) => Some(target.to_string()),
+        "prefix" if sources.contains(to) && to != target => Some(target.to_string()),
         "model" => rewritten_prefix(to, sources, target),
         _ => None,
     }
