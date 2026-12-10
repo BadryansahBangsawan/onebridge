@@ -26,6 +26,8 @@ export interface ApiKey {
   id: string;
   name: string;
   scopes: Scope[];
+  /** Models the key may call (docs/specs/key-model-access.md); empty or absent allows every model. */
+  allowed_models?: string[];
   created_at_ms: number;
   last_used_at_ms: number | null;
   revoked_at_ms: number | null;
@@ -829,8 +831,10 @@ export const api = {
   logout: () => request<void>("DELETE", "/api/admin/session", undefined, { local: true }),
   keys: {
     list: () => request<ApiKey[]>("GET", "/api/admin/keys"),
-    create: (name: string, scopes: Scope[]) =>
-      request<CreatedKey>("POST", "/api/admin/keys", { name, scopes }),
+    create: (name: string, scopes: Scope[], allowed_models: string[] = []) =>
+      request<CreatedKey>("POST", "/api/admin/keys", { name, scopes, allowed_models }),
+    setModels: (id: string, allowed_models: string[]) =>
+      request<ApiKey>("PATCH", `/api/admin/keys/${enc(id)}`, { allowed_models }),
     revoke: (id: string) => request<void>("DELETE", `/api/admin/keys/${enc(id)}`),
   },
   providers: {

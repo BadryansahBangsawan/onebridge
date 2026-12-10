@@ -7,6 +7,7 @@ import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/Dialog";
 import { errorText } from "../../ui/States";
 import { useCopy } from "../shell/clipboard";
+import { ModelAccessField, useModelAccess } from "./ModelAccessField";
 import { type ScopeForm, toScopes } from "./scopes";
 
 const EMPTY: ScopeForm = { pool: true, mcp: false, mcpAdmin: false, groups: "" };
@@ -17,18 +18,19 @@ export function CreateKeyDialog({ open, onClose }: { open: boolean; onClose: () 
   const [scopes, setScopes] = useState<ScopeForm>(EMPTY);
   const [touched, setTouched] = useState(false);
   const [created, setCreated] = useState<CreatedKey | null>(null);
+  const access = useModelAccess();
   const { state: copyState, copy } = useCopy();
   const ids = { name: useId(), nameErr: useId(), scopeErr: useId(), groups: useId() };
 
   const create = useMutation({
-    mutationFn: () => api.keys.create(name.trim(), toScopes(scopes)),
+    mutationFn: (allowed: string[]) => api.keys.create(name.trim(), toScopes(scopes), allowed),
     onSuccess: (res) => {
       setCreated(res);
       void qc.invalidateQueries({ queryKey: ["keys"] });
     },
   });
 
-  const send = useOnce(() => create.mutateAsync());
+  const send = useOnce((allowed: string[]) => create.mutateAsync(allowed));
 
   const nameError = touched && !name.trim() ? "Give the key a name so you can tell it apart later." : null;
   const scopeError = touched && toScopes(scopes).length === 0 ? "Pick at least one scope." : null;
@@ -39,6 +41,7 @@ export function CreateKeyDialog({ open, onClose }: { open: boolean; onClose: () 
     setTimeout(() => {
       setName("");
       setScopes(EMPTY);
+      access.reset([]);
       setTouched(false);
       setCreated(null);
       create.reset();
@@ -48,8 +51,10 @@ export function CreateKeyDialog({ open, onClose }: { open: boolean; onClose: () 
   function submit(e: FormEvent) {
     e.preventDefault();
     setTouched(true);
-    if (!name.trim() || toScopes(scopes).length === 0) return;
-    void send();
+    // A pattern still typed in the box is part of the key; a refused one stops the send.
+    const allowed = access.flush();
+    if (!name.trim() || toScopes(scopes).length === 0 || allowed === null) return;
+    void send(allowed);
   }
 
   if (created) {
@@ -165,6 +170,7 @@ export function CreateKeyDialog({ open, onClose }: { open: boolean; onClose: () 
             </p>
           )}
         </fieldset>
+        <ModelAccessField access={access} active={open} />
         {create.isError && (
           <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
             {errorText(create.error)}
