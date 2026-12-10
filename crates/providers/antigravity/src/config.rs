@@ -76,7 +76,13 @@ impl Default for AntigravityConfig {
             onboard_delay_ms: 12_000,
             quota_cache_ttl: std::time::Duration::from_secs(5 * 60),
             browser_command: None,
-            http: HttpOpts::default(),
+            // A thinking model holds its headers until its first token, so this bounds a dead
+            // connection, not generation (9router-go: 2 min). The router's adaptive first-byte
+            // budget (2 x p95, at most 60 s) still cuts a slow attempt sooner once measured.
+            http: HttpOpts {
+                header_timeout: std::time::Duration::from_secs(120),
+                ..HttpOpts::default()
+            },
         }
     }
 }
@@ -197,6 +203,18 @@ mod tests {
         assert_eq!(
             AntigravityConfig::default().quota_cache_ttl,
             std::time::Duration::from_secs(5 * 60)
+        );
+    }
+
+    /// A thinking model holds its response headers until its first token. 9router-go waits up
+    /// to 2 minutes ("a bound against a dead connection, not a generation budget"); 30 s cut
+    /// `gemini-4-hydrogen-high` on bbserver (2026-12-10, TTFT up to 24 s on 3K-token prompts)
+    /// before the router's adaptive first-byte budget (2 x p95, up to 60 s) could apply.
+    #[test]
+    fn the_header_timeout_bounds_a_dead_connection_not_a_thinking_model() {
+        assert_eq!(
+            AntigravityConfig::default().http.header_timeout,
+            std::time::Duration::from_secs(120)
         );
     }
 
