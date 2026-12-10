@@ -1100,8 +1100,9 @@ impl Router {
             .as_ref()
             .as_ref()
             .and_then(|hook| hook.prepare(&mut request, requested, target));
-        let deadline = Instant::now() + policy.queue_wait;
+        let queue_deadline = Instant::now() + policy.queue_wait;
         let failover = self.failover.load_full();
+        let mut pin_retried = false;
         let mut tried: Vec<AccountId> = Vec::new();
         let mut last_error: Option<ChatError> = None;
         let mut recorded: Vec<RecordedCooldown> = Vec::new();
@@ -1118,7 +1119,7 @@ impl Router {
                     filter,
                     &policy,
                     &tried,
-                    deadline,
+                    queue_deadline,
                     request.conversation_key.as_deref(),
                 )
                 .await
@@ -1164,6 +1165,22 @@ impl Router {
             let stream = match called {
                 Ok(stream) => stream,
                 Err(error) => {
+                    if !pin_retried
+                        && let Some(wait) = self.pinned_wait(
+                            &policy,
+                            &target.provider,
+                            request.conversation_key.as_deref(),
+                            &account_id,
+                            &error,
+                            queue_deadline,
+                        )
+                    {
+                        pin_retried = true;
+                        drop(admission);
+                        tokio::time::sleep(wait).await;
+                        tried.retain(|id| id != &account_id);
+                        continue;
+                    }
                     // A refusal on this account says nothing about the next one and is not a
                     // spent attempt; only the tried set bounds those tries (each account once).
                     if error.kind != Kind::Conversation {
@@ -1222,6 +1239,22 @@ impl Router {
                     });
                 }
                 Err(error) => {
+                    if !pin_retried
+                        && let Some(wait) = self.pinned_wait(
+                            &policy,
+                            &target.provider,
+                            request.conversation_key.as_deref(),
+                            &account_id,
+                            &error,
+                            queue_deadline,
+                        )
+                    {
+                        pin_retried = true;
+                        drop(admission);
+                        tokio::time::sleep(wait).await;
+                        tried.retain(|id| id != &account_id);
+                        continue;
+                    }
                     self.emit_stream_failover(&request, &account, &error, &stages);
                     if error.kind != Kind::Conversation {
                         *budget = budget.saturating_sub(1);
@@ -1245,6 +1278,37 @@ impl Router {
         Err(last_error.unwrap_or_else(|| {
             ChatError::new(Kind::RateLimit, "all attempts used").with_code("rate_limited")
         }))
+    }
+
+    /// How long to wait before retrying a hard-pinned conversation on its own account, when
+    /// the account answered `concurrent` (the conversation's previous turn still runs
+    /// upstream). Moving the request would only meet `conversation_foreign` on the sibling
+    /// (live FreePi), so it waits `retry_after` (5 s by default) inside the queue deadline,
+    /// without a cooldown. `None` when any of that does not hold.
+    fn pinned_wait(
+        &self,
+        policy: &ProviderPolicy,
+        provider: &str,
+        conversation: Option<&str>,
+        account: &AccountId,
+        error: &ChatError,
+        queue_deadline: Instant,
+    ) -> Option<Duration> {
+        if !policy.conversation_affinity
+            || !error
+                .code
+                .as_deref()
+                .is_some_and(|code| code.eq_ignore_ascii_case(CONCURRENT))
+        {
+            return None;
+        }
+        let now = Instant::now();
+        let pinned = self.affinity_account(provider, conversation?, now)?;
+        if &pinned != account {
+            return None;
+        }
+        let wait = error.retry_after.unwrap_or(CONCURRENT_RETRY);
+        (now + wait < queue_deadline).then_some(wait)
     }
 
     /// PRD §5.9: the first byte may take twice the model's p95 TTFT from the request log,
@@ -2226,6 +2290,10 @@ const SLOW_UPSTREAM_CODES: [&str; 3] = [
 /// stream.rs`, `canned.rs`): a busy upstream. Pauses the account+model off the ladder.
 const UPSTREAM_ERROR_REPLY: &str = "upstream_error_reply";
 const ERROR_REPLY_PAUSE: Duration = Duration::from_secs(60);
+
+/// FreePi: a turn of this conversation is still running upstream; retry in a few seconds.
+const CONCURRENT: &str = "concurrent";
+const CONCURRENT_RETRY: Duration = Duration::from_secs(5);
 
 /// Adaptive first-byte budget (PRD §5.9): `2 ×` the model's p95 TTFT, clamped.
 const DEFAULT_FIRST_BYTE: Duration = Duration::from_secs(30);

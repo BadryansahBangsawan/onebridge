@@ -1370,3 +1370,55 @@ async fn a_remembered_miss_on_every_account_is_still_model_not_found() {
         "the second request must not dial accounts that refused the model"
     );
 }
+
+/// Live FreePi: `concurrent` (the conversation's previous turn still runs upstream, retry
+/// in ~5 s) cooled the pinned account, the request moved to a sibling, and FreePi refused it
+/// there as `conversation_foreign`. A pinned conversation waits on its own account and
+/// retries once instead, without a cooldown.
+#[tokio::test(start_paused = true)]
+async fn a_pinned_concurrent_waits_on_its_account() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.ok("a");
+    provider.ok("b");
+    let config =
+        RouterConfig::default().with_policy("fake", affinity_policy(None, Duration::from_secs(30)));
+    let (router, _) = support::router_with(
+        config,
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![support::account("a", "fake"), support::account("b", "fake")],
+    );
+    assert_eq!(
+        routed_account(&router, &AccountFilter::Any, pinned())
+            .await
+            .0,
+        "a"
+    );
+
+    provider.error(
+        "a",
+        ChatError::new(
+            Kind::RateLimit,
+            "a turn of this conversation is still running",
+        )
+        .with_code("concurrent")
+        .with_retry_after(Duration::from_secs(5)),
+    );
+    let second = {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move { routed_account(&router, &AccountFilter::Any, pinned()).await })
+    };
+    // The running turn ends upstream before the retry.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    provider.ok("a");
+
+    assert_eq!(second.await.unwrap().0, "a");
+    assert_eq!(
+        called(&provider),
+        ["a", "a", "a"],
+        "the sibling is never called"
+    );
+    assert!(
+        router.cooldown(&AccountId("a".to_string())).is_none(),
+        "waiting for the running turn must not cool the pinned account"
+    );
+}
