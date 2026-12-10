@@ -9665,8 +9665,8 @@ async fn merging_custom_providers_keeps_old_names_keys_and_routing() {
             {"label": "pengujilabs0@gmail.com", "from": "fp1"},
             {"label": "pengujilabs1@gmail.com", "from": "fp2"},
             {"label": "pengujilabs2@gmail.com", "from": "fp3"},
-            {"label": "pengujilabs3@gmail.com", "from": "fp4"},
             {"label": "extra", "from": "fp3"},
+            {"label": "pengujilabs3@gmail.com", "from": "fp4"},
         ]),
         "{preview}"
     );
@@ -9682,7 +9682,7 @@ async fn merging_custom_providers_keeps_old_names_keys_and_routing() {
     );
     assert_eq!(
         preview["rewritten"],
-        json!({"keys": 1, "combos": 1, "auto_profiles": 1}),
+        json!({"keys": 1, "combos": 1, "auto_profiles": 1, "aliases": 0}),
         "{preview}"
     );
     // A dry run writes nothing.
@@ -9827,4 +9827,269 @@ async fn listed_ids_with(harness: &Harness, path: &str, token: &str) -> Vec<Stri
         .iter()
         .map(|entry| entry["id"].as_str().unwrap().to_string())
         .collect()
+}
+
+/// Review fix 1: access matching is case-insensitive and reads `!`/`-` as deny, so a merge
+/// must rewrite those entries too, and the dry run must say the deny now covers every key.
+#[tokio::test]
+async fn merging_rewrites_deny_entries_case_insensitively_and_warns() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", "/v1/models", 200)
+            .header("content-type", "application/json")
+            .chunk(r#"{"data":[{"id":"seek-free"}]}"#, 0),
+        Fixture::new("POST", "/v1/chat/completions", 200)
+            .header("content-type", "application/json")
+            .chunk(
+                r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+                0,
+            ),
+    ])
+    .await
+    .unwrap();
+    let harness = build_harness(
+        Arc::new(TestProvider::with_model("fake", "model")),
+        HarnessOptions {
+            instance_factory: Some(Arc::new(RealFactory)),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    for (index, id) in ["fp1", "fp2"].iter().enumerate() {
+        let (status, value) = admin_call(
+            &harness,
+            Method::POST,
+            "/api/admin/providers",
+            Some(&json!({
+                "id": id,
+                "base_url": upstream.base_url(),
+                "auth": "bearer",
+                "secret": format!("key-{index}"),
+                "model_source": "static",
+                "models": ["seek-free"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+    }
+    let (status, created) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/keys",
+        Some(&json!({
+            "name": "deny",
+            "scopes": [{"kind": "pool"}],
+            "allowed_models": ["*", "!FP2/*"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let token = created["token"].as_str().unwrap().to_string();
+
+    let body = json!({"id": "fpall", "sources": ["fp1", "fp2"], "dry_run": true});
+    let (status, preview) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers/merge",
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["rewritten"]["keys"], 1, "{preview}");
+    let warnings = preview["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|warning| {
+            let text = warning.as_str().unwrap_or("");
+            text.contains("!FP2/*") && text.contains("!fpall/*") && text.contains("denied")
+        }),
+        "{preview}"
+    );
+    // The preview changes nothing, not even the key list it counted.
+    let (_, keys) = admin_call(&harness, Method::GET, "/api/admin/keys", None).await;
+    let key = keys
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "deny")
+        .unwrap();
+    assert_eq!(key["allowed_models"], json!(["*", "!FP2/*"]), "{key}");
+
+    let mut real = body.clone();
+    real["dry_run"] = json!(false);
+    let (status, merged) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers/merge",
+        Some(&real),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+    assert_eq!(merged["warnings"], preview["warnings"]);
+    let (_, keys) = admin_call(&harness, Method::GET, "/api/admin/keys", None).await;
+    let key = keys
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "deny")
+        .unwrap();
+    assert_eq!(key["allowed_models"], json!(["*", "!fpall/*"]), "{key}");
+
+    sweep(&harness).await;
+    let (status, _, payload) = call(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/v1/chat/completions",
+                &chat_body("fpall/seek-free", false, false),
+            ),
+            &token,
+        ),
+    )
+    .await;
+    let payload = String::from_utf8_lossy(&payload);
+    assert_eq!(status, StatusCode::FORBIDDEN, "{payload}");
+    assert!(payload.contains("model_not_allowed"), "{payload}");
+}
+
+/// Review fix 4: when the target is one of the sources, its own accounts keep their names.
+#[tokio::test]
+async fn merging_into_a_source_keeps_its_account_names() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", "/v1/models", 200)
+            .header("content-type", "application/json")
+            .chunk(r#"{"data":[{"id":"seek-free"}]}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let harness = build_harness(
+        Arc::new(TestProvider::with_model("fake", "model")),
+        HarnessOptions {
+            instance_factory: Some(Arc::new(RealFactory)),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    for (id, display, secret) in [("fp1", "first", "key-0"), ("fp2", "second", "key-1")] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::POST,
+            "/api/admin/providers",
+            Some(&json!({
+                "id": id,
+                "display": display,
+                "base_url": upstream.base_url(),
+                "auth": "bearer",
+                "secret": secret,
+                "model_source": "static",
+                "models": ["seek-free"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+    }
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/accounts",
+        Some(&json!({"provider": "fp1", "name": "main", "secret": "main-key"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+
+    let (status, merged) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers/merge",
+        Some(&json!({"id": "fp1", "sources": ["fp1", "fp2"], "display": "first"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+    let (_, accounts) = admin_call(&harness, Method::GET, "/api/admin/accounts", None).await;
+    let names: Vec<&str> = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["provider"] == "fp1")
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    assert!(names.contains(&"main"), "{names:?}");
+    assert!(!names.contains(&"main 2"), "{names:?}");
+}
+
+/// Review fix 5: an alias that pointed at a source follows the target, and the answer counts it.
+#[tokio::test]
+async fn merging_retargets_aliases_that_point_at_a_source() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("GET", "/v1/models", 200)
+            .header("content-type", "application/json")
+            .chunk(r#"{"data":[{"id":"seek-free"}]}"#, 0),
+    ])
+    .await
+    .unwrap();
+    let harness = build_harness(
+        Arc::new(TestProvider::with_model("fake", "model")),
+        HarnessOptions {
+            instance_factory: Some(Arc::new(RealFactory)),
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    for id in ["fp1", "fp2"] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::POST,
+            "/api/admin/providers",
+            Some(&json!({
+                "id": id,
+                "base_url": upstream.base_url(),
+                "auth": "bearer",
+                "model_source": "static",
+                "models": ["seek-free"],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+    }
+    for body in [
+        json!({"kind": "prefix", "from": "old", "to": "fp1"}),
+        json!({"kind": "model", "from": "foo", "to": "fp2/seek-free"}),
+    ] {
+        let (status, value) =
+            admin_call(&harness, Method::POST, "/api/admin/aliases", Some(&body)).await;
+        assert!(status.is_success(), "{value}");
+    }
+
+    let body = json!({"id": "fpall", "sources": ["fp1", "fp2"], "dry_run": true});
+    let (status, preview) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers/merge",
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["rewritten"]["aliases"], 2, "{preview}");
+
+    let mut real = body.clone();
+    real["dry_run"] = json!(false);
+    let (status, merged) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/providers/merge",
+        Some(&real),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+    let (_, aliases) = admin_call(&harness, Method::GET, "/api/admin/aliases", None).await;
+    let rows = aliases.as_array().unwrap();
+    let old = rows
+        .iter()
+        .find(|row| row["from"] == "old")
+        .unwrap_or_else(|| panic!("{aliases}"));
+    assert_eq!(old["to"], "fpall", "{old}");
+    let foo = rows
+        .iter()
+        .find(|row| row["from"] == "foo")
+        .unwrap_or_else(|| panic!("{aliases}"));
+    assert_eq!(foo["to"], "fpall/seek-free", "{foo}");
 }
