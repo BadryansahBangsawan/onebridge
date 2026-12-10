@@ -1058,3 +1058,69 @@ async fn a_failure_on_the_stream_is_reported_as_a_failover_event() {
         failovers[0].data
     );
 }
+
+/// Live Gemini: under bursts Google answers with its stock apology (`upstream_error_reply`),
+/// which caused 57 failovers in three days and climbed the cooldown ladder, so a healthy
+/// account sat out 5, 15, 60 minutes. The apology pauses the account+model for a fixed minute
+/// and does not move the ladder.
+#[tokio::test(start_paused = true)]
+async fn an_error_reply_pauses_the_account_for_a_minute_without_climbing_the_ladder() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start(), Err(upstream("upstream_error_reply"))]);
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.account.0, "b", "the apology fails over");
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.attempts, 1, "`a` sits out its one-minute pause");
+
+    for round in 0..3 {
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let routed = router
+            .chat(&target(), &AccountFilter::Any, request())
+            .await
+            .unwrap();
+        assert_eq!(
+            routed.attempts, 2,
+            "round {round}: `a` is tried again after one minute, every time"
+        );
+    }
+}
+
+/// A ladder entry whose cooldown ended long ago (its own step length again past the end) no
+/// longer escalates: the next failure starts over at one minute.
+#[tokio::test(start_paused = true)]
+async fn an_old_ladder_step_starts_over_at_one_minute() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start(), Err(upstream("upstream_stalled"))]);
+    provider.ok("b");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+
+    router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    // The one-minute cooldown ended, and another minute passed without a failure.
+    tokio::time::advance(Duration::from_secs(121)).await;
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.attempts, 2, "`a` fails again");
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(
+        routed.attempts, 2,
+        "the second failure cools for one minute again, not five"
+    );
+}

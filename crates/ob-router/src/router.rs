@@ -34,7 +34,7 @@ use crate::{
     config::{ProviderPolicy, RouterConfig, Strategy},
     policy::{ErrorClass, FailoverPolicy, class_of},
     resolve::{self, COMBO_PROVIDER, Entry, ProviderIds, Target},
-    runtime::{FailureSnapshot, Runtime, StatusChange, View, lock, now_ms},
+    runtime::{Cooling, FailureSnapshot, Runtime, StatusChange, View, lock, now_ms},
     stream::{self, Routed},
 };
 
@@ -1905,16 +1905,19 @@ impl Router {
         // already fails over; cooling it would answer 429 for the whole ladder when it is the
         // only account for the model (the old dsh bridge classified an upstream 5xx as
         // transient, never an account cooldown; 9router-go treats timeouts the same way).
-        let cool = !error
-            .code
-            .as_deref()
-            .is_some_and(|code| SLOW_UPSTREAM_CODES.contains(&code));
+        // Gemini's stock apology under bursts says the upstream was busy, not that the
+        // account is bad: a fixed one-minute pause that leaves the ladder alone.
+        let cooling = match error.code.as_deref() {
+            Some(code) if SLOW_UPSTREAM_CODES.contains(&code) => Cooling::None,
+            Some(UPSTREAM_ERROR_REPLY) => Cooling::Fixed(ERROR_REPLY_PAUSE),
+            _ => Cooling::Ladder,
+        };
         let (snapshot, change) = admission.runtime.apply_failure(
             model,
             error,
             &self.config.cooldown_ladder,
             self.config.rate_limit_max,
-            cool,
+            cooling,
             Instant::now(),
         );
         if let Some(snapshot) = snapshot {
@@ -2218,6 +2221,11 @@ const SLOW_UPSTREAM_CODES: [&str; 3] = [
     UPSTREAM_FIRST_BYTE_TIMEOUT,
     "header_timeout",
 ];
+
+/// Gemini answered its stock apology instead of a reply (`crates/providers/gemini/src/
+/// stream.rs`, `canned.rs`): a busy upstream. Pauses the account+model off the ladder.
+const UPSTREAM_ERROR_REPLY: &str = "upstream_error_reply";
+const ERROR_REPLY_PAUSE: Duration = Duration::from_secs(60);
 
 /// Adaptive first-byte budget (PRD §5.9): `2 ×` the model's p95 TTFT, clamped.
 const DEFAULT_FIRST_BYTE: Duration = Duration::from_secs(30);

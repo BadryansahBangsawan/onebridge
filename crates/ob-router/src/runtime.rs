@@ -34,11 +34,45 @@ pub(crate) struct Cooldown {
     pub until: Instant,
     /// Ladder index already consumed; the next failure moves one step down.
     pub step: usize,
+    /// False for a fixed pause that did not consume a ladder step: the next ladder failure
+    /// uses `step` itself instead of the one after it.
+    pub consumed: bool,
     /// Upstream error code that opened the cooldown, for the dashboard.
     pub reason: Option<String>,
     /// FreePi `daily_cap`: only paid models stop; `free_unlimited` models keep running
     /// (PRD §5.6.1).
     pub bypass_free_unlimited: bool,
+}
+
+/// How a failed attempt cools its account+model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cooling {
+    /// No cooldown (the upstream was slow or silent); `last_fail` is still recorded.
+    None,
+    /// The next step of the cooldown ladder (or the upstream's `retry_after`).
+    Ladder,
+    /// A fixed pause that leaves the ladder step where it was.
+    Fixed(Duration),
+}
+
+/// The ladder index the next failure uses. An entry whose cooldown ended more than its own
+/// step length ago is history: the ladder starts over. Only a success cleared it before, so
+/// one failure a day still climbed to the 24 h step.
+fn next_step(previous: Option<&Cooldown>, ladder: &[Duration], now: Instant) -> usize {
+    let Some(previous) = previous else {
+        return 0;
+    };
+    let length = ladder
+        .get(previous.step.min(ladder.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(Duration::from_secs(60));
+    if previous.until + length <= now {
+        0
+    } else if previous.consumed {
+        previous.step + 1
+    } else {
+        previous.step
+    }
 }
 
 /// Upstream codes whose cooldown covers the whole account, not just the requested model.
@@ -335,16 +369,16 @@ impl Runtime {
     }
 
     /// Record one failed attempt. Returns the cooldown snapshot for stall rollback and the
-    /// status change that must be emitted and persisted. `cool` is false for a failure that
-    /// says nothing about the account (an empty stream): the attempt is still remembered in
-    /// `last_fail`, but the model is not parked for the ladder.
+    /// status change that must be emitted and persisted. `cooling` is [`Cooling::None`] for a
+    /// failure that says nothing about the account (an empty stream): the attempt is still
+    /// remembered in `last_fail`, but the model is not parked for the ladder.
     pub(crate) fn apply_failure(
         self: &Arc<Self>,
         model: &str,
         err: &ChatError,
         ladder: &[Duration],
         rate_limit_max: Duration,
-        cool: bool,
+        cooling: Cooling,
         now: Instant,
     ) -> (Option<FailureSnapshot>, Option<StatusChange>) {
         let mut state = lock(&self.state);
@@ -372,8 +406,28 @@ impl Runtime {
         };
         let snapshot = if matches!(err.kind, Kind::Quota | Kind::RateLimit | Kind::Upstream) {
             let previous = state.cooldowns.get(model).cloned();
-            if cool {
-                let step = previous.as_ref().map_or(0, |c| c.step + 1);
+            if let Cooling::Fixed(pause) = cooling {
+                // Keep the step (and whether it was consumed) for the next ladder failure.
+                let (step, consumed) = previous
+                    .as_ref()
+                    .filter(|_| next_step(previous.as_ref(), ladder, now) != 0)
+                    .map_or((0, false), |c| (c.step, c.consumed));
+                let until = previous
+                    .as_ref()
+                    .map_or(now + pause, |c| c.until.max(now + pause));
+                state.cooldowns.insert(
+                    model.to_string(),
+                    Cooldown {
+                        until,
+                        step,
+                        consumed,
+                        reason: err.code.clone(),
+                        bypass_free_unlimited: false,
+                    },
+                );
+            }
+            if cooling == Cooling::Ladder {
+                let step = next_step(previous.as_ref(), ladder, now);
                 let ladder_step = ladder
                     .get(step.min(ladder.len().saturating_sub(1)))
                     .copied()
@@ -389,6 +443,7 @@ impl Runtime {
                     Cooldown {
                         until: now + duration,
                         step,
+                        consumed: true,
                         reason: err.code.clone(),
                         bypass_free_unlimited: false,
                     },
@@ -415,6 +470,7 @@ impl Runtime {
                     state.account_cooldown = Some(Cooldown {
                         until: now + duration,
                         step,
+                        consumed: true,
                         reason: err.code.clone(),
                         bypass_free_unlimited,
                     });
@@ -429,7 +485,7 @@ impl Runtime {
                 model: model.to_string(),
                 previous,
                 previous_fail,
-                cooled: cool,
+                cooled: cooling != Cooling::None,
             })
         } else {
             None
