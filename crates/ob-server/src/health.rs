@@ -57,6 +57,7 @@ const PROBE_MAX_TOKENS: u32 = 8;
 static SWEEP: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// What one probe found.
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum Outcome {
     Verdict(ModelHealth),
     /// A local gate refused (`rpm_limit`, `account_busy`): nothing is recorded and the
@@ -209,6 +210,11 @@ async fn probe_provider(
 
 fn classify(error: &ChatError) -> Outcome {
     let code = error.envelope_code();
+    // A per-account refusal (one account's catalog lacks the model) is checked first: the
+    // model may be served by the provider's other accounts, so it is not a verdict.
+    if error.kind == Kind::Conversation {
+        return Outcome::NotChecked;
+    }
     if code == "model_not_found" || error.upstream_status == Some(404) {
         return Outcome::Verdict(ModelHealth::Hard("model_not_found".to_string()));
     }
@@ -282,4 +288,28 @@ fn usable_accounts(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Live Gemini: one account refused `gemini-4-carbon` as missing from its own catalog
+    /// while other accounts served it. A per-account refusal says nothing about the model on
+    /// the provider, so it must not hide the model as gone.
+    #[test]
+    fn a_per_account_catalog_refusal_is_not_a_provider_wide_verdict() {
+        let refusal = ChatError::new(Kind::Conversation, "not in this account's catalog")
+            .with_code("model_not_found")
+            .with_status(404);
+        assert_eq!(classify(&refusal), Outcome::NotChecked);
+
+        // The router's own strict-mode answer is still a hard verdict.
+        let gone = ChatError::new(Kind::Unsupported, "model is not in the provider catalog")
+            .with_code("model_not_found");
+        assert_eq!(
+            classify(&gone),
+            Outcome::Verdict(ModelHealth::Hard("model_not_found".to_string()))
+        );
+    }
 }

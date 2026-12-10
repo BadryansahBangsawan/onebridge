@@ -34,7 +34,7 @@ use crate::{
     config::{ProviderPolicy, RouterConfig, Strategy},
     policy::{ErrorClass, FailoverPolicy, class_of},
     resolve::{self, COMBO_PROVIDER, Entry, ProviderIds, Target},
-    runtime::{FailureSnapshot, Runtime, StatusChange, View, lock, now_ms},
+    runtime::{Cooling, FailureSnapshot, Runtime, StatusChange, View, lock, now_ms},
     stream::{self, Routed},
 };
 
@@ -76,6 +76,7 @@ struct ProviderEntry {
     provider: Arc<dyn Provider>,
 }
 
+#[derive(Clone)]
 struct Affinity {
     account: AccountId,
     at: Instant,
@@ -83,6 +84,7 @@ struct Affinity {
 
 /// One group's active account under the `sticky` strategy, plus the automatic switches it has
 /// used this hour (PRD §5.9: at most two).
+#[derive(Clone)]
 struct StickyState {
     account: AccountId,
     switches: Vec<Instant>,
@@ -243,6 +245,7 @@ impl Router {
                 .cloned();
             let runtime = match existing {
                 Some(runtime) => {
+                    runtime.resize(self.config.policy_for(&account.provider).concurrency);
                     runtime.update(&account);
                     runtime.set_order(order);
                     runtime
@@ -264,12 +267,25 @@ impl Router {
                 continue;
             }
             let policy = self.config.policy_for(&account.provider);
-            let runtime = Arc::new(Runtime::new(
-                account.clone(),
-                policy.concurrency,
-                next.len(),
-                now,
-            ));
+            let existing = current
+                .by_id
+                .get(&account.id)
+                .filter(|runtime| runtime.provider == account.provider)
+                .cloned();
+            let runtime = match existing {
+                Some(runtime) => {
+                    runtime.resize(policy.concurrency);
+                    runtime.update(&account);
+                    runtime.set_order(next.len());
+                    runtime
+                }
+                None => Arc::new(Runtime::new(
+                    account.clone(),
+                    policy.concurrency,
+                    next.len(),
+                    now,
+                )),
+            };
             by_id.insert(account.id.clone(), Arc::clone(&runtime));
             next.push(runtime);
         }
@@ -277,6 +293,34 @@ impl Router {
             accounts: next,
             by_id,
         }));
+    }
+
+    /// Take over the in-memory state of the router this one replaces (an admin change rebuilds
+    /// the router). Call before [`Router::set_accounts`]: account runtimes are reused, so a
+    /// running stream keeps its concurrency permit counted and cooldowns, ladder steps, model
+    /// misses, quota readings and TTFT averages survive; conversation pins, sticky groups,
+    /// provider and egress pauses, round-robin and combo cursors carry over too. Copies, so
+    /// requests still running on `old` stay consistent.
+    pub fn inherit(&self, old: &Router) {
+        self.accounts.store(old.accounts.load_full());
+        for (id, index) in &self.provider_ids {
+            if let Some(old_index) = old.provider_ids.get(id) {
+                let cursor = old.cursors[*old_index].load(Ordering::Relaxed);
+                self.cursors[*index].store(cursor, Ordering::Relaxed);
+            }
+        }
+        let sticky = lock(&old.sticky).clone();
+        *lock(&self.sticky) = sticky;
+        let pauses = lock(&old.provider_pauses).clone();
+        *lock(&self.provider_pauses) = pauses;
+        let pauses = lock(&old.egress_pauses).clone();
+        *lock(&self.egress_pauses) = pauses;
+        let pins = lock(&old.affinity).clone();
+        *lock(&self.affinity) = pins;
+        let pins = lock(&old.soft_affinity).clone();
+        *lock(&self.soft_affinity) = pins;
+        self.rotations.copy_from(&old.rotations);
+        self.model_stats.store(old.model_stats.load_full());
     }
 
     /// Replace one provider's catalog (`models()` result, `onebridge` upserts it separately).
@@ -593,14 +637,29 @@ impl Router {
     ) -> Result<Routed, ChatError> {
         let mut budget = self.failover_policy().max_attempts.max(1);
         let requested = target.clone();
+        let mut timing = Timing::default();
         if target.provider == COMBO_PROVIDER {
             return self
-                .chat_combo(&target.model, filter, request, &mut budget, &requested)
+                .chat_combo(
+                    &target.model,
+                    filter,
+                    request,
+                    &mut budget,
+                    &requested,
+                    &mut timing,
+                )
                 .await;
         }
         if target.provider == AUTO_PROVIDER {
             return self
-                .chat_auto(&target.model, filter, request, &mut budget, &requested)
+                .chat_auto(
+                    &target.model,
+                    filter,
+                    request,
+                    &mut budget,
+                    &requested,
+                    &mut timing,
+                )
                 .await;
         }
         let mut attempts = 0usize;
@@ -611,6 +670,7 @@ impl Router {
             &mut budget,
             &requested,
             &mut attempts,
+            &mut timing,
         )
         .await
     }
@@ -625,6 +685,7 @@ impl Router {
         request: ChatRequest,
         budget: &mut usize,
         requested: &Target,
+        timing: &mut Timing,
     ) -> Result<Routed, ChatError> {
         let combos = self.combos.load_full();
         let Some(combo) = combos.iter().find(|combo| combo.name == name) else {
@@ -651,6 +712,7 @@ impl Router {
             request,
             budget,
             requested,
+            timing,
         )
         .await
     }
@@ -665,6 +727,7 @@ impl Router {
         request: ChatRequest,
         budget: &mut usize,
         requested: &Target,
+        timing: &mut Timing,
     ) -> Result<Routed, ChatError> {
         if !self
             .auto_profiles
@@ -694,6 +757,7 @@ impl Router {
             request,
             budget,
             requested,
+            timing,
         )
         .await
     }
@@ -805,6 +869,7 @@ impl Router {
                 view.status == AccountStatus::Active
                     && view.cooldown_until.is_none()
                     && view.quota_reset_ms.is_none()
+                    && !view.misses_model
             })
     }
 
@@ -824,6 +889,7 @@ impl Router {
         mut request: ChatRequest,
         budget: &mut usize,
         requested: &Target,
+        timing: &mut Timing,
     ) -> Result<Routed, ChatError> {
         let combos = self.combos.load_full();
         let gone = self.gone.load();
@@ -884,6 +950,7 @@ impl Router {
                     budget,
                     requested,
                     &mut attempts,
+                    timing,
                 )
                 .await;
             match result {
@@ -1016,6 +1083,10 @@ impl Router {
         });
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "request-wide budget, attempt count and timing are threaded through every step"
+    )]
     async fn chat_target(
         &self,
         target: &Target,
@@ -1024,6 +1095,7 @@ impl Router {
         budget: &mut usize,
         requested: &Target,
         attempts: &mut usize,
+        timing: &mut Timing,
     ) -> Result<Routed, ChatError> {
         let Some(provider) = self.provider(&target.provider) else {
             return Err(ChatError::new(
@@ -1055,8 +1127,9 @@ impl Router {
             .as_ref()
             .as_ref()
             .and_then(|hook| hook.prepare(&mut request, requested, target));
-        let deadline = Instant::now() + policy.queue_wait;
+        let queue_deadline = Instant::now() + policy.queue_wait;
         let failover = self.failover.load_full();
+        let mut pin_retried = false;
         let mut tried: Vec<AccountId> = Vec::new();
         let mut last_error: Option<ChatError> = None;
         let mut recorded: Vec<RecordedCooldown> = Vec::new();
@@ -1073,7 +1146,7 @@ impl Router {
                     filter,
                     &policy,
                     &tried,
-                    deadline,
+                    queue_deadline,
                     request.conversation_key.as_deref(),
                 )
                 .await
@@ -1081,13 +1154,13 @@ impl Router {
                 Ok(admission) => admission,
                 // Local gate rejections and exhausted candidates never hide the last real
                 // upstream failure. A per-account refusal is not one: when accounts that may
-                // serve were skipped for cooldown, quota or limits, their answer (429 with
-                // Retry-After) wins over this account's refusal (404 `model_not_found`).
+                // serve were blocked (cooldown, quota, limits, expired, quarantined), that
+                // block is the answer, not this account's refusal (404 `model_not_found`).
+                // Only when no account is left that could serve does the refusal stand.
                 Err(error) => {
                     return Err(match last_error {
                         Some(last)
-                            if last.kind == Kind::Conversation
-                                && matches!(error.kind, Kind::RateLimit | Kind::Quota) =>
+                            if last.kind == Kind::Conversation && !is_no_candidate(&error) =>
                         {
                             error
                         }
@@ -1096,6 +1169,8 @@ impl Router {
                     });
                 }
             };
+            timing.select += admit_started.elapsed();
+            timing.queued += admission.queued;
             let account = admission.runtime.account();
             let account_id = account.id.clone();
             tried.push(account_id.clone());
@@ -1119,6 +1194,26 @@ impl Router {
             let stream = match called {
                 Ok(stream) => stream,
                 Err(error) => {
+                    if !pin_retried
+                        && let Some(wait) = self.pinned_wait(
+                            &policy,
+                            &target.provider,
+                            request.conversation_key.as_deref(),
+                            &account_id,
+                            &error,
+                            queue_deadline,
+                        )
+                    {
+                        pin_retried = true;
+                        drop(admission);
+                        timing.failed += started.elapsed();
+                        tokio::time::sleep(wait).await;
+                        timing.select += wait;
+                        timing.queued += wait;
+                        tried.retain(|id| id != &account_id);
+                        continue;
+                    }
+                    timing.failed += started.elapsed();
                     // A refusal on this account says nothing about the next one and is not a
                     // spent attempt; only the tried set bounds those tries (each account once).
                     if error.kind != Kind::Conversation {
@@ -1135,7 +1230,7 @@ impl Router {
                         rollback_stalls(&recorded);
                         return Err(error);
                     }
-                    last_error = Some(error);
+                    keep_last_error(&mut last_error, error);
                     continue;
                 }
             };
@@ -1169,14 +1264,36 @@ impl Router {
                         account: account_id,
                         model: target.model.clone(),
                         attempts: *attempts,
-                        select_ms: started.duration_since(admit_started).as_millis() as u64,
+                        select_ms: timing.select.as_millis() as u64,
                         upstream_ms: upstream.as_millis() as u64,
+                        queued_ms: timing.queued.as_millis() as u64,
+                        failed_attempts_ms: timing.failed.as_millis() as u64,
                         stages: stages.marks(),
                         prompt: prompt.clone(),
                         stream: stream::committed(prefix, rest, admission.into_permit()),
                     });
                 }
                 Err(error) => {
+                    if !pin_retried
+                        && let Some(wait) = self.pinned_wait(
+                            &policy,
+                            &target.provider,
+                            request.conversation_key.as_deref(),
+                            &account_id,
+                            &error,
+                            queue_deadline,
+                        )
+                    {
+                        pin_retried = true;
+                        drop(admission);
+                        timing.failed += started.elapsed();
+                        tokio::time::sleep(wait).await;
+                        timing.select += wait;
+                        timing.queued += wait;
+                        tried.retain(|id| id != &account_id);
+                        continue;
+                    }
+                    timing.failed += started.elapsed();
                     self.emit_stream_failover(&request, &account, &error, &stages);
                     if error.kind != Kind::Conversation {
                         *budget = budget.saturating_sub(1);
@@ -1192,7 +1309,7 @@ impl Router {
                         rollback_stalls(&recorded);
                         return Err(error);
                     }
-                    last_error = Some(error);
+                    keep_last_error(&mut last_error, error);
                     continue;
                 }
             }
@@ -1200,6 +1317,37 @@ impl Router {
         Err(last_error.unwrap_or_else(|| {
             ChatError::new(Kind::RateLimit, "all attempts used").with_code("rate_limited")
         }))
+    }
+
+    /// How long to wait before retrying a hard-pinned conversation on its own account, when
+    /// the account answered `concurrent` (the conversation's previous turn still runs
+    /// upstream). Moving the request would only meet `conversation_foreign` on the sibling
+    /// (live FreePi), so it waits `retry_after` (5 s by default) inside the queue deadline,
+    /// without a cooldown. `None` when any of that does not hold.
+    fn pinned_wait(
+        &self,
+        policy: &ProviderPolicy,
+        provider: &str,
+        conversation: Option<&str>,
+        account: &AccountId,
+        error: &ChatError,
+        queue_deadline: Instant,
+    ) -> Option<Duration> {
+        if !policy.conversation_affinity
+            || !error
+                .code
+                .as_deref()
+                .is_some_and(|code| code.eq_ignore_ascii_case(CONCURRENT))
+        {
+            return None;
+        }
+        let now = Instant::now();
+        let pinned = self.affinity_account(provider, conversation?, now)?;
+        if &pinned != account {
+            return None;
+        }
+        let wait = error.retry_after.unwrap_or(CONCURRENT_RETRY);
+        (now + wait < queue_deadline).then_some(wait)
     }
 
     /// PRD §5.9: the first byte may take twice the model's p95 TTFT from the request log,
@@ -1271,6 +1419,7 @@ impl Router {
         let mut blocks = Vec::new();
         let mut in_scope = false;
         let mut unsupported_model = false;
+        let mut missed = false;
         for runtime in &snapshot.accounts {
             if runtime.provider != target.provider {
                 continue;
@@ -1287,6 +1436,13 @@ impl Router {
                 unsupported_model = true;
                 continue;
             }
+            let mut view = runtime.view(&target.model, free_unlimited, policy.min_interval, now);
+            // The account refused this model as missing from its own catalog: it cannot
+            // serve it, so neither its readiness nor its block says anything here.
+            if view.misses_model {
+                missed = true;
+                continue;
+            }
             if let Some(pause) = self.egress_pause(&target.provider, &account, now) {
                 blocks.push(Block::Cooldown(pause.until));
                 continue;
@@ -1299,7 +1455,6 @@ impl Router {
                 blocks.push(Block::Leased);
                 continue;
             }
-            let mut view = runtime.view(&target.model, free_unlimited, policy.min_interval, now);
             if let Some(provider) = &provider {
                 view.priority = provider.account_priority(&account);
             }
@@ -1404,6 +1559,11 @@ impl Router {
         }
 
         if ready.is_empty() {
+            // Nothing is blocked and nothing is left: every account that could be asked
+            // refused the model (now or within the miss window).
+            if blocks.is_empty() && (missed || !tried.is_empty()) {
+                return Err(model_missing_error(&target.model));
+            }
             return Err(blocks_error(&blocks, policy));
         }
 
@@ -1414,10 +1574,12 @@ impl Router {
                 Err(error) => failures.push((Arc::clone(runtime), error)),
             }
         }
-        // Queue on the first account that is only waiting for a slot or the minimum gap.
-        // RPM exhaustion is a 429, not a queue: the bucket refills on its own schedule, so
-        // holding a request for 30 s only to fail the token check is wasted latency.
-        let mut queue_head: Option<&Arc<Runtime>> = None;
+        // Queue on every account that is only waiting for a slot or the minimum gap, and
+        // take the first that frees (live FreePi: `select_ms` up to 8 s while a sibling was
+        // free sooner). Dropping the other waiters gives up their queue places; `max_queue`
+        // still applies per account. RPM exhaustion is a 429, not a queue: the bucket refills
+        // on its own schedule, so holding a request only to fail the token check is wasted.
+        let mut queue: Vec<&Arc<Runtime>> = Vec::new();
         let mut rpm_retry: Option<Duration> = None;
         for (runtime, _) in &failures {
             if let Some(rpm) = policy.rpm
@@ -1426,15 +1588,22 @@ impl Router {
                 rpm_retry = Some(rpm_retry.map_or(wait, |current| current.min(wait)));
                 continue;
             }
-            queue_head = Some(runtime);
-            break;
+            queue.push(runtime);
         }
-        if let Some(runtime) = queue_head {
+        if !queue.is_empty() {
             let queued = Instant::now();
-            let admitted = admission::queue_admit(runtime, policy, deadline).await;
+            let waiters = queue
+                .into_iter()
+                .map(|runtime| Box::pin(admission::queue_admit(runtime, policy, deadline)));
+            let admitted = futures::future::select_ok(waiters)
+                .await
+                .map(|(admission, _rest)| admission);
             tracing::debug!(
                 wait_ms = queued.elapsed().as_millis() as u64,
-                account = %runtime.account().id.0,
+                account = admitted
+                    .as_ref()
+                    .map(|admission| admission.runtime.account().id.0.clone())
+                    .unwrap_or_default(),
                 "waited for a permit"
             );
             return admitted.map_err(admit_error);
@@ -1848,16 +2017,19 @@ impl Router {
         // already fails over; cooling it would answer 429 for the whole ladder when it is the
         // only account for the model (the old dsh bridge classified an upstream 5xx as
         // transient, never an account cooldown; 9router-go treats timeouts the same way).
-        let cool = !error
-            .code
-            .as_deref()
-            .is_some_and(|code| SLOW_UPSTREAM_CODES.contains(&code));
+        // Gemini's stock apology under bursts says the upstream was busy, not that the
+        // account is bad: a fixed one-minute pause that leaves the ladder alone.
+        let cooling = match error.code.as_deref() {
+            Some(code) if SLOW_UPSTREAM_CODES.contains(&code) => Cooling::None,
+            Some(UPSTREAM_ERROR_REPLY) => Cooling::Fixed(ERROR_REPLY_PAUSE),
+            _ => Cooling::Ladder,
+        };
         let (snapshot, change) = admission.runtime.apply_failure(
             model,
             error,
             &self.config.cooldown_ladder,
             self.config.rate_limit_max,
-            cool,
+            cooling,
             Instant::now(),
         );
         if let Some(snapshot) = snapshot {
@@ -2133,6 +2305,17 @@ mod affinity_tests {
     }
 }
 
+/// Where one request's routing time went, summed over all its attempts (and combo steps).
+#[derive(Default)]
+struct Timing {
+    /// Account selection and admission, queue waits included.
+    select: Duration,
+    /// The queue-wait part of `select`.
+    queued: Duration,
+    /// Attempts that failed before the commit point and moved on.
+    failed: Duration,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Block {
     Status(AccountStatus),
@@ -2161,6 +2344,15 @@ const SLOW_UPSTREAM_CODES: [&str; 3] = [
     UPSTREAM_FIRST_BYTE_TIMEOUT,
     "header_timeout",
 ];
+
+/// Gemini answered its stock apology instead of a reply (`crates/providers/gemini/src/
+/// stream.rs`, `canned.rs`): a busy upstream. Pauses the account+model off the ladder.
+const UPSTREAM_ERROR_REPLY: &str = "upstream_error_reply";
+const ERROR_REPLY_PAUSE: Duration = Duration::from_secs(60);
+
+/// FreePi: a turn of this conversation is still running upstream; retry in a few seconds.
+const CONCURRENT: &str = "concurrent";
+const CONCURRENT_RETRY: Duration = Duration::from_secs(5);
 
 /// Adaptive first-byte budget (PRD §5.9): `2 ×` the model's p95 TTFT, clamped.
 const DEFAULT_FIRST_BYTE: Duration = Duration::from_secs(30);
@@ -2379,6 +2571,37 @@ fn blocks_error(blocks: &[Block], policy: &ProviderPolicy) -> ChatError {
     ChatError::new(Kind::Auth, "no active account can serve this model")
         .with_code("no_active_account")
 }
+
+/// No account in scope can serve the model: each one refused it as missing from its own
+/// catalog. Still a per-account answer (`Kind::Conversation`), so health probes do not read it
+/// as the model gone for the whole provider.
+fn model_missing_error(model: &str) -> ChatError {
+    ChatError::new(
+        Kind::Conversation,
+        format!("no account in scope serves model `{model}`"),
+    )
+    .with_code(MODEL_NOT_FOUND)
+    .with_status(404)
+}
+
+/// The admission error that means "no candidate is left", as opposed to "a candidate that
+/// could serve is blocked".
+fn is_no_candidate(error: &ChatError) -> bool {
+    error.kind == Kind::Conversation && error.code.as_deref() == Some(MODEL_NOT_FOUND)
+}
+
+/// A per-account refusal never replaces an earlier real upstream failure as the answer.
+fn keep_last_error(last: &mut Option<ChatError>, error: ChatError) {
+    let keeps_real = error.kind == Kind::Conversation
+        && last
+            .as_ref()
+            .is_some_and(|last| last.kind != Kind::Conversation);
+    if !keeps_real {
+        *last = Some(error);
+    }
+}
+
+const MODEL_NOT_FOUND: &str = "model_not_found";
 
 fn admit_error(error: AdmitError) -> ChatError {
     ChatError::new(error.kind(), "candidate account stayed busy")

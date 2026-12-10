@@ -849,15 +849,13 @@ async fn a_catalog_miss_while_the_other_accounts_cool_reports_the_cooldown() {
         .unwrap_err();
     assert_eq!(first.kind, Kind::RateLimit, "{first:?}");
 
-    // Only `a` is left, and it lacks the model.
+    // Only `a` is left, and it lacks the model: its remembered miss means it is not dialled.
+    let calls_before = provider.called_accounts().len();
     let error = router
         .chat(&target("m"), &AccountFilter::Any, request("m"))
         .await
         .unwrap_err();
-    assert_eq!(
-        provider.called_accounts().last().map(|id| id.0.as_str()),
-        Some("a")
-    );
+    assert_eq!(provider.called_accounts().len(), calls_before);
     assert_eq!(error.kind, Kind::RateLimit, "{error:?}");
     assert_eq!(error.code.as_deref(), Some("account_cooling"));
     let retry_after = error
@@ -1231,5 +1229,196 @@ async fn a_conversation_refusal_does_not_demote_a_healthy_account() {
     assert_eq!(
         routed.account.0, "a",
         "a conversation refusal demoted the healthy primary"
+    );
+}
+
+fn fill_first() -> RouterConfig {
+    RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            strategy: Strategy::FillFirst,
+            ..ProviderPolicy::default()
+        },
+    )
+}
+
+fn called(provider: &Scripted) -> Vec<String> {
+    provider
+        .called_accounts()
+        .into_iter()
+        .map(|id| id.0)
+        .collect()
+}
+
+/// Live Gemini (3 days on bbserver): one account answered `model_not_found` 32 times because
+/// the router kept picking it first. A miss is remembered per account+model for 6 h, so the
+/// next request skips that account instead of paying a refused round trip.
+#[tokio::test(start_paused = true)]
+async fn a_catalog_miss_is_remembered_and_the_account_is_skipped_next_request() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.error("a", catalog_miss());
+    provider.ok("b");
+    let (router, _) = support::router_with(
+        fill_first(),
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![support::account("a", "fake"), support::account("b", "fake")],
+    );
+
+    for _ in 0..2 {
+        assert_eq!(
+            routed_account(&router, &AccountFilter::Any, request("m"))
+                .await
+                .0,
+            "b"
+        );
+    }
+    assert_eq!(
+        called(&provider),
+        ["a", "b", "b"],
+        "the account that refused the model must be skipped on the next request"
+    );
+
+    // The miss expires after 6 h: the account may have gained the model since.
+    tokio::time::advance(Duration::from_secs(6 * 3600 + 1)).await;
+    provider.ok("a");
+    assert_eq!(
+        routed_account(&router, &AccountFilter::Any, request("m"))
+            .await
+            .0,
+        "a"
+    );
+}
+
+/// Live Gemini: clients got 404 `model_not_found` for `gemini-4-carbon` 20 times while other
+/// accounts served it. When the only other account that could serve is blocked (here
+/// expired), the answer is that block, not a 404 that says the model does not exist.
+#[tokio::test]
+async fn a_catalog_miss_with_blocked_capable_siblings_is_not_a_404() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.error("a", catalog_miss());
+    let mut expired = support::account("b", "fake");
+    expired.status = AccountStatus::Expired;
+    let (router, _) = support::router_with(
+        fill_first(),
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![support::account("a", "fake"), expired],
+    );
+
+    // The first request dials `a`; the second skips its remembered miss. Both report the block.
+    for _ in 0..2 {
+        let error = router
+            .chat(&target("m"), &AccountFilter::Any, request("m"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code.as_deref(),
+            Some("no_active_account"),
+            "{error:?}"
+        );
+    }
+}
+
+/// A refusal on the next account must not hide the real upstream failure of the one before.
+#[tokio::test]
+async fn a_refusal_never_replaces_an_earlier_upstream_error() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.error(
+        "a",
+        ChatError::new(Kind::Upstream, "upstream answered 503")
+            .with_code("upstream_error")
+            .with_status(503),
+    );
+    provider.error("b", catalog_miss());
+    let (router, _) = support::router_with(
+        fill_first(),
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![support::account("a", "fake"), support::account("b", "fake")],
+    );
+
+    let error = router
+        .chat(&target("m"), &AccountFilter::Any, request("m"))
+        .await
+        .unwrap_err();
+    assert_eq!(called(&provider), ["a", "b"]);
+    assert_eq!(error.kind, Kind::Upstream, "{error:?}");
+    assert_eq!(error.code.as_deref(), Some("upstream_error"));
+}
+
+/// Every account refuses the model: that is still a 404, also once the misses are remembered.
+#[tokio::test]
+async fn a_remembered_miss_on_every_account_is_still_model_not_found() {
+    let provider = Arc::new(Scripted::new("fake"));
+    for account in ["a", "b"] {
+        provider.error(account, catalog_miss());
+    }
+    let (router, _) = support::router_with(
+        fill_first(),
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![support::account("a", "fake"), support::account("b", "fake")],
+    );
+    for _ in 0..2 {
+        let error = router
+            .chat(&target("m"), &AccountFilter::Any, request("m"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("model_not_found"), "{error:?}");
+        assert_eq!(error.upstream_status, Some(404));
+    }
+    assert_eq!(
+        called(&provider),
+        ["a", "b"],
+        "the second request must not dial accounts that refused the model"
+    );
+}
+
+/// Live FreePi: `concurrent` (the conversation's previous turn still runs upstream, retry
+/// in ~5 s) cooled the pinned account, the request moved to a sibling, and FreePi refused it
+/// there as `conversation_foreign`. A pinned conversation waits on its own account and
+/// retries once instead, without a cooldown.
+#[tokio::test(start_paused = true)]
+async fn a_pinned_concurrent_waits_on_its_account() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.ok("a");
+    provider.ok("b");
+    let config =
+        RouterConfig::default().with_policy("fake", affinity_policy(None, Duration::from_secs(30)));
+    let (router, _) = support::router_with(
+        config,
+        vec![Arc::clone(&provider) as Arc<dyn ob_core::Provider>],
+        vec![support::account("a", "fake"), support::account("b", "fake")],
+    );
+    assert_eq!(
+        routed_account(&router, &AccountFilter::Any, pinned())
+            .await
+            .0,
+        "a"
+    );
+
+    provider.error(
+        "a",
+        ChatError::new(
+            Kind::RateLimit,
+            "a turn of this conversation is still running",
+        )
+        .with_code("concurrent")
+        .with_retry_after(Duration::from_secs(5)),
+    );
+    let second = {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move { routed_account(&router, &AccountFilter::Any, pinned()).await })
+    };
+    // The running turn ends upstream before the retry.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    provider.ok("a");
+
+    assert_eq!(second.await.unwrap().0, "a");
+    assert_eq!(
+        called(&provider),
+        ["a", "a", "a"],
+        "the sibling is never called"
+    );
+    assert!(
+        router.cooldown(&AccountId("a".to_string())).is_none(),
+        "waiting for the running turn must not cool the pinned account"
     );
 }
