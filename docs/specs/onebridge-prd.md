@@ -711,7 +711,7 @@ Perkiraan dihitung untuk owner + agent paruh waktu: total sekitar 7–9 minggu s
 
 ## 13. Keputusan (owner, 2026-12-06 dan 2026-12-07)
 
-1. **freecode di bbserver**: OneBridge bbserver memakai egress proxy per provider (`ONEBRIDGE_EGRESS_FREECODE`, SOCKS lewat Mac), supaya dashboard tetap satu. Mac tetap menjadi jalur keluar freecode.
+1. **freecode di bbserver** (dihapus v0.1.23, 2026-12-10: owner memilih menghapus FreeCode seluruhnya karena upstream menolak inference dari IP bbserver; lihat `docs/behavior/freecode.md`): OneBridge bbserver memakai egress proxy per provider (`ONEBRIDGE_EGRESS_FREECODE`, SOCKS lewat Mac), supaya dashboard tetap satu. Mac tetap menjadi jalur keluar freecode.
 2. **agy**: modul `ob-agy` hanya di Mac dulu. Koneksi 9router `agcpy`/`ag` di bbserver sudah dihapus (§5.7), jadi tidak ada yang perlu dipindah. Model Antigravity di `/v1` lewat provider `antigravity` (keputusan 15).
 3. **Fitur OFM lain** (token saver, Headroom, account channel): tidak dibawa.
 4. **Port**: `20140`, berdampingan dengan service lama selama migrasi.

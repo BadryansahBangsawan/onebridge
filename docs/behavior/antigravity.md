@@ -4,7 +4,7 @@ Direct Cloud Code path copied from 9router-go into `crates/providers/antigravity
 
 | Quirk implemented | Source (9router-go) | Test |
 |---|---|---|
-| Envelope `{project,model,userAgent:"antigravity",requestId,request}`, `requestType` omitted; chat on `daily-cloudcode-pa/v1internal:streamGenerateContent?alt=sse` and `:generateContent` for non-stream | `internal/translator/antigravity.go:94-107`, `internal/proxy/gemini.go:96-127` | `identity_headers_and_envelope`, `non_stream_generate_content` |
+| Envelope `{project,model,userAgent:"antigravity",requestId,request}`, `requestType` omitted; chat on `daily-cloudcode-pa/v1internal:streamGenerateContent?alt=sse`, also for non-stream clients since v0.1.23 (the server collects the stream) | `internal/translator/antigravity.go:94-107`, `internal/proxy/gemini.go:96-127` | `identity_headers_and_envelope`, `a_non_stream_client_uses_stream_generate_content` |
 | `requestId` = `agent/<conversation uuid>/<ms>/<trajectory uuid>/<step>`; step = `max(contents*2-1,1)`; UUIDs sha256-seeded | `antigravity_request.go:72-80,18-28` | `identity_headers_and_envelope` |
 | Deterministic numeric `sessionId`: integral id unchanged, else `-<sha256[0..8]&0x7fff…>`, blank omitted | `antigravity_request.go:50-70` | `identity_headers_and_envelope` |
 | Antigravity identity prepended to `systemInstruction` unless already present | `antigravity_request.go:…ensureAntigravityIdentity` | `identity_headers_and_envelope` |
@@ -47,7 +47,7 @@ Open: the raw appeal link has no owner-only channel yet (`ChatError` has no fiel
 
 ## Parity pass (2026-12-08, v0.1.8)
 
-- Request translation: empty contents, identity de-duplication, schema `type` keys, `tool_choice`, stop sequences and thinking budget, `json_schema` unwrap, `reasoning_effort: none`, model tier and `(suffix)` resolution.
+- Request translation: empty contents, identity de-duplication, schema `type` keys, `tool_choice`, stop sequences and thinking budget, `json_schema` unwrap, `reasoning_effort: none` (no `thinkingConfig`), model tier and `(suffix)` resolution.
 - Non-stream SAFETY/PROHIBITED candidates finish normally instead of a 502; no `Done` follows an error frame at stream EOF.
 - ToS bans and validation errors are classified on every RPC (catalog, weekly quota, onboarding); appeal URLs stay allow-listed and redacted.
 - A reactive 401 refresh is single-flight per account; the onboarded project is persisted through `CredentialSink`; a weekly bucket without `remainingFraction` but with a future reset is 0% (proto3 drops zeros); quota refresh is throttled; internal models are filtered from the catalog.
@@ -156,5 +156,13 @@ Live checks on bbserver with one account showed the lane could not be used from 
   3. Run `deploy.sh bbserver` with the new version.
   4. Check that `env:antigravity` tests `ok` with bbserver's exit IP, and that a short `antigravity/gemini-4-hydrogen-high` chat answers.
   5. Rollback: restore the env backup and restart. The tunnel stays up until step 4 passes.
-- After the switch, nothing on bbserver uses `127.0.0.1:20181`: `egress_assignments` holds only `antigravity → env:antigravity`, and no account has a `proxy_url` on that port. The Mac LaunchAgent `engineer.badry.agy-egress-tunnel` can then be booted out. Its plist stays in `deploy/` for a FreeCode re-login, which is blocked from bbserver's IP (ADR 0008).
+- After the switch, nothing on bbserver uses `127.0.0.1:20181`: `egress_assignments` holds only `antigravity → env:antigravity`, and no account has a `proxy_url` on that port. The Mac LaunchAgent `engineer.badry.agy-egress-tunnel` can then be booted out. FreeCode, the only other user, is removed in v0.1.23, so the LaunchAgent and its plist (`deploy/engineer.badry.agy-egress-tunnel.plist`) are retired together.
+
+## Streaming, refresh and connections (v0.1.23)
+
+- **Always `streamGenerateContent`.** A non-stream client used to trigger `:generateContent`, so Google sent nothing until the whole answer was ready and the router's first-byte budget (2 × p95, at most 60 s) had to cover the whole answer; long answers were cut as `upstream_first_byte_timeout` after spending quota. Now every call streams upstream and the server collects the stream for a non-stream client. The stream parser also reads an error frame wrapped in `response`, so a wrapped `TOS_VIOLATION` still counts as a ban. Test `a_non_stream_client_uses_stream_generate_content`.
+- **Background token refresh.** Job `antigravity_token_refresh` runs every 5 minutes and renews accounts with less than 15 minutes of token life through the existing single-flight refresh, so no request pays the refresh and its credential save inline. It skips leased accounts (`linked_to_agy` or an agyp profile), paused accounts, and everything while the lane breaker is open. The provider is built with `AntigravityProvider::into_shared()` so the job can hold a weak handle. Test `the_refresh_job_renews_a_token_inside_the_lead_window`.
+- **Idle connections live 15 minutes** (`HttpOpts::pool_idle_timeout`, new; every other provider keeps 300 s), so a request after a quiet spell skips the TLS handshake. Test `config::tests::the_connection_pool_outlives_a_quiet_quarter_hour`.
+- **Thoughts when asked.** With reasoning parameters (`reasoning_effort` or a thinking budget) `thinkingConfig.includeThoughts` is always true, also when the client sent `include_thoughts: false`, so reasoning streams early and the router commits on it. Without reasoning parameters no `thinkingConfig` is sent, as before. Test `translate::tests::reasoning_params_always_include_thoughts`. Not covered: OpenAI `reasoning: {effort}` and Anthropic `thinking: {budget_tokens}` nested inside a chat-completions body still give no `thinkingConfig`.
+- Verify ids: every `pending-<uuid>` id is temporary, so onboarding during a verify neither saves nor caches a project for it (`onboarding_sends_client_headers_persists_project_and_skips_pending_cache`).
 
