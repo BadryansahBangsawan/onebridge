@@ -6555,6 +6555,46 @@ async fn a_new_model_is_hidden_until_its_first_pass() {
     assert!(row["health_checked_ms"].as_i64().is_some(), "{row}");
 }
 
+/// `auto/<profile>` is virtual: with no account that could serve anything, a fresh install
+/// must publish no profile at all instead of four models that answer 502.
+#[tokio::test]
+async fn models_list_no_auto_profiles_when_nothing_can_serve_them() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let listed = listed_ids(&harness, "/v1/models").await;
+    assert!(
+        !listed.iter().any(|id| id.starts_with("auto/")),
+        "listed = {listed:?}"
+    );
+}
+
+#[tokio::test]
+async fn models_list_an_auto_profile_only_when_a_candidate_is_listed() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+    // A model the health sweep has not passed yet is not listed either.
+    let before = listed_ids(&harness, "/v1/models").await;
+    assert!(
+        !before.iter().any(|id| id.starts_with("auto/")),
+        "{before:?}"
+    );
+
+    sweep(&harness).await;
+    let listed = listed_ids(&harness, "/v1/models").await;
+    assert!(listed.contains(&"fake/model".to_string()), "{listed:?}");
+    assert!(listed.contains(&"auto/fast".to_string()), "{listed:?}");
+    // `fast` takes any model; `vision` needs a vision-capable one, and this model has
+    // unknown capabilities, so its profile has no candidate to serve it.
+    assert!(!listed.contains(&"auto/vision".to_string()), "{listed:?}");
+}
+
 #[tokio::test]
 async fn two_failed_sweeps_in_a_row_hide_a_listed_model() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
