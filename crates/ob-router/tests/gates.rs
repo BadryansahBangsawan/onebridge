@@ -352,3 +352,58 @@ async fn min_interval_blocks_a_second_start_until_it_elapses() {
         .await
         .unwrap();
 }
+
+/// Live FreePi: `select_ms` up to 8 s and `route_ms` up to 34 s while the upstream answered
+/// in at most 9 s. With every account busy, a request queued on the first account in strategy
+/// order only, even when another one freed up first. It now takes the first slot that frees.
+#[tokio::test(start_paused = true)]
+async fn an_unpinned_request_takes_the_first_account_that_frees() {
+    let provider = counting_with_stall("fake");
+    let config = RouterConfig::default().with_policy(
+        "fake",
+        ProviderPolicy {
+            strategy: ob_router::Strategy::FillFirst,
+            concurrency: 1,
+            queue_wait: Duration::from_secs(10),
+            ..ProviderPolicy::default()
+        },
+    );
+    let (router, _) = support::router_with(
+        config,
+        vec![provider],
+        vec![support::account("a", "fake"), support::account("b", "fake")],
+    );
+    let on_a = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    let on_b = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(
+        (on_a.account.0.as_str(), on_b.account.0.as_str()),
+        ("a", "b")
+    );
+
+    let started = tokio::time::Instant::now();
+    let queued = {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move {
+            router
+                .chat(&target(), &AccountFilter::Any, request())
+                .await
+                .map(|routed| routed.account.0)
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(on_b);
+
+    assert_eq!(queued.await.unwrap().unwrap(), "b");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "waited {:?} for a slot that freed after 1 s",
+        started.elapsed()
+    );
+    drop(on_a);
+}

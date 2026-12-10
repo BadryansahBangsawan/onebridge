@@ -1535,10 +1535,12 @@ impl Router {
                 Err(error) => failures.push((Arc::clone(runtime), error)),
             }
         }
-        // Queue on the first account that is only waiting for a slot or the minimum gap.
-        // RPM exhaustion is a 429, not a queue: the bucket refills on its own schedule, so
-        // holding a request for 30 s only to fail the token check is wasted latency.
-        let mut queue_head: Option<&Arc<Runtime>> = None;
+        // Queue on every account that is only waiting for a slot or the minimum gap, and
+        // take the first that frees (live FreePi: `select_ms` up to 8 s while a sibling was
+        // free sooner). Dropping the other waiters gives up their queue places; `max_queue`
+        // still applies per account. RPM exhaustion is a 429, not a queue: the bucket refills
+        // on its own schedule, so holding a request only to fail the token check is wasted.
+        let mut queue: Vec<&Arc<Runtime>> = Vec::new();
         let mut rpm_retry: Option<Duration> = None;
         for (runtime, _) in &failures {
             if let Some(rpm) = policy.rpm
@@ -1547,15 +1549,22 @@ impl Router {
                 rpm_retry = Some(rpm_retry.map_or(wait, |current| current.min(wait)));
                 continue;
             }
-            queue_head = Some(runtime);
-            break;
+            queue.push(runtime);
         }
-        if let Some(runtime) = queue_head {
+        if !queue.is_empty() {
             let queued = Instant::now();
-            let admitted = admission::queue_admit(runtime, policy, deadline).await;
+            let waiters = queue
+                .into_iter()
+                .map(|runtime| Box::pin(admission::queue_admit(runtime, policy, deadline)));
+            let admitted = futures::future::select_ok(waiters)
+                .await
+                .map(|(admission, _rest)| admission);
             tracing::debug!(
                 wait_ms = queued.elapsed().as_millis() as u64,
-                account = %runtime.account().id.0,
+                account = admitted
+                    .as_ref()
+                    .map(|admission| admission.runtime.account().id.0.clone())
+                    .unwrap_or_default(),
                 "waited for a permit"
             );
             return admitted.map_err(admit_error);
