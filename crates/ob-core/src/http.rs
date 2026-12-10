@@ -123,7 +123,8 @@ pub async fn send_with_header_timeout(
                 "upstream sent no response headers within {}ms",
                 header_timeout.as_millis()
             ),
-        )),
+        )
+        .with_code("header_timeout")),
     }
 }
 
@@ -347,6 +348,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, Kind::Upstream);
         assert!(error.message.contains("no response headers"));
+        // A named code lets the router tell a slow upstream from a broken account.
+        assert_eq!(error.code.as_deref(), Some("header_timeout"));
     }
 
     #[tokio::test]

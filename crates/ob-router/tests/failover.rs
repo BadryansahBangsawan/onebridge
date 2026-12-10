@@ -480,6 +480,54 @@ async fn an_empty_stream_does_not_cool_the_only_account_for_the_model() {
     assert_eq!(routed.attempts, 1);
     assert_eq!(ids(&provider.called_accounts()), vec!["a", "a"]);
 }
+
+/// Live bbserver 2026-12-10: Antigravity's only account held its headers past the provider's
+/// header timeout. The attempt failed with 502 and the account cooled for 60 s, so every
+/// request in that minute was answered `account_cooling` in 0 ms. A timeout means the
+/// upstream was slow, not that the account is broken (9router-go treats it as transient).
+#[tokio::test(start_paused = true)]
+async fn a_header_timeout_does_not_cool_the_only_account_for_the_model() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![Err(upstream("header_timeout"))]);
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a"]);
+    let error = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .expect_err("a timed-out attempt is an error");
+    assert_eq!(error.code.as_deref(), Some("header_timeout"));
+    provider.ok("a");
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.attempts, 1);
+    assert_eq!(ids(&provider.called_accounts()), vec!["a", "a"]);
+}
+
+/// Same incident, the router's own budget: a first-byte timeout is the upstream being slow,
+/// so it must not turn the next minute of requests into 429s when there is no other account.
+#[tokio::test(start_paused = true)]
+async fn a_first_byte_timeout_does_not_cool_the_only_account_for_the_model() {
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start()]);
+    provider.hold("a");
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a"]);
+    router.set_model_stats(p95_stats(6_000.0));
+    let error = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .expect_err("a stalled first byte is an error");
+    assert_eq!(error.code.as_deref(), Some("upstream_first_byte_timeout"));
+    provider.release("a");
+    provider.ok("a");
+    let routed = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap();
+    assert_eq!(routed.attempts, 1);
+    assert_eq!(ids(&provider.called_accounts()), vec!["a", "a"]);
+}
+
 /// Live bbserver 2026-12-09: a thinking model (Antigravity `gemini-4-hydrogen-high`) spent the
 /// dashboard test's 16-token cap on hidden thoughts and stopped with `MAX_TOKENS` and no text.
 /// That is the upstream honouring the client's cap, not an empty stream: failing over would

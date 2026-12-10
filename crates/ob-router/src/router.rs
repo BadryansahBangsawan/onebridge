@@ -1843,12 +1843,15 @@ impl Router {
         probe: bool,
         recorded: &mut Vec<RecordedCooldown>,
     ) {
-        // An empty stream means the upstream accepted the request and then sent no answer.
-        // That is not proof the account is unhealthy, and this request already fails over;
-        // cooling it would answer 429 for the whole ladder when it is the only account for
-        // the model (the old dsh bridge classified an upstream 5xx as transient, never an
-        // account cooldown).
-        let cool = error.code.as_deref() != Some(UPSTREAM_EMPTY_STREAM);
+        // An empty stream, or headers or a first byte that came too late, means the upstream
+        // was slow or silent. That is not proof the account is unhealthy, and this request
+        // already fails over; cooling it would answer 429 for the whole ladder when it is the
+        // only account for the model (the old dsh bridge classified an upstream 5xx as
+        // transient, never an account cooldown; 9router-go treats timeouts the same way).
+        let cool = !error
+            .code
+            .as_deref()
+            .is_some_and(|code| SLOW_UPSTREAM_CODES.contains(&code));
         let (snapshot, change) = admission.runtime.apply_failure(
             model,
             error,
@@ -2150,6 +2153,14 @@ const ABANDON_WAIT: Duration = Duration::from_secs(1);
 /// The upstream ended (or answered with usage/done only) before producing any content.
 /// Fails over like an upstream error but never cools the account.
 const UPSTREAM_EMPTY_STREAM: &str = "upstream_empty_stream";
+const UPSTREAM_FIRST_BYTE_TIMEOUT: &str = "upstream_first_byte_timeout";
+/// Failures that never cool the account (see `record_failure`). `header_timeout` is set by
+/// `ob_core::http::send_with_header_timeout` and the Gemini provider.
+const SLOW_UPSTREAM_CODES: [&str; 3] = [
+    UPSTREAM_EMPTY_STREAM,
+    UPSTREAM_FIRST_BYTE_TIMEOUT,
+    "header_timeout",
+];
 
 /// Adaptive first-byte budget (PRD §5.9): `2 ×` the model's p95 TTFT, clamped.
 const DEFAULT_FIRST_BYTE: Duration = Duration::from_secs(30);
@@ -2460,7 +2471,7 @@ fn first_byte_timeout() -> ChatError {
         Kind::Upstream,
         "upstream produced no answer within the first-byte budget",
     )
-    .with_code("upstream_first_byte_timeout")
+    .with_code(UPSTREAM_FIRST_BYTE_TIMEOUT)
 }
 
 async fn first_commit(mut stream: EventStream) -> Result<(Vec<ChatEvent>, EventStream), ChatError> {
