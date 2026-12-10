@@ -78,6 +78,7 @@ The dashboard showed 21.4% success: almost every failure came from one "Test all
 - 2026-12-10 (v0.1.21): the LaunchAgent, its script and its log are retired (moved to the Trash). OneBridge on the Mac supervises the forward as tunnel `use-20183`; `free` is assigned to its route `tunnel:use-20183`.
   - The legacy setting route `setting:free` (`socks5h://127.0.0.1:20183`) stays, unused, so a rollback to v0.1.20 still exits through bbserver.
   - Checked: the exit IP through `tunnel:use-20183` is bbserver's; after the ssh child was killed, the tunnel went `error`, `connecting`, `connected` in 3 s with a new process.
+- 2026-12-10 (v0.1.22, ADR 0008): the Mac instance is disabled, and `use-20183` with it. Mac clients now reach the free lane on bbserver itself, which already leaves from bbserver's IP.
 - Open (2026-12-10): router ids (`openrouter/free`, `kilo-auto/free`) through the tunnel still sometimes wait 5–50 s for headers, while Kilo's `/models` answers in 0.6–0.8 s through the same tunnel.
   - Two of three simultaneous pairs of `openrouter/free` calls: 47 s and 50 s through the tunnel, against 0.05 s straight from bbserver.
   - A later set through the tunnel took 1.4–6 s.
