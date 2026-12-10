@@ -82,6 +82,7 @@ impl Default for AntigravityConfig {
             // budget (2 x p95, at most 60 s) still cuts a slow attempt sooner once measured.
             http: HttpOpts {
                 header_timeout: std::time::Duration::from_secs(120),
+                pool_idle_timeout: std::time::Duration::from_secs(15 * 60),
                 ..HttpOpts::default()
             },
         }
@@ -218,6 +219,16 @@ mod tests {
         assert_eq!(
             AntigravityConfig::default().http.header_timeout,
             std::time::Duration::from_secs(120)
+        );
+    }
+
+    /// Antigravity traffic is bursty: a pool dropped after the shared 5 minutes meant a new
+    /// TLS handshake through the egress on the next request. Keep it for 15 minutes.
+    #[test]
+    fn the_connection_pool_outlives_a_quiet_quarter_hour() {
+        assert_eq!(
+            AntigravityConfig::default().http.pool_idle_timeout,
+            std::time::Duration::from_secs(15 * 60)
         );
     }
 
