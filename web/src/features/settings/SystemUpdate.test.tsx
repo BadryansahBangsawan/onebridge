@@ -177,7 +177,13 @@ describe("SystemSection Updates block", () => {
     expect(within(section).getByText(/the binary folder is not writable/i)).toBeTruthy();
     const pre = section.querySelector("pre");
     expect(pre?.textContent).toContain("deploy/deploy.sh bbserver v0.1.28");
+    expect(pre?.className).toContain("break-all");
     expect(within(section).queryByRole("button", { name: "Update now" })).toBeNull();
+
+    const hostSection = await screen.findByRole("region", { name: "This host" });
+    const dataFolderValue = within(hostSection).getByTitle("/Users/me/.onebridge · 2.0 KB");
+    expect(dataFolderValue.className).toContain("break-all");
+    expect(dataFolderValue.className).not.toContain("truncate");
 
     const link = within(section).getByRole("link", { name: /Release notes/i });
     expect(link.getAttribute("href")).toBe(

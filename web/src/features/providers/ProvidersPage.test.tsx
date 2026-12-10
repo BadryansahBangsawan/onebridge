@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Account, Capabilities, Provider } from "../../lib/api";
@@ -557,6 +557,8 @@ describe("ProvidersPage", () => {
               id: "fp1",
               kind: "openai-compat",
               display: "pengujilabs1@gmail.com",
+              accounts_ready: 0,
+              accounts_total: 0,
               removable: true,
               base_url: "https://inference.freepi.ai/v1",
             }),
@@ -564,6 +566,8 @@ describe("ProvidersPage", () => {
               id: "fp2",
               kind: "openai-compat",
               display: "pengujilabs2@gmail.com",
+              accounts_ready: 0,
+              accounts_total: 0,
               removable: true,
               base_url: "https://inference.freepi.ai/v1/",
             }),
@@ -571,6 +575,8 @@ describe("ProvidersPage", () => {
               id: "fp3",
               kind: "openai-compat",
               display: "pengujilabs3@gmail.com",
+              accounts_ready: 0,
+              accounts_total: 0,
               removable: true,
               base_url: "https://inference.freepi.ai/v1",
             }),
@@ -578,6 +584,8 @@ describe("ProvidersPage", () => {
               id: "fp4",
               kind: "openai-compat",
               display: "pengujilabs4@gmail.com",
+              accounts_ready: 0,
+              accounts_total: 0,
               removable: true,
               base_url: "https://inference.freepi.ai/v1",
             }),
@@ -585,6 +593,8 @@ describe("ProvidersPage", () => {
               id: "solo",
               kind: "openai-compat",
               display: "Solo Bridge",
+              accounts_ready: 0,
+              accounts_total: 0,
               removable: true,
               base_url: "https://solo.example.com/v1",
             }),
@@ -619,7 +629,8 @@ describe("ProvidersPage", () => {
               { from: "fp3", to: String(body.id) },
               { from: "fp4", to: String(body.id) },
             ],
-            rewritten: { keys: 2, combos: 1, auto_profiles: 0 },
+            rewritten: { keys: 2, combos: 1, auto_profiles: 0, aliases: 3 },
+            warnings: ["key X denied fp2/*; after the merge it denies fp-pool/* (every merged key)"],
           });
         }
         return jsonReply(404);
@@ -638,9 +649,13 @@ describe("ProvidersPage", () => {
 
     await waitFor(() => expect(screen.getByText("Solo Bridge")).toBeTruthy());
 
-    // Group header renders once for the 4 shared-URL providers, never for Solo Bridge.
-    expect(screen.getByText("inference.freepi.ai")).toBeTruthy();
-    expect(screen.getByText("4 providers")).toBeTruthy();
+    // Group header renders inside one group container for the 4 shared-URL providers, never wrapping Solo Bridge.
+    const groupContainer = screen.getByRole("region", { name: "inference.freepi.ai provider group" });
+    expect(groupContainer.className).toContain("border");
+    expect(within(groupContainer).getByText("inference.freepi.ai")).toBeTruthy();
+    expect(within(groupContainer).getByText("4 providers")).toBeTruthy();
+    expect(within(groupContainer).getByText("pengujilabs1@gmail.com")).toBeTruthy();
+    expect(within(groupContainer).queryByText("Solo Bridge")).toBeNull();
     expect(screen.queryByText("solo.example.com")).toBeNull();
     const mergeBtn = screen.getByRole("button", { name: "Merge" });
     fireEvent.click(mergeBtn);
@@ -678,12 +693,19 @@ describe("ProvidersPage", () => {
     fireEvent.click(checkboxes[2] as HTMLInputElement);
     fireEvent.click(checkboxes[3] as HTMLInputElement);
 
-    // Changing id clears error and runs live dry-run preview.
+    // Changing id clears error, updates prefix hint, and runs live dry-run preview with aliases count & warnings.
     fireEvent.change(idInput, { target: { value: "fp-pool" } });
+    expect(dialog.textContent).toContain("Used as the model prefix: fp-pool/*");
     await waitFor(() => expect(dialog.textContent).toContain("pengujilabs1@gmail.com ← fp1"));
     expect(dialog.textContent).toContain("fp1/* keeps working as fp-pool/*");
     expect(dialog.textContent).toContain("2 API keys");
     expect(dialog.textContent).toContain("1 combo");
+    expect(dialog.textContent).toContain("3 aliases");
+    const warningsBox = within(dialog).getByRole("note", { name: "Merge warnings" });
+    expect(warningsBox.className).toContain("warn");
+    expect(warningsBox.textContent).toContain(
+      "key X denied fp2/*; after the merge it denies fp-pool/* (every merged key)",
+    );
     expect(confirmBtn.disabled).toBe(false);
 
     // Double-click confirm -> exactly one POST without dry_run, closes dialog, invalidates queries.
@@ -695,7 +717,7 @@ describe("ProvidersPage", () => {
     expect(mergeCalls).toHaveLength(1);
     expect(mergeCalls[0]).toEqual({
       id: "fp-pool",
-      display: "inference",
+      display: "freepi",
       sources: ["fp1", "fp2", "fp3", "fp4"],
     });
     expect(mergeCalls[0]).not.toHaveProperty("dry_run");
@@ -703,5 +725,58 @@ describe("ProvidersPage", () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["accounts"] });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["models"] });
     expect(await screen.findByRole("status")).toBeTruthy();
+  });
+
+  it("defaults target id and display name to an existing provider with accounts when merging again", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") {
+          return jsonReply(200, [
+            makeProvider({
+              id: "fpall",
+              kind: "openai-compat",
+              display: "FreePi All",
+              accounts_ready: 4,
+              accounts_total: 4,
+              removable: true,
+              base_url: "https://inference.freepi.ai/v1",
+            }),
+            makeProvider({
+              id: "fp5",
+              kind: "openai-compat",
+              display: "fp5",
+              accounts_ready: 0,
+              accounts_total: 0,
+              removable: true,
+              base_url: "https://inference.freepi.ai/v1",
+            }),
+          ]);
+        }
+        if (path === "/api/admin/accounts") return jsonReply(200, []);
+        if (path === "/api/admin/providers/merge" && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return jsonReply(200, {
+            id: String(body.id),
+            display: String(body.display || body.id),
+            base_url: "https://inference.freepi.ai/v1",
+            accounts: [{ label: "fp5", from: "fp5" }],
+            aliases: [{ from: "fp5", to: String(body.id) }],
+            rewritten: { keys: 0, combos: 0, auto_profiles: 0, aliases: 0 },
+            warnings: [],
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    renderProviders();
+    await waitFor(() => expect(screen.getByText("FreePi All")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Merge" }));
+    const dialog = screen.getByRole("dialog");
+    expect((within(dialog).getByLabelText("Target id") as HTMLInputElement).value).toBe("fpall");
+    expect((within(dialog).getByLabelText("Display name") as HTMLInputElement).value).toBe("FreePi All");
+    expect(dialog.textContent).toContain("Used as the model prefix: fpall/*");
   });
 });

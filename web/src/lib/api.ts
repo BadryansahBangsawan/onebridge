@@ -128,6 +128,7 @@ export interface MergeRewrittenCounts {
   keys: number;
   combos: number;
   auto_profiles: number;
+  aliases?: number;
 }
 
 export interface MergeProvidersResponse {
@@ -137,6 +138,7 @@ export interface MergeProvidersResponse {
   accounts: MergeAccountPreview[];
   aliases: MergeAliasPreview[];
   rewritten: MergeRewrittenCounts;
+  warnings?: string[];
 }
 
 export interface NewProvider {
