@@ -32,6 +32,21 @@ omp on the Mac uses the bbserver instance over `https://onebridge.badry.engineer
    3. The Mac's `~/.onebridge`, binary, plist and Keychain item stay until 2026-12-24.
    - Rollback: re-enable `dev.onebridge`, unload the new LaunchAgent, and restore the omp files.
 
+## Rollout (2026-12-10)
+
+| Step | Result |
+|---|---|
+| v0.1.22 | PR #35, CI green, tag `v0.1.22`, `deploy.sh bbserver` (DB snapshot `backups/onebridge-20261210-122611.db`). `ONEBRIDGE_PUBLIC_API=true` added (backup `onebridge.env.bak-20261210-public-api`). Through the tunnel: `/readyz` 200, `/v1/models` and `/p/freepi/v1/models` 401 without or with a wrong key, `/mcp` 404. |
+| Key | Pool key `omp-mac` (`key_iQh5WH3fUsqff0rW`) on bbserver. The bbserver key `omp` (pool, mcp, mcp_admin) was already there and is left as it was. |
+| omp | Backups `~/.omp/agent/{models,config}.yml.bak-20261210-123042-onebridge`. `freepi` and `onebridge` point at bbserver with `omp-mac`. Moved: `9router/gsb/gemini-4-carbon` (5 roles) and `gemini-4-neon` (1) → `onebridge/gemini/…`; `9router/ag|agcpy/gemini-4-hydrogen-high` (7) → `onebridge/antigravity/…`; `9router/fpi/deepseek-v4.1-flash` (1) → `freepi/deepseek-v4.1-flash`. Left on 9router, no OneBridge model chosen: `9router/hms/deepseek-v4.1-flash-free` (15 roles) and `9router/xpl/gpt-6.2-astra` (2). |
+| Mac | `dev.onebridge` booted out and disabled; no tunnel process left. `engineer.badry.agy-egress-tunnel` loaded; bbserver's `env:antigravity` route tests `ok` with the home exit IP. |
+| Accounts | The Mac's FreePi account (identity differs from bbserver's three) imported as `mac` after the Mac instance stopped: `201`, active. The Command Code source file `~/.commandcode/auth.json` no longer exists, so that account was not moved; its sealed copy stays in the Mac database. No omp role uses Command Code. |
+| Checks | omp `-p --model=freepi/glm-5.3-flash` answered `ok`; its 5 requests show in bbserver's log under `omp-mac`, all 200. Streamed `gemini/gemini-4-carbon` 200 (TTFT 3.1 s) and `antigravity/gemini-4-hydrogen-high` 200 (TTFT 5.8 s) with the omp key. |
+
+Found during the rollout, not caused by it:
+- Only one Gemini account on bbserver is active. `stockml` expired at 12:28 (cookie rotation rejected), before the first omp request at 12:32; `habibburahman2004` expired at 07:50. `geminibadry` and `stockml` carry the same secret hint, so they may share one cookie jar (not checked).
+- `gemini/gemini-4-neon` was `unhealthy (timeout)`. One omp prompt sends several requests at once; with one Gemini account most got `account_busy` and the rest `upstream_first_byte_timeout` (30 s).
+
 ## Accepted costs
 
 - `/v1` is reachable from the internet with an API key; keys are 256-bit random, revocable, and scoped.

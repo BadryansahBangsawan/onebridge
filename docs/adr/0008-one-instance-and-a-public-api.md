@@ -6,6 +6,8 @@ Accepted
 ## Date
 2026-12-10
 
+Rolled out the same day with v0.1.22; see the rollout table in `docs/specs/single-instance-bbserver.md`.
+
 ## Context
 OneBridge ran as two instances: one on the Mac for local clients (PRD §5.9.1: "Klien di Mac (omp) memakai instance Mac") and one on bbserver for 9router. Each instance has its own database, accounts, keys and request log, and so its own dashboard. The owner opened the public dashboard (`onebridge.badry.engineer`, which is bbserver) and could not find the requests omp had just made, because omp used the Mac instance. 9router, the only client of the bbserver instance, had been stopped since 2026-12-08, and its key was revoked on 2026-12-10.
 
