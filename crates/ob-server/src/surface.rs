@@ -4678,10 +4678,11 @@ impl Surface {
         }
         let rows = self.inner.store.aliases()?;
         let canonical = |value: &str, provider: Option<&str>| -> String {
-            if kind == "model" && !value.contains('/') {
-                if let Some(provider) = provider.map(str::trim).filter(|p| !p.is_empty()) {
-                    return format!("{provider}/{value}");
-                }
+            if kind == "model"
+                && !value.contains('/')
+                && let Some(provider) = provider.map(str::trim).filter(|p| !p.is_empty())
+            {
+                return format!("{provider}/{value}");
             }
             value.to_string()
         };
