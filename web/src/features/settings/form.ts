@@ -157,10 +157,7 @@ export function isTelegramConfigured(tg: NormalizedTelegramSettings): boolean {
 }
 
 /** A save needs a chat to post to, and a token until one is stored. */
-export function telegramErrors(
-  d: NormalizedTelegramSettings,
-  token = "",
-): TelegramErrors {
+export function telegramErrors(d: NormalizedTelegramSettings, token = ""): TelegramErrors {
   const errors: TelegramErrors = {};
   if (!d.chat_id.trim()) errors.chat_id = "Paste the chat id the bot should post to.";
   if (!d.bot_token_set && !token.trim()) errors.bot_token = "Paste the bot token from @BotFather.";
@@ -314,7 +311,7 @@ export function doctorCheckName(id: string): string {
   const known = DOCTOR_CHECK_NAMES[id.toLowerCase()];
   if (known) return known;
   const words = id.replace(/[_-]+/g, " ").trim();
-  return words ? words[0].toUpperCase() + words.slice(1) : id;
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : id;
 }
 
 export function formatBytes(n: number): string {

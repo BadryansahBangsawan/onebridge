@@ -228,9 +228,7 @@ describe("transportText", () => {
     expect(transportText("dns error: failed to lookup address information")).toBe(
       "Could not find that host.",
     );
-    expect(transportText("invalid peer certificate: UnknownIssuer")).toBe(
-      "The connection is not trusted.",
-    );
+    expect(transportText("invalid peer certificate: UnknownIssuer")).toBe("The connection is not trusted.");
   });
 
   it("keeps an error it does not recognise, and says so when there is none", () => {

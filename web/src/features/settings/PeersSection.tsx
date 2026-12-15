@@ -12,6 +12,7 @@ import { Dialog } from "../../ui/Dialog";
 import { Field, TextInput } from "../../ui/Fields";
 import { Pill, type Tone } from "../../ui/Pill";
 import { Empty, errorText, Skeleton } from "../../ui/States";
+import { useDiscardGuard } from "../../ui/useDiscardGuard";
 import { peerUrlError, transportText } from "./form";
 import { LoadError, Section } from "./Section";
 
@@ -173,6 +174,8 @@ function AddPeerDialog({
     cf_client_secret: "",
   });
   const [attempted, setAttempted] = useState(false);
+  const dirty = Object.values(draft).some((value) => value.trim() !== "");
+  const { guard, dialog: discardDialog } = useDiscardGuard(dirty);
   const urlError = peerUrlError(draft.url);
   const nameError = draft.name.trim() ? null : "Give the peer a name.";
   const keyError = draft.admin_key.trim() ? null : "Paste the peer's admin key.";
@@ -199,111 +202,114 @@ function AddPeerDialog({
   };
 
   return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      title="Add peer"
-      width={560}
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose} disabled={create.isPending}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            type="submit"
-            form="add-peer-form"
-            disabled={create.isPending}
-            busy={create.isPending}
-          >
-            {create.isPending ? "Adding…" : "Add peer"}
-          </Button>
-        </>
-      }
-    >
-      <form id="add-peer-form" onSubmit={save} noValidate className="flex flex-col gap-4">
-        <Field label="Name" error={attempted ? (nameError ?? undefined) : undefined}>
-          {({ id, described, invalid: bad }) => (
-            <TextInput
-              id={id}
-              described={described}
-              invalid={bad}
-              value={draft.name}
-              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-              placeholder="bbserver"
-              autoComplete="off"
-            />
-          )}
-        </Field>
-        <Field
-          label="Dashboard URL"
-          error={attempted ? (urlError ?? undefined) : undefined}
-          hint="https://, or plain http:// only for a loopback address."
-        >
-          {({ id, described, invalid: bad }) => (
-            <TextInput
-              id={id}
-              described={described}
-              invalid={bad}
-              value={draft.url}
-              onChange={(e) => setDraft({ ...draft, url: e.target.value })}
-              placeholder="https://onebridge.badry.engineer"
-              spellCheck={false}
-              autoComplete="off"
-              inputMode="url"
-            />
-          )}
-        </Field>
-        <Field
-          label="Admin key"
-          error={attempted ? (keyError ?? undefined) : undefined}
-          hint="Sent as a bearer token; sealed at rest."
-        >
-          {({ id, described, invalid: bad }) => (
-            <TextInput
-              id={id}
-              described={described}
-              invalid={bad}
-              type="password"
-              value={draft.admin_key}
-              onChange={(e) => setDraft({ ...draft, admin_key: e.target.value })}
-              autoComplete="new-password"
-              spellCheck={false}
-            />
-          )}
-        </Field>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <Field label="Cloudflare client id" hint="Optional service token.">
-            {({ id }) => (
+    <>
+      <Dialog
+        open={open}
+        onClose={() => guard(onClose)}
+        title="Add peer"
+        width={560}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => guard(onClose)} disabled={create.isPending}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              form="add-peer-form"
+              disabled={create.isPending}
+              busy={create.isPending}
+            >
+              {create.isPending ? "Adding…" : "Add peer"}
+            </Button>
+          </>
+        }
+      >
+        <form id="add-peer-form" onSubmit={save} noValidate className="flex flex-col gap-4">
+          <Field label="Name" error={attempted ? (nameError ?? undefined) : undefined}>
+            {({ id, described, invalid: bad }) => (
               <TextInput
                 id={id}
-                value={draft.cf_client_id}
-                onChange={(e) => setDraft({ ...draft, cf_client_id: e.target.value })}
+                described={described}
+                invalid={bad}
+                value={draft.name}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                placeholder="bbserver"
                 autoComplete="off"
-                spellCheck={false}
               />
             )}
           </Field>
-          <Field label="Cloudflare client secret" hint="Optional; write-only.">
-            {({ id }) => (
+          <Field
+            label="Dashboard URL"
+            error={attempted ? (urlError ?? undefined) : undefined}
+            hint="https://, or plain http:// only for a loopback address."
+          >
+            {({ id, described, invalid: bad }) => (
               <TextInput
                 id={id}
+                described={described}
+                invalid={bad}
+                value={draft.url}
+                onChange={(e) => setDraft({ ...draft, url: e.target.value })}
+                placeholder="https://onebridge.badry.engineer"
+                spellCheck={false}
+                autoComplete="off"
+                inputMode="url"
+              />
+            )}
+          </Field>
+          <Field
+            label="Admin key"
+            error={attempted ? (keyError ?? undefined) : undefined}
+            hint="Sent as a bearer token; sealed at rest."
+          >
+            {({ id, described, invalid: bad }) => (
+              <TextInput
+                id={id}
+                described={described}
+                invalid={bad}
                 type="password"
-                value={draft.cf_client_secret}
-                onChange={(e) => setDraft({ ...draft, cf_client_secret: e.target.value })}
+                value={draft.admin_key}
+                onChange={(e) => setDraft({ ...draft, admin_key: e.target.value })}
                 autoComplete="new-password"
                 spellCheck={false}
               />
             )}
           </Field>
-        </div>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field label="Cloudflare client id" hint="Optional service token.">
+              {({ id }) => (
+                <TextInput
+                  id={id}
+                  value={draft.cf_client_id}
+                  onChange={(e) => setDraft({ ...draft, cf_client_id: e.target.value })}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              )}
+            </Field>
+            <Field label="Cloudflare client secret" hint="Optional; write-only.">
+              {({ id }) => (
+                <TextInput
+                  id={id}
+                  type="password"
+                  value={draft.cf_client_secret}
+                  onChange={(e) => setDraft({ ...draft, cf_client_secret: e.target.value })}
+                  autoComplete="new-password"
+                  spellCheck={false}
+                />
+              )}
+            </Field>
+          </div>
 
-        {create.isError && (
-          <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-            Couldn't add the peer. {errorText(create.error)}
-          </p>
-        )}
-      </form>
-    </Dialog>
+          {create.isError && (
+            <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+              Couldn't add the peer. {errorText(create.error)}
+            </p>
+          )}
+        </form>
+      </Dialog>
+      {discardDialog}
+    </>
   );
 }

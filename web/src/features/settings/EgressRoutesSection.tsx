@@ -27,6 +27,7 @@ import { ProviderLogo } from "../../ui/ProviderLogo";
 import { Segmented } from "../../ui/Segmented";
 import { Empty, errorText, Skeleton } from "../../ui/States";
 import { Toggle } from "../../ui/Toggle";
+import { useDiscardGuard } from "../../ui/useDiscardGuard";
 import {
   type DeviceTunnel,
   type EgressRoute,
@@ -376,6 +377,8 @@ function RouteDialog({
   const [name, setName] = useState(route?.name ?? "");
   const [proxyUrl, setProxyUrl] = useState("");
   const [attempted, setAttempted] = useState(false);
+  const dirty = name.trim() !== (route?.name ?? "").trim() || proxyUrl.trim() !== "";
+  const { guard, dialog: discardDialog } = useDiscardGuard(dirty);
 
   const errors = routeFormErrors({
     name,
@@ -405,79 +408,82 @@ function RouteDialog({
   }
 
   return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      title={isEdit ? `Edit ${route?.name}` : "Add route"}
-      subtitle={
-        isEdit ? "Update route name or proxy URL." : "Route providers through an HTTP or SOCKS5 proxy."
-      }
-      width={480}
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose} disabled={save.isPending}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            type="submit"
-            form="egress-route-form"
-            disabled={save.isPending}
-            busy={save.isPending}
-          >
-            {save.isPending ? "Saving…" : isEdit ? "Save" : "Add route"}
-          </Button>
-        </>
-      }
-    >
-      <form id="egress-route-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
-        <Field label="Name" error={attempted ? errors.name : undefined}>
-          {({ id, described, invalid: bad }) => (
-            <TextInput
-              id={id}
-              described={described}
-              invalid={bad}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Residential SG"
-              autoComplete="off"
-            />
-          )}
-        </Field>
-
-        {allowProxyEdit && (
-          <Field
-            label="Proxy URL"
-            error={attempted ? errors.proxy_url : undefined}
-            hint={
-              isEdit && route?.proxy_url_hint
-                ? `Stored (${formatHint(route.proxy_url_hint)}). Leave blank to keep it unchanged.`
-                : "Use http://, https://, socks5:// or socks5h://."
-            }
-          >
+    <>
+      <Dialog
+        open={open}
+        onClose={() => guard(onClose)}
+        title={isEdit ? `Edit ${route?.name}` : "Add route"}
+        subtitle={
+          isEdit ? "Update route name or proxy URL." : "Route providers through an HTTP or SOCKS5 proxy."
+        }
+        width={480}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => guard(onClose)} disabled={save.isPending}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              form="egress-route-form"
+              disabled={save.isPending}
+              busy={save.isPending}
+            >
+              {save.isPending ? "Saving…" : isEdit ? "Save" : "Add route"}
+            </Button>
+          </>
+        }
+      >
+        <form id="egress-route-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
+          <Field label="Name" error={attempted ? errors.name : undefined}>
             {({ id, described, invalid: bad }) => (
               <TextInput
                 id={id}
                 described={described}
                 invalid={bad}
-                value={proxyUrl}
-                onChange={(e) => setProxyUrl(e.target.value)}
-                placeholder={isEdit ? "New proxy URL (blank keeps)" : "socks5h://127.0.0.1:1080"}
-                spellCheck={false}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Residential SG"
                 autoComplete="off"
-                inputMode="url"
               />
             )}
           </Field>
-        )}
 
-        {save.isError && (
-          <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-            {errorText(save.error)}
-          </p>
-        )}
-      </form>
-    </Dialog>
+          {allowProxyEdit && (
+            <Field
+              label="Proxy URL"
+              error={attempted ? errors.proxy_url : undefined}
+              hint={
+                isEdit && route?.proxy_url_hint
+                  ? `Stored (${formatHint(route.proxy_url_hint)}). Leave blank to keep it unchanged.`
+                  : "Use http://, https://, socks5:// or socks5h://."
+              }
+            >
+              {({ id, described, invalid: bad }) => (
+                <TextInput
+                  id={id}
+                  described={described}
+                  invalid={bad}
+                  value={proxyUrl}
+                  onChange={(e) => setProxyUrl(e.target.value)}
+                  placeholder={isEdit ? "New proxy URL (blank keeps)" : "socks5h://127.0.0.1:1080"}
+                  spellCheck={false}
+                  autoComplete="off"
+                  inputMode="url"
+                />
+              )}
+            </Field>
+          )}
+
+          {save.isError && (
+            <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+              {errorText(save.error)}
+            </p>
+          )}
+        </form>
+      </Dialog>
+      {discardDialog}
+    </>
   );
 }
 
@@ -740,6 +746,8 @@ function AddTunnelDialog({
   const [port, setPort] = useState("");
   const [enabled, setEnabled] = useState(false);
   const [attempted, setAttempted] = useState(false);
+  const dirty = mode !== "share" || sshHost.trim() !== "" || port.trim() !== "" || enabled;
+  const { guard, dialog: discardDialog } = useDiscardGuard(dirty);
 
   const baseErrors = tunnelErrors({
     enabled: true,
@@ -779,131 +787,134 @@ function AddTunnelDialog({
   }
 
   return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      title="Add tunnel"
-      width={460}
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose} disabled={save.isPending}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            type="submit"
-            form="add-tunnel-form"
-            disabled={save.isPending}
-            busy={save.isPending}
-          >
-            {save.isPending ? "Saving…" : "Save"}
-          </Button>
-        </>
-      }
-    >
-      <form id="add-tunnel-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
-        <div className="flex flex-col gap-1.5">
-          <span className="text-[13px] font-medium text-fg-2">Mode</span>
-          <Segmented
-            ariaLabel="Tunnel mode"
-            surface="inset"
-            fullWidth
-            value={mode}
-            onChange={(next) => {
-              setMode(next);
-              save.reset();
-            }}
-            options={[
-              { value: "share", label: "Share this host's IP" },
-              { value: "use", label: "Use a peer's IP" },
-            ]}
-          />
-          <p className="text-xs text-fg-3">
-            {mode === "share"
-              ? "Runs ssh -R to lend this host's IP to the peer."
-              : "Runs ssh -D to route providers through the peer's IP."}
-          </p>
-        </div>
-
-        <Field
-          label="SSH host"
-          error={attempted ? hostError : undefined}
-          hint="Uses the SSH host alias from ~/.ssh/config (for example bbserver). Your SSH key never leaves this machine."
-        >
-          {({ id, described, invalid: bad }) => (
-            <TextInput
-              id={id}
-              described={described}
-              invalid={bad}
-              value={sshHost}
-              onChange={(e) => {
-                setSshHost(e.target.value);
-                if (save.isError) save.reset();
+    <>
+      <Dialog
+        open={open}
+        onClose={() => guard(onClose)}
+        title="Add tunnel"
+        width={460}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => guard(onClose)} disabled={save.isPending}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              form="add-tunnel-form"
+              disabled={save.isPending}
+              busy={save.isPending}
+            >
+              {save.isPending ? "Saving…" : "Save"}
+            </Button>
+          </>
+        }
+      >
+        <form id="add-tunnel-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[13px] font-medium text-fg-2">Mode</span>
+            <Segmented
+              ariaLabel="Tunnel mode"
+              surface="inset"
+              fullWidth
+              value={mode}
+              onChange={(next) => {
+                setMode(next);
+                save.reset();
               }}
-              placeholder="bbserver"
-              autoComplete="off"
-              spellCheck={false}
+              options={[
+                { value: "share", label: "Share this host's IP" },
+                { value: "use", label: "Use a peer's IP" },
+              ]}
             />
-          )}
-        </Field>
-
-        <Field
-          label={mode === "share" ? "Remote port" : "Local SOCKS port"}
-          error={attempted ? portError : undefined}
-          hint={
-            mode === "share"
-              ? "Only reachable on the SSH host itself (127.0.0.1)."
-              : "Localhost port used by OneBridge when routing through this tunnel."
-          }
-        >
-          {({ id, described, invalid: bad }) => (
-            <TextInput
-              id={id}
-              described={described}
-              invalid={bad}
-              type="number"
-              min={1}
-              max={65535}
-              value={port}
-              onChange={(e) => {
-                setPort(e.target.value);
-                if (save.isError) save.reset();
-              }}
-              placeholder="20183"
-              className="font-mono num"
-            />
-          )}
-        </Field>
-
-        {mode === "share" && (
-          <p className="rounded-xl border border-warn/25 bg-warn/10 px-3 py-2 text-xs text-warn">
-            If another tunnel already holds that port on the SSH host, this one takes it over.
-          </p>
-        )}
-
-        <div
-          className={`flex items-center justify-between gap-4 rounded-[14px] border p-3.5 transition-colors ${
-            enabled ? "border-lime/25 bg-olive-tint" : "border-line-2 bg-panel-2"
-          }`}
-        >
-          <div className="min-w-0">
-            <p className="text-[13.5px] font-semibold text-fg">Start now</p>
-            <p className="mt-0.5 text-xs text-fg-2">
-              {enabled
-                ? "Connect as soon as the tunnel is saved."
-                : "Save turned off so you can start it later."}
+            <p className="text-xs text-fg-3">
+              {mode === "share"
+                ? "Runs ssh -R to lend this host's IP to the peer."
+                : "Runs ssh -D to route providers through the peer's IP."}
             </p>
           </div>
-          <Toggle checked={enabled} onChange={setEnabled} label="Start now" />
-        </div>
 
-        {save.isError && (
-          <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-            {errorText(save.error)}
-          </p>
-        )}
-      </form>
-    </Dialog>
+          <Field
+            label="SSH host"
+            error={attempted ? hostError : undefined}
+            hint="Uses the SSH host alias from ~/.ssh/config (for example bbserver). Your SSH key never leaves this machine."
+          >
+            {({ id, described, invalid: bad }) => (
+              <TextInput
+                id={id}
+                described={described}
+                invalid={bad}
+                value={sshHost}
+                onChange={(e) => {
+                  setSshHost(e.target.value);
+                  if (save.isError) save.reset();
+                }}
+                placeholder="bbserver"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            )}
+          </Field>
+
+          <Field
+            label={mode === "share" ? "Remote port" : "Local SOCKS port"}
+            error={attempted ? portError : undefined}
+            hint={
+              mode === "share"
+                ? "Only reachable on the SSH host itself (127.0.0.1)."
+                : "Localhost port used by OneBridge when routing through this tunnel."
+            }
+          >
+            {({ id, described, invalid: bad }) => (
+              <TextInput
+                id={id}
+                described={described}
+                invalid={bad}
+                type="number"
+                min={1}
+                max={65535}
+                value={port}
+                onChange={(e) => {
+                  setPort(e.target.value);
+                  if (save.isError) save.reset();
+                }}
+                placeholder="20183"
+                className="font-mono num"
+              />
+            )}
+          </Field>
+
+          {mode === "share" && (
+            <p className="rounded-xl border border-warn/25 bg-warn/10 px-3 py-2 text-xs text-warn">
+              If another tunnel already holds that port on the SSH host, this one takes it over.
+            </p>
+          )}
+
+          <div
+            className={`flex items-center justify-between gap-4 rounded-[14px] border p-3.5 transition-colors ${
+              enabled ? "border-lime/25 bg-olive-tint" : "border-line-2 bg-panel-2"
+            }`}
+          >
+            <div className="min-w-0">
+              <p className="text-[13.5px] font-semibold text-fg">Start now</p>
+              <p className="mt-0.5 text-xs text-fg-2">
+                {enabled
+                  ? "Connect as soon as the tunnel is saved."
+                  : "Save turned off so you can start it later."}
+              </p>
+            </div>
+            <Toggle checked={enabled} onChange={setEnabled} label="Start now" />
+          </div>
+
+          {save.isError && (
+            <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+              {errorText(save.error)}
+            </p>
+          )}
+        </form>
+      </Dialog>
+      {discardDialog}
+    </>
   );
 }
 
@@ -925,6 +936,12 @@ function ManageTunnelDialog({
   const [remotePort, setRemotePort] = useState(tunnel.remote_port != null ? String(tunnel.remote_port) : "");
   const [localPort, setLocalPort] = useState(tunnel.local_port != null ? String(tunnel.local_port) : "");
   const [attempted, setAttempted] = useState(false);
+  const dirty =
+    enabled !== tunnel.enabled ||
+    sshHost.trim() !== tunnel.ssh_host.trim() ||
+    remotePort.trim() !== (tunnel.remote_port?.toString() ?? "") ||
+    localPort.trim() !== (tunnel.local_port?.toString() ?? "");
+  const { guard, dialog: discardDialog } = useDiscardGuard(dirty);
 
   const errors = tunnelErrors({
     enabled,
@@ -1000,119 +1017,122 @@ function ManageTunnelDialog({
     : null;
 
   return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      title={title}
-      width={460}
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose} disabled={save.isPending}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            type="submit"
-            form="manage-tunnel-form"
-            disabled={save.isPending}
-            busy={save.isPending}
+    <>
+      <Dialog
+        open={open}
+        onClose={() => guard(onClose)}
+        title={title}
+        width={460}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => guard(onClose)} disabled={save.isPending}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              form="manage-tunnel-form"
+              disabled={save.isPending}
+              busy={save.isPending}
+            >
+              {save.isPending ? "Saving…" : "Save"}
+            </Button>
+          </>
+        }
+      >
+        <form id="manage-tunnel-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
+          <div
+            className={`flex items-center justify-between gap-4 rounded-[14px] border p-3.5 transition-colors ${
+              enabled ? "border-lime/25 bg-olive-tint" : "border-line-2 bg-panel-2"
+            }`}
           >
-            {save.isPending ? "Saving…" : "Save"}
-          </Button>
-        </>
-      }
-    >
-      <form id="manage-tunnel-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
-        <div
-          className={`flex items-center justify-between gap-4 rounded-[14px] border p-3.5 transition-colors ${
-            enabled ? "border-lime/25 bg-olive-tint" : "border-line-2 bg-panel-2"
-          }`}
-        >
-          <div className="min-w-0">
-            <p className="text-[13.5px] font-semibold text-fg">{enabled ? "Tunnel on" : "Tunnel off"}</p>
-            <p className="mt-0.5 text-xs text-fg-2">{peerDesc}</p>
+            <div className="min-w-0">
+              <p className="text-[13.5px] font-semibold text-fg">{enabled ? "Tunnel on" : "Tunnel off"}</p>
+              <p className="mt-0.5 text-xs text-fg-2">{peerDesc}</p>
+            </div>
+            <Toggle checked={enabled} onChange={setEnabled} label="Tunnel on" />
           </div>
-          <Toggle checked={enabled} onChange={setEnabled} label="Tunnel on" />
-        </div>
 
-        <Field
-          label="Peer"
-          error={attempted ? errors.ssh_host : undefined}
-          hint="Uses the SSH host from ~/.ssh/config. Your SSH key never leaves this machine."
-        >
-          {({ id, described, invalid: bad }) => (
-            <TextInput
-              id={id}
-              described={described}
-              invalid={bad}
-              value={sshHost}
-              onChange={(e) => setSshHost(e.target.value)}
-              placeholder="bbserver"
-              autoComplete="off"
-              spellCheck={false}
-            />
+          <Field
+            label="Peer"
+            error={attempted ? errors.ssh_host : undefined}
+            hint="Uses the SSH host from ~/.ssh/config. Your SSH key never leaves this machine."
+          >
+            {({ id, described, invalid: bad }) => (
+              <TextInput
+                id={id}
+                described={described}
+                invalid={bad}
+                value={sshHost}
+                onChange={(e) => setSshHost(e.target.value)}
+                placeholder="bbserver"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            )}
+          </Field>
+
+          {(tunnel.mode === "share" || tunnel.remote_port !== null) && (
+            <Field
+              label={tunnel.mode === "share" ? `Port on ${sshHost || "peer"}` : "Remote port"}
+              error={attempted ? errors.remote_port : undefined}
+              hint="Only reachable on the peer itself (127.0.0.1)."
+            >
+              {({ id, described, invalid: bad }) => (
+                <TextInput
+                  id={id}
+                  described={described}
+                  invalid={bad}
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={remotePort}
+                  onChange={(e) => setRemotePort(e.target.value)}
+                  placeholder="20181"
+                  className="font-mono num"
+                />
+              )}
+            </Field>
           )}
-        </Field>
 
-        {(tunnel.mode === "share" || tunnel.remote_port !== null) && (
-          <Field
-            label={tunnel.mode === "share" ? `Port on ${sshHost || "peer"}` : "Remote port"}
-            error={attempted ? errors.remote_port : undefined}
-            hint="Only reachable on the peer itself (127.0.0.1)."
-          >
-            {({ id, described, invalid: bad }) => (
-              <TextInput
-                id={id}
-                described={described}
-                invalid={bad}
-                type="number"
-                min={1}
-                max={65535}
-                value={remotePort}
-                onChange={(e) => setRemotePort(e.target.value)}
-                placeholder="20181"
-                className="font-mono num"
-              />
-            )}
-          </Field>
-        )}
+          {(tunnel.mode === "use" || tunnel.local_port !== null) && (
+            <Field
+              label="Local SOCKS port"
+              error={attempted ? errors.local_port : undefined}
+              hint="Localhost port used by OneBridge when routing through this tunnel."
+            >
+              {({ id, described, invalid: bad }) => (
+                <TextInput
+                  id={id}
+                  described={described}
+                  invalid={bad}
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={localPort}
+                  onChange={(e) => setLocalPort(e.target.value)}
+                  placeholder="20182"
+                  className="font-mono num"
+                />
+              )}
+            </Field>
+          )}
 
-        {(tunnel.mode === "use" || tunnel.local_port !== null) && (
-          <Field
-            label="Local SOCKS port"
-            error={attempted ? errors.local_port : undefined}
-            hint="Localhost port used by OneBridge when routing through this tunnel."
-          >
-            {({ id, described, invalid: bad }) => (
-              <TextInput
-                id={id}
-                described={described}
-                invalid={bad}
-                type="number"
-                min={1}
-                max={65535}
-                value={localPort}
-                onChange={(e) => setLocalPort(e.target.value)}
-                placeholder="20182"
-                className="font-mono num"
-              />
-            )}
-          </Field>
-        )}
+          <div className="flex flex-col gap-2 rounded-[14px] border border-line bg-well p-3.5">
+            <TunnelStep tone={step1.tone} text={step1.text} />
+            <TunnelStep tone={step2.tone} text={step2.text} />
+            {step3 && <TunnelStep tone={step3.tone} text={step3.text} />}
+          </div>
 
-        <div className="flex flex-col gap-2 rounded-[14px] border border-line bg-well p-3.5">
-          <TunnelStep tone={step1.tone} text={step1.text} />
-          <TunnelStep tone={step2.tone} text={step2.text} />
-          {step3 && <TunnelStep tone={step3.tone} text={step3.text} />}
-        </div>
-
-        {save.isError && (
-          <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-            {errorText(save.error)}
-          </p>
-        )}
-      </form>
-    </Dialog>
+          {save.isError && (
+            <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+              {errorText(save.error)}
+            </p>
+          )}
+        </form>
+      </Dialog>
+      {discardDialog}
+    </>
   );
 }
 

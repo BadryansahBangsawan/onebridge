@@ -234,6 +234,93 @@ describe("Settings sections", () => {
     expect(puts).toHaveLength(0);
   });
 
+  it("asks before a dirty Telegram edit is discarded and closes a clean form at once", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            enabled: true,
+            chat_id: "@audit_channel",
+            bot_token_set: true,
+            bot_token_hint: "9876",
+            quota_low_percent: 10,
+            events: { quota_low: true },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    wrap(<TelegramSection />);
+    const edit = await screen.findByRole("button", { name: "Edit" });
+
+    // A form nobody touched closes without a question.
+    fireEvent.click(edit);
+    let dialog = screen.getByRole("dialog", { name: "Telegram settings" }) as HTMLDialogElement;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(document.querySelectorAll("dialog[open]")).toHaveLength(0));
+
+    // A typed chat id asks first; Escape then Cancel keeps the form and its value.
+    fireEvent.click(edit);
+    dialog = screen.getByRole("dialog", { name: "Telegram settings" }) as HTMLDialogElement;
+    const chat = within(dialog).getByLabelText("Chat id") as HTMLInputElement;
+    fireEvent.change(chat, { target: { value: "@changed_draft" } });
+    fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
+    expect(await screen.findByRole("heading", { name: "Discard changes?" })).toBeTruthy();
+    const cancels = screen.getAllByRole("button", { name: "Cancel" });
+    fireEvent.click(cancels[cancels.length - 1] as HTMLButtonElement);
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Discard changes?" })).toBeNull());
+    expect(chat.closest("dialog")?.hasAttribute("open")).toBe(true);
+    expect(chat.value).toBe("@changed_draft");
+
+    // Escape again, then Discard closes it; reopening shows the stored chat id.
+    fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
+    fireEvent.click(await screen.findByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(document.querySelectorAll("dialog[open]")).toHaveLength(0));
+    fireEvent.click(edit);
+    const reopened = screen.getByRole("dialog", { name: "Telegram settings" });
+    expect(reopened.hasAttribute("open")).toBe(true);
+    expect((within(reopened).getByLabelText("Chat id") as HTMLInputElement).value).toBe("@audit_channel");
+  });
+
+  it("asks before a typed Add peer form is thrown away", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    wrap(<PeersSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "Add peer" }));
+    const dialog = screen.getByRole("dialog", { name: "Add peer" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Office Mac" } });
+    fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
+    expect(await screen.findByRole("heading", { name: "Discard changes?" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(document.querySelectorAll("dialog[open]")).toHaveLength(0));
+  });
+
+  it("asks before a typed Add route form is thrown away", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    wrap(<EgressRoutesSection />);
+    const addButtons = await screen.findAllByRole("button", { name: /Add route/ });
+    fireEvent.click(addButtons[0] as HTMLButtonElement);
+    const dialog = screen.getByRole("dialog", { name: "Add route" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "SG proxy" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("heading", { name: "Discard changes?" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(document.querySelectorAll("dialog[open]")).toHaveLength(0));
+  });
+
   it("shows dimmed Telegram event rows until configured, then saves per-event toggles immediately", async () => {
     let tgState = {
       enabled: false,
@@ -517,9 +604,7 @@ describe("Settings sections", () => {
 
     const notice = await screen.findByRole("status");
     expect(notice.textContent).toBe("Could not connect.");
-    expect(notice.getAttribute("title")).toBe(
-      "error sending request for url (http://127.0.0.1:9/health)",
-    );
+    expect(notice.getAttribute("title")).toBe("error sending request for url (http://127.0.0.1:9/health)");
   });
 
   it("renders benchmark toggle, steppers, last run link, and saves changes", async () => {
@@ -752,9 +837,7 @@ describe("Settings sections", () => {
     // Back lands on the previous hash, and the page follows it.
     window.history.replaceState(null, "", "#system");
     window.dispatchEvent(new HashChangeEvent("hashchange"));
-    await waitFor(() =>
-      expect(screen.getByRole("tab", { name: "System", selected: true })).toBeTruthy(),
-    );
+    await waitFor(() => expect(screen.getByRole("tab", { name: "System", selected: true })).toBeTruthy());
   });
 
   it("offers Add tunnel when empty, shows share takeover warning, handles 400 keeping input, and PUTs share-20183", async () => {
