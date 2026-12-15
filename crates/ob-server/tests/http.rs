@@ -768,9 +768,11 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         host_name: options.host_name.clone(),
         public_api: options.public_api,
     };
+    // The handlers, the surface and the router share one bus, as the binary wires them;
+    // a second bus would hide every router event from the handler that just failed.
     let app = ob_server::app(AppState {
         store: store.clone(),
-        events: EventBus::new(store.clone(), 64),
+        events: (*events).clone(),
         config: Arc::new(config),
         ready: Arc::new(AtomicBool::new(true)),
         surface: surface.clone(),
@@ -1030,6 +1032,77 @@ async fn failover_before_commit_then_post_commit_error() {
     let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
     assert!(body.contains("\"code\":\"upstream_error\""), "{body}");
+}
+
+#[tokio::test]
+async fn a_failed_request_stores_its_failovers() {
+    // Two accounts, both failing before the commit point: the request is the last error but
+    // the row keeps the one failed attempt, so the Logs "Failovers only" filter finds it.
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    for name in ["a", "b"] {
+        provider.behave(
+            name,
+            Behaviour::Error(ChatError::new(Kind::Upstream, "is down").with_code("boom")),
+        );
+    }
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None), account("fake", "b", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+
+    let row = failed_row(&harness).await;
+    assert_eq!(row.status, 502);
+    assert_eq!(row.failovers, 1);
+}
+
+#[tokio::test]
+async fn a_failed_request_with_one_attempt_stores_no_failover() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Error(ChatError::new(Kind::Upstream, "is down").with_code("boom")),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+
+    let row = failed_row(&harness).await;
+    assert_eq!(row.status, 502);
+    assert_eq!(row.failovers, 0);
+}
+
+/// The one request row the failed call wrote, once the writer has stored it.
+async fn failed_row(harness: &Harness) -> ob_store::RequestLog {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let rows = harness
+            .store
+            .query_requests(&ob_store::RequestFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        if let Some(row) = rows.first() {
+            return row.clone();
+        }
+        assert!(Instant::now() < deadline, "no request row was written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Gemini answers a model missing from one account's catalog with a per-account refusal.
