@@ -995,6 +995,53 @@ describe("AccountsPage", () => {
     expect((screen.getByLabelText("Sort") as HTMLSelectElement).value).toBe("name");
   });
 
+  it("keeps typed search text and caret in the field before the URL catches up, then syncs outside changes", async () => {
+    const list = [makeAccount("a1", "acmebackup-account-long"), makeAccount("a2", "Other")];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/accounts") return jsonReply(200, list);
+        if (path === "/api/admin/providers") return jsonReply(200, []);
+        return jsonReply(404);
+      }),
+    );
+
+    const { router } = renderAccountsPage();
+    await waitFor(() => expect(screen.getByText("acmebackup-account-long")).toBeTruthy());
+    const search = screen.getByLabelText("Search accounts") as HTMLInputElement;
+
+    // Fast typing: the field updates in the same render without waiting for the router.
+    fireEvent.change(search, { target: { value: "acme" } });
+    expect(search.value).toBe("acme");
+    fireEvent.change(search, { target: { value: "acmeXYZ" } });
+    expect(search.value).toBe("acmeXYZ");
+
+    // Inserting at a caret in the middle of existing text keeps the typed text and caret.
+    fireEvent.change(search, { target: { value: "acmebackup-account-long" } });
+    search.setSelectionRange(4, 4);
+    fireEvent.change(search, { target: { value: "acmeXYZbackup-account-long" } });
+    expect(search.value).toBe("acmeXYZbackup-account-long");
+    search.setSelectionRange(7, 7);
+    expect(search.selectionStart).toBe(7);
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ q: "acmeXYZbackup-account-long" }),
+    );
+    expect(search.value).toBe("acmeXYZbackup-account-long");
+
+    // Clear search empties the field at once and drops q from the URL.
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(search.value).toBe("");
+    await waitFor(() => expect(router.state.location.search.q).toBeUndefined());
+
+    // A URL change from outside (a link or Back) replaces the field text.
+    await router.navigate({ to: "/accounts" as never, search: { q: "Other" } as never });
+    await waitFor(() => expect(search.value).toBe("Other"));
+    await router.navigate({ to: "/elsewhere" as never });
+    await waitFor(() => expect(screen.getByText("Elsewhere")).toBeTruthy());
+    await router.history.back();
+    await waitFor(() => expect(search.value).toBe("Other"));
+  });
+
   it("names a one-account bulk delete in the singular", async () => {
     vi.stubGlobal(
       "fetch",

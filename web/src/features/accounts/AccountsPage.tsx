@@ -91,6 +91,8 @@ export function AccountsPage() {
   const [provider, setProvider] = useState("");
   const [page, setPage] = useState(1);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const [searchText, setSearchText] = useState(search.q ?? "");
+  const searchTextRef = useRef(search.q ?? "");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [addingProvider, setAddingProvider] = useState<string | null>(null);
   const [reloginAccount, setReloginAccount] = useState<Account | null>(null);
@@ -110,6 +112,14 @@ export function AccountsPage() {
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const now = useNow(1000);
   const reduce = useReducedMotion() || import.meta.env.MODE === "test";
+
+  const urlSearch = search.q ?? "";
+  useEffect(() => {
+    if (urlSearch !== searchTextRef.current) {
+      searchTextRef.current = urlSearch;
+      setSearchText(urlSearch);
+    }
+  }, [urlSearch]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset selection and modals when switching hosts
   useEffect(() => {
@@ -253,14 +263,18 @@ export function AccountsPage() {
   });
 
   function setFilters(next: Partial<AccountView>) {
+    const currentQ = searchTextRef.current;
     const nextSearch: AccountsSearch = {
-      ...(search.q ? { q: search.q } : {}),
+      ...(currentQ ? { q: currentQ } : {}),
       ...(search.status ? { status: search.status } : {}),
       ...(search.sort && search.sort !== "priority" ? { sort: search.sort } : {}),
     };
     if ("provider" in next) setProvider(next.provider ?? "");
     if ("search" in next) {
-      if (next.search) nextSearch.q = next.search;
+      const value = next.search ?? "";
+      searchTextRef.current = value;
+      setSearchText(value);
+      if (value) nextSearch.q = value;
       else delete nextSearch.q;
     }
     if ("status" in next) {
@@ -277,6 +291,8 @@ export function AccountsPage() {
 
   function clearFilters() {
     setProvider("");
+    searchTextRef.current = "";
+    setSearchText("");
     void navigate({ to: "/accounts", search: {}, replace: true });
     setPage(1);
   }
@@ -488,12 +504,12 @@ export function AccountsPage() {
                   id="accounts-search"
                   ref={searchInputRef}
                   type="search"
-                  value={view.search}
+                  value={searchText}
                   onChange={(e) => setFilters({ search: e.target.value })}
                   placeholder="Filter by name or email"
                   className="h-[38px] w-full rounded-xl border border-line bg-panel pr-10 pl-9 text-[13px] placeholder:text-fg-3 focus:border-lime/50 focus:outline-none"
                 />
-                {view.search && (
+                {searchText && (
                   <button
                     type="button"
                     onClick={() => {
