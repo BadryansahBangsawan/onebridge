@@ -128,7 +128,7 @@ export type NormalizedTelegramSettings = TelegramSettings & {
   events: TelegramEvents;
 };
 
-export type TelegramErrors = Partial<Record<"chat_id" | "quota_low_percent", string>>;
+export type TelegramErrors = Partial<Record<"chat_id" | "bot_token" | "quota_low_percent", string>>;
 
 export function normalizeTelegram(
   raw: Partial<TelegramSettingsV2> | undefined | null,
@@ -156,8 +156,14 @@ export function isTelegramConfigured(tg: NormalizedTelegramSettings): boolean {
   return tg.bot_token_set || Boolean(tg.chat_id.trim());
 }
 
-export function telegramErrors(d: NormalizedTelegramSettings): TelegramErrors {
+/** A save needs a chat to post to, and a token until one is stored. */
+export function telegramErrors(
+  d: NormalizedTelegramSettings,
+  token = "",
+): TelegramErrors {
   const errors: TelegramErrors = {};
+  if (!d.chat_id.trim()) errors.chat_id = "Paste the chat id the bot should post to.";
+  if (!d.bot_token_set && !token.trim()) errors.bot_token = "Paste the bot token from @BotFather.";
   const quota = intError(d.quota_low_percent, 1, 50);
   if (quota) errors.quota_low_percent = quota;
   return errors;

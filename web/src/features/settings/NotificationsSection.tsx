@@ -189,7 +189,7 @@ function TelegramDialog({
   );
   const [token, setToken] = useState("");
   const [attempted, setAttempted] = useState(false);
-  const errors = telegramErrors(draft);
+  const errors = telegramErrors(draft, token);
 
   const save = useMutation({
     mutationFn: () => api.settings.put("telegram", telegramBody(draft, token)),
@@ -256,11 +256,16 @@ function TelegramDialog({
           />
         </div>
 
-        <Field label="Chat id" hint="Numeric id, or @channel for a public channel the bot is in.">
-          {({ id, described }) => (
+        <Field
+          label="Chat id"
+          hint="Numeric id, or @channel for a public channel the bot is in."
+          error={attempted ? errors.chat_id : undefined}
+        >
+          {({ id, described, invalid }) => (
             <TextInput
               id={id}
               described={described}
+              invalid={invalid}
               value={draft.chat_id}
               onChange={(e) => {
                 setDraft({ ...draft, chat_id: e.target.value });
@@ -303,6 +308,7 @@ function TelegramDialog({
           label="Bot token"
           set={initial.bot_token_set}
           hint={initial.bot_token_hint}
+          error={attempted ? errors.bot_token : undefined}
           value={token}
           onChange={(v) => {
             setToken(v);

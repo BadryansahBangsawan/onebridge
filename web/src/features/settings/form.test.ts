@@ -90,6 +90,24 @@ describe("telegram", () => {
     });
   });
 
+  it("requires a chat id and, until one is stored, a bot token", () => {
+    const fresh = normalizeTelegram(null);
+    expect(telegramErrors(fresh)).toEqual({
+      chat_id: "Paste the chat id the bot should post to.",
+      bot_token: "Paste the bot token from @BotFather.",
+    });
+    expect(telegramErrors({ ...fresh, chat_id: " 42 " })).toEqual({
+      bot_token: "Paste the bot token from @BotFather.",
+    });
+    expect(telegramErrors({ ...fresh, bot_token_set: true })).toEqual({
+      chat_id: "Paste the chat id the bot should post to.",
+    });
+  });
+
+  it("accepts a saved setup with a stored token and a chat id", () => {
+    expect(telegramErrors(normalizeTelegram({ chat_id: "-100123", bot_token_set: true }))).toEqual({});
+  });
+
   it("leaves the token out when the field is blank and includes quota_low_percent and events", () => {
     expect(telegramBody(settings, "")).toEqual({
       enabled: true,

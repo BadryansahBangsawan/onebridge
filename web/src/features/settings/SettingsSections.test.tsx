@@ -173,6 +173,33 @@ describe("Settings sections", () => {
     expect(await screen.findByRole("button", { name: "Edit" })).toBeTruthy();
   });
 
+  it("refuses to save a Telegram setup with no chat id and no token", async () => {
+    const puts: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") puts.push(JSON.parse(String(init.body)));
+      return new Response(
+        JSON.stringify({
+          enabled: false,
+          chat_id: "",
+          bot_token_set: false,
+          quota_low_percent: 10,
+          events: {},
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    wrap(<TelegramSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "Set up Telegram" }));
+    const dialog = screen.getByRole("dialog", { name: "Set up Telegram" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    expect(await within(dialog).findByText("Paste the chat id the bot should post to.")).toBeTruthy();
+    expect(within(dialog).getByText("Paste the bot token from @BotFather.")).toBeTruthy();
+    expect(dialog.hasAttribute("open")).toBe(true);
+    expect(puts).toHaveLength(0);
+  });
+
   it("shows dimmed Telegram event rows until configured, then saves per-event toggles immediately", async () => {
     let tgState = {
       enabled: false,
