@@ -62,6 +62,63 @@ function jsonReply(body: unknown) {
   });
 }
 
+describe("AutoProfileDialog duplicate names", () => {
+  function stubAutoFetch(existingOnServer: AutoProfile[]) {
+    const puts: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (input === "/api/admin/models") return jsonReply(MODELS);
+        if (input === "/api/admin/auto-profiles") return jsonReply(existingOnServer);
+        if (input.includes("/api/admin/auto-profiles/") && init?.method === "PUT") {
+          puts.push(input);
+          return jsonReply({ ...PROFILE, ...JSON.parse(String(init.body)) });
+        }
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply({ totals: {}, daily: [], by_provider: [], by_model: [] });
+        }
+        return jsonReply([]);
+      }),
+    );
+    return puts;
+  }
+
+  function renderNew(existing: AutoProfile[]) {
+    const onClose = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AutoProfileDialog open profile={null} existing={existing} onClose={onClose} />
+      </QueryClientProvider>,
+    );
+    return onClose;
+  }
+
+  it("refuses a name that matches an existing auto profile with or without the auto/ prefix", async () => {
+    const puts = stubAutoFetch([]);
+    renderNew([{ ...PROFILE, name: "auto/audit-auto" }]);
+
+    fireEvent.change(screen.getByLabelText("Profile name"), { target: { value: "audit-auto" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
+
+    expect(await screen.findByText("A profile with that name already exists.")).toBeTruthy();
+    expect(puts).toHaveLength(0);
+  });
+
+  it("re-reads the profiles before saving so one created elsewhere is not overwritten", async () => {
+    const puts = stubAutoFetch([{ ...PROFILE, name: "auto/audit-auto" }]);
+    renderNew([]);
+
+    fireEvent.change(screen.getByLabelText("Profile name"), { target: { value: "audit-auto" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
+
+    expect(await screen.findByText("A profile with that name already exists.")).toBeTruthy();
+    expect(puts).toHaveLength(0);
+  });
+});
+
 describe("AutoProfileDialog", () => {
   it("toggles capability chips, recomputes live top-3, and submits updated profile", async () => {
     let putBody: Record<string, unknown> | null = null;

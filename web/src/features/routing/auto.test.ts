@@ -52,6 +52,18 @@ describe("auto profile form", () => {
     expect(validateAutoForm(form, ["auto/fast"], "auto/fast")).toEqual({});
   });
 
+  it("compares profile names with and without the auto/ prefix", () => {
+    const bare = { ...emptyAutoForm(), name: "audit-auto", wSuccess: "1" };
+    const prefixed = { ...emptyAutoForm(), name: "auto/audit-auto", wSuccess: "1" };
+    expect(validateAutoForm(bare, ["auto/audit-auto"])).toMatchObject({
+      name: "A profile with that name already exists.",
+    });
+    expect(validateAutoForm(prefixed, ["auto/audit-auto"])).toMatchObject({
+      name: "A profile with that name already exists.",
+    });
+    expect(validateAutoForm(bare, ["auto/audit-auto"], "auto/audit-auto")).toEqual({});
+  });
+
   it("requires a usable name, a whole context size and at least one weight", () => {
     const bad = {
       ...emptyAutoForm(),

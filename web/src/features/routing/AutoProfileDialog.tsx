@@ -4,7 +4,7 @@ import { type FormEvent, useState } from "react";
 import { type AutoProfile, api } from "../../lib/api";
 import { formatContext, formatMs, kindLabel } from "../../lib/entities";
 import { formatPercent } from "../../lib/observe";
-import { modelsQuery, usageQuery } from "../../lib/queries";
+import { autoProfilesQuery, modelsQuery, usageQuery } from "../../lib/queries";
 import { useOnce } from "../../lib/useOnce";
 import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
@@ -15,6 +15,7 @@ import { errorText } from "../../ui/States";
 import {
   type AutoProfileForm,
   candidatePercent,
+  canonicalAutoName,
   emptyAutoForm,
   formFromProfile,
   splitList,
@@ -89,6 +90,7 @@ function ProfileForm({
     profile ? formFromProfile(profile) : emptyAutoForm(),
   );
   const [touched, setTouched] = useState(false);
+  const [freshError, setFreshError] = useState<string | null>(null);
   const [showProviders, setShowProviders] = useState(() =>
     Boolean(profile?.allow_providers.length || profile?.deny_providers.length),
   );
@@ -104,13 +106,29 @@ function ProfileForm({
     },
     onSettled: () => onBusy(false),
   });
-  const send = useOnce(() => save.mutateAsync());
+  const send = useOnce(async () => {
+    if (profile === null) {
+      try {
+        const latest = await qc.fetchQuery({ ...autoProfilesQuery, staleTime: 0 });
+        const wanted = canonicalAutoName(form.name);
+        if ((latest ?? []).some((p) => canonicalAutoName(p.name) === wanted)) {
+          setFreshError("A profile with that name already exists.");
+          return;
+        }
+      } catch (error) {
+        setFreshError(`Couldn't check existing profiles. ${errorText(error)}`);
+        return;
+      }
+    }
+    await save.mutateAsync();
+  });
 
-  const check = validateAutoForm(
+  const baseCheck = validateAutoForm(
     form,
     existing.map((p) => p.name),
     profile?.name,
   );
+  const check = freshError ? { ...baseCheck, name: freshError } : baseCheck;
   const errors = touched ? check : {};
 
   function submit(e: FormEvent) {
@@ -120,8 +138,10 @@ function ProfileForm({
     void send();
   }
 
-  const set = <K extends keyof AutoProfileForm>(key: K, value: AutoProfileForm[K]) =>
+  const set = <K extends keyof AutoProfileForm>(key: K, value: AutoProfileForm[K]) => {
+    if (key === "name") setFreshError(null);
     setForm((f) => ({ ...f, [key]: value }));
+  };
 
   const wSucc = Math.max(0, Number(form.wSuccess) || 0);
   const wTtft = Math.max(0, Number(form.wTtft) || 0);
