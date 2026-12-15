@@ -532,6 +532,148 @@ async fn commandcode_accounts(harness: &Harness) -> Vec<Value> {
     accounts.as_array().unwrap().clone()
 }
 
+const GO_PLAN_REFUSAL: &str = r#"{"success":false,"error":{"code":"upgrade_required","status":403,"message":"The $1 Go plan can only be used in the Command Code harness. Upgrade to GOAT or above to use the API."}}"#;
+
+#[tokio::test]
+async fn a_go_plan_key_is_refused_with_a_plan_explanation_and_stores_nothing() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", CHECK_PATH, 403)
+            .header("content-type", "application/json")
+            .chunk(GO_PLAN_REFUSAL, 0),
+    ])
+    .await
+    .unwrap();
+    let harness = harness(&upstream).await;
+
+    let (status, body) = send(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/api/admin/accounts",
+                &json!({"provider": "commandcode", "name": "go", "secret": "user_go_key"}),
+            ),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "plan_not_supported", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("GOAT plan or above")),
+        "{body}"
+    );
+    assert!(commandcode_accounts(&harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_plan_refusal_leaves_the_account_expired_and_never_calls_it_again() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", CHECK_PATH, 400).chunk(r#"{"error":{"code":"invalid_request"}}"#, 0),
+        Fixture::new("GET", CATALOG_PATH, 200).chunk(CATALOG, 0),
+        Fixture::new("GET", CATALOG_PATH, 200).chunk(CATALOG, 0),
+        Fixture::new("POST", CHECK_PATH, 400).chunk(r#"{"error":{"code":"invalid_request"}}"#, 0),
+        Fixture::new("GET", CATALOG_PATH, 200).chunk(CATALOG, 0),
+        Fixture::new("GET", CATALOG_PATH, 200).chunk(CATALOG, 0),
+        Fixture::new("POST", GENERATE_PATH, 403)
+            .header("content-type", "application/json")
+            .chunk(GO_PLAN_REFUSAL, 0),
+        Fixture::new("POST", GENERATE_PATH, 200)
+            .header("content-type", "application/x-ndjson")
+            .chunk(TEXT, 0),
+        Fixture::new("POST", GENERATE_PATH, 200)
+            .header("content-type", "application/x-ndjson")
+            .chunk(TEXT, 0),
+    ])
+    .await
+    .unwrap();
+    let harness = harness(&upstream).await;
+
+    let go = paste_key(&harness, "go", "user_go_key").await;
+    let goat = paste_key(&harness, "goat", "user_goat_key").await;
+    // The Go account is tried first, like the `go` preset.
+    let (status, body) = send(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::PATCH,
+                &format!("/api/admin/accounts/{go}"),
+                &json!({"priority": 7}),
+            ),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::PATCH,
+                &format!("/api/admin/accounts/{goat}"),
+                &json!({"priority": 0}),
+            ),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let chat = || {
+        authorized(
+            json_request(
+                Method::POST,
+                "/p/commandcode/v1/chat/completions",
+                &json!({
+                    "model": "deepseek/deepseek-v4-flash",
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }),
+            ),
+            &harness.token,
+        )
+    };
+    // The first request tries the Go key, takes the plan refusal, and the other account
+    // answers it.
+    let (status, body) = send(&harness.router, chat()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The next request goes straight to the other account: the refused one is not called.
+    let (status, body) = send(&harness.router, chat()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let keys: Vec<String> = upstream
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == GENERATE_PATH)
+        .filter_map(|request| request.headers.get("authorization").cloned())
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            "Bearer user_go_key".to_string(),
+            "Bearer user_goat_key".to_string(),
+            "Bearer user_goat_key".to_string(),
+        ],
+        "the refused account must not be called again"
+    );
+
+    let accounts = commandcode_accounts(&harness).await;
+    let refused = accounts
+        .iter()
+        .find(|account| account["id"] == go.as_str())
+        .expect("the refused account is kept for its owner");
+    assert_eq!(refused["status"], "expired", "{refused}");
+    assert!(
+        refused["status_reason"]
+            .as_str()
+            .is_some_and(|reason| reason == "plan_not_supported"),
+        "{refused}"
+    );
+}
+
 #[tokio::test]
 async fn capabilities_list_commandcode_only_on_a_host_with_a_browser() {
     let upstream = FakeUpstream::start(Vec::new()).await.unwrap();

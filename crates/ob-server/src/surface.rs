@@ -2344,6 +2344,9 @@ impl Surface {
         // the credential to store (Gemini's `/app` may have rotated the pasted cookies).
         let verified_secret = provider.verified_secret(&account);
         let models = checked?.map_err(|error| {
+            if error.code.as_deref() == Some("plan_not_supported") {
+                return ApiError::new(400, "plan_not_supported", error.message);
+            }
             ApiError::new(
                 400,
                 "credential_rejected",

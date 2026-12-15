@@ -452,21 +452,48 @@ async fn read_error_body(mut response: reqwest::Response, timeout: Duration) -> 
 fn upstream_error(status: u16, headers: &HeaderMap, body: &[u8], api_key: &[u8]) -> ChatError {
     let code = upstream_code(body);
     let message = upstream_message(body);
-    let mut error = if status != 401 && is_insufficient_credits(code.as_deref(), message.as_deref())
-    {
+    let plan_refusal = is_go_plan_refusal(status, code.as_deref(), message.as_deref());
+    let mut error = if plan_refusal {
+        // The key is fine; the plan is not. `Kind::Auth` takes the account out of rotation
+        // until the key is replaced or re-tested, and the next request goes to another
+        // account without calling this one again.
+        ChatError::new(
+            Kind::Auth,
+            "This Command Code plan works only inside Command Code. OneBridge needs the GOAT plan or above.",
+        )
+        .with_code("plan_not_supported")
+        .with_status(status)
+    } else if status != 401 && is_insufficient_credits(code.as_deref(), message.as_deref()) {
         ChatError::new(Kind::Quota, "CommandCode account has insufficient credits")
             .with_code("insufficient_credits")
             .with_status(status)
     } else {
         status_error(status)
     };
-    if let Some(message) = message {
+    if let Some(message) = message.filter(|_| !plan_refusal) {
         error.message = format!("{}: {}", error.message, redact(&message, api_key));
     }
     if let Some(delay) = retry_after(headers, body) {
         error = error.with_retry_after(delay);
     }
     error
+}
+
+/// The Go plan may be used only inside Command Code: 403 `upgrade_required` whose message
+/// names that plan. Any other `upgrade_required` (an out-of-date client) is not a plan
+/// problem and keeps its upstream message.
+pub(crate) fn is_go_plan_refusal(status: u16, code: Option<&str>, message: Option<&str>) -> bool {
+    if status != 403 {
+        return false;
+    }
+    if !code.is_some_and(|code| code.trim().eq_ignore_ascii_case("upgrade_required")) {
+        return false;
+    }
+    message.is_some_and(|message| {
+        message
+            .to_ascii_lowercase()
+            .contains("go plan can only be used in the command code")
+    })
 }
 
 pub(crate) fn is_insufficient_credits(code: Option<&str>, message: Option<&str>) -> bool {
