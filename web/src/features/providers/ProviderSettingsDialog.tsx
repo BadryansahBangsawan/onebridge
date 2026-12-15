@@ -20,12 +20,12 @@ import { providerTitle, STRATEGY_HINT, STRATEGY_LABEL } from "../../lib/entities
 import { settingQuery } from "../../lib/queries";
 import { useMediaQuery } from "../../lib/useMediaQuery";
 import { Button } from "../../ui/Button";
-import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import { Dialog } from "../../ui/Dialog";
 import { Field, Select, TextInput } from "../../ui/Fields";
 import { Segmented } from "../../ui/Segmented";
 import { errorText } from "../../ui/States";
 import { Toggle } from "../../ui/Toggle";
+import { useDiscardGuard } from "../../ui/useDiscardGuard";
 import { type ProviderV3, providersApi, type UnknownModelsMode } from "./api";
 
 const STRATEGIES: Strategy[] = ["rotate", "lru", "priority", "fill-first", "sticky"];
@@ -80,23 +80,18 @@ export function ProviderSettingsDialog({
 }) {
   const qc = useQueryClient();
   const open = provider !== null;
-  const dirtyRef = useRef(false);
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const { guard, dialog } = useDiscardGuard(dirty);
 
-  // Reset discard guard when provider changes or dialog closes.
+  // Reset dirty state when provider changes or dialog closes.
   const providerId = provider?.id ?? null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset dialog-level dirty state when target provider changes
   useEffect(() => {
-    dirtyRef.current = false;
-    setConfirmDiscard(false);
+    setDirty(false);
   }, [providerId]);
 
   function requestClose() {
-    if (dirtyRef.current) {
-      setConfirmDiscard(true);
-      return;
-    }
-    onClose();
+    guard(onClose);
   }
 
   return (
@@ -115,29 +110,12 @@ export function ProviderSettingsDialog({
             provider={provider}
             onClose={onClose}
             onRequestClose={requestClose}
-            dirtyRef={dirtyRef}
+            onDirtyChange={setDirty}
             qc={qc}
           />
         )}
       </Dialog>
-
-      <ConfirmDialog
-        open={confirmDiscard}
-        onClose={() => setConfirmDiscard(false)}
-        title="Discard changes?"
-        body={
-          provider
-            ? `Your unsaved changes to ${providerTitle(provider)} will be lost.`
-            : "Your unsaved changes will be lost."
-        }
-        confirmLabel="Discard"
-        danger
-        onConfirm={async () => {
-          dirtyRef.current = false;
-          setConfirmDiscard(false);
-          onClose();
-        }}
-      />
+      {dialog}
     </>
   );
 }
@@ -146,13 +124,13 @@ function SettingsForm({
   provider,
   onClose,
   onRequestClose,
-  dirtyRef,
+  onDirtyChange,
   qc,
 }: {
   provider: Provider;
   onClose: () => void;
   onRequestClose: () => void;
-  dirtyRef: { current: boolean };
+  onDirtyChange: (dirty: boolean) => void;
   qc: QueryClient;
 }) {
   const p3 = provider as ProviderV3;
@@ -231,7 +209,9 @@ function SettingsForm({
     (isGemini && effort !== initialEffort) ||
     (isAgy && agyTouched && agyReserve !== initialAgyReserve);
 
-  dirtyRef.current = isDirty;
+  useEffect(() => {
+    onDirtyChange(isDirty);
+  }, [isDirty, onDirtyChange]);
 
   const save = useMutation({
     mutationFn: async () => {
@@ -277,7 +257,6 @@ function SettingsForm({
       }
     },
     onSuccess: () => {
-      dirtyRef.current = false;
       void qc.invalidateQueries({ queryKey: ["providers"] });
       if (isAgy) void qc.invalidateQueries({ queryKey: ["settings", "agy"] });
       onClose();
