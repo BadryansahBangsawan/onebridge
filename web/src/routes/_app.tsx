@@ -24,6 +24,8 @@ export const Route = createFileRoute("/_app")({
   component: AppShell,
   errorComponent: ({ error, reset }) => <Unreachable error={error} onRetry={reset} />,
   pendingComponent: Booting,
+  pendingMs: 0,
+  pendingMinMs: 0,
 });
 
 const COLLAPSED_KEY = "ob.sidebar.collapsed";
