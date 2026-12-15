@@ -274,6 +274,27 @@ export function peerUrlError(value: string): string | null {
   return null;
 }
 
+// ---- Transport errors ----
+
+/**
+ * reqwest's text for the common failures reads like a stack trace to a person:
+ * "error sending request for url (…)" or "upstream connect failed: …". Map the
+ * ones we recognise to one plain sentence; anything else is kept as it came.
+ */
+export function transportText(raw: string | null | undefined): string {
+  const text = (raw ?? "").trim();
+  if (!text) return "Could not connect.";
+  if (/timed? ?out|timeout/i.test(text)) return "No answer in time.";
+  if (/connection refused|connect failed|error sending request/i.test(text)) {
+    return "Could not connect: connection refused.";
+  }
+  if (/dns|resolve|name or service not known|nodename/i.test(text)) {
+    return "Could not find that host.";
+  }
+  if (/certificate|tls|ssl/i.test(text)) return "The connection is not trusted.";
+  return text;
+}
+
 // ---- System ----
 
 export function formatBytes(n: number): string {

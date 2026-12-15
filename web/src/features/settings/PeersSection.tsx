@@ -12,7 +12,7 @@ import { Dialog } from "../../ui/Dialog";
 import { Field, TextInput } from "../../ui/Fields";
 import { Pill, type Tone } from "../../ui/Pill";
 import { Empty, errorText, Skeleton } from "../../ui/States";
-import { peerUrlError } from "./form";
+import { peerUrlError, transportText } from "./form";
 import { LoadError, Section } from "./Section";
 
 const STATUS_TONE: Record<Peer["status"], Tone> = { ok: "ok", down: "bad", unknown: "neutral" };
@@ -139,11 +139,12 @@ function PeerRow({ peer, onDelete }: { peer: Peer; onDelete: () => void }) {
       {test.data && (
         <p
           role="status"
+          title={test.data.ok ? undefined : test.data.error}
           className={`mt-2 rounded-lg px-2.5 py-1.5 text-xs ${test.data.ok ? "bg-ok/10 text-ok" : "bg-bad/10 text-bad"}`}
         >
           {test.data.ok
             ? `Peer answered in ${test.data.latency_ms ?? "?"} ms.`
-            : `Peer is unreachable. ${test.data.error ?? ""}`}
+            : transportText(test.data.error)}
         </p>
       )}
       {test.isError && (

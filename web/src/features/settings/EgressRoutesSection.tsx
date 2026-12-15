@@ -41,7 +41,7 @@ import {
   type TunnelState,
   type TunnelUpdateBody,
 } from "./api";
-import { routeFormErrors, tunnelErrors } from "./form";
+import { routeFormErrors, transportText, tunnelErrors } from "./form";
 import { LoadError, Section } from "./Section";
 
 const ROUTE_DOT: Record<RouteStatus, string> = {
@@ -98,7 +98,11 @@ function routeSubtitle(route: EgressRoute): string {
 
   if (route.status === "down") {
     parts.push(
-      route.error ? route.error : route.checked_at ? `failed ${formatAgo(route.checked_at)}` : "failed",
+      route.error
+        ? transportText(route.error)
+        : route.checked_at
+          ? `failed ${formatAgo(route.checked_at)}`
+          : "failed",
     );
   }
 

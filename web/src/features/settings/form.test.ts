@@ -16,6 +16,7 @@ import {
   secretWrite,
   telegramBody,
   telegramErrors,
+  transportText,
   tunnelErrors,
 } from "./form";
 
@@ -196,6 +197,24 @@ describe("r2", () => {
 
   it("preserves an explicitly empty prefix when returned by the server", () => {
     expect(normalizeR2({ ...DEFAULT_R2_SETTINGS, prefix: "" }).prefix).toBe("");
+  });
+});
+
+describe("transportText", () => {
+  it("reads reqwest transport failures as one plain sentence", () => {
+    expect(transportText("error sending request for url (http://127.0.0.1:9/health)")).toBe(
+      "Could not connect: connection refused.",
+    );
+    expect(transportText("upstream connect failed: error sending request")).toBe(
+      "Could not connect: connection refused.",
+    );
+    expect(transportText("operation timed out")).toBe("No answer in time.");
+  });
+
+  it("keeps an error it does not recognise, and says so when there is none", () => {
+    expect(transportText("peer answered 401 Unauthorized")).toBe("peer answered 401 Unauthorized");
+    expect(transportText("")).toBe("Could not connect.");
+    expect(transportText(undefined)).toBe("Could not connect.");
   });
 });
 

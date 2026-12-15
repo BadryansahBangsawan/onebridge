@@ -489,6 +489,39 @@ describe("Settings sections", () => {
     expect(await screen.findByText("Give the peer a name.")).toBeTruthy();
   });
 
+  it("writes a refused peer test as one plain sentence and keeps the raw error in the title", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      if (String(input).includes("/test")) {
+        return json({ ok: false, error: "error sending request for url (http://127.0.0.1:9/health)" });
+      }
+      return json([
+        {
+          id: "p1",
+          name: "Audit peer",
+          url: "http://127.0.0.1:9",
+          admin_key_hint: "key",
+          cf_client_id_set: false,
+          status: "down",
+          last_seen_ms: null,
+        },
+      ]);
+    });
+
+    wrap(<PeersSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "Test peer" }));
+
+    const notice = await screen.findByRole("status");
+    expect(notice.textContent).toBe("Could not connect: connection refused.");
+    expect(notice.getAttribute("title")).toBe(
+      "error sending request for url (http://127.0.0.1:9/health)",
+    );
+  });
+
   it("renders benchmark toggle, steppers, last run link, and saves changes", async () => {
     const putBodies: unknown[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
