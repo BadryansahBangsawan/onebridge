@@ -1236,7 +1236,7 @@ function SessionStep({
                         : errCode === "credential_rejected"
                           ? "Command Code rejected the key. Try again or paste an API key instead."
                           : errCode === "account_name_taken"
-                            ? "A pasted-key account already has this name. Use Log in again from that account's menu instead."
+                            ? "A pasted-key account already has this name. Use Update key on that account's card instead."
                             : errCode === "identity_in_use"
                               ? "Another account on OneBridge already holds this Command Code user."
                               : errCode === "peer_unreachable"

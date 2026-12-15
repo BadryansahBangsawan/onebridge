@@ -1020,9 +1020,8 @@ describe("AddAccountDialog", () => {
 
   it("maps Command Code refusals from the waiting session and shows Now signed in as on re-login", async () => {
     let pollCount = 0;
-    let failure: { code: string; message: string } | null = {
+    let failure: { code: string; message?: string } | null = {
       code: "account_name_taken",
-      message: "Name taken",
     };
     let completed = false;
     const reloginAcc: Account = {
@@ -1085,6 +1084,12 @@ describe("AddAccountDialog", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Login with Command Code" }));
     expect(await screen.findByText("Account name already taken")).toBeTruthy();
+    // Command Code has no "Log in again" action: point at the card's key replacement.
+    expect(
+      screen.getByText(
+        "A pasted-key account already has this name. Use Update key on that account's card instead.",
+      ),
+    ).toBeTruthy();
     first.unmount();
 
     failure = { code: "identity_in_use", message: "User in use" };
