@@ -270,6 +270,96 @@ describe("RoutingPage", () => {
     await waitFor(() => expect(screen.getByText(/isn't exposed on this host version yet/i)).toBeTruthy());
   });
 
+  it("offers Delete inside the modal combo editor below 1280 px with the same confirmation", async () => {
+    const deletes: string[] = [];
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn((query: string) => ({
+        matches: query !== "(min-width: 1280px)",
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (input === "/api/admin/combos") {
+          return jsonReply(200, [
+            {
+              name: "fast",
+              mode: "fallback",
+              stickiness: 0,
+              steps: [{ model: "acme/alpha-chat", gone: false }],
+              updated_at_ms: 1,
+            },
+          ]);
+        }
+        if (input === "/api/admin/models") {
+          return jsonReply(200, [
+            {
+              id: "acme/alpha-chat",
+              provider: "acme",
+              upstream_id: "alpha-chat",
+              display: "Alpha Chat",
+              context: 128_000,
+              caps: { tools: "yes", vision: "no", reasoning: "no" },
+              status: "ok",
+              new: false,
+              gone: false,
+              last_seen_ms: 1,
+            },
+          ]);
+        }
+        if (input === "/api/admin/combos/fast" && init?.method === "DELETE") {
+          deletes.push(input);
+          return new Response(null, { status: 204 });
+        }
+        if (input === "/api/admin/routing/policy") return jsonReply(404);
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply(200, {
+            totals: {
+              requests: 0,
+              tokens_in: 0,
+              tokens_out: 0,
+              tokens_cached: 0,
+              tokens_reasoning: 0,
+              error_rate: 0,
+            },
+            daily: [],
+            by_provider: [],
+            by_model: [],
+          });
+        }
+        return jsonReply(200, []);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <RoutingPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getAllByText("combo:fast").length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit steps" })[0] as HTMLElement);
+    const editor = await screen.findByRole("dialog", { name: "Edit combo:fast" });
+    fireEvent.click(within(editor).getByRole("button", { name: "Delete fast" }));
+
+    const confirm = await screen.findByRole("dialog", { name: "Delete combo?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Delete combo" }));
+    await waitFor(() => expect(deletes).toEqual(["/api/admin/combos/fast"]));
+  });
+
   it("opens exactly one New auto profile dialog and closes it with Cancel or Escape", async () => {
     vi.stubGlobal(
       "fetch",

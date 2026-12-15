@@ -495,6 +495,18 @@ export function ComboEditorForm({
 
       {showFooter && (
         <div className="mt-auto flex items-center gap-2 border-t border-line pt-3.5">
+          {initial && onDelete && !showHeader && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-9 px-2.5 text-fg-3 hover:bg-bad/10 hover:text-bad"
+              onClick={() => onDelete(initial)}
+              aria-label={`Delete ${initial.name}`}
+              title="Delete combo"
+            >
+              <Trash2 size={14} />
+            </Button>
+          )}
           {initial && (
             <Button
               size="sm"
