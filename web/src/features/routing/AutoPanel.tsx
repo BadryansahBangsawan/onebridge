@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, BrainCircuit, Pencil, Plus, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { type AutoProfile, api } from "../../lib/api";
 import { formatContext, formatMs, kindLabel } from "../../lib/entities";
 import { formatPercent } from "../../lib/observe";
@@ -16,11 +16,9 @@ import { candidatePercent, weightShares } from "./auto";
 
 export function AutoPanel({
   embedded = false,
-  openNewSignal = 0,
   onOpenAliases,
 }: {
   embedded?: boolean;
-  openNewSignal?: number;
   onOpenAliases?: () => void;
 } = {}) {
   const profiles = useQuery(autoProfilesQuery);
@@ -30,10 +28,6 @@ export function AutoPanel({
   const qc = useQueryClient();
   const [editor, setEditor] = useState<AutoProfile | "new" | null>(null);
   const [deleting, setDeleting] = useState<AutoProfile | null>(null);
-
-  useEffect(() => {
-    if (openNewSignal > 0) setEditor("new");
-  }, [openNewSignal]);
 
   const remove = useMutation({
     mutationFn: (name: string) => api.autoProfiles.remove(name),

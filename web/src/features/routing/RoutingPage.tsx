@@ -14,6 +14,7 @@ import { Segmented } from "../../ui/Segmented";
 import { useShell } from "../shell/ShellContext";
 import { AliasesPanel } from "./AliasesPanel";
 import { AutoPanel } from "./AutoPanel";
+import { AutoProfileDialog } from "./AutoProfileDialog";
 import type { ComboV3 } from "./api";
 import { ComboEditorForm, InlineComboEditor } from "./ComboEditor";
 import { CombosPanel } from "./CombosPanel";
@@ -35,7 +36,7 @@ export function RoutingPage() {
   const [mobileTab, setMobileTab] = useState<MobileTab>("combos");
   const [editing, setEditing] = useState<string | "new" | null>(null);
   const [mobileEditorOpen, setMobileEditorOpen] = useState(false);
-  const [newAutoSignal, setNewAutoSignal] = useState(0);
+  const [newAutoOpen, setNewAutoOpen] = useState(false);
   const [deletingCombo, setDeletingCombo] = useState<ComboV3 | null>(null);
 
   const comboList = (combos.data ?? []) as ComboV3[];
@@ -49,6 +50,7 @@ export function RoutingPage() {
     setEditing(null);
     setMobileEditorOpen(false);
     setDeletingCombo(null);
+    setNewAutoOpen(false);
   }, [hostKey]);
 
   // Default desktop inline editor to the first combo once combos load.
@@ -84,7 +86,7 @@ export function RoutingPage() {
   function openNewAuto() {
     setTab("combos");
     setMobileTab("auto");
-    setNewAutoSignal((n) => n + 1);
+    setNewAutoOpen(true);
   }
 
   function selectCombo(c: ComboV3) {
@@ -161,7 +163,7 @@ export function RoutingPage() {
                     onRequestNew={openNewCombo}
                     onRequestDelete={(c) => setDeletingCombo(c)}
                   />
-                  <AutoPanel embedded openNewSignal={newAutoSignal} onOpenAliases={() => setTab("aliases")} />
+                  <AutoPanel embedded onOpenAliases={() => setTab("aliases")} />
                 </div>
 
                 {(editing === "new" || selectedCombo) && (
@@ -206,12 +208,12 @@ export function RoutingPage() {
                 onRequestNew={openNewCombo}
                 onRequestDelete={(c) => setDeletingCombo(c)}
               />
-              <AutoPanel embedded openNewSignal={newAutoSignal} />
+              <AutoPanel embedded />
             </TabPanel>
           )}
           {mobileTab === "auto" && (
             <TabPanel panelKey="m-auto">
-              <AutoPanel embedded openNewSignal={newAutoSignal} />
+              <AutoPanel embedded />
             </TabPanel>
           )}
           {mobileTab === "aliases" && (
@@ -253,6 +255,13 @@ export function RoutingPage() {
           )}
         </Dialog>
       </div>
+
+      <AutoProfileDialog
+        open={newAutoOpen}
+        profile={null}
+        existing={autoList}
+        onClose={() => setNewAutoOpen(false)}
+      />
 
       <ConfirmDialog
         open={deletingCombo !== null}

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Capabilities } from "../../lib/api";
 import { ShellContext } from "../shell/ShellContext";
@@ -268,6 +268,72 @@ describe("RoutingPage", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: "Global Failover Policy" }));
     await waitFor(() => expect(screen.getByText(/isn't exposed on this host version yet/i)).toBeTruthy());
+  });
+
+  it("opens exactly one New auto profile dialog and closes it with Cancel or Escape", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "/api/admin/auto-profiles") {
+          return jsonReply(200, [
+            {
+              name: "auto/coding",
+              required: { tools: true, vision: false, reasoning: true, min_context: 128_000 },
+              allow_providers: [],
+              deny_providers: [],
+              weights: { success: 0.5, ttft: 0.3, bench: 0.2 },
+              candidates: [{ model: "freepi/glm-5.3-flash", score: 0.92 }],
+              seed: true,
+            },
+          ]);
+        }
+        if (input === "/api/admin/routing/policy") return jsonReply(404);
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply(200, {
+            totals: {
+              requests: 0,
+              tokens_in: 0,
+              tokens_out: 0,
+              tokens_cached: 0,
+              tokens_reasoning: 0,
+              error_rate: 0,
+            },
+            daily: [],
+            by_provider: [],
+            by_model: [],
+          });
+        }
+        return jsonReply(200, []);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <RoutingPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "New auto profile" }));
+    await waitFor(() => expect(document.querySelectorAll("dialog[open]")).toHaveLength(1));
+    const dialog = document.querySelector("dialog[open]") as HTMLElement;
+    expect(within(dialog).getByText("New auto profile")).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(document.querySelectorAll("dialog[open]")).toHaveLength(0));
+
+    fireEvent.click(screen.getByRole("button", { name: "New auto profile" }));
+    const again = (await waitFor(() => {
+      const dialogs = document.querySelectorAll("dialog[open]");
+      expect(dialogs).toHaveLength(1);
+      return dialogs[0] as HTMLElement;
+    })) as HTMLElement;
+    fireEvent(again, new Event("cancel", { bubbles: true, cancelable: true }));
+    await waitFor(() => expect(document.querySelectorAll("dialog[open]")).toHaveLength(0));
   });
 
   it("refuses a New combo name that already exists without sending a PUT", async () => {
