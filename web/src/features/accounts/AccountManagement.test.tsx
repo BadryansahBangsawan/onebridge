@@ -499,6 +499,55 @@ describe("AccountCard", () => {
     expect(screen.getByText(/API key expired or rejected/i)).toBeTruthy();
   });
 
+  it("reads a code-like status reason in words and keeps the raw code in the title", () => {
+    const now = 1_700_000_000_000;
+    const refused: Account = {
+      ...makeAccount("a-cc-plan", "cc-go", "commandcode"),
+      status: "expired",
+      status_reason: "plan_not_supported",
+    };
+    const { rerender } = render(
+      <AccountCard
+        account={refused}
+        providerKind="commandcode"
+        selected={false}
+        onSelect={() => {}}
+        onManage={() => {}}
+        onRelogin={() => {}}
+        now={now}
+      />,
+    );
+    const plan = screen.getByText("This plan works only inside Command Code. Needs GOAT or above.");
+    expect(plan.getAttribute("title")).toBe("plan_not_supported");
+    expect(screen.queryByText("plan_not_supported")).toBeNull();
+
+    // Another code-like reason reads in words too.
+    rerender(
+      <AccountCard
+        account={{ ...refused, status: "paused", status_reason: "rate_limit_error" }}
+        providerKind="commandcode"
+        selected={false}
+        onSelect={() => {}}
+        onManage={() => {}}
+        now={now}
+      />,
+    );
+    expect(screen.getByText("rate limited")).toBeTruthy();
+
+    // A human-written reason is shown as written.
+    rerender(
+      <AccountCard
+        account={{ ...refused, status: "paused", status_reason: "Paused by staff" }}
+        providerKind="commandcode"
+        selected={false}
+        onSelect={() => {}}
+        onManage={() => {}}
+        now={now}
+      />,
+    );
+    expect(screen.getByText("Paused by staff")).toBeTruthy();
+  });
+
   it("keeps Active pill with informational Cooling (model) note for per-model cooldowns, and offers Resume for paused accounts", () => {
     const now = 1_700_000_000_000;
     const coolingAcc: Account = {

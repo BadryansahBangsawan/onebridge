@@ -28,6 +28,7 @@ export function hasActiveModelCooldown(account: Account, now: number): boolean {
 }
 
 const COOLDOWN_REASON: Record<string, string> = {
+  plan_not_supported: "This plan works only inside Command Code. Needs GOAT or above.",
   model_requires_credits: "needs credits",
   insufficient_credits: "needs credits",
   paid_model_auth_required: "needs credits",
@@ -53,6 +54,13 @@ const COOLDOWN_REASON: Record<string, string> = {
 /** The upstream code that opened a cooldown, in words for the account card. */
 export function cooldownReasonText(code: string): string {
   return COOLDOWN_REASON[code] ?? code.replace(/_/g, " ");
+}
+
+const CODE_LIKE = /^[a-z0-9]+(?:_[a-z0-9]+)+$/;
+
+/** A stored account status reason: a code is said in words, free text stays as written. */
+export function statusReasonText(reason: string): string {
+  return CODE_LIKE.test(reason) ? cooldownReasonText(reason) : reason;
 }
 
 /** Groups accounts by provider id, returning `null` while accounts have not loaded yet. */

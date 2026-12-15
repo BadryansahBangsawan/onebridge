@@ -9,7 +9,12 @@ import {
   STATUS_TONE,
 } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
-import { cooldownReasonText, hasActiveModelCooldown, isLoginFlowKind } from "../../lib/providerHealth";
+import {
+  cooldownReasonText,
+  hasActiveModelCooldown,
+  isLoginFlowKind,
+  statusReasonText,
+} from "../../lib/providerHealth";
 import { formatCountdown } from "../../lib/useNow";
 import { HoverCard } from "../../ui/motion";
 import { Pill } from "../../ui/Pill";
@@ -79,6 +84,7 @@ export function AccountCard({
   const modelCooling = hasActiveModelCooldown(a, now);
   const hasActiveCooldown = typeof a.cooldown_until_ms === "number" && (a.cooldown_until_ms > now || cooling);
   const cooldownReason = a.cooldown_reason ? cooldownReasonText(a.cooldown_reason) : a.status_reason;
+  const statusReason = a.status_reason ? statusReasonText(a.status_reason) : null;
   const coolingLabel = !modelCooling
     ? "Cooling"
     : a.cooldown_model
@@ -279,23 +285,23 @@ export function AccountCard({
               </>
             ) : expired ? (
               <span className="text-bad" title={a.status_reason || undefined}>
-                {a.status_reason ||
+                {statusReason ||
                   (canRelogin ? "Session expired · needs login" : "API key expired or rejected")}
               </span>
             ) : paused ? (
               <span title={a.status_reason || undefined}>
-                {a.status_reason || "Paused · not serving requests"}
+                {statusReason || "Paused · not serving requests"}
               </span>
             ) : quarantined ? (
               <span className="text-bad" title={a.status_reason || undefined}>
-                {a.status_reason || "Quarantined · unlock to resume"}
+                {statusReason || "Quarantined · unlock to resume"}
               </span>
             ) : exhausted ? (
               resets ? (
                 <>Exhausted · resets in {formatCountdown(resets, now)}</>
               ) : (
                 <span className="text-bad" title={a.status_reason || undefined}>
-                  {a.status_reason || "Quota exhausted"}
+                  {statusReason || "Quota exhausted"}
                 </span>
               )
             ) : resets ? (
@@ -303,8 +309,8 @@ export function AccountCard({
                 Resets in {formatCountdown(resets, now)}
                 {a.last_used_ms ? ` · ${formatAgo(a.last_used_ms)}` : ""}
               </>
-            ) : a.status_reason ? (
-              <span title={a.status_reason}>{a.status_reason}</span>
+            ) : statusReason ? (
+              <span title={a.status_reason || undefined}>{statusReason}</span>
             ) : a.last_used_ms ? (
               <>Used {formatAgo(a.last_used_ms)}</>
             ) : (
