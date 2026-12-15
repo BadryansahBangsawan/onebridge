@@ -109,7 +109,9 @@ export function TelegramSection() {
         {q.data && (
           <div className="-mx-5 -mb-5 divide-y divide-line border-t border-line sm:-mx-[22px] sm:-mb-[22px]">
             {TELEGRAM_EVENTS.map((ev) => {
-              const checked = tg.events[ev.key];
+              // Until a chat is set up nothing is sent, so the switches read off;
+              // the stored choices stay as they are and come back after setup.
+              const checked = configured ? tg.events[ev.key] : false;
               return (
                 <div
                   key={ev.key}
@@ -150,7 +152,8 @@ export function TelegramSection() {
       {!configured && q.data && (
         <p className="flex items-center gap-2 px-0.5 text-xs text-fg-3">
           <Info size={14} className="shrink-0 text-fg-4" aria-hidden />
-          Set up asks for the bot token and the chat, then sends a test message.
+          Set up Telegram first to choose which alerts you get. It asks for the bot token and
+          the chat, then sends a test message.
         </p>
       )}
 

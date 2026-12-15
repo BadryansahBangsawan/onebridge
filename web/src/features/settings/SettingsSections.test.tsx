@@ -173,6 +173,40 @@ describe("Settings sections", () => {
     expect(await screen.findByRole("button", { name: "Edit" })).toBeTruthy();
   });
 
+  it("shows the alert switches off and explains why until Telegram is set up", async () => {
+    const puts: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") puts.push(JSON.parse(String(init.body)));
+      return new Response(
+        JSON.stringify({
+          enabled: false,
+          chat_id: "",
+          bot_token_set: false,
+          quota_low_percent: 10,
+          events: {
+            quota_low: true,
+            provider_down: true,
+            pool_eta: true,
+            new_models: true,
+            backup_failed: true,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    wrap(<TelegramSection />);
+    const quotaSwitch = (await screen.findByRole("switch", {
+      name: "An account runs low on quota",
+    })) as HTMLButtonElement;
+    expect(quotaSwitch.disabled).toBe(true);
+    expect(quotaSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByText(/Set up Telegram first to choose which alerts you get\./)).toBeTruthy();
+
+    fireEvent.click(quotaSwitch);
+    expect(puts).toHaveLength(0);
+  });
+
   it("refuses to save a Telegram setup with no chat id and no token", async () => {
     const puts: unknown[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
