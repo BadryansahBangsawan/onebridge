@@ -12,7 +12,7 @@ function onAuthLost(err: unknown) {
   const { pathname, href } = router.state.location;
   if (pathname === "/login") return;
   queryClient.clear();
-  void router.navigate({ to: "/login", search: { redirect: href } });
+  void router.navigate({ to: "/login", search: { redirect: href, reason: "expired" } });
 }
 
 const queryClient = new QueryClient({
