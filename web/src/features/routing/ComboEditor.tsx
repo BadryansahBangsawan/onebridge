@@ -66,6 +66,7 @@ export function ComboEditorForm({
   const [pick, setPick] = useState("");
   const [pickerOpen, setPickerOpen] = useState(initial === null);
   const [freshError, setFreshError] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState(false);
   const [force, setForce] = useState(false);
   const [touched, setTouched] = useState(false);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
@@ -88,10 +89,16 @@ export function ComboEditorForm({
         ...(force ? { force: true } : {}),
       }),
     onSuccess: (saved) => {
+      setSavedNotice(true);
       void qc.invalidateQueries({ queryKey: ["combos"] });
       onSaved(saved?.name || name.trim());
     },
   });
+  function edited() {
+    setSavedNotice(false);
+    save.reset();
+  }
+
   const send = useOnce(async () => {
     if (!initial) {
       try {
@@ -123,6 +130,7 @@ export function ComboEditorForm({
   }
 
   function toggleStepOver(cls: StepOverClass) {
+    edited();
     setStepOver((cur) => (cur.includes(cls) ? cur.filter((x) => x !== cls) : [...cur, cls]));
   }
 
@@ -141,6 +149,7 @@ export function ComboEditorForm({
     e.preventDefault();
     const from = dragIdx ?? Number(e.dataTransfer.getData("text/plain"));
     if (Number.isInteger(from)) {
+      edited();
       setSteps((cur) => reorderSteps(cur, from, targetIndex));
     }
     setDragIdx(null);
@@ -205,6 +214,7 @@ export function ComboEditorForm({
               onChange={(e) => {
                 setName(e.target.value);
                 setFreshError(null);
+                edited();
               }}
               onBlur={() => setTouched(true)}
               placeholder="coding-free"
@@ -222,7 +232,10 @@ export function ComboEditorForm({
           surface="inset"
           fullWidth
           value={mode}
-          onChange={setMode}
+          onChange={(next) => {
+            edited();
+            setMode(next);
+          }}
           options={[
             { value: "fallback", label: "Fallback from #1" },
             { value: "round-robin", label: "Round-robin" },
@@ -240,7 +253,10 @@ export function ComboEditorForm({
               min={0}
               max={100}
               value={stickiness}
-              onChange={(e) => setStickiness(Number(e.target.value))}
+              onChange={(e) => {
+                edited();
+                setStickiness(Number(e.target.value));
+              }}
               className="num"
             />
           )}
@@ -358,7 +374,10 @@ export function ComboEditorForm({
                       type="button"
                       aria-label={`Move ${s} up`}
                       disabled={i === 0}
-                      onClick={() => setSteps((v) => moveStep(v, i, -1))}
+                      onClick={() => {
+                        edited();
+                        setSteps((v) => moveStep(v, i, -1));
+                      }}
                       className="grid size-6 place-items-center rounded-md text-fg-3 hover:bg-raise hover:text-fg disabled:opacity-25"
                     >
                       <ArrowUp size={12} />
@@ -367,7 +386,10 @@ export function ComboEditorForm({
                       type="button"
                       aria-label={`Move ${s} down`}
                       disabled={i === steps.length - 1}
-                      onClick={() => setSteps((v) => moveStep(v, i, 1))}
+                      onClick={() => {
+                        edited();
+                        setSteps((v) => moveStep(v, i, 1));
+                      }}
                       className="grid size-6 place-items-center rounded-md text-fg-3 hover:bg-raise hover:text-fg disabled:opacity-25"
                     >
                       <ArrowDown size={12} />
@@ -375,7 +397,10 @@ export function ComboEditorForm({
                     <button
                       type="button"
                       aria-label={`Remove ${s}`}
-                      onClick={() => setSteps((v) => removeStep(v, i))}
+                      onClick={() => {
+                        edited();
+                        setSteps((v) => removeStep(v, i));
+                      }}
                       className="grid size-6 place-items-center rounded-md text-fg-3 hover:bg-bad/15 hover:text-bad"
                     >
                       <X size={13} />
@@ -419,6 +444,7 @@ export function ComboEditorForm({
               size="sm"
               className="h-9"
               onClick={() => {
+                edited();
                 setSteps((v) => addStep(v, pick));
                 setPick("");
               }}
@@ -441,7 +467,10 @@ export function ComboEditorForm({
             <input
               type="checkbox"
               checked={force}
-              onChange={(e) => setForce(e.target.checked)}
+              onChange={(e) => {
+                edited();
+                setForce(e.target.checked);
+              }}
               className="size-4 accent-[var(--color-lime)]"
             />
             Save anyway with these steps
@@ -484,6 +513,12 @@ export function ComboEditorForm({
         </p>
       )}
       {testCombo.data && <TestPanel result={testCombo.data} />}
+
+      {savedNotice && !save.isPending && (
+        <p role="status" className="rounded-xl bg-ok/10 px-3 py-2 text-xs text-ok">
+          Combo saved.
+        </p>
+      )}
 
       {save.isError && (
         <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-xs text-bad">

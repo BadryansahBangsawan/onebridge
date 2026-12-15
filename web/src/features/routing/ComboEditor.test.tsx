@@ -133,6 +133,21 @@ describe("ComboEditorForm duplicate names", () => {
     await waitFor(() => expect(puts).toHaveLength(0));
   });
 
+  it("shows a Saved notice after saving and clears it on the next edit", async () => {
+    const { puts } = stubFetch();
+    renderEditor({ initial: FAST, existingNames: ["fast"] });
+    expect(screen.queryByText("Combo saved.")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /Save combo/i }));
+
+    const status = await screen.findByText("Combo saved.");
+    expect(status.getAttribute("role")).toBe("status");
+    expect(puts).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove acme/alpha-chat" }));
+    expect(screen.queryByText("Combo saved.")).toBeNull();
+  });
+
   it("still saves an existing combo under its own name", async () => {
     const { puts } = stubFetch();
     const onSaved = vi.fn();
