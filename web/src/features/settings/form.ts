@@ -278,20 +278,22 @@ export function peerUrlError(value: string): string | null {
 
 /**
  * reqwest's text for the common failures reads like a stack trace to a person:
- * "error sending request for url (…)" or "upstream connect failed: …". Map the
- * ones we recognise to one plain sentence; anything else is kept as it came.
+ * "error sending request for url (…)" or "upstream connect failed: …". The outer
+ * sentence does not say why the connection failed, so a cause is named only when
+ * the text itself says it. The url is dropped first: a host called tls.example
+ * or timeout.example must not decide what the error means.
  */
 export function transportText(raw: string | null | undefined): string {
   const text = (raw ?? "").trim();
   if (!text) return "Could not connect.";
-  if (/timed? ?out|timeout/i.test(text)) return "No answer in time.";
-  if (/connection refused|connect failed|error sending request/i.test(text)) {
-    return "Could not connect: connection refused.";
-  }
-  if (/dns|resolve|name or service not known|nodename/i.test(text)) {
+  const cause = text.replace(/url \([^)]*\)/gi, "");
+  if (/connection refused/i.test(cause)) return "Could not connect: connection refused.";
+  if (/timed? ?out|timeout/i.test(cause)) return "No answer in time.";
+  if (/dns|resolve|name or service not known|nodename/i.test(cause)) {
     return "Could not find that host.";
   }
-  if (/certificate|tls|ssl/i.test(text)) return "The connection is not trusted.";
+  if (/certificate|tls|ssl/i.test(cause)) return "The connection is not trusted.";
+  if (/connect failed|error sending request/i.test(cause)) return "Could not connect.";
   return text;
 }
 

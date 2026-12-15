@@ -201,14 +201,36 @@ describe("r2", () => {
 });
 
 describe("transportText", () => {
-  it("reads reqwest transport failures as one plain sentence", () => {
+  it("names connection refused only when the text says so", () => {
+    expect(
+      transportText("error sending request for url (http://127.0.0.1:9/health): connection refused"),
+    ).toBe("Could not connect: connection refused.");
+  });
+
+  it("does not borrow a cause from a bare reqwest send failure", () => {
     expect(transportText("error sending request for url (http://127.0.0.1:9/health)")).toBe(
-      "Could not connect: connection refused.",
+      "Could not connect.",
     );
-    expect(transportText("upstream connect failed: error sending request")).toBe(
-      "Could not connect: connection refused.",
+    expect(transportText("upstream connect failed: error sending request")).toBe("Could not connect.");
+  });
+
+  it("reads a host named like a cause as just the url it is", () => {
+    expect(transportText("error sending request for url (http://timeout.example/health)")).toBe(
+      "Could not connect.",
     );
+    expect(transportText("error sending request for url (http://tls.example/health)")).toBe(
+      "Could not connect.",
+    );
+  });
+
+  it("names the cause the text actually gives", () => {
     expect(transportText("operation timed out")).toBe("No answer in time.");
+    expect(transportText("dns error: failed to lookup address information")).toBe(
+      "Could not find that host.",
+    );
+    expect(transportText("invalid peer certificate: UnknownIssuer")).toBe(
+      "The connection is not trusted.",
+    );
   });
 
   it("keeps an error it does not recognise, and says so when there is none", () => {

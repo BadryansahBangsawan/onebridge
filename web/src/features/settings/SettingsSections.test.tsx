@@ -489,7 +489,7 @@ describe("Settings sections", () => {
     expect(await screen.findByText("Give the peer a name.")).toBeTruthy();
   });
 
-  it("writes a refused peer test as one plain sentence and keeps the raw error in the title", async () => {
+  it("writes a failed peer test as one plain sentence and keeps the raw error in the title", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const json = (data: unknown) =>
         new Response(JSON.stringify(data), {
@@ -516,7 +516,7 @@ describe("Settings sections", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Test peer" }));
 
     const notice = await screen.findByRole("status");
-    expect(notice.textContent).toBe("Could not connect: connection refused.");
+    expect(notice.textContent).toBe("Could not connect.");
     expect(notice.getAttribute("title")).toBe(
       "error sending request for url (http://127.0.0.1:9/health)",
     );
