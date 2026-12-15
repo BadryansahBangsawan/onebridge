@@ -1,10 +1,12 @@
 //! Login with Command Code, copied from the CLI (1.96.1): the browser opens
 //! `studio/auth/cli?callback=http://127.0.0.1:<port>/callback&state=<state>&mode=redirect`
-//! and Command Code redirects to the callback with `apiKey`, `userId`, `userName`, `keyName`
-//! (or `error`). On a host without a display the operator pastes that address back instead.
+//! and Command Code's page submits a hidden POST form (`application/x-www-form-urlencoded`)
+//! to the callback with `apiKey`, `userId`, `userName`, `keyName` (or `error`,
+//! `error_description`). The key never appears in the address bar, so this flow only runs
+//! where a browser can open on the OneBridge host.
 //!
-//! The callback address carries the API key, so it never appears in a log line, an error or
-//! an event; the state is compared in constant time, each attempt accepts one callback, and
+//! The callback form carries the API key, so it never appears in a log line, an error or
+//! an event; the state is compared in constant time, each attempt accepts one result, and
 //! attempts expire after `login_ttl`. The key is verified by the server (the same check as a
 //! pasted key) before it is stored sealed.
 
@@ -33,6 +35,16 @@ use crate::CommandcodeProvider;
 /// How many ports from `callback_port` upward the local flow tries, like the CLI.
 const PORT_TRIES: u16 = 20;
 
+/// Largest callback form body accepted; anything larger is refused without reading it.
+const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Largest request head read before giving up.
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// One loopback request is read and answered within this time.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// After the one result, the callback answers a repeat submit with 410 for this long, then
+/// closes the loopback port instead of holding it until the attempt expires.
+const RESULT_GRACE: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 pub(crate) struct LoginStore {
     attempts: Arc<Mutex<HashMap<String, Attempt>>>,
@@ -43,10 +55,8 @@ struct Attempt {
     expires: Instant,
     result: Option<NewCredential>,
     failed: Option<ChatError>,
-    /// Local flow: the loopback listener task.
+    /// The loopback listener task.
     task: Option<JoinHandle<()>>,
-    /// Paste-back flow: a pasted address is accepted; the local flow takes its own callback.
-    remote: bool,
 }
 
 type Attempts = Arc<Mutex<HashMap<String, Attempt>>>;
@@ -165,7 +175,6 @@ fn accept(
     attempts: &Attempts,
     id: &str,
     params: &HashMap<String, String>,
-    remote: bool,
 ) -> Result<(), ChatError> {
     let mut attempts = lock(attempts);
     let attempt = attempts.get_mut(id).ok_or_else(not_found)?;
@@ -174,12 +183,6 @@ fn accept(
     }
     if attempt.expires <= Instant::now() {
         return Err(timed_out());
-    }
-    if attempt.remote != remote {
-        return Err(login_error(
-            "unsupported",
-            "this sign-in finishes in its own browser window",
-        ));
     }
     if !states_match(&attempt.state, params.get("state")) {
         return Err(login_error(
@@ -192,18 +195,6 @@ fn accept(
         Outcome::Denied(error) => attempt.failed = Some(error),
     }
     Ok(())
-}
-
-/// The query of a pasted callback address: the whole address, or just its `?…` part.
-fn pasted_query(pasted: &str) -> Option<String> {
-    let text = pasted.trim();
-    let query = match text.split_once('?') {
-        Some((_, query)) => query,
-        None if text.contains("apiKey=") || text.contains("error=") => text,
-        None => return None,
-    };
-    let query = query.split('#').next().unwrap_or_default();
-    (!query.is_empty()).then(|| query.to_string())
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {
@@ -263,7 +254,7 @@ impl CommandcodeProvider {
         )
     }
 
-    fn new_attempt(&self, remote: bool) -> (String, String, Attempt, i64) {
+    fn new_attempt(&self) -> (String, String, Attempt, i64) {
         let id = uuid::Uuid::new_v4().to_string();
         let state = format!(
             "{}{}",
@@ -276,7 +267,6 @@ impl CommandcodeProvider {
             result: None,
             failed: None,
             task: None,
-            remote,
         };
         let expires_at_ms = now_ms() + self.config.login_ttl.as_millis() as i64;
         (id, state, attempt, expires_at_ms)
@@ -357,7 +347,7 @@ impl Loginer for CommandcodeProvider {
         let listener = self.bind_callback().await?;
         let port = listener.local_addr().map_err(port_error)?.port();
         let callback = format!("http://127.0.0.1:{port}/callback");
-        let (id, state, attempt, expires_at_ms) = self.new_attempt(false);
+        let (id, state, attempt, expires_at_ms) = self.new_attempt();
         let auth_url = self.auth_url(&callback, &state);
         let deadline = attempt.expires;
         lock(&self.login.attempts).insert(id.clone(), attempt);
@@ -378,41 +368,6 @@ impl Loginer for CommandcodeProvider {
             flow: LoginFlow::Popup,
             expires_at_ms,
         })
-    }
-
-    fn signs_in_remotely(&self) -> bool {
-        true
-    }
-
-    async fn start_remote(&self, _request: LoginStart) -> Result<LoginAttempt, ChatError> {
-        self.prune();
-        // Nothing listens on this port here: the browser elsewhere shows an error page whose
-        // address the operator copies back. The CLI's first port keeps the URL the one
-        // Command Code expects.
-        let port = if self.config.callback_port == 0 {
-            5959
-        } else {
-            self.config.callback_port
-        };
-        let callback = format!("http://127.0.0.1:{port}/callback");
-        let (id, state, attempt, expires_at_ms) = self.new_attempt(true);
-        let auth_url = self.auth_url(&callback, &state);
-        lock(&self.login.attempts).insert(id.clone(), attempt);
-        Ok(LoginAttempt {
-            id,
-            flow: LoginFlow::Redirect { auth_url },
-            expires_at_ms,
-        })
-    }
-
-    async fn complete(&self, attempt_id: &str, pasted: &str) -> Result<(), ChatError> {
-        let query = pasted_query(pasted).ok_or_else(|| {
-            login_error(
-                "login_paste_invalid",
-                "paste the whole address from the browser bar; it starts with http://127.0.0.1",
-            )
-        })?;
-        accept(&self.login.attempts, attempt_id, &parse_query(&query), true)
     }
 
     async fn poll(&self, attempt_id: &str) -> LoginState {
@@ -461,24 +416,39 @@ impl Loginer for CommandcodeProvider {
     }
 }
 
-/// Serves the loopback callback until one request finishes the attempt or it expires.
-/// Requests with another state or path are answered and ignored; nothing is logged.
+/// Serves the loopback callback until the attempt expires. A POST form with the right state
+/// records the one result; every other request is answered and ignored. Once the attempt has
+/// its result, repeat submits are answered for [`RESULT_GRACE`] and then the port is closed.
+/// Nothing is logged.
 async fn serve_callback(listener: TcpListener, attempts: Attempts, id: String, deadline: Instant) {
     let deadline = tokio::time::Instant::from_std(deadline);
+    let mut close_at = deadline;
     loop {
-        let Ok(Ok((mut stream, _))) = tokio::time::timeout_at(deadline, listener.accept()).await
+        let Ok(Ok((mut stream, _))) = tokio::time::timeout_at(close_at, listener.accept()).await
         else {
             return;
         };
-        let Some((path, query)) = read_request(&mut stream).await else {
-            respond(&mut stream, 400, "Bad request").await;
-            continue;
+        let request = match read_request(&mut stream).await {
+            Ok(request) => request,
+            Err(failure) => {
+                respond(&mut stream, failure.status, failure.message).await;
+                continue;
+            }
         };
-        if path != "/callback" {
+        if request.path != "/callback" {
             respond(&mut stream, 404, "Not found").await;
             continue;
         }
-        match accept(&attempts, &id, &parse_query(&query), false) {
+        if request.method != "POST" {
+            respond(&mut stream, 405, "Method not allowed").await;
+            continue;
+        }
+        if !is_form(&request.content_type) {
+            respond(&mut stream, 415, "Unsupported media type").await;
+            continue;
+        }
+        let form = String::from_utf8_lossy(&request.body);
+        match accept(&attempts, &id, &parse_query(&form)) {
             Ok(()) => {
                 let denied = lock(&attempts)
                     .get(&id)
@@ -489,7 +459,9 @@ async fn serve_callback(listener: TcpListener, attempts: Attempts, id: String, d
                     "Signed in to Command Code. You can close this window."
                 };
                 respond(&mut stream, 200, message).await;
-                return;
+                // Answer a repeat submit with 410 for a short grace (it can never replace the
+                // one result), then close the port rather than wait for the attempt to expire.
+                close_at = close_at.min(tokio::time::Instant::now() + RESULT_GRACE);
             }
             Err(error) if error.code.as_deref() == Some("login_state_mismatch") => {
                 respond(
@@ -499,10 +471,13 @@ async fn serve_callback(listener: TcpListener, attempts: Attempts, id: String, d
                 )
                 .await;
             }
+            Err(error) if error.code.as_deref() == Some("login_finished") => {
+                respond(&mut stream, 410, "This sign-in already ended.").await;
+            }
             Err(error)
                 if matches!(
                     error.code.as_deref(),
-                    Some("login_finished" | "login_timeout" | "login_not_found")
+                    Some("login_timeout" | "login_not_found")
                 ) =>
             {
                 respond(&mut stream, 410, "This sign-in already ended.").await;
@@ -515,39 +490,134 @@ async fn serve_callback(listener: TcpListener, attempts: Attempts, id: String, d
     }
 }
 
-async fn read_request(stream: &mut TcpStream) -> Option<(String, String)> {
+struct CallbackRequest {
+    method: String,
+    path: String,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+struct ReadFailure {
+    status: u16,
+    message: &'static str,
+}
+
+fn bad_request() -> ReadFailure {
+    ReadFailure {
+        status: 400,
+        message: "Bad request",
+    }
+}
+
+fn too_large() -> ReadFailure {
+    ReadFailure {
+        status: 413,
+        message: "Payload too large",
+    }
+}
+
+/// Reads one HTTP request within [`REQUEST_TIMEOUT`], capping the body at [`MAX_BODY_BYTES`].
+async fn read_request(stream: &mut TcpStream) -> Result<CallbackRequest, ReadFailure> {
+    match tokio::time::timeout(REQUEST_TIMEOUT, read_http(stream)).await {
+        Ok(result) => result,
+        Err(_) => Err(ReadFailure {
+            status: 408,
+            message: "Request timed out",
+        }),
+    }
+}
+
+async fn read_http(stream: &mut TcpStream) -> Result<CallbackRequest, ReadFailure> {
     let mut buffer = Vec::new();
-    let mut chunk = [0u8; 1024];
-    loop {
-        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
-            .await
-            .ok()?
-            .ok()?;
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position;
+        }
+        if buffer.len() > MAX_HEADER_BYTES {
+            return Err(bad_request());
+        }
+        let read = stream.read(&mut chunk).await.map_err(|_| bad_request())?;
+        if read == 0 {
+            return Err(bad_request());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().ok_or_else(bad_request)?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or_else(bad_request)?.to_string();
+    let target = parts.next().ok_or_else(bad_request)?;
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    let mut content_type = None;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-type") {
+            content_type = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let length = value.parse::<u64>().map_err(|_| bad_request())?;
+            if length > MAX_BODY_BYTES as u64 {
+                return Err(too_large());
+            }
+            content_length = Some(length as usize);
+        }
+    }
+    let mut body = buffer[header_end + 4..].to_vec();
+    if body.len() > MAX_BODY_BYTES {
+        return Err(too_large());
+    }
+    let expected = content_length.unwrap_or(body.len());
+    while body.len() < expected {
+        let read = stream.read(&mut chunk).await.map_err(|_| bad_request())?;
         if read == 0 {
             break;
         }
-        buffer.extend_from_slice(&chunk[..read]);
-        if buffer.windows(4).any(|window| window == b"\r\n\r\n") || buffer.len() > 16 * 1024 {
-            break;
+        body.extend_from_slice(&chunk[..read]);
+        if body.len() > MAX_BODY_BYTES {
+            return Err(too_large());
         }
     }
-    let request = String::from_utf8_lossy(&buffer);
-    let line = request.lines().next()?;
-    let mut parts = line.split_whitespace();
-    let method = parts.next()?;
-    if method != "GET" {
-        return None;
-    }
-    let target = parts.next()?;
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    Some((path.to_string(), query.to_string()))
+    body.truncate(expected);
+    Ok(CallbackRequest {
+        method,
+        path: path.to_string(),
+        content_type,
+        body,
+    })
+}
+
+fn is_form(content_type: &Option<String>) -> bool {
+    content_type
+        .as_deref()
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| {
+            media
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
 }
 
 async fn respond(stream: &mut TcpStream, status: u16, message: &str) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        410 => "Gone",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        _ => "Error",
+    };
     let body =
         format!("<!doctype html><meta charset=\"utf-8\"><title>OneBridge</title><p>{message}</p>");
     let response = format!(
-        "HTTP/1.1 {status} OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes()).await;
@@ -559,17 +629,6 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-
-    #[test]
-    fn pasted_addresses_and_bare_queries_parse() {
-        let query =
-            pasted_query("http://127.0.0.1:5959/callback?state=s&apiKey=user_x#frag").unwrap();
-        let params = parse_query(&query);
-        assert_eq!(params["state"], "s");
-        assert_eq!(params["apiKey"], "user_x");
-        assert!(pasted_query("state=s&apiKey=user_x").is_some());
-        assert!(pasted_query("hello").is_none());
-    }
 
     #[test]
     fn an_escape_at_the_very_end_of_a_value_is_decoded() {

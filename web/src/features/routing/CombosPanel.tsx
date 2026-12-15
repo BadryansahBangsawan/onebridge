@@ -3,7 +3,7 @@ import { ArrowRight, GitBranch, ListOrdered, Play, Plus, Repeat, Trash2 } from "
 import { Fragment, useEffect, useState } from "react";
 import { api } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
-import { exact, formatPercent } from "../../lib/observe";
+import { exact, formatPercent, successTone } from "../../lib/observe";
 import { combosQuery, modelsQuery } from "../../lib/queries";
 import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
@@ -169,7 +169,9 @@ export function CombosPanel({
                       </span>
                     )}
                     {stats?.success_rate != null && (
-                      <span className="text-xs font-semibold text-ok sm:hidden num">
+                      <span
+                        className={`text-xs font-semibold sm:hidden num ${successTone(stats.success_rate)}`}
+                      >
                         {formatPercent(stats.success_rate)}
                       </span>
                     )}
@@ -330,6 +332,7 @@ export function CombosPanel({
                 initial={modalEditor === "new" ? null : modalEditor}
                 models={models.data ?? []}
                 supportsStepOver={supportsStepOver}
+                existingNames={list.map((c) => c.name)}
                 showHeader={false}
                 onSaved={() => setModalEditor(null)}
                 onCancel={() => setModalEditor(null)}

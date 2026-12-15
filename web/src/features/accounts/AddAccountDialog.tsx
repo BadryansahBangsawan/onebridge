@@ -33,6 +33,7 @@ import { Dialog } from "../../ui/Dialog";
 import { Field, TextArea, TextInput } from "../../ui/Fields";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 import { errorText } from "../../ui/States";
+import { useDiscardGuard } from "../../ui/useDiscardGuard";
 import { useCopy } from "../shell/clipboard";
 import { useShell } from "../shell/ShellContext";
 import { antigravityPasteError, commandcodeKeyError, geminiPasteError, normalizeGeminiPaste } from "./paste";
@@ -207,6 +208,16 @@ export function AddAccountDialog({
   const [keyBlurred, setKeyBlurred] = useState(false);
   const [session, setSession] = useState<LoginStart | null>(null);
   const [loginNotice, setLoginNotice] = useState<LoginNotice | null>(null);
+  const dirty =
+    name !== (reloginAccount?.name ?? "") ||
+    group !== (reloginAccount?.group ?? "") ||
+    label !== (reloginAccount?.label ?? "") ||
+    secret !== "" ||
+    paste !== "" ||
+    proxy !== "" ||
+    priority !== (reloginAccount?.priority ?? 0) ||
+    targetPeer !== "";
+  const { guard, dialog } = useDiscardGuard(dirty);
 
   const prevOpen = useRef(false);
   const keyInputRef = useRef<HTMLInputElement>(null);
@@ -347,6 +358,10 @@ export function AddAccountDialog({
     finishAndClose();
   }
 
+  function requestClose() {
+    guard(close);
+  }
+
   const choice = allChoices.find((c) => c.id === provider) ?? DEFAULT_CHOICE;
   const isGoogle = selectedKind === "gemini" || selectedKind === "antigravity";
   const isFlow = selectedKind === "freepi";
@@ -472,7 +487,11 @@ export function AddAccountDialog({
 
   const formFooter = session ? undefined : (
     <>
-      <Button variant="secondary" onClick={close} className="h-10 rounded-[12px] bg-panel-2 px-4 text-sm">
+      <Button
+        variant="secondary"
+        onClick={requestClose}
+        className="h-10 rounded-[12px] bg-panel-2 px-4 text-sm"
+      >
         Cancel
       </Button>
       <Button
@@ -509,467 +528,482 @@ export function AddAccountDialog({
   );
 
   return (
-    <Dialog
-      open={open}
-      onClose={close}
-      title={reloginAccount ? (reloginIsLoginFlow ? "Log in again" : "Update API key") : "Add account"}
-      headerExtra={headerHostPill}
-      subtitle={
-        reloginAccount
-          ? reloginIsLoginFlow
-            ? `Replace the credentials for ${accountTitle(reloginAccount)} (${accountSecondary(reloginAccount)}).`
-            : `Replace the API key for ${accountTitle(reloginAccount)}.`
-          : undefined
-      }
-      width={620}
-      footer={formFooter}
-    >
-      {session ? (
-        <div className="flex flex-col gap-4">
-          {!reloginAccount && (
-            <div className={`grid gap-2 ${gridCols}`} aria-hidden>
-              {builtinChoices.map((item) => {
-                const active = item.id === session.provider;
-                return (
-                  <div
-                    key={item.id}
-                    className={`flex h-[68px] flex-col items-center justify-center gap-1.5 rounded-[14px] border px-1.5 text-center ${
-                      active
-                        ? `${item.accentBorder} ${item.accentBg}`
-                        : "border-line bg-panel-2/60 opacity-50"
-                    }`}
-                  >
-                    <ProviderLogo kind={item.kind} name={item.label} profile={item.profile} size={28} />
-                    <span
-                      className={`max-w-full truncate text-[11px] ${active ? "font-semibold text-fg" : "text-fg-3"}`}
-                    >
-                      {item.label}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-          <SessionStep
-            start={session}
-            browserLogin={caps.browser_login}
-            targetHostName={hostNameFor(session.target_peer ?? (targetPeer || null))}
-            isPeerTarget={Boolean(session.target_peer ?? targetPeer)}
-            reloginLabel={reloginAccount ? accountTitle(reloginAccount) : null}
-            onEnd={(notice) => {
-              setSession(null);
-              setLoginNotice(notice);
-              if (notice.openProxy) setShowAdvanced(true);
-              startLogin.reset();
-            }}
-            onDone={(resolvedPeer) => {
-              const peerId = resolvedPeer ?? session.target_peer ?? (targetPeer || null);
-              invalidate();
-              onAdded?.({
-                provider: session.provider,
-                hostName: hostNameFor(peerId),
-                targetPeer: peerId,
-                reloginName: reloginAccount ? accountTitle(reloginAccount) : undefined,
-              });
-              finishAndClose();
-            }}
-            onInvalidate={invalidate}
-          />
-        </div>
-      ) : (
-        <form id="add-account-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
-          {reloginAccount ? (
-            <div className="flex items-center gap-3 rounded-[16px] border border-line-2 bg-panel-2 px-3.5 py-3">
-              <ProviderLogo
-                kind={reloginAccount.provider}
-                name={accountTitle(reloginAccount)}
-                profile={providers.data?.find((p) => p.id === reloginAccount.provider)?.profile}
-                size={32}
-              />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-[14px] font-semibold text-fg">{accountTitle(reloginAccount)}</p>
-                <p className="truncate text-xs text-fg-3">
-                  {kindLabel(reloginAccount.provider)} · {accountSecondary(reloginAccount)}
-                </p>
-              </div>
-            </div>
-          ) : (
-            <fieldset className={`m-0 grid border-0 p-0 gap-2 ${gridCols}`} aria-label="Provider">
-              {builtinChoices.map((item) => {
-                const active = item.id === provider;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => selectProvider(item.id)}
-                    className={`flex h-[74px] flex-col items-center justify-center gap-1.5 rounded-[16px] border px-1.5 text-center transition-colors ${
-                      active
-                        ? `${item.accentBorder} ${item.accentBg}`
-                        : "border-line-2 bg-panel-2 hover:border-line-3"
-                    }`}
-                  >
-                    <ProviderLogo kind={item.kind} name={item.label} profile={item.profile} size={30} />
-                    <span
-                      className={`max-w-full truncate text-[11.5px] tracking-[-0.01em] ${
-                        active ? "font-semibold text-fg" : "font-medium text-fg-2"
+    <>
+      <Dialog
+        open={open}
+        onClose={requestClose}
+        title={reloginAccount ? (reloginIsLoginFlow ? "Log in again" : "Update API key") : "Add account"}
+        headerExtra={headerHostPill}
+        subtitle={
+          reloginAccount
+            ? reloginIsLoginFlow
+              ? `Replace the credentials for ${accountTitle(reloginAccount)} (${accountSecondary(reloginAccount)}).`
+              : `Replace the API key for ${accountTitle(reloginAccount)}.`
+            : undefined
+        }
+        width={620}
+        footer={formFooter}
+      >
+        {session ? (
+          <div className="flex flex-col gap-4">
+            {!reloginAccount && (
+              <div className={`grid gap-2 ${gridCols}`} aria-hidden>
+                {builtinChoices.map((item) => {
+                  const active = item.id === session.provider;
+                  return (
+                    <div
+                      key={item.id}
+                      className={`flex h-[68px] flex-col items-center justify-center gap-1.5 rounded-[14px] border px-1.5 text-center ${
+                        active
+                          ? `${item.accentBorder} ${item.accentBg}`
+                          : "border-line bg-panel-2/60 opacity-50"
                       }`}
                     >
-                      {item.label}
-                    </span>
-                  </button>
-                );
-              })}
-            </fieldset>
-          )}
-
-          {!isRelogin && compatChoices.length > 0 && (
-            <fieldset
-              className="m-0 flex flex-wrap items-center gap-2 border-0 p-0"
-              aria-label="Custom providers"
-            >
-              <span className="text-xs font-medium text-fg-3">Custom:</span>
-              {compatChoices.map((item) => {
-                const active = item.id === provider;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => selectProvider(item.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-[10px] border px-2.5 py-1 text-xs font-medium transition-colors ${
-                      active
-                        ? "border-lime bg-olive-tint text-fg"
-                        : "border-line-2 bg-panel-2 text-fg-2 hover:border-line-3"
-                    }`}
-                  >
-                    <ProviderLogo kind={item.kind} name={item.label} profile={item.profile} size={18} />
-                    {item.label}
-                  </button>
-                );
-              })}
-            </fieldset>
-          )}
-
-          {selectedPeer && (
-            <p className="rounded-xl border border-line-2 bg-panel-2/70 px-3.5 py-2 text-xs text-fg-2">
-              {selectedPeer.status === "down"
-                ? `${selectedPeer.name} was unreachable on the last check. Sign-in still runs here and forwards credentials to ${selectedPeer.name}.`
-                : `Sign-in runs on ${localHostName} and forwards sealed credentials straight to ${selectedPeer.name} without saving them locally.`}
-            </p>
-          )}
-
-          {isGoogle && (
-            <fieldset className="m-0 flex flex-col gap-2.5 border-0 p-0" aria-label="Sign-in method">
-              <MethodCard
-                selected={method === "browser"}
-                disabled={!canBrowser}
-                onSelect={() => selectMethod("browser")}
-                accentBorder={choice.accentBorder}
-                accentBg={choice.accentBg}
-                accentIcon={choice.accentIcon}
-                accentRadio={choice.accentRadio}
-                icon={<AppWindow size={18} />}
-                title={remoteGoogle ? "Login with Google" : "Login with Google (Isolated Chrome)"}
-                badge={canBrowser ? "Recommended" : "Host only"}
-                badgeTone={canBrowser ? "ok" : "muted"}
-                description={
-                  remoteGoogle
-                    ? "Sign in on Google's page in a new tab, then paste the address it ends on. Works from any browser."
-                    : caps.browser_login
-                      ? selectedPeer
-                        ? `Opens clean Chrome on ${localHostName}, captures credentials, forwards sealed to ${selectedPeer.name}.`
-                        : "Opens a clean browser window and saves the session once you sign in."
-                      : `Available locally on a host with browser login, or run "onebridge login ${provider} --peer ${caps.host_name || "host"}" from your Mac.`
-                }
-              />
-              <MethodCard
-                selected={method === "paste"}
-                onSelect={() => selectMethod("paste")}
-                accentBorder={choice.accentBorder}
-                accentBg={choice.accentBg}
-                accentIcon={choice.accentIcon}
-                accentRadio={choice.accentRadio}
-                icon={<Cookie size={18} />}
-                title={provider === "gemini" ? "Paste cookies manually" : "Paste refresh-token JSON"}
-                badge={!canBrowser ? "Recommended" : undefined}
-                description={
-                  provider === "gemini"
-                    ? "Fallback from an Incognito window. Close the tab without signing out."
-                    : "JSON containing refresh_token from Antigravity login."
-                }
-              />
-            </fieldset>
-          )}
-
-          {isFlow && (
-            <fieldset className="m-0 flex flex-col gap-2 border-0 p-0" aria-label="Sign-in method">
-              <MethodCard
-                selected
-                onSelect={() => selectMethod("login")}
-                accentBorder={choice.accentBorder}
-                accentBg={choice.accentBg}
-                accentIcon={choice.accentIcon}
-                accentRadio={choice.accentRadio}
-                icon={provider === "freepi" ? <ExternalLink size={18} /> : <FileCode2 size={18} />}
-                title={provider === "freepi" ? "Sign in with GitHub" : "Device code sign-in"}
-                badge="Recommended"
-                description={
-                  provider === "freepi"
-                    ? "OneBridge gives you a sign-in link and confirmation code, then waits for completion."
-                    : "Open the verification link and approve the short code in your browser."
-                }
-              />
-              {provider === "freepi" && (
-                <p className="px-1 text-xs text-fg-3">
-                  FreePi&apos;s Terms apply to each connected account; multi-account use can trigger upstream
-                  review.
-                </p>
-              )}
-            </fieldset>
-          )}
-
-          {isCommandCodeWithLogin && (
-            <fieldset className="m-0 flex flex-col gap-2.5 border-0 p-0" aria-label="Sign-in method">
-              <MethodCard
-                selected={method === "login"}
-                onSelect={() => selectMethod("login")}
-                accentBorder={choice.accentBorder}
-                accentBg={choice.accentBg}
-                accentIcon={choice.accentIcon}
-                accentRadio={choice.accentRadio}
-                icon={<ExternalLink size={18} />}
-                title="Login with Command Code"
-                badge="Recommended"
-                description={
-                  caps.browser_login
-                    ? "Sign in on commandcode.ai in your browser. If an account for the same user already exists, its key is replaced."
-                    : "Sign in on commandcode.ai in any browser, then paste the address it lands on."
-                }
-              />
-              <MethodCard
-                selected={method === "apikey"}
-                onSelect={() => selectMethod("apikey")}
-                accentBorder={choice.accentBorder}
-                accentBg={choice.accentBg}
-                accentIcon={choice.accentIcon}
-                accentRadio={choice.accentRadio}
-                icon={<KeyRound size={18} />}
-                title="API key"
-                description="Keys start with user_. Paste one from commandcode.ai."
-              />
-            </fieldset>
-          )}
-
-          {isKey && (
-            <fieldset className="m-0 flex flex-col gap-2 border-0 p-0" aria-label="Sign-in method">
-              <MethodCard
-                selected
-                onSelect={() => selectMethod("apikey")}
-                accentBorder={choice.accentBorder}
-                accentBg={choice.accentBg}
-                accentIcon={choice.accentIcon}
-                accentRadio={choice.accentRadio}
-                icon={<KeyRound size={18} />}
-                title="API key"
-                badge="Recommended"
-                description={
-                  selectedKind === "commandcode"
-                    ? "Keys start with user_. Paste one from commandcode.ai."
-                    : `Paste an API key for ${choice.label}. Checked once before saving.`
-                }
-              />
-            </fieldset>
-          )}
-
-          {method === "apikey" && (
-            <Field label="API key" error={keyError ?? undefined}>
-              {(ids) => (
-                <div className="relative">
-                  <TextInput
-                    ref={keyInputRef}
-                    {...ids}
-                    type={showKey ? "text" : "password"}
-                    value={secret}
-                    onChange={(e) => setSecret(e.target.value)}
-                    onBlur={() => {
-                      if (secret.trim()) setKeyBlurred(true);
-                    }}
-                    className="pr-11 num"
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder={selectedKind === "commandcode" ? "user_…" : "sk-…"}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowKey((s) => !s)}
-                    aria-label={showKey ? "Hide API key" : "Show API key"}
-                    aria-pressed={showKey}
-                    className="absolute top-1/2 right-1.5 grid size-7 -translate-y-1/2 place-items-center rounded-lg text-fg-3 hover:text-fg"
-                  >
-                    {showKey ? <EyeOff size={15} /> : <Eye size={15} />}
-                  </button>
-                </div>
-              )}
-            </Field>
-          )}
-
-          {method === "paste" && (
-            <Field
-              label={provider === "gemini" ? "Cookies" : "Refresh-token JSON"}
-              error={pasteError ?? undefined}
-            >
-              {(ids) => (
-                <TextArea
-                  ref={pasteInputRef}
-                  {...ids}
-                  value={paste}
-                  onChange={(e) => setPaste(e.target.value)}
-                  rows={4}
-                  placeholder={
-                    provider === "gemini"
-                      ? "SID=…; SAPISID=…; __Secure-1PSID=…; OSID=…"
-                      : '{"refresh_token":"1//…","email":"…"}'
-                  }
-                  className="text-xs num"
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              )}
-            </Field>
-          )}
-
-          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-            <Field
-              label={method === "browser" || method === "login" ? "Account name (optional)" : "Account name"}
-              error={nameError ?? undefined}
-            >
-              {(ids) => (
-                <TextInput
-                  ref={nameInputRef}
-                  {...ids}
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder={provider === "commandcode" ? "cc1" : "acc10"}
-                  autoComplete="off"
-                />
-              )}
-            </Field>
-            <Field label="Group">
-              {(ids) => (
-                <TextInput
-                  {...ids}
-                  value={group}
-                  onChange={(e) => setGroup(e.target.value)}
-                  placeholder={provider === "commandcode" ? "go" : "pro"}
-                  autoComplete="off"
-                />
-              )}
-            </Field>
-          </div>
-
-          <div className="flex flex-col gap-3">
-            <button
-              type="button"
-              aria-expanded={showAdvanced}
-              onClick={() => setShowAdvanced((v) => !v)}
-              className="inline-flex w-fit items-center gap-1.5 text-[12.5px] font-medium text-fg-3 transition-colors hover:text-fg"
-            >
-              {showAdvanced ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-              Proxy and per-account egress (optional)
-            </button>
-            {showAdvanced && (
-              <div
-                className={`grid gap-3 rounded-[14px] border border-line-2 bg-panel-2/60 p-3.5 ${
-                  method === "paste" || method === "apikey" ? "sm:grid-cols-3" : ""
-                }`}
-              >
-                {(method === "paste" || method === "apikey") && (
-                  <>
-                    <Field label="Label">
-                      {(ids) => (
-                        <TextInput {...ids} value={label} onChange={(e) => setLabel(e.target.value)} />
-                      )}
-                    </Field>
-                    <Field label="Priority">
-                      {(ids) => (
-                        <TextInput
-                          {...ids}
-                          type="number"
-                          min={0}
-                          max={10}
-                          value={priority}
-                          onChange={(e) => setPriority(Math.max(0, Math.min(10, Number(e.target.value))))}
-                          className="num"
-                        />
-                      )}
-                    </Field>
-                  </>
-                )}
-                <Field label="Proxy URL">
-                  {(ids) => (
-                    <TextInput
-                      {...ids}
-                      value={proxy}
-                      onChange={(e) => setProxy(e.target.value)}
-                      placeholder="socks5://127.0.0.1:1080"
-                      spellCheck={false}
-                    />
-                  )}
-                </Field>
+                      <ProviderLogo kind={item.kind} name={item.label} profile={item.profile} size={28} />
+                      <span
+                        className={`max-w-full truncate text-[11px] ${active ? "font-semibold text-fg" : "text-fg-3"}`}
+                      >
+                        {item.label}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             )}
+            <SessionStep
+              start={session}
+              targetHostName={hostNameFor(session.target_peer ?? (targetPeer || null))}
+              isPeerTarget={Boolean(session.target_peer ?? targetPeer)}
+              reloginLabel={reloginAccount ? accountTitle(reloginAccount) : null}
+              onEnd={(notice) => {
+                setSession(null);
+                setLoginNotice(notice);
+                if (notice.openProxy) setShowAdvanced(true);
+                startLogin.reset();
+              }}
+              onDone={(resolvedPeer) => {
+                const peerId = resolvedPeer ?? session.target_peer ?? (targetPeer || null);
+                invalidate();
+                onAdded?.({
+                  provider: session.provider,
+                  hostName: hostNameFor(peerId),
+                  targetPeer: peerId,
+                  reloginName: reloginAccount ? accountTitle(reloginAccount) : undefined,
+                });
+                finishAndClose();
+              }}
+              onInvalidate={invalidate}
+            />
           </div>
+        ) : (
+          <form id="add-account-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
+            {reloginAccount ? (
+              <div className="flex items-center gap-3 rounded-[16px] border border-line-2 bg-panel-2 px-3.5 py-3">
+                <ProviderLogo
+                  kind={reloginAccount.provider}
+                  name={accountTitle(reloginAccount)}
+                  profile={providers.data?.find((p) => p.id === reloginAccount.provider)?.profile}
+                  size={32}
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-[14px] font-semibold text-fg">{accountTitle(reloginAccount)}</p>
+                  <p className="truncate text-xs text-fg-3">
+                    {kindLabel(reloginAccount.provider)} · {accountSecondary(reloginAccount)}
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <fieldset className={`m-0 grid border-0 p-0 gap-2 ${gridCols}`} aria-label="Provider">
+                {builtinChoices.map((item) => {
+                  const active = item.id === provider;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => selectProvider(item.id)}
+                      className={`flex h-[74px] flex-col items-center justify-center gap-1.5 rounded-[16px] border px-1.5 text-center transition-colors ${
+                        active
+                          ? `${item.accentBorder} ${item.accentBg}`
+                          : "border-line-2 bg-panel-2 hover:border-line-3"
+                      }`}
+                    >
+                      <ProviderLogo kind={item.kind} name={item.label} profile={item.profile} size={30} />
+                      <span
+                        className={`max-w-full truncate text-[11.5px] tracking-[-0.01em] ${
+                          active ? "font-semibold text-fg" : "font-medium text-fg-2"
+                        }`}
+                      >
+                        {item.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </fieldset>
+            )}
 
-          {loginNotice && (
-            <div
-              role={loginNotice.state === "cancelled" ? "status" : "alert"}
-              className={`rounded-xl px-3.5 py-2.5 text-[13px] ${
-                loginNotice.state === "cancelled"
-                  ? "border border-line-2 bg-panel-2 text-fg-2"
-                  : "bg-bad/10 text-bad"
-              }`}
-            >
-              <p className="font-semibold">{loginNotice.title}</p>
-              <p className="mt-0.5 text-xs opacity-90">{loginNotice.detail}</p>
-              {isCommandCodeWithLogin && loginNotice.state !== "cancelled" && (
-                <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => {
-                      setLoginNotice(null);
-                      setMethod("login");
-                      void launchFlow();
-                    }}
-                    disabled={busy}
-                  >
-                    Try again
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      setLoginNotice(null);
-                      setMethod("apikey");
-                      requestAnimationFrame(() => keyInputRef.current?.focus());
-                    }}
-                  >
-                    Paste API key instead
-                  </Button>
+            {!isRelogin && compatChoices.length > 0 && (
+              <fieldset
+                className="m-0 flex flex-wrap items-center gap-2 border-0 p-0"
+                aria-label="Custom providers"
+              >
+                <span className="text-xs font-medium text-fg-3">Custom:</span>
+                {compatChoices.map((item) => {
+                  const active = item.id === provider;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => selectProvider(item.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-[10px] border px-2.5 py-1 text-xs font-medium transition-colors ${
+                        active
+                          ? "border-lime bg-olive-tint text-fg"
+                          : "border-line-2 bg-panel-2 text-fg-2 hover:border-line-3"
+                      }`}
+                    >
+                      <ProviderLogo kind={item.kind} name={item.label} profile={item.profile} size={18} />
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </fieldset>
+            )}
+
+            {selectedPeer && (
+              <p className="rounded-xl border border-line-2 bg-panel-2/70 px-3.5 py-2 text-xs text-fg-2">
+                {selectedPeer.status === "down"
+                  ? `${selectedPeer.name} was unreachable on the last check. Sign-in still runs here and forwards credentials to ${selectedPeer.name}.`
+                  : `Sign-in runs on ${localHostName} and forwards sealed credentials straight to ${selectedPeer.name} without saving them locally.`}
+              </p>
+            )}
+
+            {isGoogle && (
+              <fieldset className="m-0 flex flex-col gap-2.5 border-0 p-0" aria-label="Sign-in method">
+                <MethodCard
+                  selected={method === "browser"}
+                  disabled={!canBrowser}
+                  onSelect={() => selectMethod("browser")}
+                  accentBorder={choice.accentBorder}
+                  accentBg={choice.accentBg}
+                  accentIcon={choice.accentIcon}
+                  accentRadio={choice.accentRadio}
+                  icon={<AppWindow size={18} />}
+                  title={remoteGoogle ? "Login with Google" : "Login with Google (Isolated Chrome)"}
+                  badge={canBrowser ? "Recommended" : "Host only"}
+                  badgeTone={canBrowser ? "ok" : "muted"}
+                  description={
+                    remoteGoogle
+                      ? "Sign in on Google's page in a new tab, then paste the address it ends on. Works from any browser."
+                      : caps.browser_login
+                        ? selectedPeer
+                          ? `Opens clean Chrome on ${localHostName}, captures credentials, forwards sealed to ${selectedPeer.name}.`
+                          : "Opens a clean browser window and saves the session once you sign in."
+                        : `Available locally on a host with browser login, or run "onebridge login ${provider} --peer ${caps.host_name || "host"}" from your Mac.`
+                  }
+                />
+                <MethodCard
+                  selected={method === "paste"}
+                  onSelect={() => selectMethod("paste")}
+                  accentBorder={choice.accentBorder}
+                  accentBg={choice.accentBg}
+                  accentIcon={choice.accentIcon}
+                  accentRadio={choice.accentRadio}
+                  icon={<Cookie size={18} />}
+                  title={provider === "gemini" ? "Paste cookies manually" : "Paste refresh-token JSON"}
+                  badge={!canBrowser ? "Recommended" : undefined}
+                  description={
+                    provider === "gemini"
+                      ? "Fallback from an Incognito window. Close the tab without signing out."
+                      : "JSON containing refresh_token from Antigravity login."
+                  }
+                />
+              </fieldset>
+            )}
+
+            {isFlow && (
+              <fieldset className="m-0 flex flex-col gap-2 border-0 p-0" aria-label="Sign-in method">
+                <MethodCard
+                  selected
+                  onSelect={() => selectMethod("login")}
+                  accentBorder={choice.accentBorder}
+                  accentBg={choice.accentBg}
+                  accentIcon={choice.accentIcon}
+                  accentRadio={choice.accentRadio}
+                  icon={provider === "freepi" ? <ExternalLink size={18} /> : <FileCode2 size={18} />}
+                  title={provider === "freepi" ? "Sign in with GitHub" : "Device code sign-in"}
+                  badge="Recommended"
+                  description={
+                    provider === "freepi"
+                      ? "OneBridge gives you a sign-in link and confirmation code, then waits for completion."
+                      : "Open the verification link and approve the short code in your browser."
+                  }
+                />
+                {provider === "freepi" && (
+                  <p className="px-1 text-xs text-fg-3">
+                    FreePi&apos;s Terms apply to each connected account; multi-account use can trigger
+                    upstream review.
+                  </p>
+                )}
+              </fieldset>
+            )}
+
+            {isCommandCodeWithLogin && (
+              <fieldset className="m-0 flex flex-col gap-2.5 border-0 p-0" aria-label="Sign-in method">
+                <MethodCard
+                  selected={method === "login"}
+                  onSelect={() => selectMethod("login")}
+                  accentBorder={choice.accentBorder}
+                  accentBg={choice.accentBg}
+                  accentIcon={choice.accentIcon}
+                  accentRadio={choice.accentRadio}
+                  icon={<ExternalLink size={18} />}
+                  title="Login with Command Code"
+                  badge="Recommended"
+                  description="Sign in on commandcode.ai in your browser. If an account for the same user already exists, its key is replaced."
+                />
+                <MethodCard
+                  selected={method === "apikey"}
+                  onSelect={() => selectMethod("apikey")}
+                  accentBorder={choice.accentBorder}
+                  accentBg={choice.accentBg}
+                  accentIcon={choice.accentIcon}
+                  accentRadio={choice.accentRadio}
+                  icon={<KeyRound size={18} />}
+                  title="API key"
+                  description="Keys start with user_. Paste one from commandcode.ai."
+                />
+              </fieldset>
+            )}
+
+            {isKey && (
+              <fieldset className="m-0 flex flex-col gap-2 border-0 p-0" aria-label="Sign-in method">
+                <MethodCard
+                  selected
+                  onSelect={() => selectMethod("apikey")}
+                  accentBorder={choice.accentBorder}
+                  accentBg={choice.accentBg}
+                  accentIcon={choice.accentIcon}
+                  accentRadio={choice.accentRadio}
+                  icon={<KeyRound size={18} />}
+                  title="API key"
+                  badge="Recommended"
+                  description={
+                    selectedKind === "commandcode"
+                      ? "Keys start with user_. Paste one from commandcode.ai."
+                      : `Paste an API key for ${choice.label}. Checked once before saving.`
+                  }
+                />
+              </fieldset>
+            )}
+
+            {method === "apikey" && (
+              <Field label="API key" error={keyError ?? undefined}>
+                {(ids) => (
+                  <div className="relative">
+                    <TextInput
+                      ref={keyInputRef}
+                      {...ids}
+                      type={showKey ? "text" : "password"}
+                      value={secret}
+                      onChange={(e) => setSecret(e.target.value)}
+                      onBlur={() => {
+                        if (secret.trim()) setKeyBlurred(true);
+                      }}
+                      className="pr-11 num"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder={selectedKind === "commandcode" ? "user_…" : "sk-…"}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowKey((s) => !s)}
+                      aria-label={showKey ? "Hide API key" : "Show API key"}
+                      aria-pressed={showKey}
+                      className="absolute top-1/2 right-1.5 grid size-7 -translate-y-1/2 place-items-center rounded-lg text-fg-3 hover:text-fg"
+                    >
+                      {showKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                    </button>
+                  </div>
+                )}
+              </Field>
+            )}
+
+            {method === "apikey" && selectedKind === "commandcode" && (
+              <p className="px-1 text-xs leading-relaxed text-fg-3">
+                The Go plan works only inside Command Code. Use a key from GOAT or above.{" "}
+                <a
+                  href="https://commandcode.ai/settings/keys"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-medium text-lime hover:underline"
+                >
+                  Create an API key
+                  <ExternalLink size={12} />
+                </a>
+              </p>
+            )}
+
+            {method === "paste" && (
+              <Field
+                label={provider === "gemini" ? "Cookies" : "Refresh-token JSON"}
+                error={pasteError ?? undefined}
+              >
+                {(ids) => (
+                  <TextArea
+                    ref={pasteInputRef}
+                    {...ids}
+                    value={paste}
+                    onChange={(e) => setPaste(e.target.value)}
+                    rows={4}
+                    placeholder={
+                      provider === "gemini"
+                        ? "SID=…; SAPISID=…; __Secure-1PSID=…; OSID=…"
+                        : '{"refresh_token":"1//…","email":"…"}'
+                    }
+                    className="text-xs num"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                )}
+              </Field>
+            )}
+
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+              <Field
+                label={
+                  method === "browser" || method === "login" ? "Account name (optional)" : "Account name"
+                }
+                error={nameError ?? undefined}
+              >
+                {(ids) => (
+                  <TextInput
+                    ref={nameInputRef}
+                    {...ids}
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder={provider === "commandcode" ? "cc1" : "acc10"}
+                    autoComplete="off"
+                  />
+                )}
+              </Field>
+              <Field label="Group">
+                {(ids) => (
+                  <TextInput
+                    {...ids}
+                    value={group}
+                    onChange={(e) => setGroup(e.target.value)}
+                    placeholder={provider === "commandcode" ? "go" : "pro"}
+                    autoComplete="off"
+                  />
+                )}
+              </Field>
+            </div>
+
+            <div className="flex flex-col gap-3">
+              <button
+                type="button"
+                aria-expanded={showAdvanced}
+                onClick={() => setShowAdvanced((v) => !v)}
+                className="inline-flex w-fit items-center gap-1.5 text-[12.5px] font-medium text-fg-3 transition-colors hover:text-fg"
+              >
+                {showAdvanced ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                Proxy and per-account egress (optional)
+              </button>
+              {showAdvanced && (
+                <div
+                  className={`grid gap-3 rounded-[14px] border border-line-2 bg-panel-2/60 p-3.5 ${
+                    method === "paste" || method === "apikey" ? "sm:grid-cols-3" : ""
+                  }`}
+                >
+                  {(method === "paste" || method === "apikey") && (
+                    <>
+                      <Field label="Label">
+                        {(ids) => (
+                          <TextInput {...ids} value={label} onChange={(e) => setLabel(e.target.value)} />
+                        )}
+                      </Field>
+                      <Field label="Priority">
+                        {(ids) => (
+                          <TextInput
+                            {...ids}
+                            type="number"
+                            min={0}
+                            max={10}
+                            value={priority}
+                            onChange={(e) => setPriority(Math.max(0, Math.min(10, Number(e.target.value))))}
+                            className="num"
+                          />
+                        )}
+                      </Field>
+                    </>
+                  )}
+                  <Field label="Proxy URL">
+                    {(ids) => (
+                      <TextInput
+                        {...ids}
+                        value={proxy}
+                        onChange={(e) => setProxy(e.target.value)}
+                        placeholder="socks5://127.0.0.1:1080"
+                        spellCheck={false}
+                      />
+                    )}
+                  </Field>
                 </div>
               )}
             </div>
-          )}
 
-          {(startLogin.isError || createAccount.isError) && (
-            <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-              {errorText(startLogin.error ?? createAccount.error)}
-            </p>
-          )}
-        </form>
-      )}
-    </Dialog>
+            {loginNotice && (
+              <div
+                role={loginNotice.state === "cancelled" ? "status" : "alert"}
+                className={`rounded-xl px-3.5 py-2.5 text-[13px] ${
+                  loginNotice.state === "cancelled"
+                    ? "border border-line-2 bg-panel-2 text-fg-2"
+                    : "bg-bad/10 text-bad"
+                }`}
+              >
+                <p className="font-semibold">{loginNotice.title}</p>
+                <p className="mt-0.5 text-xs opacity-90">{loginNotice.detail}</p>
+                {isCommandCodeWithLogin && loginNotice.state !== "cancelled" && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        setLoginNotice(null);
+                        setMethod("login");
+                        void launchFlow();
+                      }}
+                      disabled={busy}
+                    >
+                      Try again
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        setLoginNotice(null);
+                        setMethod("apikey");
+                        requestAnimationFrame(() => keyInputRef.current?.focus());
+                      }}
+                    >
+                      Paste API key instead
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {(startLogin.isError || createAccount.isError) && (
+              <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+                {errorText(startLogin.error ?? createAccount.error)}
+              </p>
+            )}
+          </form>
+        )}
+      </Dialog>
+      {dialog}
+    </>
   );
 }
 
@@ -1093,6 +1127,9 @@ function formatRedirectError(err: unknown): string {
     ) {
       return "Sign-in was denied. Start again if you want to try once more.";
     }
+    if (code === "plan_not_supported") {
+      return "This Command Code plan works only inside Command Code. OneBridge needs the GOAT plan or above.";
+    }
     if (code === "credential_rejected") {
       return "Command Code rejected that API key. Try signing in again or paste an API key instead.";
     }
@@ -1114,7 +1151,6 @@ function formatRedirectError(err: unknown): string {
 
 function SessionStep({
   start,
-  browserLogin,
   targetHostName,
   isPeerTarget,
   reloginLabel,
@@ -1123,7 +1159,6 @@ function SessionStep({
   onInvalidate,
 }: {
   start: LoginStart;
-  browserLogin: boolean;
   targetHostName: string;
   isPeerTarget: boolean;
   reloginLabel: string | null;
@@ -1182,23 +1217,25 @@ function SessionStep({
               ? "Different account signed in"
               : errCode === "state_mismatch"
                 ? "Sign-in link is from an older attempt"
-                : errCode === "login_denied" || errCode === "denied" || errCode === "access_denied"
-                  ? "Sign-in was denied"
-                  : errCode === "login_expired"
-                    ? "This attempt expired"
-                    : errCode === "login_finished"
-                      ? "Sign-in already completed"
-                      : errCode === "credential_rejected"
-                        ? "API key rejected"
-                        : errCode === "account_name_taken"
-                          ? "Account name already taken"
-                          : errCode === "identity_in_use"
-                            ? "User already connected"
-                            : errCode === "peer_unreachable"
-                              ? `Could not reach ${targetHostName}`
-                              : errCode === "peer_rejected"
-                                ? `${targetHostName} rejected the credentials`
-                                : "Sign-in failed";
+                : errCode === "plan_not_supported"
+                  ? "Plan not supported"
+                  : errCode === "login_denied" || errCode === "denied" || errCode === "access_denied"
+                    ? "Sign-in was denied"
+                    : errCode === "login_expired"
+                      ? "This attempt expired"
+                      : errCode === "login_finished"
+                        ? "Sign-in already completed"
+                        : errCode === "credential_rejected"
+                          ? "API key rejected"
+                          : errCode === "account_name_taken"
+                            ? "Account name already taken"
+                            : errCode === "identity_in_use"
+                              ? "User already connected"
+                              : errCode === "peer_unreachable"
+                                ? `Could not reach ${targetHostName}`
+                                : errCode === "peer_rejected"
+                                  ? `${targetHostName} rejected the credentials`
+                                  : "Sign-in failed";
       const mismatchSuffix = "Nothing was changed — sign in with the same account and try again.";
       const detail =
         errCode === "identity_mismatch"
@@ -1214,21 +1251,23 @@ function SessionStep({
                 ? "Your details were kept. Start again whenever you're ready."
                 : errCode === "state_mismatch"
                   ? "Open the latest sign-in link instead of an older tab."
-                  : errCode === "login_denied" || errCode === "denied" || errCode === "access_denied"
-                    ? "Access was denied on the sign-in page. Try again or paste an API key instead."
-                    : errCode === "login_finished"
-                      ? "This sign-in was already completed. Start again if you need a new attempt."
-                      : errCode === "credential_rejected"
-                        ? "Command Code rejected the key. Try again or paste an API key instead."
-                        : errCode === "account_name_taken"
-                          ? "A pasted-key account already has this name. Use Log in again from that account's menu instead."
-                          : errCode === "identity_in_use"
-                            ? "Another account on OneBridge already holds this Command Code user."
-                            : errCode === "peer_unreachable"
-                              ? `Check that ${targetHostName} is online in Settings → Peers and try again.`
-                              : errCode === "peer_rejected"
-                                ? "Try setting a Proxy URL under Proxy and egress, then start again."
-                                : "Start again to get a new code or link."));
+                  : errCode === "plan_not_supported"
+                    ? "This Command Code plan works only inside Command Code. OneBridge needs the GOAT plan or above."
+                    : errCode === "login_denied" || errCode === "denied" || errCode === "access_denied"
+                      ? "Access was denied on the sign-in page. Try again or paste an API key instead."
+                      : errCode === "login_finished"
+                        ? "This sign-in was already completed. Start again if you need a new attempt."
+                        : errCode === "credential_rejected"
+                          ? "Command Code rejected the key. Try again or paste an API key instead."
+                          : errCode === "account_name_taken"
+                            ? "A pasted-key account already has this name. Use Update key on that account's card instead."
+                            : errCode === "identity_in_use"
+                              ? "Another account on OneBridge already holds this Command Code user."
+                              : errCode === "peer_unreachable"
+                                ? `Check that ${targetHostName} is online in Settings → Peers and try again.`
+                                : errCode === "peer_rejected"
+                                  ? "Try setting a Proxy URL under Proxy and egress, then start again."
+                                  : "Start again to get a new code or link."));
       onEnd({ state, title, detail, openProxy: errCode === "peer_rejected" });
     }
   }, [
@@ -1335,12 +1374,7 @@ function SessionStep({
         </div>
 
         {start.flow === "redirect" ? (
-          <RedirectStep
-            loginId={start.id}
-            provider={start.provider}
-            authUrl={start.auth_url ?? ""}
-            showPaste={!browserLogin || start.provider !== "commandcode"}
-          />
+          <RedirectStep loginId={start.id} authUrl={start.auth_url ?? ""} />
         ) : start.flow === "popup" ? (
           <div className="flex flex-col gap-1.5 rounded-xl border border-line-2 bg-well px-4 py-3">
             <p className="text-[13px] leading-relaxed text-fg-2">
@@ -1455,20 +1489,9 @@ function SessionStep({
   );
 }
 
-/** Redirect sign-in (Antigravity Google or Command Code): open the sign-in link, and on a
- * headless host paste back the loopback callback address so OneBridge can finish the exchange. */
-function RedirectStep({
-  loginId,
-  provider,
-  authUrl,
-  showPaste,
-}: {
-  loginId: string;
-  provider: string;
-  authUrl: string;
-  showPaste: boolean;
-}) {
-  const isCommandCode = provider === "commandcode";
+/** Redirect sign-in (Antigravity Google): open the sign-in link, and on a headless host paste
+ * back the loopback callback address so OneBridge can finish the exchange. */
+function RedirectStep({ loginId, authUrl }: { loginId: string; authUrl: string }) {
   const [pasted, setPasted] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
@@ -1483,14 +1506,10 @@ function RedirectStep({
   });
   const send = useOnce(async () => {
     const address = pasted.trim();
-    const hasCallbackParam = isCommandCode
-      ? /[?&](apiKey|error)=/.test(address)
-      : /[?&](code|error)=/.test(address);
+    const hasCallbackParam = /[?&](code|error)=/.test(address);
     if (!/^https?:\/\/(127\.0\.0\.1|localhost)[:/]/i.test(address) || !hasCallbackParam) {
       setError(
-        isCommandCode
-          ? "Paste the whole address from the browser bar. It starts with http://127.0.0.1 and contains apiKey=."
-          : "Paste the whole address from the browser bar. It starts with http://127.0.0.1 and contains code=.",
+        "Paste the whole address from the browser bar. It starts with http://127.0.0.1 and contains code=.",
       );
       inputRef.current?.focus();
       return;
@@ -1501,25 +1520,14 @@ function RedirectStep({
 
   return (
     <div className="flex flex-col gap-3">
-      {showPaste ? (
-        <ol className="flex flex-col gap-1.5 pl-5 text-[13px] leading-relaxed text-fg-2 list-decimal">
-          <li>
-            {isCommandCode
-              ? "Open the Command Code sign-in link and approve access."
-              : "Open Google sign-in and choose the account. Use a private window for a second account."}
-          </li>
-          <li>
-            After you allow access, the tab shows a page that cannot be reached. That is expected: copy the
-            whole address from its address bar.
-          </li>
-          <li>Paste it below and finish.</li>
-        </ol>
-      ) : (
-        <p className="text-[13px] leading-relaxed text-fg-2">
-          Open the sign-in link in your browser and approve access. OneBridge captures the callback
-          automatically once you finish.
-        </p>
-      )}
+      <ol className="flex flex-col gap-1.5 pl-5 text-[13px] leading-relaxed text-fg-2 list-decimal">
+        <li>Open Google sign-in and choose the account. Use a private window for a second account.</li>
+        <li>
+          After you allow access, the tab shows a page that cannot be reached. That is expected: copy the
+          whole address from its address bar.
+        </li>
+        <li>Paste it below and finish.</li>
+      </ol>
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <a
           href={authUrl}
@@ -1528,7 +1536,7 @@ function RedirectStep({
           className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-lime px-4 text-[13px] font-semibold text-ink transition-colors hover:bg-lime-hover"
         >
           <ExternalLink size={14} />
-          {isCommandCode ? "Open sign-in link" : "Open Google sign-in"}
+          Open Google sign-in
         </a>
         <CopyButton
           text={authUrl}
@@ -1537,42 +1545,34 @@ function RedirectStep({
           className="h-10 w-full justify-center rounded-xl bg-panel-2 text-[13px]"
         />
       </div>
-      {showPaste && (
-        <>
-          <Field label="Address after sign-in" error={error ?? undefined}>
-            {(ids) => (
-              <TextArea
-                ref={inputRef}
-                {...ids}
-                value={pasted}
-                onChange={(e) => {
-                  setPasted(e.target.value);
-                  if (error) setError(null);
-                }}
-                rows={3}
-                spellCheck={false}
-                autoComplete="off"
-                className="font-mono text-xs"
-                placeholder={
-                  isCommandCode
-                    ? "http://127.0.0.1:…/callback?state=…&apiKey=…"
-                    : "http://127.0.0.1:…/callback?state=…&code=…"
-                }
-                disabled={sent}
-              />
-            )}
-          </Field>
-          <Button
-            variant="primary"
-            onClick={() => void send()}
-            disabled={complete.isPending || sent || !pasted.trim()}
-            busy={complete.isPending}
-            className="h-10 rounded-[12px] px-4 text-sm"
-          >
-            {sent ? "Checking the account…" : complete.isPending ? "Finishing…" : "Finish sign-in"}
-          </Button>
-        </>
-      )}
+      <Field label="Address after sign-in" error={error ?? undefined}>
+        {(ids) => (
+          <TextArea
+            ref={inputRef}
+            {...ids}
+            value={pasted}
+            onChange={(e) => {
+              setPasted(e.target.value);
+              if (error) setError(null);
+            }}
+            rows={3}
+            spellCheck={false}
+            autoComplete="off"
+            className="font-mono text-xs"
+            placeholder="http://127.0.0.1:…/callback?state=…&code=…"
+            disabled={sent}
+          />
+        )}
+      </Field>
+      <Button
+        variant="primary"
+        onClick={() => void send()}
+        disabled={complete.isPending || sent || !pasted.trim()}
+        busy={complete.isPending}
+        className="h-10 rounded-[12px] px-4 text-sm"
+      >
+        {sent ? "Checking the account…" : complete.isPending ? "Finishing…" : "Finish sign-in"}
+      </Button>
     </div>
   );
 }

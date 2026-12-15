@@ -173,6 +173,154 @@ describe("Settings sections", () => {
     expect(await screen.findByRole("button", { name: "Edit" })).toBeTruthy();
   });
 
+  it("shows the alert switches off and explains why until Telegram is set up", async () => {
+    const puts: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") puts.push(JSON.parse(String(init.body)));
+      return new Response(
+        JSON.stringify({
+          enabled: false,
+          chat_id: "",
+          bot_token_set: false,
+          quota_low_percent: 10,
+          events: {
+            quota_low: true,
+            provider_down: true,
+            pool_eta: true,
+            new_models: true,
+            backup_failed: true,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    wrap(<TelegramSection />);
+    const quotaSwitch = (await screen.findByRole("switch", {
+      name: "An account runs low on quota",
+    })) as HTMLButtonElement;
+    expect(quotaSwitch.disabled).toBe(true);
+    expect(quotaSwitch.getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByText(/Set up Telegram first to choose which alerts you get\./)).toBeTruthy();
+
+    fireEvent.click(quotaSwitch);
+    expect(puts).toHaveLength(0);
+  });
+
+  it("refuses to save a Telegram setup with no chat id and no token", async () => {
+    const puts: unknown[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      if (init?.method === "PUT") puts.push(JSON.parse(String(init.body)));
+      return new Response(
+        JSON.stringify({
+          enabled: false,
+          chat_id: "",
+          bot_token_set: false,
+          quota_low_percent: 10,
+          events: {},
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    wrap(<TelegramSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "Set up Telegram" }));
+    const dialog = screen.getByRole("dialog", { name: "Set up Telegram" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    expect(await within(dialog).findByText("Paste the chat id the bot should post to.")).toBeTruthy();
+    expect(within(dialog).getByText("Paste the bot token from @BotFather.")).toBeTruthy();
+    expect(dialog.hasAttribute("open")).toBe(true);
+    expect(puts).toHaveLength(0);
+  });
+
+  it("asks before a dirty Telegram edit is discarded and closes a clean form at once", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            enabled: true,
+            chat_id: "@audit_channel",
+            bot_token_set: true,
+            bot_token_hint: "9876",
+            quota_low_percent: 10,
+            events: { quota_low: true },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    );
+
+    wrap(<TelegramSection />);
+    const edit = await screen.findByRole("button", { name: "Edit" });
+
+    // A form nobody touched closes without a question.
+    fireEvent.click(edit);
+    let dialog = screen.getByRole("dialog", { name: "Telegram settings" }) as HTMLDialogElement;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(document.querySelectorAll("dialog[open]")).toHaveLength(0));
+
+    // A typed chat id asks first; Escape then Cancel keeps the form and its value.
+    fireEvent.click(edit);
+    dialog = screen.getByRole("dialog", { name: "Telegram settings" }) as HTMLDialogElement;
+    const chat = within(dialog).getByLabelText("Chat id") as HTMLInputElement;
+    fireEvent.change(chat, { target: { value: "@changed_draft" } });
+    fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
+    expect(await screen.findByRole("heading", { name: "Discard changes?" })).toBeTruthy();
+    const cancels = screen.getAllByRole("button", { name: "Cancel" });
+    fireEvent.click(cancels[cancels.length - 1] as HTMLButtonElement);
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Discard changes?" })).toBeNull());
+    expect(chat.closest("dialog")?.hasAttribute("open")).toBe(true);
+    expect(chat.value).toBe("@changed_draft");
+
+    // Escape again, then Discard closes it; reopening shows the stored chat id.
+    fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
+    fireEvent.click(await screen.findByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(document.querySelectorAll("dialog[open]")).toHaveLength(0));
+    fireEvent.click(edit);
+    const reopened = screen.getByRole("dialog", { name: "Telegram settings" });
+    expect(reopened.hasAttribute("open")).toBe(true);
+    expect((within(reopened).getByLabelText("Chat id") as HTMLInputElement).value).toBe("@audit_channel");
+  });
+
+  it("asks before a typed Add peer form is thrown away", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    wrap(<PeersSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "Add peer" }));
+    const dialog = screen.getByRole("dialog", { name: "Add peer" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Office Mac" } });
+    fireEvent(dialog, new Event("cancel", { bubbles: true, cancelable: true }));
+    expect(await screen.findByRole("heading", { name: "Discard changes?" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(document.querySelectorAll("dialog[open]")).toHaveLength(0));
+  });
+
+  it("asks before a typed Add route form is thrown away", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    wrap(<EgressRoutesSection />);
+    const addButtons = await screen.findAllByRole("button", { name: /Add route/ });
+    fireEvent.click(addButtons[0] as HTMLButtonElement);
+    const dialog = screen.getByRole("dialog", { name: "Add route" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "SG proxy" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("heading", { name: "Discard changes?" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(document.querySelectorAll("dialog[open]")).toHaveLength(0));
+  });
+
   it("shows dimmed Telegram event rows until configured, then saves per-event toggles immediately", async () => {
     let tgState = {
       enabled: false,
@@ -428,6 +576,72 @@ describe("Settings sections", () => {
     expect(await screen.findByText("Give the peer a name.")).toBeTruthy();
   });
 
+  it("writes a failed peer test as one plain sentence and keeps the raw error in the title", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      if (String(input).includes("/test")) {
+        return json({ ok: false, error: "error sending request for url (http://127.0.0.1:9/health)" });
+      }
+      return json([
+        {
+          id: "p1",
+          name: "Audit peer",
+          url: "http://127.0.0.1:9",
+          admin_key_hint: "key",
+          cf_client_id_set: false,
+          status: "down",
+          last_seen_ms: null,
+        },
+      ]);
+    });
+
+    wrap(<PeersSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "Test peer" }));
+
+    const notice = await screen.findByRole("status");
+    expect(notice.textContent).toBe("Could not connect.");
+    expect(notice.getAttribute("title")).toBe("error sending request for url (http://127.0.0.1:9/health)");
+  });
+
+  it("writes a failed route test as one plain sentence and keeps the raw error in the title", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      if (String(input).includes("/api/admin/egress/routes")) {
+        return json([
+          {
+            id: "proxy-sg",
+            name: "Residential SG",
+            kind: "proxy",
+            status: "down",
+            exit_ip_hint: null,
+            handshake_ms: null,
+            checked_at: Date.now(),
+            error: "error sending request for url (http://tls.example/health)",
+            proxy_url_hint: "1080",
+            used_by: [],
+          },
+        ]);
+      }
+      return json([]);
+    });
+
+    wrap(<EgressRoutesSection />);
+    const subtitle = await screen.findByTitle(/Proxy URL/);
+    expect(subtitle.textContent).toContain("Could not connect.");
+    expect(subtitle.textContent).not.toContain("error sending request");
+    expect(subtitle.getAttribute("title")).toContain(
+      "error sending request for url (http://tls.example/health)",
+    );
+  });
+
   it("renders benchmark toggle, steppers, last run link, and saves changes", async () => {
     const putBodies: unknown[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -526,6 +740,51 @@ describe("Settings sections", () => {
     expect(screen.getByText(/Peer Mac/)).toBeTruthy();
   });
 
+  it("names a doctor issue in words and keeps the check id in the title", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).includes("/api/admin/doctor") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            checks: [
+              { name: "backup", ok: false, detail: "no backup snapshot found" },
+              { name: "spare_peer", ok: false, detail: "unreachable" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          version: "0.1.21",
+          uptime_s: 1200,
+          home: "/Users/me/.onebridge",
+          db_size_bytes: 2048,
+          last_backup_ms: null,
+          doctor: [],
+          server: {
+            bind: "127.0.0.1",
+            port: 20140,
+            admin_key_set: false,
+            admin_key_origin: "unset",
+            master_key_source: "keychain",
+            master_key_file: null,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    wrap(<SystemSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "Run doctor" }));
+
+    const backup = await screen.findByText(/Backup snapshot/);
+    expect(backup.textContent).toBe("Backup snapshot: no backup snapshot found");
+    expect(backup.getAttribute("title")).toBe("backup");
+    const unknown = screen.getByText(/Spare peer/);
+    expect(unknown.textContent).toBe("Spare peer: unreachable");
+    expect(unknown.getAttribute("title")).toBe("spare_peer");
+  });
+
   it("switches across the 5 new Settings tabs, renders each section once, and omits Access & Keys and agy reserve", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
@@ -589,6 +848,31 @@ describe("Settings sections", () => {
     fireEvent.click(screen.getByRole("tab", { name: "System" }));
     expect(await screen.findAllByRole("heading", { name: "This host" })).toHaveLength(1);
     expect(screen.getAllByRole("heading", { name: "Import from old bridges" })).toHaveLength(1);
+  });
+
+  it("writes the open Settings tab into the URL and follows the hash on load and Back", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    window.history.replaceState(null, "", window.location.pathname);
+
+    wrap(<SettingsPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: "System" }));
+
+    await waitFor(() => expect(window.location.hash).toBe("#system"));
+    expect(screen.getByRole("tab", { name: "System", selected: true })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Backups & data" }));
+    await waitFor(() => expect(window.location.hash).toBe("#backups"));
+
+    // Back lands on the previous hash, and the page follows it.
+    window.history.replaceState(null, "", "#system");
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await waitFor(() => expect(screen.getByRole("tab", { name: "System", selected: true })).toBeTruthy());
   });
 
   it("offers Add tunnel when empty, shows share takeover warning, handles 400 keeping input, and PUTs share-20183", async () => {

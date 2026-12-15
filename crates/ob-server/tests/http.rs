@@ -1032,6 +1032,77 @@ async fn failover_before_commit_then_post_commit_error() {
     assert!(body.contains("\"code\":\"upstream_error\""), "{body}");
 }
 
+#[tokio::test]
+async fn a_failed_request_stores_its_failovers() {
+    // Two accounts, both failing before the commit point: the request is the last error but
+    // the row keeps the one failed attempt, so the Logs "Failovers only" filter finds it.
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    for name in ["a", "b"] {
+        provider.behave(
+            name,
+            Behaviour::Error(ChatError::new(Kind::Upstream, "is down").with_code("boom")),
+        );
+    }
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None), account("fake", "b", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+
+    let row = failed_row(&harness).await;
+    assert_eq!(row.status, 502);
+    assert_eq!(row.failovers, 1);
+}
+
+#[tokio::test]
+async fn a_failed_request_with_one_attempt_stores_no_failover() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    provider.behave(
+        "a",
+        Behaviour::Error(ChatError::new(Kind::Upstream, "is down").with_code("boom")),
+    );
+    let harness = build_harness(
+        provider,
+        HarnessOptions {
+            accounts: vec![account("fake", "a", 0, None)],
+            ..HarnessOptions::default()
+        },
+    )
+    .await;
+
+    let (status, body) = chat(&harness, chat_body("fake/model", false, false)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+
+    let row = failed_row(&harness).await;
+    assert_eq!(row.status, 502);
+    assert_eq!(row.failovers, 0);
+}
+
+/// The one request row the failed call wrote, once the writer has stored it.
+async fn failed_row(harness: &Harness) -> ob_store::RequestLog {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let rows = harness
+            .store
+            .query_requests(&ob_store::RequestFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        if let Some(row) = rows.first() {
+            return row.clone();
+        }
+        assert!(Instant::now() < deadline, "no request row was written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Gemini answers a model missing from one account's catalog with a per-account refusal.
 /// When every account misses, the client must still get 404 `model_not_found`, not 429/502.
 #[tokio::test]
@@ -1477,6 +1548,82 @@ async fn admin_provider_crud_serves_an_instance_without_restart() {
     let (_, _, body) = call(&harness.router, req).await;
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["data"][0]["id"], "fake/model");
+}
+
+#[tokio::test]
+async fn admin_providers_report_custom_auth_kind_and_header_without_the_secret() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    for create in [
+        json!({
+            "id": "bearerco",
+            "display": "Bearer Co",
+            "base_url": "https://bearer.example/v1",
+            "auth": "bearer",
+            "secret": "bearer-secret-1234",
+            "model_source": "static",
+            "models": ["inst-model"],
+        }),
+        json!({
+            "id": "hdrco",
+            "display": "Header Co",
+            "base_url": "https://hdr.example/v1",
+            "auth": "header",
+            "auth_header": "X-Api-Key",
+            "secret": "nexa-secret-5678", // gitleaks:allow (synthetic test secret)
+            "model_source": "static",
+            "models": ["inst-model"],
+        }),
+        json!({
+            "id": "noauthco",
+            "display": "No Auth Co",
+            "base_url": "https://noauth.example/v1",
+            "auth": "none",
+            "model_source": "static",
+            "models": ["inst-model"],
+        }),
+    ] {
+        let req = json_request(Method::POST, "/api/admin/providers", &create);
+        let (status, _, body) = call(&harness.router, req).await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    let req = request(Method::GET, "/api/admin/providers");
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains("bearer-secret-1234"), "{text}");
+    assert!(!text.contains("nexa-secret-5678"), "{text}");
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let by_id = |id: &str| {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap()
+            .clone()
+    };
+
+    let bearer = by_id("bearerco");
+    assert_eq!(bearer["auth"], "bearer", "{bearer}");
+    assert!(bearer.get("auth_header").is_none(), "{bearer}");
+    assert!(bearer.get("secret").is_none(), "{bearer}");
+
+    let header = by_id("hdrco");
+    assert_eq!(header["auth"], "header", "{header}");
+    assert_eq!(header["auth_header"], "X-Api-Key", "{header}");
+    assert!(header.get("secret").is_none(), "{header}");
+
+    let none = by_id("noauthco");
+    assert_eq!(none["auth"], "none", "{none}");
+    assert!(none.get("auth_header").is_none(), "{none}");
 }
 
 #[tokio::test]
@@ -3773,6 +3920,78 @@ async fn combo_step_over_is_stored_validated_and_returned() {
 }
 
 #[tokio::test]
+async fn aliases_refuse_self_and_cycles_but_save_a_chain() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    // A model alias cannot point to itself.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/aliases",
+        Some(&json!({"kind": "model", "from": "loop/self", "to": "loop/self"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "alias_loop");
+
+    // A prefix alias cannot point to itself either.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/aliases",
+        Some(&json!({"kind": "prefix", "from": "loopx/", "to": "loopx/"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "alias_loop");
+
+    // Build a model alias chain loop/a -> loop/b -> loop/c.
+    for (from, to) in [("loop/a", "loop/b"), ("loop/b", "loop/c")] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::POST,
+            "/api/admin/aliases",
+            Some(&json!({"kind": "model", "from": from, "to": to})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+    }
+
+    // loop/c -> loop/a closes the circle and is refused.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/aliases",
+        Some(&json!({"kind": "model", "from": "loop/c", "to": "loop/a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "alias_loop");
+
+    // The same pair under another kind does not close the model loop.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/aliases",
+        Some(&json!({"kind": "prefix", "from": "loop/c", "to": "loop/a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+
+    // Extending the chain without closing it still saves.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/aliases",
+        Some(&json!({"kind": "model", "from": "loop/d", "to": "loop/a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(value["from"], "loop/d");
+}
+
+#[tokio::test]
 async fn combos_and_aliases_round_trip_through_the_admin_api() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     provider.behave(
@@ -4440,6 +4659,113 @@ async fn the_peer_proxy_forwards_with_the_sealed_key_and_guards_ssrf() {
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
     assert_eq!(value["error"]["code"], "peer_circuit_open");
+}
+
+/// Adds a peer that points at the returned address, where `mode` picks the answer
+/// (200 or 500) of the stand-in peer's `/health`.
+async fn peer_with_mode(harness: &Harness, mode: Arc<AtomicUsize>, name: &str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let answer = axum::Router::new().fallback(move || {
+        let mode = mode.clone();
+        async move {
+            let status = match mode.load(Ordering::SeqCst) {
+                200 => StatusCode::OK,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, axum::Json(json!({"ok": true})))
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, answer).await;
+    });
+    let (status, value) = admin_call(
+        harness,
+        Method::POST,
+        "/api/admin/peers",
+        Some(&json!({
+            "name": name,
+            "url": format!("http://{addr}"),
+            "admin_key": "peer-secret",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    value["id"].as_str().unwrap().to_string()
+}
+
+async fn peer_row(harness: &Harness, id: &str) -> Value {
+    let (status, value) = admin_call(harness, Method::GET, "/api/admin/peers", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|peer| peer["id"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("peer {id} is missing from {value}"))
+}
+
+#[tokio::test]
+async fn peer_test_keeps_the_last_successful_contact_time_when_it_fails() {
+    let mode = Arc::new(AtomicUsize::new(500));
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let id = peer_with_mode(&harness, mode.clone(), "flaky").await;
+    harness
+        .store
+        .set_peer_status(&id, "ok", Some(1_000))
+        .unwrap();
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        &format!("/api/admin/peers/{id}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        value["ok"], false,
+        "a 500 answer is not a healthy peer: {value}"
+    );
+
+    let row = peer_row(&harness, &id).await;
+    assert_eq!(row["status"], "down");
+    assert_eq!(
+        row["last_seen_ms"].as_i64(),
+        Some(1_000),
+        "a failed test must keep the last successful contact: {row}"
+    );
+}
+
+#[tokio::test]
+async fn peer_test_stamps_the_contact_time_when_it_succeeds() {
+    let mode = Arc::new(AtomicUsize::new(200));
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let id = peer_with_mode(&harness, mode, "healthy").await;
+    harness
+        .store
+        .set_peer_status(&id, "down", Some(1_000))
+        .unwrap();
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        &format!("/api/admin/peers/{id}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["ok"], true, "{value}");
+
+    let row = peer_row(&harness, &id).await;
+    assert_eq!(row["status"], "ok");
+    assert!(
+        row["last_seen_ms"].as_i64().unwrap_or_default() > 1_000,
+        "a successful test stamps the contact time: {row}"
+    );
 }
 
 // --- peer login and account import (PRD §5.6.3) -------------------------------------------

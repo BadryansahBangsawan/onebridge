@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import {
   Activity,
   ArrowDown,
@@ -14,8 +15,8 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useEffect, useState } from "react";
-import { type Account, api } from "../../lib/api";
+import { useEffect, useRef, useState } from "react";
+import { type Account, type AccountStatus, api } from "../../lib/api";
 import { kindLabel } from "../../lib/entities";
 import { providerKindFor } from "../../lib/providerHealth";
 import { accountsQuery, providersQuery } from "../../lib/queries";
@@ -39,14 +40,7 @@ import { useShell } from "../shell/ShellContext";
 import { AccountActionsDialog } from "./AccountActionsDialog";
 import { AccountCard } from "./AccountCard";
 import { AddAccountDialog, type AddedAccountInfo } from "./AddAccountDialog";
-import {
-  type AccountView,
-  EMPTY_VIEW,
-  filterAccounts,
-  paginate,
-  providerCounts,
-  type SortKey,
-} from "./filter";
+import { type AccountView, filterAccounts, paginate, providerCounts, type SortKey } from "./filter";
 
 const SORTS: { value: SortKey; label: string }[] = [
   { value: "priority", label: "Priority" },
@@ -57,14 +51,48 @@ const SORTS: { value: SortKey; label: string }[] = [
 
 const ACCOUNTS_PAGE_SIZE = 12;
 
+export interface AccountsSearch {
+  q?: string;
+  status?: AccountStatus;
+  sort?: SortKey;
+}
+
+const ACCOUNT_STATUSES: readonly AccountStatus[] = [
+  "active",
+  "cooling",
+  "expired",
+  "exhausted",
+  "degraded",
+  "quarantined",
+  "paused",
+  "unknown",
+];
+
+export function validateAccountsSearch(raw: Record<string, unknown>): AccountsSearch {
+  const out: AccountsSearch = {};
+  if (typeof raw.q === "string" && raw.q.length > 0) out.q = raw.q;
+  if (typeof raw.status === "string" && (ACCOUNT_STATUSES as readonly string[]).includes(raw.status)) {
+    out.status = raw.status as AccountStatus;
+  }
+  if (raw.sort === "priority" || raw.sort === "name" || raw.sort === "recent" || raw.sort === "status") {
+    out.sort = raw.sort;
+  }
+  return out;
+}
+
 export function AccountsPage() {
   const { host } = useShell();
   const hostKey = host?.peerId ?? "";
   const accounts = useQuery(accountsQuery);
   const providers = useQuery(providersQuery);
   const qc = useQueryClient();
-  const [view, setView] = useState<AccountView>(EMPTY_VIEW);
+  const search = useSearch({ strict: false }) as AccountsSearch;
+  const navigate = useNavigate();
+  const [provider, setProvider] = useState("");
   const [page, setPage] = useState(1);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [searchText, setSearchText] = useState(search.q ?? "");
+  const searchTextRef = useRef(search.q ?? "");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [addingProvider, setAddingProvider] = useState<string | null>(null);
   const [reloginAccount, setReloginAccount] = useState<Account | null>(null);
@@ -85,6 +113,14 @@ export function AccountsPage() {
   const now = useNow(1000);
   const reduce = useReducedMotion() || import.meta.env.MODE === "test";
 
+  const urlSearch = search.q ?? "";
+  useEffect(() => {
+    if (urlSearch !== searchTextRef.current) {
+      searchTextRef.current = urlSearch;
+      setSearchText(urlSearch);
+    }
+  }, [urlSearch]);
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset selection and modals when switching hosts
   useEffect(() => {
     setSelected(new Set());
@@ -104,6 +140,12 @@ export function AccountsPage() {
   }, [hostKey]);
 
   const all = accounts.data ?? [];
+  const view: AccountView = {
+    search: search.q ?? "",
+    provider,
+    status: search.status ?? "",
+    sort: search.sort ?? "priority",
+  };
   const managing = managingId ? (all.find((a) => a.id === managingId) ?? null) : null;
   const kindFor = (providerId: string): string | undefined =>
     providers.data ? (providerKindFor(providerId, providers.data) ?? "") : undefined;
@@ -112,6 +154,8 @@ export function AccountsPage() {
   const filtered = filterAccounts(all, view);
   const current = paginate(filtered, page, ACCOUNTS_PAGE_SIZE);
   const tabs = providerCounts(all);
+  const selectedInView = filtered.filter((a) => selected.has(a.id));
+  const allSelected = filtered.length > 0 && selectedInView.length === filtered.length;
 
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ["accounts"] });
@@ -183,10 +227,13 @@ export function AccountsPage() {
   });
 
   const bulk = useMutation({
-    mutationFn: async (
-      action: "paused" | "active" | "probe" | "up" | "down" | "delete" | { kind: "priority"; value: number },
-    ) => {
-      const ids = [...selected];
+    mutationFn: async ({
+      action,
+      ids,
+    }: {
+      action: "paused" | "active" | "probe" | "up" | "down" | "delete" | { kind: "priority"; value: number };
+      ids: string[];
+    }) => {
       const byId = new Map(all.map((a) => [a.id, a]));
       const results = await Promise.allSettled(
         ids.map((id) => {
@@ -209,17 +256,53 @@ export function AccountsPage() {
       const failed = results.filter((r) => r.status === "rejected").length;
       if (failed > 0) throw new Error(`${failed} of ${ids.length} accounts could not be updated.`);
     },
-    onSuccess: (_data, action) => {
+    onSuccess: (_data, { action, ids }) => {
       setBulkMessage(null);
       setPriorityOpen(false);
-      if (action === "delete") setSelected(new Set());
+      if (action === "delete") {
+        setSelected((s) => {
+          const next = new Set(s);
+          for (const id of ids) next.delete(id);
+          return next;
+        });
+      }
       refresh();
     },
     onError: (e) => setBulkMessage(errorText(e)),
   });
 
   function setFilters(next: Partial<AccountView>) {
-    setView((v) => ({ ...v, ...next }));
+    const currentQ = searchTextRef.current;
+    const nextSearch: AccountsSearch = {
+      ...(currentQ ? { q: currentQ } : {}),
+      ...(search.status ? { status: search.status } : {}),
+      ...(search.sort && search.sort !== "priority" ? { sort: search.sort } : {}),
+    };
+    if ("provider" in next) setProvider(next.provider ?? "");
+    if ("search" in next) {
+      const value = next.search ?? "";
+      searchTextRef.current = value;
+      setSearchText(value);
+      if (value) nextSearch.q = value;
+      else delete nextSearch.q;
+    }
+    if ("status" in next) {
+      if (next.status) nextSearch.status = next.status;
+      else delete nextSearch.status;
+    }
+    if ("sort" in next) {
+      if (next.sort && next.sort !== "priority") nextSearch.sort = next.sort;
+      else delete nextSearch.sort;
+    }
+    void navigate({ to: "/accounts", search: nextSearch, replace: true });
+    setPage(1);
+  }
+
+  function clearFilters() {
+    setProvider("");
+    searchTextRef.current = "";
+    setSearchText("");
+    void navigate({ to: "/accounts", search: {}, replace: true });
     setPage(1);
   }
 
@@ -228,6 +311,17 @@ export function AccountsPage() {
       const copy = new Set(s);
       if (next) copy.add(id);
       else copy.delete(id);
+      return copy;
+    });
+  }
+
+  function toggleAll() {
+    setSelected((s) => {
+      const copy = new Set(s);
+      for (const a of filtered) {
+        if (allSelected) copy.delete(a.id);
+        else copy.add(a.id);
+      }
       return copy;
     });
   }
@@ -244,8 +338,11 @@ export function AccountsPage() {
     setAddingOpen(true);
   }
 
-  const selectedAccounts = all.filter((a) => selected.has(a.id));
-  const hasPausedSelected = selectedAccounts.some((a) => a.status === "paused" || a.status === "quarantined");
+  const hasPausedSelected = selectedInView.some((a) => a.status === "paused" || a.status === "quarantined");
+  const bulkDeleteLabel =
+    selectedInView.length === 1 ? "Delete 1 account" : `Delete ${selectedInView.length} accounts`;
+
+  const bulkIds = selectedInView.map((a) => a.id);
 
   const providerOptions = [
     { value: "", label: "All", badge: all.length },
@@ -416,17 +513,34 @@ export function AccountsPage() {
                 mobileSearchOpen || view.search || view.status ? "flex" : "hidden"
               } flex-col gap-2 sm:flex sm:flex-row sm:items-center`}
             >
-              <label className="relative flex min-w-0 flex-1 items-center sm:w-[260px] sm:flex-none">
+              <div className="relative flex min-w-0 flex-1 items-center sm:w-[260px] sm:flex-none">
                 <Search size={14} className="pointer-events-none absolute left-3 text-fg-3" />
-                <span className="sr-only">Search accounts</span>
+                <label htmlFor="accounts-search" className="sr-only">
+                  Search accounts
+                </label>
                 <input
+                  id="accounts-search"
+                  ref={searchInputRef}
                   type="search"
-                  value={view.search}
+                  value={searchText}
                   onChange={(e) => setFilters({ search: e.target.value })}
                   placeholder="Filter by name or email"
-                  className="h-[38px] w-full rounded-xl border border-line bg-panel pr-3 pl-9 text-[13px] placeholder:text-fg-3 focus:border-lime/50 focus:outline-none"
+                  className="h-[38px] w-full rounded-xl border border-line bg-panel pr-10 pl-9 text-[13px] placeholder:text-fg-3 focus:border-lime/50 focus:outline-none"
                 />
-              </label>
+                {searchText && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilters({ search: "" });
+                      searchInputRef.current?.focus();
+                    }}
+                    aria-label="Clear search"
+                    className="absolute right-1 grid size-9 place-items-center rounded-lg text-fg-3 transition-colors hover:bg-panel-2 hover:text-fg"
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
               <div className="flex gap-2">
                 <label className="sr-only" htmlFor="account-status">
                   Status
@@ -472,7 +586,7 @@ export function AccountsPage() {
                 icon={<FilterX size={20} />}
                 title="No accounts match"
                 action={
-                  <Button size="sm" onClick={() => setView(EMPTY_VIEW)}>
+                  <Button size="sm" onClick={clearFilters}>
                     Clear filters
                   </Button>
                 }
@@ -481,7 +595,30 @@ export function AccountsPage() {
               </Empty>
             </section>
           ) : (
-            <>
+            <div className={selectedInView.length > 0 ? "pb-52 sm:pb-28" : undefined}>
+              <div className="mb-2 flex items-center px-1">
+                <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[13px] text-fg-2 sm:min-h-0">
+                  <input
+                    type="checkbox"
+                    checked={allSelected}
+                    ref={(el) => {
+                      if (el) el.indeterminate = selectedInView.length > 0 && !allSelected;
+                    }}
+                    onChange={toggleAll}
+                    aria-label={`Select all ${filtered.length} accounts in this view`}
+                    className="size-4 cursor-pointer accent-lime"
+                  />
+                  {selectedInView.length > 0 ? (
+                    <span className="font-semibold text-fg num">
+                      {selectedInView.length} of {filtered.length} selected
+                    </span>
+                  ) : (
+                    <span className="num">
+                      {filtered.length} {filtered.length === 1 ? "account" : "accounts"}
+                    </span>
+                  )}
+                </label>
+              </div>
               <Stagger className="grid grid-cols-1 min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-4">
                 {current.items.map((a) => (
                   <StaggerItem key={a.id}>
@@ -516,11 +653,11 @@ export function AccountsPage() {
                   onPage={setPage}
                 />
               </div>
-            </>
+            </div>
           )}
 
           <AnimatePresence>
-            {selected.size > 0 && (
+            {selectedInView.length > 0 && (
               <motion.div
                 role="toolbar"
                 aria-label="Bulk actions"
@@ -528,15 +665,17 @@ export function AccountsPage() {
                 animate={{ opacity: 1, y: 0 }}
                 exit={reduce ? undefined : { opacity: 0, y: 12 }}
                 transition={{ duration: 0.24, ease: easeOutExpo }}
-                className="fixed bottom-5 left-1/2 z-20 flex max-w-[calc(100vw-24px)] -translate-x-1/2 flex-col items-center gap-2 rounded-[16px] border border-line-3 bg-elevated/95 px-3 py-2 shadow-[0_16px_40px_rgb(0_0_0/0.6)] backdrop-blur-md"
+                className="fixed bottom-5 left-1/2 z-20 flex w-[calc(100vw-24px)] -translate-x-1/2 flex-col items-center gap-2 rounded-[16px] border border-line-3 bg-elevated/95 px-3 py-2 shadow-[0_16px_40px_rgb(0_0_0/0.6)] backdrop-blur-md sm:w-auto sm:max-w-[calc(100vw-24px)]"
               >
                 <div className="flex flex-wrap items-center justify-center gap-1.5">
-                  <span className="px-1.5 text-[13px] font-semibold num">{selected.size} selected</span>
+                  <span className="px-1.5 text-[13px] font-semibold num">
+                    {selectedInView.length} selected
+                  </span>
                   <span aria-hidden className="mx-0.5 h-5 w-px bg-line-3" />
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => bulk.mutate("probe")}
+                    onClick={() => bulk.mutate({ action: "probe", ids: bulkIds })}
                     disabled={bulk.isPending}
                   >
                     <Activity size={13} />
@@ -545,7 +684,7 @@ export function AccountsPage() {
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => bulk.mutate("paused")}
+                    onClick={() => bulk.mutate({ action: "paused", ids: bulkIds })}
                     disabled={bulk.isPending}
                   >
                     <Pause size={13} />
@@ -555,7 +694,7 @@ export function AccountsPage() {
                     <Button
                       size="sm"
                       variant="ghost"
-                      onClick={() => bulk.mutate("active")}
+                      onClick={() => bulk.mutate({ action: "active", ids: bulkIds })}
                       disabled={bulk.isPending}
                     >
                       <Play size={13} />
@@ -599,7 +738,7 @@ export function AccountsPage() {
                     <Button
                       size="sm"
                       variant="secondary"
-                      onClick={() => bulk.mutate("up")}
+                      onClick={() => bulk.mutate({ action: "up", ids: bulkIds })}
                       disabled={bulk.isPending}
                     >
                       <ArrowUp size={13} />
@@ -608,7 +747,7 @@ export function AccountsPage() {
                     <Button
                       size="sm"
                       variant="secondary"
-                      onClick={() => bulk.mutate("down")}
+                      onClick={() => bulk.mutate({ action: "down", ids: bulkIds })}
                       disabled={bulk.isPending}
                     >
                       <ArrowDown size={13} />
@@ -633,7 +772,7 @@ export function AccountsPage() {
                         disabled={bulk.isPending}
                         onClick={() => {
                           const n = Math.max(0, Math.trunc(Number(bulkPriority) || 0));
-                          bulk.mutate({ kind: "priority", value: n });
+                          bulk.mutate({ action: { kind: "priority", value: n }, ids: bulkIds });
                         }}
                       >
                         Apply
@@ -688,15 +827,18 @@ export function AccountsPage() {
       <ConfirmDialog
         open={bulkDelete}
         onClose={() => setBulkDelete(false)}
-        title={`Delete ${selected.size} accounts`}
-        confirmLabel={`Delete ${selected.size} accounts`}
+        title={bulkDeleteLabel}
+        confirmLabel={bulkDeleteLabel}
         body={
           <>
-            Remove <span className="font-semibold text-fg">{selected.size}</span> selected accounts and stop
-            using their quota right away? This can't be undone.
+            Remove <span className="font-semibold text-fg">{selectedInView.length}</span>{" "}
+            {selectedInView.length === 1
+              ? "selected account and stop using its quota"
+              : "selected accounts and stop using their quota"}{" "}
+            right away? This can't be undone.
           </>
         }
-        onConfirm={() => bulk.mutateAsync("delete")}
+        onConfirm={() => bulk.mutateAsync({ action: "delete", ids: bulkIds })}
       />
     </Page>
   );

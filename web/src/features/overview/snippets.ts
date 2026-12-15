@@ -22,7 +22,7 @@ export function apiOrigin(apiBase: string): string {
 
 /** Never prints a real secret — only a non-sensitive masked placeholder built from the key's id/name. */
 export function maskedKeyToken(key: ApiKey | null): string {
-  if (!key) return "<create-key-in-settings>";
+  if (!key) return "<create-key-in-api-keys>";
   const tail = key.id.replace(/[^a-zA-Z0-9]/g, "").slice(-4);
   return tail ? `ob_····${tail}` : `<key:${key.name}>`;
 }

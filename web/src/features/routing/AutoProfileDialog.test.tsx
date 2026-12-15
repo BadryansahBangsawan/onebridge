@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AutoProfile, Model } from "../../lib/api";
 import { AutoProfileDialog } from "./AutoProfileDialog";
@@ -61,6 +61,100 @@ function jsonReply(body: unknown) {
     headers: { "content-type": "application/json" },
   });
 }
+
+describe("AutoProfileDialog duplicate names", () => {
+  function stubAutoFetch(existingOnServer: AutoProfile[]) {
+    const puts: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (input === "/api/admin/models") return jsonReply(MODELS);
+        if (input === "/api/admin/auto-profiles") return jsonReply(existingOnServer);
+        if (input.includes("/api/admin/auto-profiles/") && init?.method === "PUT") {
+          puts.push(input);
+          return jsonReply({ ...PROFILE, ...JSON.parse(String(init.body)) });
+        }
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply({ totals: {}, daily: [], by_provider: [], by_model: [] });
+        }
+        return jsonReply([]);
+      }),
+    );
+    return puts;
+  }
+
+  function renderNew(existing: AutoProfile[]) {
+    const onClose = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AutoProfileDialog open profile={null} existing={existing} onClose={onClose} />
+      </QueryClientProvider>,
+    );
+    return onClose;
+  }
+
+  it("refuses a name that matches an existing auto profile with or without the auto/ prefix", async () => {
+    const puts = stubAutoFetch([]);
+    renderNew([{ ...PROFILE, name: "auto/audit-auto" }]);
+
+    fireEvent.change(screen.getByLabelText("Profile name"), { target: { value: "audit-auto" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
+
+    expect(await screen.findByText("A profile with that name already exists.")).toBeTruthy();
+    expect(puts).toHaveLength(0);
+  });
+
+  it("re-reads the profiles before saving so one created elsewhere is not overwritten", async () => {
+    const puts = stubAutoFetch([{ ...PROFILE, name: "auto/audit-auto" }]);
+    renderNew([]);
+
+    fireEvent.change(screen.getByLabelText("Profile name"), { target: { value: "audit-auto" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
+
+    expect(await screen.findByText("A profile with that name already exists.")).toBeTruthy();
+    expect(puts).toHaveLength(0);
+  });
+});
+
+describe("AutoProfileDialog discard guard", () => {
+  it("asks before closing with unsaved edits and closes after confirming", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "/api/admin/models") return jsonReply(MODELS);
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply({ totals: {}, daily: [], by_provider: [], by_model: [] });
+        }
+        return jsonReply([]);
+      }),
+    );
+    const onClose = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AutoProfileDialog open profile={PROFILE} existing={[PROFILE]} onClose={onClose} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Vision" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    let confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull());
+    expect(screen.getByText("Edit auto profile")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+});
 
 describe("AutoProfileDialog", () => {
   it("toggles capability chips, recomputes live top-3, and submits updated profile", async () => {

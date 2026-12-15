@@ -12,6 +12,7 @@ import { Pill } from "../../ui/Pill";
 import { Segmented } from "../../ui/Segmented";
 import { errorText, Skeleton } from "../../ui/States";
 import { Toggle } from "../../ui/Toggle";
+import { useDiscardGuard } from "../../ui/useDiscardGuard";
 import type { TelegramEventKey, TelegramSettingsV2 } from "./api";
 import {
   formatBytes,
@@ -109,7 +110,9 @@ export function TelegramSection() {
         {q.data && (
           <div className="-mx-5 -mb-5 divide-y divide-line border-t border-line sm:-mx-[22px] sm:-mb-[22px]">
             {TELEGRAM_EVENTS.map((ev) => {
-              const checked = tg.events[ev.key];
+              // Until a chat is set up nothing is sent, so the switches read off;
+              // the stored choices stay as they are and come back after setup.
+              const checked = configured ? tg.events[ev.key] : false;
               return (
                 <div
                   key={ev.key}
@@ -150,7 +153,8 @@ export function TelegramSection() {
       {!configured && q.data && (
         <p className="flex items-center gap-2 px-0.5 text-xs text-fg-3">
           <Info size={14} className="shrink-0 text-fg-4" aria-hidden />
-          Set up asks for the bot token and the chat, then sends a test message.
+          Set up Telegram first to choose which alerts you get. It asks for the bot token and the chat, then
+          sends a test message.
         </p>
       )}
 
@@ -187,9 +191,16 @@ function TelegramDialog({
   const [draft, setDraft] = useState<NormalizedTelegramSettings>(() =>
     configured ? initial : { ...initial, enabled: true },
   );
+  const [start] = useState(() => ({ ...draft }));
   const [token, setToken] = useState("");
   const [attempted, setAttempted] = useState(false);
-  const errors = telegramErrors(draft);
+  const errors = telegramErrors(draft, token);
+  const dirty =
+    token.trim() !== "" ||
+    draft.enabled !== start.enabled ||
+    draft.chat_id.trim() !== start.chat_id.trim() ||
+    draft.quota_low_percent !== start.quota_low_percent;
+  const { guard, dialog: discardDialog } = useDiscardGuard(dirty);
 
   const save = useMutation({
     mutationFn: () => api.settings.put("telegram", telegramBody(draft, token)),
@@ -208,128 +219,137 @@ function TelegramDialog({
   }
 
   return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      title={configured ? "Telegram settings" : "Set up Telegram"}
-      subtitle="New models, quota warnings and failures arrive in one chat."
-      width={520}
-      footer={
-        <>
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => test.mutate()}
-            disabled={test.isPending || save.isPending}
-            busy={test.isPending}
-          >
-            {test.isPending ? "Testing…" : "Send test"}
-          </Button>
-          <Button variant="ghost" onClick={onClose} disabled={save.isPending}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            type="submit"
-            form="telegram-setup-form"
-            disabled={save.isPending}
-            busy={save.isPending}
-          >
-            {save.isPending ? "Saving…" : "Save"}
-          </Button>
-        </>
-      }
-    >
-      <form id="telegram-setup-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
-        <div className="flex items-center justify-between gap-4 rounded-xl border border-line-2 bg-panel-2 px-3 py-2.5">
-          <div>
-            <p className="text-[13px] font-medium">Notifications</p>
-            <p className="text-xs text-fg-3">Send summaries and warnings to this chat.</p>
+    <>
+      <Dialog
+        open={open}
+        onClose={() => guard(onClose)}
+        title={configured ? "Telegram settings" : "Set up Telegram"}
+        subtitle="New models, quota warnings and failures arrive in one chat."
+        width={520}
+        footer={
+          <>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => test.mutate()}
+              disabled={test.isPending || save.isPending}
+              busy={test.isPending}
+            >
+              {test.isPending ? "Testing…" : "Send test"}
+            </Button>
+            <Button variant="ghost" onClick={() => guard(onClose)} disabled={save.isPending}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              form="telegram-setup-form"
+              disabled={save.isPending}
+              busy={save.isPending}
+            >
+              {save.isPending ? "Saving…" : "Save"}
+            </Button>
+          </>
+        }
+      >
+        <form id="telegram-setup-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
+          <div className="flex items-center justify-between gap-4 rounded-xl border border-line-2 bg-panel-2 px-3 py-2.5">
+            <div>
+              <p className="text-[13px] font-medium">Notifications</p>
+              <p className="text-xs text-fg-3">Send summaries and warnings to this chat.</p>
+            </div>
+            <Toggle
+              checked={draft.enabled}
+              onChange={(enabled) => {
+                setDraft({ ...draft, enabled });
+                save.reset();
+              }}
+              label="Send Telegram notifications"
+            />
           </div>
-          <Toggle
-            checked={draft.enabled}
-            onChange={(enabled) => {
-              setDraft({ ...draft, enabled });
+
+          <Field
+            label="Chat id"
+            hint="Numeric id, or @channel for a public channel the bot is in."
+            error={attempted ? errors.chat_id : undefined}
+          >
+            {({ id, described, invalid }) => (
+              <TextInput
+                id={id}
+                described={described}
+                invalid={invalid}
+                value={draft.chat_id}
+                onChange={(e) => {
+                  setDraft({ ...draft, chat_id: e.target.value });
+                  save.reset();
+                }}
+                placeholder="-1001234567890 or @channel"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            )}
+          </Field>
+
+          <Field
+            label="Quota low threshold (%)"
+            hint="1–50. Warn when a quota bucket drops to or below this share."
+            error={attempted ? errors.quota_low_percent : undefined}
+          >
+            {({ id, described, invalid }) => (
+              <TextInput
+                id={id}
+                described={described}
+                invalid={invalid}
+                type="number"
+                min={1}
+                max={50}
+                value={Number.isFinite(draft.quota_low_percent) ? draft.quota_low_percent : ""}
+                onChange={(e) => {
+                  setDraft({
+                    ...draft,
+                    quota_low_percent: e.target.value === "" ? Number.NaN : Number(e.target.value),
+                  });
+                  save.reset();
+                }}
+                className="sm:max-w-[140px] num"
+              />
+            )}
+          </Field>
+
+          <SecretField
+            label="Bot token"
+            set={initial.bot_token_set}
+            hint={initial.bot_token_hint}
+            error={attempted ? errors.bot_token : undefined}
+            value={token}
+            onChange={(v) => {
+              setToken(v);
               save.reset();
             }}
-            label="Send Telegram notifications"
           />
-        </div>
 
-        <Field label="Chat id" hint="Numeric id, or @channel for a public channel the bot is in.">
-          {({ id, described }) => (
-            <TextInput
-              id={id}
-              described={described}
-              value={draft.chat_id}
-              onChange={(e) => {
-                setDraft({ ...draft, chat_id: e.target.value });
-                save.reset();
-              }}
-              placeholder="-1001234567890 or @channel"
-              autoComplete="off"
-              spellCheck={false}
-            />
+          {test.data && (
+            <p
+              role="status"
+              className={`rounded-xl px-3 py-2 text-[13px] ${test.data.ok ? "bg-ok/10 text-ok" : "bg-bad/10 text-bad"}`}
+            >
+              {test.data.ok ? "Test message sent." : `Test failed. ${test.data.error ?? ""}`}
+            </p>
           )}
-        </Field>
-
-        <Field
-          label="Quota low threshold (%)"
-          hint="1–50. Warn when a quota bucket drops to or below this share."
-          error={attempted ? errors.quota_low_percent : undefined}
-        >
-          {({ id, described, invalid }) => (
-            <TextInput
-              id={id}
-              described={described}
-              invalid={invalid}
-              type="number"
-              min={1}
-              max={50}
-              value={Number.isFinite(draft.quota_low_percent) ? draft.quota_low_percent : ""}
-              onChange={(e) => {
-                setDraft({
-                  ...draft,
-                  quota_low_percent: e.target.value === "" ? Number.NaN : Number(e.target.value),
-                });
-                save.reset();
-              }}
-              className="sm:max-w-[140px] num"
-            />
+          {test.isError && (
+            <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+              Couldn&apos;t reach Telegram.
+            </p>
           )}
-        </Field>
-
-        <SecretField
-          label="Bot token"
-          set={initial.bot_token_set}
-          hint={initial.bot_token_hint}
-          value={token}
-          onChange={(v) => {
-            setToken(v);
-            save.reset();
-          }}
-        />
-
-        {test.data && (
-          <p
-            role="status"
-            className={`rounded-xl px-3 py-2 text-[13px] ${test.data.ok ? "bg-ok/10 text-ok" : "bg-bad/10 text-bad"}`}
-          >
-            {test.data.ok ? "Test message sent." : `Test failed. ${test.data.error ?? ""}`}
-          </p>
-        )}
-        {test.isError && (
-          <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-            Couldn&apos;t reach Telegram.
-          </p>
-        )}
-        {save.isError && (
-          <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-            Couldn&apos;t save Telegram settings. {errorText(save.error)}
-          </p>
-        )}
-      </form>
-    </Dialog>
+          {save.isError && (
+            <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+              Couldn&apos;t save Telegram settings. {errorText(save.error)}
+            </p>
+          )}
+        </form>
+      </Dialog>
+      {discardDialog}
+    </>
   );
 }
 
@@ -485,9 +505,19 @@ function R2Dialog({
   onSaved: () => void;
 }) {
   const [draft, setDraft] = useState<R2Settings>(() => initial);
+  const [start] = useState<R2Settings>(() => ({ ...initial }));
   const [secret, setSecret] = useState("");
   const [attempted, setAttempted] = useState(false);
   const errors = r2Errors(draft);
+  const dirty =
+    secret.trim() !== "" ||
+    draft.enabled !== start.enabled ||
+    draft.account_id.trim() !== start.account_id.trim() ||
+    draft.bucket.trim() !== start.bucket.trim() ||
+    draft.access_key_id.trim() !== start.access_key_id.trim() ||
+    (draft.prefix ?? "") !== (start.prefix ?? "") ||
+    draft.keep_days !== start.keep_days;
+  const { guard, dialog: discardDialog } = useDiscardGuard(dirty);
 
   const save = useMutation({
     mutationFn: () => api.settings.put("r2", r2Body(draft, secret)),
@@ -510,123 +540,126 @@ function R2Dialog({
   }
 
   return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      title="Cloudflare R2"
-      subtitle="Off-site backup of the database. Only the database goes up; the master key never does."
-      width={540}
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose} disabled={save.isPending}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            type="submit"
-            form="r2-backup-form"
-            disabled={save.isPending}
-            busy={save.isPending}
-          >
-            {save.isPending ? "Saving…" : "Save"}
-          </Button>
-        </>
-      }
-    >
-      <form id="r2-backup-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
-        <div className="flex items-center justify-between gap-4 rounded-xl border border-line-2 bg-panel-2 px-3 py-2.5">
-          <div>
-            <p className="text-[13px] font-medium">Backups</p>
-            <p className="text-xs text-fg-3">Upload on schedule and keep the newest N.</p>
+    <>
+      <Dialog
+        open={open}
+        onClose={() => guard(onClose)}
+        title="Cloudflare R2"
+        subtitle="Off-site backup of the database. Only the database goes up; the master key never does."
+        width={540}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => guard(onClose)} disabled={save.isPending}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              form="r2-backup-form"
+              disabled={save.isPending}
+              busy={save.isPending}
+            >
+              {save.isPending ? "Saving…" : "Save"}
+            </Button>
+          </>
+        }
+      >
+        <form id="r2-backup-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
+          <div className="flex items-center justify-between gap-4 rounded-xl border border-line-2 bg-panel-2 px-3 py-2.5">
+            <div>
+              <p className="text-[13px] font-medium">Backups</p>
+              <p className="text-xs text-fg-3">Upload on schedule and keep the newest N.</p>
+            </div>
+            <Toggle
+              checked={draft.enabled}
+              onChange={(enabled) => update({ enabled })}
+              label="Upload backups to R2"
+            />
           </div>
-          <Toggle
-            checked={draft.enabled}
-            onChange={(enabled) => update({ enabled })}
-            label="Upload backups to R2"
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field label="Account id" error={attempted ? errors.account_id : undefined}>
+              {({ id, described, invalid }) => (
+                <TextInput
+                  id={id}
+                  described={described}
+                  invalid={invalid}
+                  value={draft.account_id}
+                  onChange={(e) => update({ account_id: e.target.value })}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              )}
+            </Field>
+            <Field label="Bucket" error={attempted ? errors.bucket : undefined}>
+              {({ id, described, invalid }) => (
+                <TextInput
+                  id={id}
+                  described={described}
+                  invalid={invalid}
+                  value={draft.bucket}
+                  onChange={(e) => update({ bucket: e.target.value })}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              )}
+            </Field>
+            <Field label="Access key id">
+              {({ id }) => (
+                <TextInput
+                  id={id}
+                  value={draft.access_key_id}
+                  onChange={(e) => update({ access_key_id: e.target.value })}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              )}
+            </Field>
+            <Field label="Prefix" hint="Path inside the bucket, e.g. onebridge/.">
+              {({ id, described }) => (
+                <TextInput
+                  id={id}
+                  described={described}
+                  value={draft.prefix}
+                  onChange={(e) => update({ prefix: e.target.value })}
+                  placeholder="onebridge/"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              )}
+            </Field>
+            <Field label="Keep (days)" error={attempted ? errors.keep_days : undefined}>
+              {({ id, described, invalid }) => (
+                <TextInput
+                  id={id}
+                  described={described}
+                  invalid={invalid}
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={draft.keep_days}
+                  onChange={(e) => update({ keep_days: Number(e.target.value) })}
+                />
+              )}
+            </Field>
+          </div>
+          <SecretField
+            label="Secret access key"
+            set={initial.secret_set}
+            hint={initial.secret_hint}
+            value={secret}
+            onChange={(v) => {
+              setSecret(v);
+              save.reset();
+            }}
           />
-        </div>
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <Field label="Account id" error={attempted ? errors.account_id : undefined}>
-            {({ id, described, invalid }) => (
-              <TextInput
-                id={id}
-                described={described}
-                invalid={invalid}
-                value={draft.account_id}
-                onChange={(e) => update({ account_id: e.target.value })}
-                autoComplete="off"
-                spellCheck={false}
-              />
-            )}
-          </Field>
-          <Field label="Bucket" error={attempted ? errors.bucket : undefined}>
-            {({ id, described, invalid }) => (
-              <TextInput
-                id={id}
-                described={described}
-                invalid={invalid}
-                value={draft.bucket}
-                onChange={(e) => update({ bucket: e.target.value })}
-                autoComplete="off"
-                spellCheck={false}
-              />
-            )}
-          </Field>
-          <Field label="Access key id">
-            {({ id }) => (
-              <TextInput
-                id={id}
-                value={draft.access_key_id}
-                onChange={(e) => update({ access_key_id: e.target.value })}
-                autoComplete="off"
-                spellCheck={false}
-              />
-            )}
-          </Field>
-          <Field label="Prefix" hint="Path inside the bucket, e.g. onebridge/.">
-            {({ id, described }) => (
-              <TextInput
-                id={id}
-                described={described}
-                value={draft.prefix}
-                onChange={(e) => update({ prefix: e.target.value })}
-                placeholder="onebridge/"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            )}
-          </Field>
-          <Field label="Keep (days)" error={attempted ? errors.keep_days : undefined}>
-            {({ id, described, invalid }) => (
-              <TextInput
-                id={id}
-                described={described}
-                invalid={invalid}
-                type="number"
-                min={1}
-                max={60}
-                value={draft.keep_days}
-                onChange={(e) => update({ keep_days: Number(e.target.value) })}
-              />
-            )}
-          </Field>
-        </div>
-        <SecretField
-          label="Secret access key"
-          set={initial.secret_set}
-          hint={initial.secret_hint}
-          value={secret}
-          onChange={(v) => {
-            setSecret(v);
-            save.reset();
-          }}
-        />
-        {save.isError && (
-          <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-            {errorText(save.error)}
-          </p>
-        )}
-      </form>
-    </Dialog>
+          {save.isError && (
+            <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+              {errorText(save.error)}
+            </p>
+          )}
+        </form>
+      </Dialog>
+      {discardDialog}
+    </>
   );
 }

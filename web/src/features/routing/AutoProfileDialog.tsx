@@ -1,10 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Brain, ChevronDown, ChevronRight, Eye, Lock, Wrench } from "lucide-react";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { type AutoProfile, api } from "../../lib/api";
 import { formatContext, formatMs, kindLabel } from "../../lib/entities";
 import { formatPercent } from "../../lib/observe";
-import { modelsQuery, usageQuery } from "../../lib/queries";
+import { autoProfilesQuery, modelsQuery, usageQuery } from "../../lib/queries";
 import { useOnce } from "../../lib/useOnce";
 import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
@@ -12,9 +12,11 @@ import { Dialog } from "../../ui/Dialog";
 import { Field, TextInput } from "../../ui/Fields";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 import { errorText } from "../../ui/States";
+import { useDiscardGuard } from "../../ui/useDiscardGuard";
 import {
   type AutoProfileForm,
   candidatePercent,
+  canonicalAutoName,
   emptyAutoForm,
   formFromProfile,
   splitList,
@@ -35,38 +37,67 @@ export function AutoProfileDialog({
   onClose: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const discard = useDiscardGuard(dirty);
+
+  useEffect(() => {
+    if (!open) setDirty(false);
+  }, [open]);
+
+  function finish() {
+    setDirty(false);
+    onClose();
+  }
+
+  function requestClose() {
+    discard.guard(finish);
+  }
+
   return (
-    <Dialog
-      open={open}
-      onClose={onClose}
-      title={profile ? "Edit auto profile" : "New auto profile"}
-      subtitle={`Clients call ${profile?.name ?? "auto/<name>"}; OneBridge ranks ready models every 60s.`}
-      width={620}
-      footerLeft={<span className="text-xs text-fg-3">Top 3 candidates become the live fallback chain</span>}
-      footer={
-        <>
-          <Button
-            variant="secondary"
-            onClick={onClose}
-            className="h-10 rounded-[12px] bg-panel-2 px-4 text-sm"
-          >
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            type="submit"
-            form="auto-profile-form"
-            disabled={busy}
-            busy={busy}
-            className="h-10 rounded-[12px] px-5 text-sm"
-          >
-            {busy ? "Saving…" : "Save profile"}
-          </Button>
-        </>
-      }
-    >
-      {open && <ProfileForm profile={profile} existing={existing} onClose={onClose} onBusy={setBusy} />}
-    </Dialog>
+    <>
+      <Dialog
+        open={open}
+        onClose={requestClose}
+        title={profile ? "Edit auto profile" : "New auto profile"}
+        subtitle={`Clients call ${profile?.name ?? "auto/<name>"}; OneBridge ranks ready models every 60s.`}
+        width={620}
+        footerLeft={
+          <span className="text-xs text-fg-3">Top 3 candidates become the live fallback chain</span>
+        }
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              onClick={requestClose}
+              className="h-10 rounded-[12px] bg-panel-2 px-4 text-sm"
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              form="auto-profile-form"
+              disabled={busy}
+              busy={busy}
+              className="h-10 rounded-[12px] px-5 text-sm"
+            >
+              {busy ? "Saving…" : "Save profile"}
+            </Button>
+          </>
+        }
+      >
+        {open && (
+          <ProfileForm
+            profile={profile}
+            existing={existing}
+            onClose={finish}
+            onBusy={setBusy}
+            onDirtyChange={setDirty}
+          />
+        )}
+      </Dialog>
+      {discard.dialog}
+    </>
   );
 }
 
@@ -75,11 +106,13 @@ function ProfileForm({
   existing,
   onClose,
   onBusy,
+  onDirtyChange,
 }: {
   profile: AutoProfile | null;
   existing: AutoProfile[];
   onClose: () => void;
   onBusy: (busy: boolean) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const profileFor = useProviderProfiles();
   const qc = useQueryClient();
@@ -89,6 +122,15 @@ function ProfileForm({
     profile ? formFromProfile(profile) : emptyAutoForm(),
   );
   const [touched, setTouched] = useState(false);
+  const [freshError, setFreshError] = useState<string | null>(null);
+  const baseline = profile ? formFromProfile(profile) : emptyAutoForm();
+  const dirty = (Object.keys(baseline) as (keyof AutoProfileForm)[]).some(
+    (key) => form[key] !== baseline[key],
+  );
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
   const [showProviders, setShowProviders] = useState(() =>
     Boolean(profile?.allow_providers.length || profile?.deny_providers.length),
   );
@@ -104,13 +146,29 @@ function ProfileForm({
     },
     onSettled: () => onBusy(false),
   });
-  const send = useOnce(() => save.mutateAsync());
+  const send = useOnce(async () => {
+    if (profile === null) {
+      try {
+        const latest = await qc.fetchQuery({ ...autoProfilesQuery, staleTime: 0 });
+        const wanted = canonicalAutoName(form.name);
+        if ((latest ?? []).some((p) => canonicalAutoName(p.name) === wanted)) {
+          setFreshError("A profile with that name already exists.");
+          return;
+        }
+      } catch (error) {
+        setFreshError(`Couldn't check existing profiles. ${errorText(error)}`);
+        return;
+      }
+    }
+    await save.mutateAsync();
+  });
 
-  const check = validateAutoForm(
+  const baseCheck = validateAutoForm(
     form,
     existing.map((p) => p.name),
     profile?.name,
   );
+  const check = freshError ? { ...baseCheck, name: freshError } : baseCheck;
   const errors = touched ? check : {};
 
   function submit(e: FormEvent) {
@@ -120,8 +178,10 @@ function ProfileForm({
     void send();
   }
 
-  const set = <K extends keyof AutoProfileForm>(key: K, value: AutoProfileForm[K]) =>
+  const set = <K extends keyof AutoProfileForm>(key: K, value: AutoProfileForm[K]) => {
+    if (key === "name") setFreshError(null);
     setForm((f) => ({ ...f, [key]: value }));
+  };
 
   const wSucc = Math.max(0, Number(form.wSuccess) || 0);
   const wTtft = Math.max(0, Number(form.wTtft) || 0);

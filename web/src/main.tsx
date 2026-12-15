@@ -3,6 +3,7 @@ import { createRouter, RouterProvider } from "@tanstack/react-router";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiError, isUnauthorized } from "./lib/api";
+import { signInSearch } from "./lib/redirect";
 import { routeTree } from "./routeTree.gen";
 import { MotionProvider } from "./ui/motion";
 import "./styles.css";
@@ -11,8 +12,9 @@ function onAuthLost(err: unknown) {
   if (!isUnauthorized(err)) return;
   const { pathname, href } = router.state.location;
   if (pathname === "/login") return;
+  const search = signInSearch(queryClient, href);
   queryClient.clear();
-  void router.navigate({ to: "/login", search: { redirect: href } });
+  void router.navigate({ to: "/login", search });
 }
 
 const queryClient = new QueryClient({

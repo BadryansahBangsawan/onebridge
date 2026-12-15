@@ -106,6 +106,8 @@ function Pulse({ rpm }: { rpm: number }) {
   const overview = useQuery(overviewQuery);
   const ttft = overview.data?.today.ttft_p50_ms;
   const spark = sparkValues(overview.data);
+  const streamVisible = stream === "reconnecting" || stream === "down";
+  const streamTone = stream === "down" ? "bg-bad/12 text-bad" : "bg-warn/12 text-warn";
 
   return (
     <div className="flex flex-col gap-2.5 rounded-[18px] border border-line bg-panel p-3.5 shadow-[inset_0_1px_0_rgb(255_255_255/0.03)]">
@@ -123,6 +125,16 @@ function Pulse({ rpm }: { rpm: number }) {
           {ttft == null ? "—" : `p50 ${formatMs(ttft)}`}
         </span>
       </div>
+      <p
+        role="status"
+        className={
+          streamVisible
+            ? `inline-flex w-fit items-center self-start rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${streamTone}`
+            : "sr-only"
+        }
+      >
+        {streamLabel(stream)}
+      </p>
       <div className="h-[28px]" aria-hidden>
         {spark.length > 1 ? (
           <Sparkline values={spark} width={180} height={28} className="w-full" />
@@ -135,7 +147,7 @@ function Pulse({ rpm }: { rpm: number }) {
       <button
         type="button"
         onClick={() => copy(caps.api_base)}
-        className="group flex h-[30px] items-center gap-2 rounded-[10px] bg-panel-2 px-2.5 text-left transition-colors hover:bg-raise"
+        className="group flex h-11 items-center gap-2 rounded-[10px] bg-panel-2 px-2.5 text-left transition-colors hover:bg-raise lg:h-[30px]"
         aria-label={`Copy endpoint ${caps.api_base}`}
       >
         <span className="min-w-0 flex-1 truncate text-xs text-fg-2 num">{endpointChip(caps.api_base)}</span>
@@ -249,7 +261,7 @@ function Nav({
           {collapsed ? (
             <div className="mx-auto my-1 h-px w-6 bg-line-2" aria-hidden />
           ) : (
-            <p className="px-2.5 text-[10px] font-semibold tracking-[0.08em] text-fg-4 uppercase">
+            <p className="px-2.5 text-[11px] font-semibold tracking-[0.08em] text-fg-3 uppercase">
               {section}
             </p>
           )}
@@ -277,7 +289,7 @@ function Nav({
                           : item.label
                         : undefined
                     }
-                    className={`group relative flex h-[38px] items-center gap-2.5 rounded-[11px] text-[13px] text-fg-2 transition-colors duration-150 hover:bg-panel-2 hover:text-fg data-[status=active]:font-semibold data-[status=active]:text-fg ${
+                    className={`group relative flex h-11 items-center gap-2.5 rounded-[11px] text-[13px] text-fg-2 transition-colors duration-150 hover:bg-panel-2 hover:text-fg data-[status=active]:font-semibold data-[status=active]:text-fg lg:h-[38px] ${
                       !pathname ? "data-[status=active]:bg-lime/[0.07]" : ""
                     } ${collapsed ? "justify-center" : "pr-2.5 pl-1"}`}
                   >
@@ -338,19 +350,19 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
   return (
     <div className="flex flex-col gap-2 px-1">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[10px] font-semibold tracking-[0.08em] text-fg-4 uppercase">Upstreams</span>
+        <span className="text-[11px] font-semibold tracking-[0.08em] text-fg-3 uppercase">Upstreams</span>
         <span className="text-[11px] text-fg-3 num">
           {healthy} of {list.length} healthy
         </span>
       </div>
       <div className="flex items-center justify-between gap-1 py-0.5">
-        {list.slice(0, list.length > 6 ? 5 : 6).map((p) => (
+        {list.slice(0, list.length > 5 ? 4 : 5).map((p) => (
           <Link
             key={p.id}
             to="/providers"
             onClick={onNavigate}
             title={`${providerTitle(p)} · ${HEALTH_LABEL[p.health]}`}
-            className="relative grid size-8 shrink-0 place-items-center rounded-[8px] transition-transform hover:scale-105"
+            className="relative grid size-11 shrink-0 place-items-center rounded-[8px] transition-transform hover:scale-105 lg:size-8"
           >
             <ProviderLogo kind={p.kind} name={providerTitle(p)} profile={p.profile} size={30} />
             <span
@@ -359,14 +371,14 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
             />
           </Link>
         ))}
-        {list.length > 6 && (
+        {list.length > 5 && (
           <Link
             to="/providers"
             onClick={onNavigate}
             title={`View all ${list.length} upstreams`}
-            className="grid size-8 shrink-0 place-items-center rounded-[8px] border border-line bg-panel-2 text-[11px] font-semibold text-fg-2 num transition-colors hover:border-line-2 hover:text-fg"
+            className="grid size-11 shrink-0 place-items-center rounded-[8px] border border-line bg-panel-2 text-[11px] font-semibold text-fg-2 num transition-colors hover:border-line-2 hover:text-fg lg:size-8"
           >
-            +{list.length - 5}
+            +{list.length - 4}
           </Link>
         )}
       </div>
@@ -416,7 +428,7 @@ function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
             to="/settings"
             hash="peers"
             onClick={onNavigate}
-            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-[9px] px-2 text-xs text-fg-3 transition-colors hover:bg-panel-2 hover:text-fg-2"
+            className="inline-flex h-11 shrink-0 items-center gap-1 rounded-[9px] px-2 text-xs text-fg-3 transition-colors hover:bg-panel-2 hover:text-fg-2 lg:h-8"
             title="Add peer host in Settings"
           >
             <Plus size={12} />
@@ -435,7 +447,7 @@ function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
             aria-pressed={activePeerId === null}
             onClick={() => choose(null)}
             title={localTitle}
-            className={`relative inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[9px] px-2 text-xs transition-colors ${
+            className={`relative inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[9px] px-2 text-xs transition-colors lg:h-8 ${
               activePeerId === null ? "font-semibold text-fg" : "font-medium text-fg-3 hover:text-fg-2"
             }`}
           >
@@ -462,7 +474,7 @@ function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
                 aria-pressed={active}
                 onClick={() => choose(peer.id)}
                 title={`${peer.name} (${peer.url})`}
-                className={`relative inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[9px] px-2 text-xs transition-colors ${
+                className={`relative inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[9px] px-2 text-xs transition-colors lg:h-8 ${
                   active ? "font-semibold text-fg" : "font-medium text-fg-3 hover:text-fg-2"
                 }`}
               >
@@ -510,7 +522,7 @@ function SignOut({ compact }: { compact: boolean }) {
       }}
       title="Sign out"
       aria-label="Sign out"
-      className={`flex items-center gap-1.5 rounded-lg text-[11px] text-fg-3 hover:text-fg disabled:opacity-50 ${compact ? "mx-auto size-8 justify-center" : "px-1 py-0.5"}`}
+      className={`flex items-center gap-1.5 rounded-lg text-[11px] text-fg-3 hover:text-fg disabled:opacity-50 ${compact ? "mx-auto size-8 justify-center" : "min-h-11 px-1 py-0.5 lg:min-h-0"}`}
     >
       <LogOut size={13} />
       {!compact && "Sign out"}
@@ -531,18 +543,23 @@ export function Sidebar({
   onClose?: () => void;
   onNavigate?: () => void;
 }) {
-  const { caps, host } = useShell();
+  const { caps, host, stream } = useShell();
   const { rpm } = useLiveRpm();
   const system = useQuery(systemQuery);
 
   return (
     <div className={`flex h-full flex-col justify-between gap-5 py-5 ${collapsed ? "px-3" : "px-3.5"}`}>
+      {collapsed && (
+        <span role="status" className="sr-only">
+          {streamLabel(stream)}
+        </span>
+      )}
       <div className="flex flex-col gap-5">
         <div className={`flex items-center ${collapsed ? "flex-col gap-3" : "justify-between px-1.5"}`}>
           <Link
             to="/"
             onClick={onNavigate}
-            className="flex items-center gap-2.5 rounded-[10px]"
+            className="flex min-h-11 items-center gap-2.5 rounded-[10px] lg:min-h-0"
             aria-label="OneBridge home"
           >
             <Mark />
@@ -565,7 +582,7 @@ export function Sidebar({
               type="button"
               onClick={onClose}
               aria-label="Close menu"
-              className="grid size-[34px] place-items-center rounded-[11px] bg-raise text-fg-3 transition-colors hover:text-fg"
+              className="grid size-11 place-items-center rounded-[11px] bg-raise text-fg-3 transition-colors hover:text-fg"
             >
               <X size={16} />
             </button>

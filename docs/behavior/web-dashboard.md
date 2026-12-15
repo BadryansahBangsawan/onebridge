@@ -87,7 +87,7 @@ Browser pass: FreePi start → waiting → cancel against the live FreePi API, f
 
 - Provider cards, Overview and the sidebar show the server's `health`, `accounts_ready`, `accounts_total`, `accounts_blocked` and `accounts_disabled` as they are; the browser does not re-derive readiness (owner report: FreeCode showed Healthy while its only account was expired).
 - Cards add per-account callouts with actions: expired → Re-login (login providers) or Update key (API-key providers); paused → Resume; quarantined → Unlock. Expired and paused on one card show both actions. A per-model cooldown is an informational note that never lowers readiness; the account pill stays Active. Since 2026-12-09 it names the model ("glm-5.4 cooling 23 h 14 m · needs credits", or "One model cooling …" from a server without `cooldown_model`).
-- Login versus API-key UI is chosen by provider kind (mapped from the providers list), so a custom openai-compat instance never gets a login button. Command Code is API key only (`user_…`), with the error shown on blur and the input kept.
+- Login versus API-key UI is chosen by provider kind (mapped from the providers list), so a custom openai-compat instance never gets a login button. Command Code takes an API key (`user_…`, the error shows on blur and the input is kept) and, where a browser can open on the host, a sign-in.
 - Tests `lib/providerHealth.test.ts`, `features/providers/ProvidersPage.test.tsx`, `features/accounts/AccountManagement.test.tsx`, `features/accounts/AddAccountDialog.test.tsx`, `features/shell/Shell.test.tsx`; browser pass at 1440 and 390 px on a throwaway instance.
 
 ## Dashboard v3 (2026-12-08)
@@ -148,7 +148,7 @@ Spec: `docs/specs/stable-models.md`.
 - **API keys page** (`/ui/keys`, sidebar under Configure after Models; `web/src/features/keys/`). It holds what clients need to call OneBridge: an Endpoint card (the API base with Copy, a note that `127.0.0.1` means "this computer", and the `/v1`, `/p/<provider>/v1` and `/mcp` paths), a Quick test card with a copyable `curl`, the `API docs & curl` dialog (moved here from Settings), "Where the time goes" (the median latency split from `GET /api/admin/stats/latency`: OneBridge before the provider, the provider, OneBridge after its first token), and the key list with Create, Rotate and Revoke. Settings no longer has an Access & Keys section.
 - **Settings in five tabs**: Network (egress routes, which route each provider uses, peers, device tunnel), Backups & data (history retention and local backups save as soon as they are picked; Cloudflare R2 shows "Not set up · Set up" until configured), Notifications (Telegram set-up dialog, then one switch per alert type, see `telegram.md`), Benchmark (nightly on/off, start time, requests per provider), System (doctor issues, this host, import from old bridges). Each section appears once; the overview cards and the duplicate Server section are gone, and the Antigravity reserve moved into that provider's Configure dialog.
 - **Provider avatars.** Clicking a provider card's avatar opens Configure. Configure has a profile block next to Display name: 12 templates, the letter, or an uploaded PNG, JPG or WebP up to 256 KB (the server checks the bytes too), plus a colour. The chosen avatar shows everywhere the provider appears: provider and account cards, the sidebar Upstreams strip, Overview, Logs, Usage, Models, Routing and Settings (read from the cached providers list through `useProviderProfiles`); a provider without a chosen avatar keeps its stock logo. Leaving Configure with unsaved changes asks "Discard changes?"; on a phone the dialog is a bottom sheet. An empty Requests / minute field means no limit (placeholder "No limit"); before v0.1.21 a provider without an RPM limit could not save Configure at all.
-- **Command Code login.** Add account → Command Code offers "Login with Command Code" (shown when `capabilities.login_providers` lists `commandcode`) next to API key. On the machine running OneBridge a browser window opens and the dialog waits with a countdown and Cancel sign-in; from another device the owner pastes the final URL back (an `apiKey=` or `error=` URL is accepted). Errors are shown in plain words (wrong or expired attempt, denied, key rejected, the user already has another account, the account belongs to another user, the name is taken). After "Sign in again" on an account saved from a pasted key, the card says "Now signed in as <user>".
+- **Command Code login.** Add account → Command Code offers "Login with Command Code" (shown when `capabilities.login_providers` lists `commandcode`) next to API key. On the machine running OneBridge a browser window opens and the dialog waits with a countdown and Cancel sign-in; on a host that cannot open a browser (bbserver, the public dashboard) only API key is offered, with a note about the Go plan and a link to create a key (v0.1.28, `commandcode.md`). Errors are shown in plain words (wrong or expired attempt, denied, key rejected, the user already has another account, the account belongs to another user, the name is taken). After "Sign in again" on an account saved from a pasted key, the card says "Now signed in as <user>".
 - **Settings → Network** (`EgressRoutesSection.tsx`): Routes lists each exit with a status dot, masked exit IP, check time, Test, and a menu to edit or delete (with a confirmation); Add route creates a proxy route. "Which route each provider uses" sets the assignment with a select that applies to the next request; a provider set by the environment shows "Set by ONEBRIDGE_EGRESS_<ID>" and cannot be changed there. Device tunnel shares this host's IP over SSH or uses a peer's IP as a route. Add tunnel asks for the mode, the SSH host alias, the port (remote port for share, local SOCKS port for use) and "Start now" (off by default), and saves it as `share-<port>` or `use-<port>`; Manage turns a tunnel on or off and edits it. Enabling a share tunnel takes over its remote port on the SSH host, which the dialog says (see `server.md`). On phones the route rows put the status line under the name. Each list has loading, error with Retry, and empty states.
 - **Per-account route.** The account dialog on the Accounts page (`AccountActionsDialog`) has a route select: Provider default (stored as `null`), Direct, or a named route; it saves at once.
 - **No decorative header pills.** The count and status pills next to page titles are gone (Providers, Overview including the phone Live badge, Models, Accounts, Routing, Logs), and so is the "N built-in · N custom" pill on the Overview Providers card; the sidebar carries those numbers. Pills that carry live state (per-row health) stay.
@@ -202,3 +202,38 @@ Spec `docs/specs/provider-merge.md`.
   - The confirm button "Merge N providers" stays disabled until the preview succeeds.
 - **Confirm.** One POST. It then invalidates the providers, accounts, models, aliases, combos, keys and auto-profile queries, and shows a notice.
 - **Tests.** `web/src/features/providers/ProvidersPage.test.tsx` and `merge.test.ts`.
+
+## Completeness pass (v0.1.28)
+
+A check of every page at 1440×900 and 390×844 against what users expect of a finished dashboard. Each rule below has a test in the named file.
+
+**Nothing gets lost**
+
+- **Unsaved changes.** `ui/useDiscardGuard.tsx` gives every form the same "Discard changes?" question: the dialogs for providers, accounts, routes, tunnels, peers, Telegram, R2, aliases and auto profiles, the combo editor and the model prompt. It covers Cancel, the close button, Escape and the backdrop, and for the combo editor and the prompt also switching to another item or tab, New combo, leaving the page, Back and reload. A clean form closes at once.
+- **New never overwrites.** New combo and New auto profile refuse a name that exists (an auto profile with or without `auto/`), and read the list again just before saving, because the API saves by name (`ComboEditor.test.tsx`, `AutoProfileDialog.test.tsx`).
+- **Bulk actions on Accounts use what the filter shows.** The count, the Delete label, Pause, Probe and Priority all take the selected accounts in the current filter, across its pages; a selection the filter hides is kept but not touched. "Select all" covers the filter, not the page. Models works the same way (`AccountManagement.test.tsx`).
+
+**Session and connection**
+
+- **Can't reach OneBridge.** Retry loads the page that was asked for once the server answers; no browser reload (`routes/-_app.test.tsx`). The OneBridge mark shows while the first request runs.
+- **Live stream.** After an HTTP error the stream opens again after 1 s, then 2 s, 4 s … up to 30 s, and checks the session first, so a 401 leads to sign-in instead of a loop (`lib/stream.test.ts`). The sidebar says Reconnecting or Offline in words.
+- **Expired session.** When a signed-in tab loses its session, sign-in says "Your session expired. Sign in again." and returns to the page afterwards. A first visit gets no such note (`lib/redirect.test.ts`).
+
+**Pages**
+
+- **URL state.** Accounts keeps search, status and sort in the address (`?q=&status=&sort=`), Settings keeps the open tab (`#system`); reload and Back restore them.
+- **Overview.** Needs attention shows four items and "Show all N". Links for a first key go to API keys.
+- **Success rates** are green from 95 %, amber from 80 % and red below, on every page (`successTone` in `lib/observe.ts`).
+- **Sidebar.** The Upstreams strip shows up to five tiles; with more providers the fifth is "+N".
+- **Usage.** The daily chart and the heatmap take one Tab stop each; the arrow keys, Home and End move between days, a tap selects one, and its text shows below. Requests refused before a provider was chosen are the "No provider" row with their count.
+- **Logs.** Only Load older requests pages the list; newer ones arrive live.
+- **Models.** Sort by name, bench score, TTFT or status, over the whole filtered list; unmeasured models come last.
+- **Routing.** A combo can be deleted and an auto profile created on a phone. An alias to itself or in a circle is refused in the form and by the server; an alias whose target left the catalog is struck through and marked GONE.
+- **Settings.** Telegram needs a chat id, and a bot token until one is stored; its alert switches read off until it is set up. A failed route or peer test is one plain sentence with the raw text in the tooltip, and names a cause only when the text gives one. Doctor checks have readable names.
+- **Accounts.** A Command Code account on an unsupported plan says so on its card.
+
+**Phone and keyboard**
+
+- Menu, header, drawer and tab controls are 44 px high below the desktop width. Tabs (`ui/Segmented.tsx`) follow the arrow keys, Home and End with one Tab stop, and fade at the edge that has more.
+- `ui/Dialog.tsx` never grows past the screen: the title and the buttons stay, the body scrolls.
+- Small text (`fg-3`) is `#8F8F99`, at least 4.5:1 on every surface it is used on (`ui/contrast.test.ts`).

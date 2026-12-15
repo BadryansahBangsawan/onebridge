@@ -1,4 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Link,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Account, BenchRun, Model, Provider, SystemPrompt } from "../../lib/api";
@@ -158,27 +166,55 @@ function stubApi(overrides: Record<string, (init?: RequestInit) => Response> = {
   });
 }
 
+function ModelsShell() {
+  return (
+    <ShellContext.Provider
+      value={{
+        caps: {
+          browser_login: true,
+          version: "0.1.5",
+          auth: "loopback",
+          api_base: "http://127.0.0.1:20198/v1",
+        },
+        stream: "live",
+        openDrawer: () => {},
+        openCommand: () => {},
+      }}
+    >
+      <Link to="/keys">API keys</Link>
+      <ModelsPage />
+    </ShellContext.Provider>
+  );
+}
+
 function renderModels() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
-    <QueryClientProvider client={qc}>
-      <ShellContext.Provider
-        value={{
-          caps: {
-            browser_login: true,
-            version: "0.1.5",
-            auth: "loopback",
-            api_base: "http://127.0.0.1:20198/v1",
-          },
-          stream: "live",
-          openDrawer: () => {},
-          openCommand: () => {},
-        }}
-      >
-        <ModelsPage />
-      </ShellContext.Provider>
-    </QueryClientProvider>,
-  );
+  const rootRoute = createRootRoute();
+  const routeTree = rootRoute.addChildren([
+    createRoute({ getParentRoute: () => rootRoute, path: "/models", component: ModelsShell }),
+    createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/keys",
+      component: () => <div>API keys page</div>,
+    }),
+    createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/login",
+      component: () => <div>Login page</div>,
+    }),
+  ]);
+  const router = createRouter({
+    routeTree,
+    history: createMemoryHistory({ initialEntries: ["/models"] }),
+  });
+  return {
+    router,
+    ...render(
+      <QueryClientProvider client={qc}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    ),
+  };
 }
 
 describe("ModelsPage", () => {
@@ -293,6 +329,8 @@ describe("ModelsPage", () => {
     expect(textarea.value).toBe("Prompt for model 2 {{date}}");
 
     fireEvent.click(within(catalog).getByText("Provider 1 Model"));
+    const confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
     const nextTextarea = (await screen.findByPlaceholderText(
       /You are a coding assistant/,
     )) as HTMLTextAreaElement;
@@ -689,6 +727,87 @@ describe("ModelsPage stable listing and bulk select", () => {
     ).toBeTruthy();
   });
 
+  it("sorts the whole filtered list, not just the current page", async () => {
+    const rows = Array.from({ length: 13 }, (_, i) =>
+      row(`m-${String(i).padStart(2, "0")}`, {
+        display: i === 12 ? "AAA Name" : `Model ${String(i).padStart(2, "0")}`,
+        status: i === 10 ? "ok" : "limited",
+      }),
+    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
+      if (url.endsWith("/api/admin/models")) return json(rows);
+      if (url.includes("/api/admin/bench")) {
+        return json([
+          {
+            id: "run-best",
+            model: "m-11",
+            provider: "prov-a",
+            started_ms: 1_700_000_000_000,
+            score_total: 99,
+            scores: {},
+            ttft_ms: null,
+            tokens_per_s: 0,
+            tokens_used: 0,
+          },
+        ]);
+      }
+      if (url.includes("/api/admin/usage")) {
+        return json({
+          totals: {},
+          daily: [],
+          by_provider: [],
+          by_model: [
+            {
+              model: "prov-a/m-10",
+              provider: "prov-a",
+              requests: 5,
+              tokens: 50,
+              success_rate: 1,
+              ttft_p50_ms: 50,
+            },
+            {
+              model: "prov-a/m-11",
+              provider: "prov-a",
+              requests: 5,
+              tokens: 50,
+              success_rate: 1,
+              ttft_p50_ms: 900,
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/admin/providers")) return json(PROVIDERS);
+      if (url.includes("/api/admin/accounts")) return json(ACCOUNTS);
+      return json([]);
+    });
+
+    renderModels();
+    const catalog = await screen.findByRole("region", { name: "Model catalog" });
+    const firstRow = () => (within(catalog).getAllByRole("listitem")[0] as HTMLElement).textContent ?? "";
+    expect(firstRow()).toContain("Model 00");
+    // The best rows live on page 2, so sorting only the visible page would miss them.
+    expect(within(catalog).queryByText("AAA Name")).toBeNull();
+
+    const sort = screen.getByLabelText("Sort models");
+    fireEvent.change(sort, { target: { value: "name" } });
+    await waitFor(() => expect(firstRow()).toContain("AAA Name"));
+
+    fireEvent.change(sort, { target: { value: "bench" } });
+    await waitFor(() => expect(firstRow()).toContain("Model 11"));
+
+    fireEvent.change(sort, { target: { value: "ttft" } });
+    await waitFor(() => expect(firstRow()).toContain("Model 10"));
+
+    fireEvent.change(sort, { target: { value: "status" } });
+    await waitFor(() => expect(firstRow()).toContain("Model 10"));
+
+    fireEvent.change(sort, { target: { value: "" } });
+    await waitFor(() => expect(firstRow()).toContain("Model 00"));
+  });
+
   it("marks stable models, filters by them and switches what clients see", async () => {
     const calls = stubCatalog([row("steady", { stable: true }), row("shaky")]);
     renderModels();
@@ -719,5 +838,127 @@ describe("ModelsPage stable listing and bulk select", () => {
         "true",
       ),
     );
+  });
+});
+
+describe("ModelsPage prompt discard guard", () => {
+  it("asks before switching prompt scope", async () => {
+    stubApi();
+    renderModels();
+    await screen.findByRole("region", { name: "Model catalog" });
+    const inspector = screen.getByRole("region", { name: /^Inspect / });
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Prompt" }));
+    const textarea = (await within(inspector).findByPlaceholderText(
+      /You are a coding assistant/,
+    )) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Draft prompt" } });
+
+    const scope = within(inspector).getByLabelText("Applies to") as HTMLSelectElement;
+    fireEvent.change(scope, { target: { value: "provider" } });
+    let confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull());
+    expect(scope.value).toBe("model");
+    expect(textarea.value).toBe("Draft prompt");
+
+    fireEvent.change(scope, { target: { value: "provider" } });
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    await waitFor(() =>
+      expect((within(inspector).getByLabelText("Applies to") as HTMLSelectElement).value).toBe("provider"),
+    );
+  });
+
+  it("asks before switching inspector tab, model or closing with prompt edits", async () => {
+    stubApi();
+    renderModels();
+    const catalog = await screen.findByRole("region", { name: "Model catalog" });
+    const inspector = screen.getByRole("region", { name: /^Inspect / });
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Prompt" }));
+    let textarea = await within(inspector).findByPlaceholderText(/You are a coding assistant/);
+    fireEvent.change(textarea, { target: { value: "Draft" } });
+
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Test" }));
+    let confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull());
+    expect(within(inspector).getByRole("tab", { name: "Prompt" }).getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Test" }));
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    expect(await within(inspector).findByRole("button", { name: /^Run$/ })).toBeTruthy();
+
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Prompt" }));
+    textarea = await within(inspector).findByPlaceholderText(/You are a coding assistant/);
+    fireEvent.change(textarea, { target: { value: "Draft again" } });
+    fireEvent.click(within(catalog).getByText("Provider 1 Model Two"));
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull());
+    expect(screen.getByRole("region", { name: "Inspect prov-a/model-1" })).toBeTruthy();
+
+    fireEvent.click(within(catalog).getByText("Provider 1 Model Two"));
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    const nextInspector = await screen.findByRole("region", { name: "Inspect prov-a/model-2" });
+
+    textarea = await within(nextInspector).findByPlaceholderText(/You are a coding assistant/);
+    fireEvent.change(textarea, { target: { value: "Close me" } });
+    fireEvent.click(within(nextInspector).getByRole("button", { name: "Close inspector" }));
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: /^Inspect / })).toBeNull());
+  });
+
+  it("asks before leaving the route with a dirty prompt, keeps it on Cancel, and leaves on Discard", async () => {
+    stubApi();
+    const { router } = renderModels();
+    await screen.findByRole("region", { name: "Model catalog" });
+    const inspector = screen.getByRole("region", { name: /^Inspect / });
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Prompt" }));
+    const textarea = (await within(inspector).findByPlaceholderText(
+      /You are a coding assistant/,
+    )) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Unsaved route draft" } });
+
+    fireEvent.click(screen.getByRole("link", { name: "API keys" }));
+    let confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull());
+    expect(router.state.location.pathname).toBe("/models");
+    expect(textarea.value).toBe("Unsaved route draft");
+
+    fireEvent.click(screen.getByRole("link", { name: "API keys" }));
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    await screen.findByText("API keys page");
+    await waitFor(() => expect(router.state.location.pathname).toBe("/keys"));
+  });
+
+  it("leaves the route at once when the prompt form is clean", async () => {
+    stubApi();
+    const { router } = renderModels();
+    await screen.findByRole("region", { name: "Model catalog" });
+    const inspector = screen.getByRole("region", { name: /^Inspect / });
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Prompt" }));
+    await within(inspector).findByPlaceholderText(/You are a coding assistant/);
+    fireEvent.click(screen.getByRole("link", { name: "API keys" }));
+    await screen.findByText("API keys page");
+    expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull();
+    expect(router.state.location.pathname).toBe("/keys");
+  });
+
+  it("lets a redirect to /login through while the prompt form is dirty", async () => {
+    stubApi();
+    const { router } = renderModels();
+    await screen.findByRole("region", { name: "Model catalog" });
+    const inspector = screen.getByRole("region", { name: /^Inspect / });
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Prompt" }));
+    const textarea = await within(inspector).findByPlaceholderText(/You are a coding assistant/);
+    fireEvent.change(textarea, { target: { value: "Dirty before 401" } });
+    void router.navigate({ to: "/login" });
+    await screen.findByText("Login page");
+    expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull();
   });
 });

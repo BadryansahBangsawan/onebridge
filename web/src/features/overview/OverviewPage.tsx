@@ -11,11 +11,11 @@ import {
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { type Account, type Attention, api } from "../../lib/api";
 import { formatMs, HEALTH_LABEL, HEALTH_TONE, kindColor, STRATEGY_LABEL } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
-import { compact, exact, formatClock, formatPercent, totalTokens } from "../../lib/observe";
+import { compact, exact, formatClock, formatPercent, successTone, totalTokens } from "../../lib/observe";
 import { accountsQuery, overviewQuery, providersQuery, usageQuery } from "../../lib/queries";
 import { Button } from "../../ui/Button";
 import { AreaChart } from "../../ui/Chart";
@@ -48,6 +48,8 @@ export function OverviewPage() {
   const [range, setRange] = useState<OverviewRange>("24h");
   const [connectOpen, setConnectOpen] = useState(false);
   const [reloginTarget, setReloginTarget] = useState<{ account: Account; kind: string } | null>(null);
+  const reloginTrigger = useRef<HTMLElement | null>(null);
+  const reloginWasOpen = useRef(false);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [probedIds, setProbedIds] = useState<Set<string>>(new Set());
   const [probeError, setProbeError] = useState<string | null>(null);
@@ -83,13 +85,24 @@ export function OverviewPage() {
     [accountsList.data],
   );
 
-  function handleRelogin(item: Attention) {
+  function handleRelogin(item: Attention, trigger: HTMLElement) {
     if (!item.account_id) return;
     const acc = accountsById.get(item.account_id);
     if (!acc) return;
     const kind = providerMeta.get(acc.provider)?.kind ?? acc.provider;
+    reloginTrigger.current = trigger;
     setReloginTarget({ account: acc, kind });
   }
+
+  useEffect(() => {
+    if (reloginTarget) {
+      reloginWasOpen.current = true;
+      return;
+    }
+    if (!reloginWasOpen.current) return;
+    reloginWasOpen.current = false;
+    reloginTrigger.current?.focus();
+  }, [reloginTarget]);
 
   function handleProbe(item: Attention) {
     if (!item.account_id) return;
@@ -197,16 +210,16 @@ export function OverviewPage() {
                   Connect client
                 </Button>
                 <Link
-                  to="/settings"
+                  to="/keys"
                   className="inline-flex h-[38px] items-center gap-2 rounded-xl border border-line bg-panel px-4 text-[13px] font-medium text-fg hover:bg-panel-2"
                 >
                   <KeyRound size={15} />
-                  Create an API key
+                  API keys
                 </Link>
               </div>
             }
           >
-            Point an OpenAI-compatible client at your endpoint with a key from Settings. Requests, provider
+            Point an OpenAI-compatible client at your endpoint with a key from API keys. Requests, provider
             health and alerts show up here.
           </Empty>
         </section>
@@ -245,7 +258,7 @@ export function OverviewPage() {
         : kpis?.success_rate !== undefined && kpis.success_rate !== null
           ? kpis.success_rate
           : Math.max(0, 1 - o.today.error_rate);
-  const successTone = Number.isFinite(heroSuccessRate) ? "text-ok" : "text-fg";
+  const heroTone = successTone(heroSuccessRate);
   const heroErrors = kpis?.errors_today;
   const heroTtft = rangeUsage ? rangeUsage.totals.ttft_p50_ms : (kpis?.ttft_p50_ms ?? o.today.ttft_p50_ms);
   const heroFailovers = kpis?.failovers_today;
@@ -325,7 +338,7 @@ export function OverviewPage() {
                 <div>
                   <p className="text-xs text-fg-3">Success</p>
                   <p
-                    className={`mt-1 flex items-baseline gap-1.5 text-xl leading-none font-semibold tracking-[-0.02em] num ${successTone}`}
+                    className={`mt-1 flex items-baseline gap-1.5 text-xl leading-none font-semibold tracking-[-0.02em] num ${heroTone}`}
                   >
                     <span>{formatPercent(heroSuccessRate)}</span>
                     {heroErrors !== undefined && (
@@ -377,7 +390,7 @@ export function OverviewPage() {
               </div>
               <div className="rounded-[12px] border border-line bg-panel-2 p-2.5">
                 <p className="text-[11px] text-fg-3">Success</p>
-                <p className={`mt-1 text-base leading-none font-semibold num ${successTone}`}>
+                <p className={`mt-1 text-base leading-none font-semibold num ${heroTone}`}>
                   {formatPercent(heroSuccessRate)}
                 </p>
               </div>

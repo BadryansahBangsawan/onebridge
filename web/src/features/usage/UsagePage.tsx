@@ -3,7 +3,15 @@ import { ChartSpline, KeyRound, TrendingDown, TrendingUp } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { UsageDay } from "../../lib/api";
 import { formatMs, kindColor, kindLabel } from "../../lib/entities";
-import { compact, exact, formatDay, formatPercent, safeShare, totalTokens } from "../../lib/observe";
+import {
+  compact,
+  exact,
+  formatDay,
+  formatPercent,
+  safeShare,
+  successTone,
+  totalTokens,
+} from "../../lib/observe";
 import { keysQuery, providersQuery } from "../../lib/queries";
 import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Heatmap, HeatmapLegend } from "../../ui/Chart";
@@ -104,6 +112,7 @@ export function UsagePage() {
   const [keyId, setKeyId] = useState("");
   const [perfTab, setPerfTab] = useState<PerfTab>("model");
   const [hoveredDay, setHoveredDay] = useState<string | null>(null);
+  const [activeBar, setActiveBar] = useState<number | null>(null);
   const reduceMotion = useReducedMotion();
 
   const usage = useQuery(v3UsageQuery(days, provider || undefined, keyId || undefined));
@@ -331,6 +340,22 @@ export function UsagePage() {
   const fallbackMax = Math.max(1, ...fallbackTrend.map(dayTotal));
   const chartDays = providerStack ? providerStack.series.map((s) => s.day) : fallbackTrend.map((d) => d.day);
   const chartMax = providerStack ? providerStack.max : fallbackMax;
+  const barCount = chartDays.length;
+  // The text a bar shows on hover, reused by the caption a keyboard reader or a tap reads.
+  const barText = (index: number): string => {
+    if (providerStack) {
+      const d = providerStack.series[index];
+      if (!d) return "";
+      return `${formatDay(d.day)}: ${exact(d.total)} tokens (${d.segments
+        .map((seg) => `${providerName(seg.provider)} ${exact(seg.tokens)}`)
+        .join(", ")})`;
+    }
+    const d = fallbackTrend[index];
+    if (!d) return "";
+    return `${formatDay(d.day)}: ${exact(dayTotal(d))} tokens (${TOKEN_SERIES.map(
+      (s) => `${s.label} ${exact(d[s.key])}`,
+    ).join(", ")})`;
+  };
 
   const xTicks = (
     chartDays.length >= 5
@@ -439,7 +464,12 @@ export function UsagePage() {
               <HeatmapLegend />
             </div>
           </div>
-          <Heatmap days={heatmapDays} format={(n) => `${exact(n)} tokens`} showLegend={false} />
+          <Heatmap
+            days={heatmapDays}
+            format={(n) => `${exact(n)} tokens`}
+            showLegend={false}
+            label="Tokens per day"
+          />
         </section>
 
         <section className="panel flex h-full flex-col p-4 sm:p-[22px]" aria-labelledby="share-title">
@@ -485,25 +515,41 @@ export function UsagePage() {
                 className="mt-3.5 flex flex-col gap-1.5 sm:mt-4 sm:gap-2"
                 aria-label="Provider share by provider"
               >
-                {shareRows.map((p) => (
-                  <li key={p.provider} className="flex items-center gap-2.5 py-0.5 text-[13px]">
-                    <ProviderLogo
-                      kind={providerKind(p.provider)}
-                      name={providerName(p.provider)}
-                      profile={profileFor(p.provider)}
-                      size={24}
-                    />
-                    <span className="min-w-0 flex-1 truncate font-medium text-fg">
-                      {providerName(p.provider)}
-                    </span>
-                    <span className="text-xs text-fg-3 num">
-                      {shareByTokens ? compact(p.tokens) : `${compact(p.requests)} req`}
-                    </span>
-                    <span className="w-11 text-right text-xs font-semibold text-fg num">
-                      {shareLabel(shareValue(p))}
-                    </span>
-                  </li>
-                ))}
+                {shareRows.map((p) => {
+                  // Requests refused before any provider served them carry no provider id;
+                  // they have no token share, so the row names them and counts the requests.
+                  const noProvider = p.provider === "";
+                  return (
+                    <li key={p.provider} className="flex items-center gap-2.5 py-0.5 text-[13px]">
+                      {noProvider ? (
+                        <span
+                          aria-hidden
+                          className="grid size-6 shrink-0 place-items-center rounded-[7px] border border-line bg-panel-2 text-xs text-fg-3"
+                        >
+                          –
+                        </span>
+                      ) : (
+                        <ProviderLogo
+                          kind={providerKind(p.provider)}
+                          name={providerName(p.provider)}
+                          profile={profileFor(p.provider)}
+                          size={24}
+                        />
+                      )}
+                      <span className="min-w-0 flex-1 truncate font-medium text-fg">
+                        {noProvider ? "No provider" : providerName(p.provider)}
+                      </span>
+                      <span className="text-xs text-fg-3 num">
+                        {noProvider || !shareByTokens ? `${compact(p.requests)} req` : compact(p.tokens)}
+                      </span>
+                      {!noProvider && (
+                        <span className="w-11 text-right text-xs font-semibold text-fg num">
+                          {shareLabel(shareValue(p))}
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             </>
           )}
@@ -556,15 +602,45 @@ export function UsagePage() {
               <span>0</span>
             </div>
             <div className="flex flex-1 flex-col">
+              {/* biome-ignore lint/a11y/useSemanticElements: roving-tabindex day bars read by arrow keys and a live caption */}
               <div
                 className="flex min-h-[220px] flex-1 items-end gap-[4px]"
-                role="img"
+                role="group"
                 aria-label={providerStack ? "Daily tokens stacked by provider" : "Daily token trend"}
+                onKeyDown={(event) => {
+                  const step =
+                    event.key === "ArrowRight"
+                      ? 1
+                      : event.key === "ArrowLeft"
+                        ? -1
+                        : event.key === "Home"
+                          ? -Infinity
+                          : event.key === "End"
+                            ? Infinity
+                            : 0;
+                  if (step === 0 || barCount === 0) return;
+                  event.preventDefault();
+                  const current = activeBar ?? (step > 0 ? -1 : barCount);
+                  const next = Math.max(0, Math.min(barCount - 1, current + step));
+                  setActiveBar(next);
+                  // Real roving focus: the day's own button takes the focus, so the browser
+                  // announces its label once instead of only a live caption.
+                  const nextBar = event.currentTarget.querySelectorAll("button")[next];
+                  nextBar?.focus();
+                }}
+                onBlur={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                    setActiveBar(null);
+                  }
+                }}
               >
                 {providerStack
                   ? providerStack.series.map((d, idx) => (
-                      <motion.div
+                      <motion.button
+                        type="button"
                         key={d.day}
+                        tabIndex={(activeBar ?? 0) === idx ? 0 : -1}
+                        aria-label={barText(idx)}
                         initial={reduceMotion ? false : { scaleY: 0 }}
                         animate={{ scaleY: 1 }}
                         transition={{
@@ -574,12 +650,12 @@ export function UsagePage() {
                         }}
                         onMouseEnter={() => setHoveredDay(d.day)}
                         onMouseLeave={() => setHoveredDay((cur) => (cur === d.day ? null : cur))}
-                        className={`flex h-full flex-1 origin-bottom flex-col-reverse justify-start gap-[2px] transition-opacity ${
+                        onClick={() => setActiveBar(idx)}
+                        onFocus={() => setActiveBar(idx)}
+                        className={`flex h-full flex-1 origin-bottom cursor-pointer flex-col-reverse justify-start gap-[2px] transition-opacity ${
                           hoveredDay && hoveredDay !== d.day ? "opacity-55" : "opacity-100"
-                        }`}
-                        title={`${formatDay(d.day)}: ${exact(d.total)} tokens (${d.segments
-                          .map((seg) => `${providerName(seg.provider)} ${exact(seg.tokens)}`)
-                          .join(", ")})`}
+                        } ${activeBar === idx ? "rounded-[3px] ring-2 ring-fg-2" : ""}`}
+                        title={barText(idx)}
                       >
                         {[...d.segments].reverse().map((seg) => (
                           <div
@@ -593,13 +669,15 @@ export function UsagePage() {
                             }}
                           />
                         ))}
-                      </motion.div>
+                      </motion.button>
                     ))
                   : fallbackTrend.map((d, idx) => {
-                      const total = dayTotal(d);
                       return (
-                        <motion.div
+                        <motion.button
+                          type="button"
                           key={d.day}
+                          tabIndex={(activeBar ?? 0) === idx ? 0 : -1}
+                          aria-label={barText(idx)}
                           initial={reduceMotion ? false : { scaleY: 0 }}
                           animate={{ scaleY: 1 }}
                           transition={{
@@ -607,10 +685,12 @@ export function UsagePage() {
                             delay: Math.min(idx * 0.015, 0.35),
                             ease: easeOutExpo,
                           }}
-                          className="flex h-full flex-1 origin-bottom flex-col-reverse justify-start gap-[2px]"
-                          title={`${formatDay(d.day)}: ${exact(total)} tokens (${TOKEN_SERIES.map(
-                            (s) => `${s.label} ${exact(d[s.key])}`,
-                          ).join(", ")})`}
+                          onClick={() => setActiveBar(idx)}
+                          onFocus={() => setActiveBar(idx)}
+                          className={`flex h-full flex-1 origin-bottom cursor-pointer flex-col-reverse justify-start gap-[2px] ${
+                            activeBar === idx ? "rounded-[3px] ring-2 ring-fg-2" : ""
+                          }`}
+                          title={barText(idx)}
                         >
                           {TOKEN_SERIES.map((s) =>
                             d[s.key] > 0 ? (
@@ -626,7 +706,7 @@ export function UsagePage() {
                               />
                             ) : null,
                           )}
-                        </motion.div>
+                        </motion.button>
                       );
                     })}
               </div>
@@ -637,6 +717,11 @@ export function UsagePage() {
                   ))}
                 </div>
               )}
+              {/* A visual echo of the focused bar's label, which the screen reader already
+                  reads from the button itself. */}
+              <p className="mt-1.5 min-h-[1rem] text-[11px] text-fg-3 num" aria-hidden="true">
+                {activeBar === null ? "" : barText(activeBar)}
+              </p>
             </div>
           </div>
         </section>
@@ -705,13 +790,9 @@ export function UsagePage() {
                         {m.tok_s == null ? "—" : Math.round(m.tok_s)}
                       </span>
                       <span
-                        className={`text-right font-semibold whitespace-nowrap num ${
-                          m.success_rate >= 0.95
-                            ? "text-ok"
-                            : m.success_rate >= 0.8
-                              ? "text-warn"
-                              : "text-bad"
-                        }`}
+                        className={`text-right font-semibold whitespace-nowrap num ${successTone(
+                          m.success_rate,
+                        )}`}
                       >
                         {formatSuccessPct(m.success_rate)}
                       </span>
@@ -755,9 +836,9 @@ export function UsagePage() {
                       {k.tok_s == null ? "—" : Math.round(k.tok_s)}
                     </span>
                     <span
-                      className={`text-right font-semibold whitespace-nowrap num ${
-                        k.success_rate >= 0.95 ? "text-ok" : k.success_rate >= 0.8 ? "text-warn" : "text-bad"
-                      }`}
+                      className={`text-right font-semibold whitespace-nowrap num ${successTone(
+                        k.success_rate,
+                      )}`}
                     >
                       {formatSuccessPct(k.success_rate)}
                     </span>

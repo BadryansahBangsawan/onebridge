@@ -1251,6 +1251,12 @@ impl Surface {
         );
         value["unknown_models"] = json!(row.mode);
         value["base_url"] = json!(row.base_url);
+        value["auth"] = json!(row.auth_kind);
+        if row.auth_kind == "header"
+            && let Some(header) = row.auth_header.as_deref()
+        {
+            value["auth_header"] = json!(header);
+        }
         value
     }
 
@@ -2344,6 +2350,9 @@ impl Surface {
         // the credential to store (Gemini's `/app` may have rotated the pasted cookies).
         let verified_secret = provider.verified_secret(&account);
         let models = checked?.map_err(|error| {
+            if error.code.as_deref() == Some("plan_not_supported") {
+                return ApiError::new(400, "plan_not_supported", error.message);
+            }
             ApiError::new(
                 400,
                 "credential_rejected",
@@ -2645,12 +2654,17 @@ impl Surface {
     // Admin: login flows (PRD §5.6.3)
     // -------------------------------------------------------------------------------------
 
-    /// Providers that add accounts through a login flow (`/api/admin/capabilities`).
-    pub fn login_providers(&self) -> Vec<String> {
+    /// Providers that add accounts through a login flow (`/api/admin/capabilities`). A flow
+    /// that needs a browser window on this host is left out when `allow_browser` is false.
+    pub fn login_providers(&self, allow_browser: bool) -> Vec<String> {
         self.inner
             .builtin
             .iter()
-            .filter(|builtin| builtin.provider.login().is_some())
+            .filter(|builtin| {
+                builtin.provider.login().is_some_and(|loginer| {
+                    allow_browser || !loginer.opens_browser() || loginer.signs_in_remotely()
+                })
+            })
             .map(|builtin| builtin.provider.id().to_string())
             .collect()
     }
@@ -4668,6 +4682,46 @@ impl Surface {
                 "a model alias needs `provider` or a to of provider/model",
             ));
         }
+        let rows = self.inner.store.aliases()?;
+        let canonical = |value: &str, provider: Option<&str>| -> String {
+            if kind == "model"
+                && !value.contains('/')
+                && let Some(provider) = provider.map(str::trim).filter(|p| !p.is_empty())
+            {
+                return format!("{provider}/{value}");
+            }
+            value.to_string()
+        };
+        let target = canonical(&to, body.provider.as_deref());
+        let mut closes_loop = from == to || target == from;
+        if !closes_loop {
+            let mut edges: HashMap<String, String> = HashMap::new();
+            for row in rows.iter().filter(|row| row.kind == kind) {
+                edges.insert(
+                    row.from.clone(),
+                    canonical(&row.to, row.provider.as_deref()),
+                );
+            }
+            let mut current = target;
+            let mut seen: HashSet<String> = HashSet::new();
+            while let Some(next) = edges.get(&current) {
+                if next == &from {
+                    closes_loop = true;
+                    break;
+                }
+                if !seen.insert(current.clone()) {
+                    break;
+                }
+                current = next.clone();
+            }
+        }
+        if closes_loop {
+            return Err(ApiError::new(
+                400,
+                "alias_loop",
+                format!("alias `{from}` cannot point to itself or close a loop"),
+            ));
+        }
         let id = self
             .inner
             .store
@@ -5392,7 +5446,8 @@ impl Surface {
                 Ok(json!({"ok": true, "latency_ms": latency_ms}))
             }
             Ok(response) => {
-                let _ = self.inner.store.set_peer_status(id, "down", Some(now_ms()));
+                // A failure must not overwrite the last successful contact time.
+                let _ = self.inner.store.set_peer_status(id, "down", None);
                 Ok(json!({
                     "ok": false,
                     "latency_ms": started.elapsed().as_millis() as u64,
@@ -5400,7 +5455,7 @@ impl Surface {
                 }))
             }
             Err(error) => {
-                let _ = self.inner.store.set_peer_status(id, "down", Some(now_ms()));
+                let _ = self.inner.store.set_peer_status(id, "down", None);
                 Ok(json!({"ok": false, "error": error.to_string()}))
             }
         }

@@ -3,10 +3,11 @@ import type { Combo, ComboStep } from "../../lib/api";
 /** Contract: `[a-z0-9][a-z0-9._-]{0,47}`. */
 export const COMBO_NAME = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 
-export function comboNameError(name: string): string | null {
+export function comboNameError(name: string, existing: string[] = []): string | null {
   if (!name.trim()) return "Give the combo a name.";
   if (!COMBO_NAME.test(name))
     return "Lowercase letters, digits, '.', '_' or '-', starting with a letter or digit (max 48).";
+  if (existing.includes(name.trim())) return `A combo named "${name.trim()}" already exists.`;
   return null;
 }
 

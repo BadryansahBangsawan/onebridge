@@ -11,8 +11,10 @@ import { Mark } from "../ui/Mark";
 import { errorText } from "../ui/States";
 
 export const Route = createFileRoute("/login")({
-  validateSearch: (s: Record<string, unknown>): { redirect?: string } =>
-    typeof s.redirect === "string" ? { redirect: s.redirect } : {},
+  validateSearch: (s: Record<string, unknown>): { redirect?: string; reason?: "expired" } => ({
+    ...(typeof s.redirect === "string" ? { redirect: s.redirect } : {}),
+    ...(s.reason === "expired" ? { reason: "expired" as const } : {}),
+  }),
   beforeLoad: async ({ context, search }) => {
     // Already allowed in (loopback, or a live session): skip the form.
     const ok = await context.queryClient.fetchQuery(capabilitiesQuery).then(
@@ -76,6 +78,14 @@ function Login() {
           <span className="text-base font-semibold">OneBridge</span>
         </div>
         <h1 className="mt-7 text-[22px] font-semibold tracking-[-0.02em]">Sign in</h1>
+        {search.reason === "expired" && (
+          <p
+            role="status"
+            className="mt-5 rounded-xl border border-line-2 bg-panel-2 px-3.5 py-2.5 text-xs leading-relaxed text-fg-2"
+          >
+            Your session expired. Sign in again.
+          </p>
+        )}
         <label htmlFor={inputId} className="mt-5 block text-[13px] font-medium">
           Admin key
         </label>

@@ -16,6 +16,7 @@ import {
   secretWrite,
   telegramBody,
   telegramErrors,
+  transportText,
   tunnelErrors,
 } from "./form";
 
@@ -88,6 +89,24 @@ describe("telegram", () => {
     expect(telegramErrors({ ...settings, quota_low_percent: 51 })).toEqual({
       quota_low_percent: "Between 1 and 50.",
     });
+  });
+
+  it("requires a chat id and, until one is stored, a bot token", () => {
+    const fresh = normalizeTelegram(null);
+    expect(telegramErrors(fresh)).toEqual({
+      chat_id: "Paste the chat id the bot should post to.",
+      bot_token: "Paste the bot token from @BotFather.",
+    });
+    expect(telegramErrors({ ...fresh, chat_id: " 42 " })).toEqual({
+      bot_token: "Paste the bot token from @BotFather.",
+    });
+    expect(telegramErrors({ ...fresh, bot_token_set: true })).toEqual({
+      chat_id: "Paste the chat id the bot should post to.",
+    });
+  });
+
+  it("accepts a saved setup with a stored token and a chat id", () => {
+    expect(telegramErrors(normalizeTelegram({ chat_id: "-100123", bot_token_set: true }))).toEqual({});
   });
 
   it("leaves the token out when the field is blank and includes quota_low_percent and events", () => {
@@ -178,6 +197,44 @@ describe("r2", () => {
 
   it("preserves an explicitly empty prefix when returned by the server", () => {
     expect(normalizeR2({ ...DEFAULT_R2_SETTINGS, prefix: "" }).prefix).toBe("");
+  });
+});
+
+describe("transportText", () => {
+  it("names connection refused only when the text says so", () => {
+    expect(
+      transportText("error sending request for url (http://127.0.0.1:9/health): connection refused"),
+    ).toBe("Could not connect: connection refused.");
+  });
+
+  it("does not borrow a cause from a bare reqwest send failure", () => {
+    expect(transportText("error sending request for url (http://127.0.0.1:9/health)")).toBe(
+      "Could not connect.",
+    );
+    expect(transportText("upstream connect failed: error sending request")).toBe("Could not connect.");
+  });
+
+  it("reads a host named like a cause as just the url it is", () => {
+    expect(transportText("error sending request for url (http://timeout.example/health)")).toBe(
+      "Could not connect.",
+    );
+    expect(transportText("error sending request for url (http://tls.example/health)")).toBe(
+      "Could not connect.",
+    );
+  });
+
+  it("names the cause the text actually gives", () => {
+    expect(transportText("operation timed out")).toBe("No answer in time.");
+    expect(transportText("dns error: failed to lookup address information")).toBe(
+      "Could not find that host.",
+    );
+    expect(transportText("invalid peer certificate: UnknownIssuer")).toBe("The connection is not trusted.");
+  });
+
+  it("keeps an error it does not recognise, and says so when there is none", () => {
+    expect(transportText("peer answered 401 Unauthorized")).toBe("peer answered 401 Unauthorized");
+    expect(transportText("")).toBe("Could not connect.");
+    expect(transportText(undefined)).toBe("Could not connect.");
   });
 });
 

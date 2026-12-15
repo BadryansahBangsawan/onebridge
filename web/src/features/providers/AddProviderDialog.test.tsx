@@ -77,4 +77,53 @@ describe("AddProviderDialog", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(createBody).toMatchObject({ id: "nexa", unknown_models: "strict" });
   });
+
+  it("closes at once when clean and asks before discarding typed values", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonReply(404)),
+    );
+    const onClose = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AddProviderDialog open onClose={onClose} />
+      </QueryClientProvider>,
+    );
+
+    // Clean: Cancel closes immediately with no prompt.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("heading", { name: "Discard changes?" })).toBeNull();
+    onClose.mockClear();
+
+    // Dirty: Cancel, Close, Escape and backdrop all ask first.
+    const dialogEl = document.querySelector("dialog") as HTMLDialogElement;
+    fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Nexa" } });
+    for (const how of ["Cancel", "Close", "Escape", "backdrop"] as const) {
+      if (how === "Escape") {
+        fireEvent(dialogEl, new Event("cancel", { bubbles: true, cancelable: true }));
+      } else if (how === "backdrop") {
+        fireEvent.click(dialogEl);
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: how }));
+      }
+      expect(await screen.findByRole("heading", { name: "Discard changes?" })).toBeTruthy();
+      expect(onClose).not.toHaveBeenCalled();
+      // Keep editing keeps the typed value.
+      const cancelButtons = screen.getAllByRole("button", { name: "Cancel" });
+      fireEvent.click(cancelButtons[cancelButtons.length - 1] as HTMLButtonElement);
+      await waitFor(() => expect(screen.queryByRole("heading", { name: "Discard changes?" })).toBeNull());
+      expect((screen.getByLabelText("Display name") as HTMLInputElement).value).toBe("Nexa");
+      expect(onClose).not.toHaveBeenCalled();
+    }
+
+    // Confirm Discard closes.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("heading", { name: "Discard changes?" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
 });

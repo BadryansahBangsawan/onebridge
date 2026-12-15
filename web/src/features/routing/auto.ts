@@ -55,6 +55,12 @@ export function splitList(text: string): string[] {
 
 export type AutoProfileErrors = Partial<Record<keyof AutoProfileForm, string>>;
 
+/** Profiles are stored under one namespace: a bare name means auto/<name>. */
+export function canonicalAutoName(name: string): string {
+  const trimmed = name.trim();
+  return trimmed.startsWith("auto/") ? trimmed : `auto/${trimmed}`;
+}
+
 /**
  * Checks the editable fields. `existing` is every profile name on the server; `editing` is the
  * original name when the form changes an existing profile, so a profile may keep its own name.
@@ -69,7 +75,10 @@ export function validateAutoForm(
   if (!name) errors.name = "Give the profile a name, e.g. auto/fast.";
   else if (!/^[a-z0-9][a-z0-9/_-]*$/.test(name))
     errors.name = "Use lowercase letters, digits, dashes, underscores or slashes.";
-  else if (name !== editing && existing.includes(name))
+  else if (
+    (!editing || canonicalAutoName(name) !== canonicalAutoName(editing)) &&
+    existing.some((existingName) => canonicalAutoName(existingName) === canonicalAutoName(name))
+  )
     errors.name = "A profile with that name already exists.";
 
   const context = Number(f.min_context);

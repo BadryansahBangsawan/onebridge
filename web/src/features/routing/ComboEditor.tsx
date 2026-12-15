@@ -1,10 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Check, Copy, GripVertical, Play, Plus, Trash2, X } from "lucide-react";
-import { type DragEvent, type FormEvent, useState } from "react";
+import { type DragEvent, type FormEvent, useEffect, useState } from "react";
 import { ApiError, api, type ComboMode, type Model } from "../../lib/api";
 import { formatMs, kindLabel } from "../../lib/entities";
 import { formatClock, formatPercent } from "../../lib/observe";
-import { systemPromptsQuery, usageQuery } from "../../lib/queries";
+import { combosQuery, systemPromptsQuery, usageQuery } from "../../lib/queries";
 import { useOnce } from "../../lib/useOnce";
 import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
@@ -32,6 +32,8 @@ export function ComboEditorForm({
   initial,
   models,
   supportsStepOver,
+  existingNames = [],
+  onDirtyChange,
   onSaved,
   onCancel,
   onDelete,
@@ -42,6 +44,8 @@ export function ComboEditorForm({
   initial: ComboV3 | null;
   models: Model[];
   supportsStepOver: boolean;
+  existingNames?: string[];
+  onDirtyChange?: (dirty: boolean) => void;
   onSaved: (savedName: string) => void;
   onCancel: () => void;
   onDelete?: (combo: ComboV3) => void;
@@ -63,6 +67,8 @@ export function ComboEditorForm({
   );
   const [pick, setPick] = useState("");
   const [pickerOpen, setPickerOpen] = useState(initial === null);
+  const [freshError, setFreshError] = useState<string | null>(null);
+  const [savedNotice, setSavedNotice] = useState(false);
   const [force, setForce] = useState(false);
   const [touched, setTouched] = useState(false);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
@@ -72,8 +78,23 @@ export function ComboEditorForm({
   const modelsById = new Map(models.map((m) => [m.id, m]));
   const usageByModel = new Map((usage.data?.by_model ?? []).map((u) => [u.model, u]));
   const missing = missingFromCatalog(steps, known);
-  const nameError = comboNameError(name);
+  const nameError = comboNameError(name, initial ? [] : existingNames) ?? freshError;
   const showStepOver = initial ? initial.step_over !== undefined : supportsStepOver;
+  const initialSteps = initial ? comboStepModels(initial) : [];
+  const initialStepOver = initial?.step_over ?? DEFAULT_STEP_OVER;
+  const dirty =
+    (!initial && name.trim() !== "") ||
+    mode !== (initial?.mode ?? "fallback") ||
+    stickiness !== (initial?.stickiness ?? 0) ||
+    steps.length !== initialSteps.length ||
+    steps.some((s, i) => s !== initialSteps[i]) ||
+    (showStepOver &&
+      (stepOver.length !== initialStepOver.length || stepOver.some((c) => !initialStepOver.includes(c)))) ||
+    force;
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
 
   const save = useMutation({
     mutationFn: () =>
@@ -85,11 +106,31 @@ export function ComboEditorForm({
         ...(force ? { force: true } : {}),
       }),
     onSuccess: (saved) => {
+      setSavedNotice(true);
       void qc.invalidateQueries({ queryKey: ["combos"] });
       onSaved(saved?.name || name.trim());
     },
   });
-  const send = useOnce(() => save.mutateAsync());
+  function edited() {
+    setSavedNotice(false);
+    save.reset();
+  }
+
+  const send = useOnce(async () => {
+    if (!initial) {
+      try {
+        const latest = ((await qc.fetchQuery({ ...combosQuery, staleTime: 0 })) ?? []) as ComboV3[];
+        if (latest.some((c) => c.name === name.trim())) {
+          setFreshError(comboNameError(name, [name.trim()]));
+          return;
+        }
+      } catch (error) {
+        setFreshError(`Couldn't check existing combos. ${errorText(error)}`);
+        return;
+      }
+    }
+    await save.mutateAsync();
+  });
 
   const testCombo = useMutation({
     mutationFn: () => api.models.test(`combo:${initial?.name ?? name.trim()}`),
@@ -106,6 +147,7 @@ export function ComboEditorForm({
   }
 
   function toggleStepOver(cls: StepOverClass) {
+    edited();
     setStepOver((cur) => (cur.includes(cls) ? cur.filter((x) => x !== cls) : [...cur, cls]));
   }
 
@@ -124,6 +166,7 @@ export function ComboEditorForm({
     e.preventDefault();
     const from = dragIdx ?? Number(e.dataTransfer.getData("text/plain"));
     if (Number.isInteger(from)) {
+      edited();
       setSteps((cur) => reorderSteps(cur, from, targetIndex));
     }
     setDragIdx(null);
@@ -185,7 +228,11 @@ export function ComboEditorForm({
               described={described}
               invalid={invalid}
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                setName(e.target.value);
+                setFreshError(null);
+                edited();
+              }}
               onBlur={() => setTouched(true)}
               placeholder="coding-free"
               autoComplete="off"
@@ -202,7 +249,10 @@ export function ComboEditorForm({
           surface="inset"
           fullWidth
           value={mode}
-          onChange={setMode}
+          onChange={(next) => {
+            edited();
+            setMode(next);
+          }}
           options={[
             { value: "fallback", label: "Fallback from #1" },
             { value: "round-robin", label: "Round-robin" },
@@ -220,7 +270,10 @@ export function ComboEditorForm({
               min={0}
               max={100}
               value={stickiness}
-              onChange={(e) => setStickiness(Number(e.target.value))}
+              onChange={(e) => {
+                edited();
+                setStickiness(Number(e.target.value));
+              }}
               className="num"
             />
           )}
@@ -338,7 +391,10 @@ export function ComboEditorForm({
                       type="button"
                       aria-label={`Move ${s} up`}
                       disabled={i === 0}
-                      onClick={() => setSteps((v) => moveStep(v, i, -1))}
+                      onClick={() => {
+                        edited();
+                        setSteps((v) => moveStep(v, i, -1));
+                      }}
                       className="grid size-6 place-items-center rounded-md text-fg-3 hover:bg-raise hover:text-fg disabled:opacity-25"
                     >
                       <ArrowUp size={12} />
@@ -347,7 +403,10 @@ export function ComboEditorForm({
                       type="button"
                       aria-label={`Move ${s} down`}
                       disabled={i === steps.length - 1}
-                      onClick={() => setSteps((v) => moveStep(v, i, 1))}
+                      onClick={() => {
+                        edited();
+                        setSteps((v) => moveStep(v, i, 1));
+                      }}
                       className="grid size-6 place-items-center rounded-md text-fg-3 hover:bg-raise hover:text-fg disabled:opacity-25"
                     >
                       <ArrowDown size={12} />
@@ -355,7 +414,10 @@ export function ComboEditorForm({
                     <button
                       type="button"
                       aria-label={`Remove ${s}`}
-                      onClick={() => setSteps((v) => removeStep(v, i))}
+                      onClick={() => {
+                        edited();
+                        setSteps((v) => removeStep(v, i));
+                      }}
                       className="grid size-6 place-items-center rounded-md text-fg-3 hover:bg-bad/15 hover:text-bad"
                     >
                       <X size={13} />
@@ -399,6 +461,7 @@ export function ComboEditorForm({
               size="sm"
               className="h-9"
               onClick={() => {
+                edited();
                 setSteps((v) => addStep(v, pick));
                 setPick("");
               }}
@@ -421,7 +484,10 @@ export function ComboEditorForm({
             <input
               type="checkbox"
               checked={force}
-              onChange={(e) => setForce(e.target.checked)}
+              onChange={(e) => {
+                edited();
+                setForce(e.target.checked);
+              }}
               className="size-4 accent-[var(--color-lime)]"
             />
             Save anyway with these steps
@@ -465,6 +531,12 @@ export function ComboEditorForm({
       )}
       {testCombo.data && <TestPanel result={testCombo.data} />}
 
+      {savedNotice && !save.isPending && (
+        <p role="status" className="rounded-xl bg-ok/10 px-3 py-2 text-xs text-ok">
+          Combo saved.
+        </p>
+      )}
+
       {save.isError && (
         <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-xs text-bad">
           {save.error instanceof ApiError && save.error.code === "unknown_model"
@@ -475,6 +547,18 @@ export function ComboEditorForm({
 
       {showFooter && (
         <div className="mt-auto flex items-center gap-2 border-t border-line pt-3.5">
+          {initial && onDelete && !showHeader && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-9 px-2.5 text-fg-3 hover:bg-bad/10 hover:text-bad"
+              onClick={() => onDelete(initial)}
+              aria-label={`Delete ${initial.name}`}
+              title="Delete combo"
+            >
+              <Trash2 size={14} />
+            </Button>
+          )}
           {initial && (
             <Button
               size="sm"
@@ -518,6 +602,8 @@ export function InlineComboEditor(props: {
   initial: ComboV3 | null;
   models: Model[];
   supportsStepOver: boolean;
+  existingNames?: string[];
+  onDirtyChange?: (dirty: boolean) => void;
   onSaved: (savedName: string) => void;
   onCancel: () => void;
   onDelete?: (combo: ComboV3) => void;

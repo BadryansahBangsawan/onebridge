@@ -11,9 +11,12 @@ import { AnimatePresence, TabPanel } from "../../ui/motion";
 import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
 import { Segmented } from "../../ui/Segmented";
+import { useDiscardGuard } from "../../ui/useDiscardGuard";
+import { useRouteDiscardGuard } from "../../ui/useRouteDiscardGuard";
 import { useShell } from "../shell/ShellContext";
 import { AliasesPanel } from "./AliasesPanel";
 import { AutoPanel } from "./AutoPanel";
+import { AutoProfileDialog } from "./AutoProfileDialog";
 import type { ComboV3 } from "./api";
 import { ComboEditorForm, InlineComboEditor } from "./ComboEditor";
 import { CombosPanel } from "./CombosPanel";
@@ -35,8 +38,12 @@ export function RoutingPage() {
   const [mobileTab, setMobileTab] = useState<MobileTab>("combos");
   const [editing, setEditing] = useState<string | "new" | null>(null);
   const [mobileEditorOpen, setMobileEditorOpen] = useState(false);
-  const [newAutoSignal, setNewAutoSignal] = useState(0);
+  const [newAutoOpen, setNewAutoOpen] = useState(false);
   const [deletingCombo, setDeletingCombo] = useState<ComboV3 | null>(null);
+  const [comboDirty, setComboDirty] = useState(false);
+  const [editorEpoch, setEditorEpoch] = useState(0);
+  const comboDiscard = useDiscardGuard(comboDirty);
+  const routeDiscard = useRouteDiscardGuard(comboDirty);
 
   const comboList = (combos.data ?? []) as ComboV3[];
   const autoList = autoProfiles.data ?? [];
@@ -49,47 +56,86 @@ export function RoutingPage() {
     setEditing(null);
     setMobileEditorOpen(false);
     setDeletingCombo(null);
+    setNewAutoOpen(false);
+    setComboDirty(false);
   }, [hostKey]);
-
-  // Default desktop inline editor to the first combo once combos load.
-  useEffect(() => {
-    if (editing === null && comboList.length > 0 && comboList[0]) {
-      setEditing(comboList[0].name);
-    }
-  }, [comboList, editing]);
 
   const removeCombo = useMutation({
     mutationFn: (name: string) => api.combos.remove(name),
     onSuccess: (_data, name) => {
-      if (editing === name) setEditing(null);
+      if (editing === name || editing === null) setEditing(null);
+      setComboDirty(false);
       setMobileEditorOpen(false);
       void qc.invalidateQueries({ queryKey: ["combos"] });
     },
   });
 
   const selectedCombo =
-    editing && editing !== "new" ? (comboList.find((c) => c.name === editing) ?? null) : null;
+    editing === "new"
+      ? null
+      : editing !== null
+        ? (comboList.find((c) => c.name === editing) ?? null)
+        : (comboList[0] ?? null);
   // Wide screens edit in the inline column. The modal is only for narrower screens: a modal
   // <dialog> makes the rest of the page inert even when CSS hides it.
   const wide = useMediaQuery("(min-width: 1280px)");
   const modalEditorOpen = !wide && mobileEditorOpen && (editing === "new" || selectedCombo !== null);
 
   function openNewCombo() {
-    setTab("combos");
-    setMobileTab("combos");
-    setEditing("new");
-    setMobileEditorOpen(true);
+    comboDiscard.guard(() => {
+      setTab("combos");
+      setMobileTab("combos");
+      setComboDirty(false);
+      setEditorEpoch((n) => n + 1);
+      setEditing("new");
+      setMobileEditorOpen(true);
+    });
   }
 
   function openNewAuto() {
-    setTab("combos");
-    setMobileTab("auto");
-    setNewAutoSignal((n) => n + 1);
+    comboDiscard.guard(() => {
+      setComboDirty(false);
+      setEditorEpoch((n) => n + 1);
+      setTab("combos");
+      setMobileTab("auto");
+      setNewAutoOpen(true);
+    });
+  }
+
+  function changeTab(next: DesktopTab) {
+    if (next === tab) return;
+    comboDiscard.guard(() => {
+      setComboDirty(false);
+      setTab(next);
+    });
+  }
+
+  function changeMobileTab(next: MobileTab) {
+    if (next === mobileTab) return;
+    comboDiscard.guard(() => {
+      setComboDirty(false);
+      setMobileTab(next);
+    });
   }
 
   function selectCombo(c: ComboV3) {
-    setEditing(c.name);
-    setMobileEditorOpen(true);
+    if (editing !== "new" && selectedCombo?.name === c.name) {
+      setEditing(c.name);
+      setMobileEditorOpen(true);
+      return;
+    }
+    comboDiscard.guard(() => {
+      setComboDirty(false);
+      setEditing(c.name);
+      setMobileEditorOpen(true);
+    });
+  }
+
+  function closeComboModal() {
+    comboDiscard.guard(() => {
+      setComboDirty(false);
+      setMobileEditorOpen(false);
+    });
   }
 
   const desktopTabs = [
@@ -128,7 +174,7 @@ export function RoutingPage() {
 
       {/* Desktop tabs + hint */}
       <div className="mb-4 hidden flex-wrap items-center justify-between gap-3 sm:flex">
-        <Segmented options={desktopTabs} value={tab} onChange={setTab} ariaLabel="Routing sections" />
+        <Segmented options={desktopTabs} value={tab} onChange={changeTab} ariaLabel="Routing sections" />
         <p className="text-xs text-fg-3">
           Clients call <span className="font-mono text-fg-2">combo:*</span> or{" "}
           <span className="font-mono text-fg-2">auto/*</span> just like any model ID on{" "}
@@ -141,7 +187,7 @@ export function RoutingPage() {
         <Segmented
           options={mobileTabs}
           value={mobileTab}
-          onChange={setMobileTab}
+          onChange={changeMobileTab}
           fullWidth
           ariaLabel="Routing sections"
         />
@@ -156,23 +202,34 @@ export function RoutingPage() {
                 <div className="flex min-w-0 flex-col gap-4">
                   <CombosPanel
                     embedded
-                    selectedName={editing === "new" ? null : editing}
+                    selectedName={editing === "new" ? null : (selectedCombo?.name ?? null)}
                     onSelect={selectCombo}
                     onRequestNew={openNewCombo}
                     onRequestDelete={(c) => setDeletingCombo(c)}
                   />
-                  <AutoPanel embedded openNewSignal={newAutoSignal} onOpenAliases={() => setTab("aliases")} />
+                  <AutoPanel embedded onOpenAliases={() => changeTab("aliases")} />
                 </div>
 
                 {(editing === "new" || selectedCombo) && (
                   <div className="hidden xl:block">
                     <InlineComboEditor
-                      key={editing === "new" ? "new" : selectedCombo?.name}
+                      key={`${editing === "new" ? "new" : (selectedCombo?.name ?? "")}-${editorEpoch}`}
                       initial={editing === "new" ? null : selectedCombo}
                       models={models.data ?? []}
                       supportsStepOver={supportsStepOver}
-                      onSaved={(savedName) => setEditing(savedName)}
-                      onCancel={() => setEditing(comboList[0]?.name ?? null)}
+                      existingNames={comboList.map((c) => c.name)}
+                      onDirtyChange={setComboDirty}
+                      onSaved={(savedName) => {
+                        setComboDirty(false);
+                        setEditing(savedName);
+                      }}
+                      onCancel={() =>
+                        comboDiscard.guard(() => {
+                          setComboDirty(false);
+                          setEditorEpoch((n) => n + 1);
+                          setEditing(comboList[0]?.name ?? null);
+                        })
+                      }
                       onDelete={(c) => setDeletingCombo(c)}
                     />
                   </div>
@@ -200,17 +257,17 @@ export function RoutingPage() {
             <TabPanel panelKey="m-combos" className="flex flex-col gap-4">
               <CombosPanel
                 embedded
-                selectedName={editing === "new" ? null : editing}
+                selectedName={editing === "new" ? null : (selectedCombo?.name ?? null)}
                 onSelect={selectCombo}
                 onRequestNew={openNewCombo}
                 onRequestDelete={(c) => setDeletingCombo(c)}
               />
-              <AutoPanel embedded openNewSignal={newAutoSignal} />
+              <AutoPanel embedded />
             </TabPanel>
           )}
           {mobileTab === "auto" && (
             <TabPanel panelKey="m-auto">
-              <AutoPanel embedded openNewSignal={newAutoSignal} />
+              <AutoPanel embedded />
             </TabPanel>
           )}
           {mobileTab === "aliases" && (
@@ -230,27 +287,40 @@ export function RoutingPage() {
       <div className="xl:hidden">
         <Dialog
           open={modalEditorOpen}
-          onClose={() => setMobileEditorOpen(false)}
+          onClose={closeComboModal}
           title={editing === "new" ? "New combo" : `Edit combo:${selectedCombo?.name ?? ""}`}
           width={560}
         >
           {modalEditorOpen && (
             <ComboEditorForm
-              key={`modal-${editing === "new" ? "new" : selectedCombo?.name}`}
+              key={`modal-${editing === "new" ? "new" : selectedCombo?.name}-${editorEpoch}`}
               initial={editing === "new" ? null : selectedCombo}
               models={models.data ?? []}
               supportsStepOver={supportsStepOver}
+              existingNames={comboList.map((c) => c.name)}
               showHeader={false}
+              onDirtyChange={setComboDirty}
               onSaved={(savedName) => {
+                setComboDirty(false);
                 setEditing(savedName);
                 setMobileEditorOpen(false);
               }}
-              onCancel={() => setMobileEditorOpen(false)}
+              onCancel={closeComboModal}
               onDelete={(c) => setDeletingCombo(c)}
             />
           )}
         </Dialog>
       </div>
+
+      {comboDiscard.dialog}
+      {routeDiscard}
+
+      <AutoProfileDialog
+        open={newAutoOpen}
+        profile={null}
+        existing={autoList}
+        onClose={() => setNewAutoOpen(false)}
+      />
 
       <ConfirmDialog
         open={deletingCombo !== null}

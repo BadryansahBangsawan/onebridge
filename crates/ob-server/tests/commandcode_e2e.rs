@@ -9,6 +9,7 @@
 
 use std::{
     collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -43,6 +44,8 @@ struct Harness {
     token: String,
     store: Store,
     surface: ob_server::surface::Surface,
+    /// Where the fake browser command writes the sign-in URL it was asked to open.
+    url_file: PathBuf,
 }
 
 impl Harness {
@@ -62,20 +65,31 @@ impl Harness {
     }
 }
 
-fn provider(upstream: &FakeUpstream) -> Arc<CommandcodeProvider> {
+fn provider(upstream: &FakeUpstream, url_file: &Path) -> Arc<CommandcodeProvider> {
     Arc::new(
         CommandcodeProvider::new(CommandcodeConfig {
             generate_url: format!("{}{GENERATE_PATH}", upstream.base_url()),
             catalog_url: format!("{}{CATALOG_PATH}", upstream.base_url()),
             check_url: format!("{}{CHECK_PATH}", upstream.base_url()),
+            browser_command: Some(format!(
+                "sh -c 'printf \"%s\" \"$1\" > \"{}\"' _",
+                url_file.display()
+            )),
             ..CommandcodeConfig::default()
         })
         .expect("provider"),
     )
 }
 
-async fn harness(provider: Arc<CommandcodeProvider>) -> Harness {
+async fn harness(upstream: &FakeUpstream) -> Harness {
+    harness_with(upstream, true).await
+}
+
+/// A harness whose host has (or lacks) a browser for sign-in.
+async fn harness_with(upstream: &FakeUpstream, browser_login: bool) -> Harness {
     let dir = tempfile::tempdir().unwrap();
+    let url_file = dir.path().join("login-url.txt");
+    let provider = provider(upstream, &url_file);
     let key =
         MasterKey::load_or_create(MasterKeySource::File(&dir.path().join("master.key"))).unwrap();
     let store = Store::open(&dir.path().join("onebridge.db"), key).unwrap();
@@ -118,7 +132,7 @@ async fn harness(provider: Arc<CommandcodeProvider>) -> Harness {
         admin_key: Some(Secret::new(ADMIN_KEY.as_bytes().to_vec())),
         cf_access: None,
         body_limit: 8 * 1024 * 1024,
-        browser_login: false,
+        browser_login,
         host_name: "test-host".to_string(),
         public_api: false,
     };
@@ -136,6 +150,7 @@ async fn harness(provider: Arc<CommandcodeProvider>) -> Harness {
         token,
         store,
         surface,
+        url_file,
     }
 }
 
@@ -193,7 +208,7 @@ fn fixtures() -> Vec<Fixture> {
 #[tokio::test]
 async fn a_pasted_key_is_verified_seeds_models_and_serves_chat_with_the_old_bridge_headers() {
     let upstream = FakeUpstream::start(fixtures()).await.unwrap();
-    let harness = harness(provider(&upstream)).await;
+    let harness = harness(&upstream).await;
 
     // The dashboard's Add account dialog posts the key here.
     let (status, account) = send(
@@ -319,7 +334,7 @@ async fn a_pasted_key_is_verified_seeds_models_and_serves_chat_with_the_old_brid
 async fn the_catalog_is_on_the_dashboard_before_any_account_exists() {
     // No fixtures: the provider must not call upstream without an account.
     let upstream = FakeUpstream::start(Vec::new()).await.unwrap();
-    let harness = harness(provider(&upstream)).await;
+    let harness = harness(&upstream).await;
 
     let (status, providers) = send(
         &harness.router,
@@ -422,8 +437,22 @@ fn param(url: &str, name: &str) -> String {
     raw.replace("%3A", ":").replace("%2F", "/")
 }
 
-/// Starts a sign-in from the (remote) dashboard, pastes the callback Command Code sends,
-/// and waits for the attempt to end. Returns the final status body.
+/// Waits for the fake browser command to receive the sign-in URL.
+async fn wait_for_auth_url(harness: &Harness) -> String {
+    for _ in 0..200 {
+        if let Ok(text) = std::fs::read_to_string(&harness.url_file)
+            && !text.is_empty()
+        {
+            return text;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the sign-in URL never reached the browser command");
+}
+
+/// Starts a local sign-in from a dashboard with a browser, posts the callback form Command
+/// Code's page sends to the loopback listener, and waits for the attempt to end. Returns the
+/// final status body.
 async fn sign_in(harness: &Harness, callback_query: impl Fn(&str) -> String) -> Value {
     sign_in_with(harness, json!({"provider": "commandcode"}), callback_query).await
 }
@@ -434,6 +463,7 @@ async fn sign_in_with(
     start: Value,
     callback_query: impl Fn(&str) -> String,
 ) -> Value {
+    let _ = std::fs::remove_file(&harness.url_file);
     let (status, started) = send(
         &harness.router,
         authorized(
@@ -443,30 +473,35 @@ async fn sign_in_with(
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{started}");
-    assert_eq!(started["flow"], "redirect", "{started}");
-    let auth_url = started["auth_url"].as_str().unwrap().to_string();
+    assert_eq!(started["flow"], "popup", "{started}");
+    assert!(started["auth_url"].is_null(), "{started}");
+    let id = started["id"].as_str().unwrap().to_string();
+    let auth_url = wait_for_auth_url(harness).await;
     assert!(
         auth_url.starts_with("https://commandcode.ai/studio/auth/cli?"),
         "{auth_url}"
     );
-    let id = started["id"].as_str().unwrap().to_string();
     let callback = param(&auth_url, "callback");
     let state = param(&auth_url, "state");
-    let pasted = format!("{callback}?state={state}&{}", callback_query(&state));
-    let (status, body) = send(
-        &harness.router,
-        authorized(
-            json_request(
-                Method::POST,
-                &format!("/api/admin/login/{id}/complete"),
-                &json!({"callback_url": pasted}),
-            ),
-            ADMIN_KEY,
-        ),
-    )
-    .await;
-    assert!(status.is_success(), "{status} {body}");
-    assert!(!body.to_string().contains("user_login_key"), "{body}");
+    let form = format!("state={state}&{}", callback_query(&state));
+    let response = reqwest::Client::new()
+        .post(&callback)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form)
+        .send()
+        .await
+        .expect("the loopback callback answers");
+    let status = response.status();
+    let cache_control = response
+        .headers()
+        .get("cache-control")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let page = response.text().await.unwrap();
+    assert_eq!(status.as_u16(), 200, "{status} {page}");
+    assert_eq!(cache_control, "no-store", "{page}");
+    assert!(!page.contains("user_login_key"), "{page}");
     for _ in 0..200 {
         let (_, state) = send(
             &harness.router,
@@ -497,12 +532,188 @@ async fn commandcode_accounts(harness: &Harness) -> Vec<Value> {
     accounts.as_array().unwrap().clone()
 }
 
+const GO_PLAN_REFUSAL: &str = r#"{"success":false,"error":{"code":"upgrade_required","status":403,"message":"The $1 Go plan can only be used in the Command Code harness. Upgrade to GOAT or above to use the API."}}"#;
+
 #[tokio::test]
-async fn capabilities_list_commandcode_as_a_login_provider() {
-    let upstream = FakeUpstream::start(Vec::new()).await.unwrap();
-    let harness = harness(provider(&upstream)).await;
-    let (status, caps) = send(
+async fn a_go_plan_key_is_refused_with_a_plan_explanation_and_stores_nothing() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", CHECK_PATH, 403)
+            .header("content-type", "application/json")
+            .chunk(GO_PLAN_REFUSAL, 0),
+    ])
+    .await
+    .unwrap();
+    let harness = harness(&upstream).await;
+
+    let (status, body) = send(
         &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/api/admin/accounts",
+                &json!({"provider": "commandcode", "name": "go", "secret": "user_go_key"}),
+            ),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "plan_not_supported", "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("GOAT plan or above")),
+        "{body}"
+    );
+    assert!(commandcode_accounts(&harness).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_plan_refusal_leaves_the_account_expired_and_never_calls_it_again() {
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", CHECK_PATH, 400).chunk(r#"{"error":{"code":"invalid_request"}}"#, 0),
+        Fixture::new("GET", CATALOG_PATH, 200).chunk(CATALOG, 0),
+        Fixture::new("GET", CATALOG_PATH, 200).chunk(CATALOG, 0),
+        Fixture::new("POST", CHECK_PATH, 400).chunk(r#"{"error":{"code":"invalid_request"}}"#, 0),
+        Fixture::new("GET", CATALOG_PATH, 200).chunk(CATALOG, 0),
+        Fixture::new("GET", CATALOG_PATH, 200).chunk(CATALOG, 0),
+        Fixture::new("POST", GENERATE_PATH, 403)
+            .header("content-type", "application/json")
+            .chunk(GO_PLAN_REFUSAL, 0),
+        Fixture::new("POST", GENERATE_PATH, 200)
+            .header("content-type", "application/x-ndjson")
+            .chunk(TEXT, 0),
+        Fixture::new("POST", GENERATE_PATH, 200)
+            .header("content-type", "application/x-ndjson")
+            .chunk(TEXT, 0),
+    ])
+    .await
+    .unwrap();
+    let harness = harness(&upstream).await;
+
+    let go = paste_key(&harness, "go", "user_go_key").await;
+    let goat = paste_key(&harness, "goat", "user_goat_key").await;
+    // The Go account is tried first, like the `go` preset.
+    let (status, body) = send(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::PATCH,
+                &format!("/api/admin/accounts/{go}"),
+                &json!({"priority": 7}),
+            ),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::PATCH,
+                &format!("/api/admin/accounts/{goat}"),
+                &json!({"priority": 0}),
+            ),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let chat = || {
+        authorized(
+            json_request(
+                Method::POST,
+                "/p/commandcode/v1/chat/completions",
+                &json!({
+                    "model": "deepseek/deepseek-v4-flash",
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }),
+            ),
+            &harness.token,
+        )
+    };
+    // The first request tries the Go key, takes the plan refusal, and the other account
+    // answers it.
+    let (status, body) = send(&harness.router, chat()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The next request goes straight to the other account: the refused one is not called.
+    let (status, body) = send(&harness.router, chat()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let keys: Vec<String> = upstream
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == GENERATE_PATH)
+        .filter_map(|request| request.headers.get("authorization").cloned())
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            "Bearer user_go_key".to_string(),
+            "Bearer user_goat_key".to_string(),
+            "Bearer user_goat_key".to_string(),
+        ],
+        "the refused account must not be called again"
+    );
+
+    let accounts = commandcode_accounts(&harness).await;
+    let refused = accounts
+        .iter()
+        .find(|account| account["id"] == go.as_str())
+        .expect("the refused account is kept for its owner");
+    assert_eq!(refused["status"], "expired", "{refused}");
+    assert!(
+        refused["status_reason"]
+            .as_str()
+            .is_some_and(|reason| reason == "plan_not_supported"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn capabilities_list_commandcode_only_on_a_host_with_a_browser() {
+    let upstream = FakeUpstream::start(Vec::new()).await.unwrap();
+    let headless = harness_with(&upstream, false).await;
+    let (status, caps) = send(
+        &headless.router,
+        authorized(request(Method::GET, "/api/admin/capabilities"), ADMIN_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{caps}");
+    let providers: Vec<&str> = caps["login_providers"]
+        .as_array()
+        .expect("login_providers")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!providers.contains(&"commandcode"), "{caps}");
+
+    // Starting it there is refused with a clear reason instead of a sign-in that cannot finish.
+    let (status, refused) = send(
+        &headless.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/api/admin/login/start",
+                &json!({"provider": "commandcode"}),
+            ),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "browser_login_unavailable",
+        "{refused}"
+    );
+
+    let browser = harness(&upstream).await;
+    let (status, caps) = send(
+        &browser.router,
         authorized(request(Method::GET, "/api/admin/capabilities"), ADMIN_KEY),
     )
     .await;
@@ -517,10 +728,54 @@ async fn capabilities_list_commandcode_as_a_login_provider() {
 }
 
 #[tokio::test]
+async fn a_command_code_sign_in_has_no_paste_back_address_to_complete() {
+    let upstream = FakeUpstream::start(Vec::new()).await.unwrap();
+    let harness = harness(&upstream).await;
+    let _ = std::fs::remove_file(&harness.url_file);
+    let (status, started) = send(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                "/api/admin/login/start",
+                &json!({"provider": "commandcode"}),
+            ),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let id = started["id"].as_str().unwrap().to_string();
+    let (status, refused) = send(
+        &harness.router,
+        authorized(
+            json_request(
+                Method::POST,
+                &format!("/api/admin/login/{id}/complete"),
+                &json!({"redirect_url": "http://127.0.0.1:1/callback?state=x&apiKey=user_x"}),
+            ),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert!(!status.is_success(), "{status} {refused}");
+    assert_eq!(refused["error"]["code"], "unsupported", "{refused}");
+    let (status, _) = send(
+        &harness.router,
+        authorized(
+            request(Method::DELETE, &format!("/api/admin/login/{id}")),
+            ADMIN_KEY,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
 async fn a_command_code_login_is_verified_saved_and_a_second_login_of_the_same_user_replaces_the_key()
  {
     let upstream = FakeUpstream::start(login_fixtures()).await.unwrap();
-    let harness = harness(provider(&upstream)).await;
+    let harness = harness(&upstream).await;
     let (logs, _guard) = capture_logs();
 
     let done = sign_in(&harness, |_| {
@@ -607,7 +862,7 @@ async fn a_command_code_login_is_verified_saved_and_a_second_login_of_the_same_u
 #[tokio::test]
 async fn a_login_whose_key_fails_the_check_saves_nothing_and_leaks_nothing() {
     let upstream = FakeUpstream::start(login_fixtures()).await.unwrap();
-    let harness = harness(provider(&upstream)).await;
+    let harness = harness(&upstream).await;
     let (logs, _guard) = capture_logs();
 
     let failed = sign_in(&harness, |_| format!("apiKey={BAD_KEY}&userId=u_7")).await;
@@ -629,7 +884,7 @@ async fn a_login_whose_key_fails_the_check_saves_nothing_and_leaks_nothing() {
 #[tokio::test]
 async fn a_denied_command_code_login_ends_failed_without_an_account() {
     let upstream = FakeUpstream::start(login_fixtures()).await.unwrap();
-    let harness = harness(provider(&upstream)).await;
+    let harness = harness(&upstream).await;
     let denied = sign_in(&harness, |_| {
         "error=access_denied&error_description=The%20user%20said%20no".to_string()
     })
@@ -674,7 +929,7 @@ async fn a_re_login_of_a_pasted_json_account_keeps_models_and_plan_and_binds_the
             .chunk(TEXT, 0),
     );
     let upstream = FakeUpstream::start(fixtures).await.unwrap();
-    let harness = harness(provider(&upstream)).await;
+    let harness = harness(&upstream).await;
     let pasted = json!({
         "api_key": "user_pasted_json_key_0009",
         "plan": "pro",
@@ -750,7 +1005,7 @@ async fn a_re_login_of_a_pasted_json_account_keeps_models_and_plan_and_binds_the
 #[tokio::test]
 async fn a_re_login_of_a_pasted_bare_key_seeds_the_catalog() {
     let upstream = FakeUpstream::start(login_fixtures()).await.unwrap();
-    let harness = harness(provider(&upstream)).await;
+    let harness = harness(&upstream).await;
     let account_id = paste_key(&harness, "cc", "user_pasted_bare_key_0010").await;
     // Simulate an account saved before model seeding existed: no models anywhere.
     harness
@@ -782,7 +1037,7 @@ async fn a_re_login_of_a_pasted_bare_key_seeds_the_catalog() {
 #[tokio::test]
 async fn a_re_login_as_a_user_another_account_holds_is_refused() {
     let upstream = FakeUpstream::start(login_fixtures()).await.unwrap();
-    let harness = harness(provider(&upstream)).await;
+    let harness = harness(&upstream).await;
     let first = sign_in(&harness, |_| format!("apiKey={LOGIN_KEY}&userId=u_42")).await;
     assert_eq!(first["state"], "done", "{first}");
     let pasted = paste_key(&harness, "cc", "user_pasted_bare_key_0011").await;
@@ -810,7 +1065,7 @@ async fn a_re_login_as_a_user_another_account_holds_is_refused() {
 #[tokio::test]
 async fn a_first_login_named_like_a_pasted_account_fails_clearly_without_a_duplicate() {
     let upstream = FakeUpstream::start(login_fixtures()).await.unwrap();
-    let harness = harness(provider(&upstream)).await;
+    let harness = harness(&upstream).await;
     let pasted = paste_key(&harness, "cc", "user_pasted_bare_key_0012").await;
     let clash = sign_in_with(
         &harness,

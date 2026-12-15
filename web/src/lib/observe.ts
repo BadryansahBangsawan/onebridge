@@ -24,6 +24,13 @@ export function formatPercent(rate: number): string {
   return `${pct >= 10 ? Math.round(pct) : Math.round(pct * 10) / 10}%`;
 }
 
+/** Text colour for a success rate (0 to 1): green from 95%, amber from 80%, red below, neutral without data. */
+export function successTone(rate: number | null | undefined): string {
+  if (rate == null || !Number.isFinite(rate)) return "text-fg";
+  if (rate >= 0.95) return "text-ok";
+  return rate >= 0.8 ? "text-warn" : "text-bad";
+}
+
 /** Cached tokens are reported inside the input count, so adding them would double count. */
 export function totalTokens(t: TokenCounts): number {
   return t.in + t.out + t.reasoning;

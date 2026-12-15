@@ -35,6 +35,9 @@ pub struct ChatError {
     pub code: Option<String>,
     pub retry_after: Option<Duration>,
     pub upstream_status: Option<u16>,
+    /// Accounts tried for the request that gave up, the last one included. The router sets
+    /// it on the way out of `Router::chat`; `None` when the error never reached routing.
+    pub attempts: Option<usize>,
 }
 
 impl ChatError {
@@ -45,7 +48,14 @@ impl ChatError {
             code: None,
             retry_after: None,
             upstream_status: None,
+            attempts: None,
         }
+    }
+
+    /// Record how many accounts the request tried before it failed.
+    pub fn with_attempts(mut self, attempts: usize) -> Self {
+        self.attempts = Some(attempts);
+        self
     }
 
     pub fn with_code(mut self, code: impl Into<String>) -> Self {

@@ -513,6 +513,82 @@ async fn catalog_enriches_selected_models_and_keeps_them_on_failure() {
     assert_eq!(models[0].context, None);
 }
 
+/// Command Code's Go plan may be used only inside its own harness; another client gets 403
+/// `upgrade_required` with the Go plan message. That is a plan refusal, not a bad key: the
+/// account leaves rotation until its key is replaced or re-tested, and another account serves
+/// the request.
+#[tokio::test]
+async fn go_plan_refusal_is_a_plan_problem_that_takes_the_account_out_of_rotation() {
+    let go_plan = r#"{"success":false,"error":{"code":"upgrade_required","status":403,"message":"The $1 Go plan can only be used in the Command Code harness. Upgrade to GOAT or above to use the API."}}"#;
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE_PATH, 403)
+            .header("content-type", "application/json")
+            .chunk(go_plan, 0),
+    ])
+    .await
+    .unwrap();
+    let first_provider = provider(&upstream);
+    let error = first_provider
+        .chat(&account(&[("m", None)]), request("m"))
+        .await
+        .err()
+        .expect("the plan refusal is an error");
+    assert_eq!(error.kind, Kind::Auth);
+    assert_eq!(error.code.as_deref(), Some("plan_not_supported"));
+    assert_eq!(error.upstream_status, Some(403));
+    assert_eq!(
+        error.message,
+        "This Command Code plan works only inside Command Code. OneBridge needs the GOAT plan or above."
+    );
+    assert!(error.fails_over_account());
+    assert_eq!(error.http_status(), 502);
+
+    // The same refusal on the key check when the account is added or signed in.
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", CHECK_PATH, 403)
+            .header("content-type", "application/json")
+            .chunk(go_plan, 0),
+    ])
+    .await
+    .unwrap();
+    let check_provider = provider(&upstream);
+    let error = check_provider
+        .check_credential(&account(&[("m", None)]))
+        .await
+        .expect_err("the plan refusal reaches the key check");
+    assert_eq!(error.kind, Kind::Auth);
+    assert_eq!(error.code.as_deref(), Some("plan_not_supported"));
+    assert!(
+        error.message.contains("GOAT plan or above"),
+        "{}",
+        error.message
+    );
+}
+
+/// A 403 `upgrade_required` about an out-of-date client is not a plan problem: it keeps its
+/// upstream message and never takes the account out of rotation.
+#[tokio::test]
+async fn an_outdated_client_upgrade_required_keeps_its_upstream_message() {
+    let body = r#"{"success":false,"error":{"code":"upgrade_required","status":403,"message":"Your client is out of date. Upgrade to 1.26.0 to continue."}}"#;
+    let upstream = FakeUpstream::start(vec![
+        Fixture::new("POST", GENERATE_PATH, 403)
+            .header("content-type", "application/json")
+            .chunk(body, 0),
+    ])
+    .await
+    .unwrap();
+    let provider = provider(&upstream);
+    let error = provider
+        .chat(&account(&[("m", None)]), request("m"))
+        .await
+        .err()
+        .expect("the status is an error");
+    assert_eq!(error.kind, Kind::Upstream);
+    assert_eq!(error.code.as_deref(), Some("upstream_forbidden"));
+    assert!(error.message.contains("out of date"), "{}", error.message);
+    assert_ne!(error.code.as_deref(), Some("plan_not_supported"));
+}
+
 #[tokio::test]
 async fn check_credential_reads_401_as_a_bad_key_and_a_body_error_as_accepted() {
     let upstream = FakeUpstream::start(vec![
