@@ -6,7 +6,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Account, Capabilities } from "../../lib/api";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
@@ -1040,6 +1040,90 @@ describe("AccountsPage", () => {
     await waitFor(() => expect(screen.getByText("Elsewhere")).toBeTruthy());
     await router.history.back();
     await waitFor(() => expect(search.value).toBe("Other"));
+  });
+
+  it("runs bulk actions only on selected accounts in the current filter and keeps hidden selections", async () => {
+    let list = [
+      makeAccount("b1", "Backup One"),
+      makeAccount("b2", "Backup Two"),
+      makeAccount("b3", "Backup Three"),
+      makeAccount("o1", "Other One"),
+      { ...makeAccount("o2", "Other Two"), status: "paused" as const },
+    ];
+    const deleted: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/accounts") return jsonReply(200, list);
+        if (path === "/api/admin/providers") return jsonReply(200, []);
+        if (init?.method === "DELETE" && path.startsWith("/api/admin/accounts/")) {
+          const id = path.split("/").pop() ?? "";
+          deleted.push(id);
+          list = list.filter((a) => a.id !== id);
+          return jsonReply(204);
+        }
+        return jsonReply(404);
+      }),
+    );
+    renderAccountsPage();
+    await waitFor(() => expect(screen.getByLabelText("Select Backup One")).toBeTruthy());
+
+    fireEvent.click(screen.getByLabelText("Select all 5 accounts in this view"));
+    expect(screen.getByText("5 of 5 selected")).toBeTruthy();
+    expect(screen.getByText("5 selected")).toBeTruthy();
+    const toolbar = screen.getByRole("toolbar", { name: "Bulk actions" });
+    expect(within(toolbar).getByRole("button", { name: "Resume" })).toBeTruthy();
+
+    // Filter to the three Backup accounts: the bar, labels and Resume follow the visible selection.
+    fireEvent.change(screen.getByLabelText("Search accounts"), { target: { value: "Backup" } });
+    await waitFor(() => expect(screen.getByText("3 of 3 selected")).toBeTruthy());
+    expect(screen.getByRole("toolbar", { name: "Bulk actions" })).toBeTruthy();
+    expect(screen.getByText("3 selected")).toBeTruthy();
+    expect(screen.queryByText("5 selected")).toBeNull();
+    expect(within(toolbar).queryByRole("button", { name: "Resume" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(await screen.findByRole("heading", { name: "Delete 3 accounts" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Delete 3 accounts" }));
+
+    await waitFor(() => expect(deleted.sort()).toEqual(["b1", "b2", "b3"]));
+    await waitFor(() => expect(screen.queryByText("Backup One")).toBeNull());
+
+    // Only the deleted ids left the selection; the hidden accounts are still selected.
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    await waitFor(() => expect(screen.getByLabelText("Select Other One")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("2 of 2 selected")).toBeTruthy());
+    expect(screen.getByText("2 selected")).toBeTruthy();
+    expect(
+      within(screen.getByRole("toolbar", { name: "Bulk actions" })).getByRole("button", { name: "Resume" }),
+    ).toBeTruthy();
+  });
+
+  it("hides the bulk bar when no selected account is in the current filter", async () => {
+    const list = [makeAccount("a1", "Alpha"), makeAccount("b1", "Beta")];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/accounts") return jsonReply(200, list);
+        if (path === "/api/admin/providers") return jsonReply(200, []);
+        return jsonReply(404);
+      }),
+    );
+    renderAccountsPage();
+    await waitFor(() => expect(screen.getByLabelText("Select Alpha")).toBeTruthy());
+
+    fireEvent.click(screen.getByLabelText("Select Alpha"));
+    expect(screen.getByRole("toolbar", { name: "Bulk actions" })).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Search accounts"), { target: { value: "Beta" } });
+    await waitFor(() => expect(screen.getByText("Beta")).toBeTruthy());
+    await waitFor(() => expect(screen.queryByRole("toolbar", { name: "Bulk actions" })).toBeNull());
+    expect(screen.queryByText("1 selected")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    await waitFor(() => expect(screen.getByRole("toolbar", { name: "Bulk actions" })).toBeTruthy());
+    expect(screen.getByText("1 of 2 selected")).toBeTruthy();
+    expect(screen.getByText("1 selected")).toBeTruthy();
   });
 
   it("names a one-account bulk delete in the singular", async () => {

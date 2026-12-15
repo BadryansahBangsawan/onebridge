@@ -227,10 +227,13 @@ export function AccountsPage() {
   });
 
   const bulk = useMutation({
-    mutationFn: async (
-      action: "paused" | "active" | "probe" | "up" | "down" | "delete" | { kind: "priority"; value: number },
-    ) => {
-      const ids = [...selected];
+    mutationFn: async ({
+      action,
+      ids,
+    }: {
+      action: "paused" | "active" | "probe" | "up" | "down" | "delete" | { kind: "priority"; value: number };
+      ids: string[];
+    }) => {
       const byId = new Map(all.map((a) => [a.id, a]));
       const results = await Promise.allSettled(
         ids.map((id) => {
@@ -253,10 +256,16 @@ export function AccountsPage() {
       const failed = results.filter((r) => r.status === "rejected").length;
       if (failed > 0) throw new Error(`${failed} of ${ids.length} accounts could not be updated.`);
     },
-    onSuccess: (_data, action) => {
+    onSuccess: (_data, { action, ids }) => {
       setBulkMessage(null);
       setPriorityOpen(false);
-      if (action === "delete") setSelected(new Set());
+      if (action === "delete") {
+        setSelected((s) => {
+          const next = new Set(s);
+          for (const id of ids) next.delete(id);
+          return next;
+        });
+      }
       refresh();
     },
     onError: (e) => setBulkMessage(errorText(e)),
@@ -307,7 +316,14 @@ export function AccountsPage() {
   }
 
   function toggleAll() {
-    setSelected(allSelected ? new Set() : new Set(filtered.map((a) => a.id)));
+    setSelected((s) => {
+      const copy = new Set(s);
+      for (const a of filtered) {
+        if (allSelected) copy.delete(a.id);
+        else copy.add(a.id);
+      }
+      return copy;
+    });
   }
 
   function openAdd(provider?: string) {
@@ -322,9 +338,17 @@ export function AccountsPage() {
     setAddingOpen(true);
   }
 
-  const selectedAccounts = all.filter((a) => selected.has(a.id));
-  const hasPausedSelected = selectedAccounts.some((a) => a.status === "paused" || a.status === "quarantined");
-  const bulkDeleteLabel = selected.size === 1 ? "Delete 1 account" : `Delete ${selected.size} accounts`;
+  const hasPausedSelected = selectedInView.some((a) => a.status === "paused" || a.status === "quarantined");
+  const bulkDeleteLabel =
+    selectedInView.length === 1 ? "Delete 1 account" : `Delete ${selectedInView.length} accounts`;
+
+  function runBulk(
+    action: "paused" | "active" | "probe" | "up" | "down" | "delete" | { kind: "priority"; value: number },
+  ) {
+    const ids = selectedInView.map((a) => a.id);
+    if (ids.length === 0) return Promise.resolve();
+    return bulk.mutateAsync({ action, ids });
+  }
 
   const providerOptions = [
     { value: "", label: "All", badge: all.length },
@@ -577,7 +601,7 @@ export function AccountsPage() {
               </Empty>
             </section>
           ) : (
-            <div className={selected.size > 0 ? "pb-52 sm:pb-28" : undefined}>
+            <div className={selectedInView.length > 0 ? "pb-52 sm:pb-28" : undefined}>
               <div className="mb-2 flex items-center px-1">
                 <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[13px] text-fg-2 sm:min-h-0">
                   <input
@@ -639,7 +663,7 @@ export function AccountsPage() {
           )}
 
           <AnimatePresence>
-            {selected.size > 0 && (
+            {selectedInView.length > 0 && (
               <motion.div
                 role="toolbar"
                 aria-label="Bulk actions"
@@ -650,12 +674,14 @@ export function AccountsPage() {
                 className="fixed bottom-5 left-1/2 z-20 flex w-[calc(100vw-24px)] -translate-x-1/2 flex-col items-center gap-2 rounded-[16px] border border-line-3 bg-elevated/95 px-3 py-2 shadow-[0_16px_40px_rgb(0_0_0/0.6)] backdrop-blur-md sm:w-auto sm:max-w-[calc(100vw-24px)]"
               >
                 <div className="flex flex-wrap items-center justify-center gap-1.5">
-                  <span className="px-1.5 text-[13px] font-semibold num">{selected.size} selected</span>
+                  <span className="px-1.5 text-[13px] font-semibold num">
+                    {selectedInView.length} selected
+                  </span>
                   <span aria-hidden className="mx-0.5 h-5 w-px bg-line-3" />
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => bulk.mutate("probe")}
+                    onClick={() => void runBulk("probe")}
                     disabled={bulk.isPending}
                   >
                     <Activity size={13} />
@@ -664,7 +690,7 @@ export function AccountsPage() {
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => bulk.mutate("paused")}
+                    onClick={() => void runBulk("paused")}
                     disabled={bulk.isPending}
                   >
                     <Pause size={13} />
@@ -674,7 +700,7 @@ export function AccountsPage() {
                     <Button
                       size="sm"
                       variant="ghost"
-                      onClick={() => bulk.mutate("active")}
+                      onClick={() => void runBulk("active")}
                       disabled={bulk.isPending}
                     >
                       <Play size={13} />
@@ -718,7 +744,7 @@ export function AccountsPage() {
                     <Button
                       size="sm"
                       variant="secondary"
-                      onClick={() => bulk.mutate("up")}
+                      onClick={() => void runBulk("up")}
                       disabled={bulk.isPending}
                     >
                       <ArrowUp size={13} />
@@ -727,7 +753,7 @@ export function AccountsPage() {
                     <Button
                       size="sm"
                       variant="secondary"
-                      onClick={() => bulk.mutate("down")}
+                      onClick={() => void runBulk("down")}
                       disabled={bulk.isPending}
                     >
                       <ArrowDown size={13} />
@@ -752,7 +778,7 @@ export function AccountsPage() {
                         disabled={bulk.isPending}
                         onClick={() => {
                           const n = Math.max(0, Math.trunc(Number(bulkPriority) || 0));
-                          bulk.mutate({ kind: "priority", value: n });
+                          void runBulk({ kind: "priority", value: n });
                         }}
                       >
                         Apply
@@ -811,14 +837,14 @@ export function AccountsPage() {
         confirmLabel={bulkDeleteLabel}
         body={
           <>
-            Remove <span className="font-semibold text-fg">{selected.size}</span>{" "}
-            {selected.size === 1
+            Remove <span className="font-semibold text-fg">{selectedInView.length}</span>{" "}
+            {selectedInView.length === 1
               ? "selected account and stop using its quota"
               : "selected accounts and stop using their quota"}{" "}
             right away? This can't be undone.
           </>
         }
-        onConfirm={() => bulk.mutateAsync("delete")}
+        onConfirm={() => runBulk("delete")}
       />
     </Page>
   );
