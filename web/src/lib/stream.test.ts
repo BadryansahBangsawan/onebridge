@@ -1,9 +1,11 @@
-import { QueryClient } from "@tanstack/react-query";
+import { QueryCache, QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "./api";
 import { connectStream, queriesFor, type StreamStatus, subscribeRequests } from "./stream";
 
 class FakeEventSource {
   static last: FakeEventSource | undefined;
+  static instances: FakeEventSource[] = [];
   readyState = 0;
   onopen: (() => void) | null = null;
   onerror: (() => void) | null = null;
@@ -11,6 +13,7 @@ class FakeEventSource {
   closed = false;
   constructor(readonly url: string) {
     FakeEventSource.last = this;
+    FakeEventSource.instances.push(this);
   }
   addEventListener(type: string, fn: (e: MessageEvent) => void) {
     this.listeners.set(type, fn);
@@ -24,7 +27,19 @@ class FakeEventSource {
   }
 }
 
-afterEach(() => vi.unstubAllGlobals());
+function capsReply() {
+  return new Response(
+    JSON.stringify({ browser_login: true, version: "0.1.27", auth: "session", api_base: "http://x/v1" }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  FakeEventSource.last = undefined;
+  FakeEventSource.instances = [];
+});
 
 describe("queriesFor", () => {
   it("maps event kinds to the queries they make stale", () => {
@@ -80,20 +95,128 @@ describe("connectStream", () => {
     expect(queriesFor("request.logged")).toEqual([["overview"], ["usage"]]);
   });
 
-  it("checks the session when the browser gives up on the stream", () => {
+  it("checks the session when the browser gives up on the stream", async () => {
+    vi.useFakeTimers();
     vi.stubGlobal("EventSource", FakeEventSource);
-    const qc = new QueryClient();
-    const spy = vi.spyOn(qc, "invalidateQueries");
-    connectStream(qc, () => {});
+    const fetchMock = vi.fn(async () => capsReply());
+    vi.stubGlobal("fetch", fetchMock);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const seen: StreamStatus[] = [];
+    const stop = connectStream(qc, (s) => seen.push(s));
     const es = FakeEventSource.last as FakeEventSource;
     es.readyState = 2;
     es.onerror?.();
-    expect(spy).toHaveBeenCalledWith({ queryKey: ["capabilities"] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalled();
+    expect(seen).toEqual(["connecting", "down"]);
+    stop();
   });
 
-  it("connects to /api/admin/peers/{id}/stream when a peer is active and refreshes peer state on close", () => {
+  it("reopens after the browser gives up, with growing waits capped at 30 s and one stream at a time", async () => {
+    vi.useFakeTimers();
     vi.stubGlobal("EventSource", FakeEventSource);
-    const qc = new QueryClient();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => capsReply()),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stop = connectStream(qc, () => {});
+    const fail = async () => {
+      const es = FakeEventSource.last as FakeEventSource;
+      es.readyState = 2;
+      es.onerror?.();
+      await vi.advanceTimersByTimeAsync(0);
+    };
+
+    await fail();
+    expect(FakeEventSource.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeEventSource.instances).toHaveLength(2);
+    expect(FakeEventSource.instances.filter((e) => !e.closed)).toHaveLength(1);
+
+    await fail();
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(FakeEventSource.instances).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeEventSource.instances).toHaveLength(3);
+
+    await fail();
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(FakeEventSource.instances).toHaveLength(4);
+
+    await fail();
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(FakeEventSource.instances).toHaveLength(5);
+
+    // Attempts beyond five keep waiting 30 s, never more.
+    for (let i = 0; i < 3; i++) {
+      await fail();
+      await vi.advanceTimersByTimeAsync(30_000);
+    }
+    expect(FakeEventSource.instances).toHaveLength(8);
+
+    await fail();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(FakeEventSource.instances).toHaveLength(8);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeEventSource.instances).toHaveLength(9);
+    expect(FakeEventSource.instances.filter((e) => !e.closed)).toHaveLength(1);
+    stop();
+  });
+
+  it("stops retrying on a 401 and surfaces it through the query cache", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("{}", { status: 401 })),
+    );
+    const errors: unknown[] = [];
+    const qc = new QueryClient({
+      queryCache: new QueryCache({ onError: (err) => errors.push(err) }),
+      defaultOptions: { queries: { retry: false } },
+    });
+    const stop = connectStream(qc, () => {});
+    const es = FakeEventSource.last as FakeEventSource;
+    es.readyState = 2;
+    es.onerror?.();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(ApiError);
+    expect((errors[0] as ApiError).status).toBe(401);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    stop();
+  });
+
+  it("cancels a pending reconnect when the caller stops the stream", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => capsReply()),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stop = connectStream(qc, () => {});
+    const es = FakeEventSource.last as FakeEventSource;
+    es.readyState = 2;
+    es.onerror?.();
+    await vi.advanceTimersByTimeAsync(0);
+    stop();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeEventSource.instances).toHaveLength(1);
+  });
+
+  it("connects to /api/admin/peers/{id}/stream when a peer is active and refreshes peer state on close", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("EventSource", FakeEventSource);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => capsReply()),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const spy = vi.spyOn(qc, "invalidateQueries");
     const stop = connectStream(qc, () => {}, "peer/bb");
     const es = FakeEventSource.last as FakeEventSource;
@@ -102,6 +225,7 @@ describe("connectStream", () => {
     es.onerror?.();
     expect(spy).toHaveBeenCalledWith({ queryKey: ["peers"] });
     expect(spy).toHaveBeenCalledWith({ queryKey: ["peer-capabilities", "peer/bb"] });
+    await vi.advanceTimersByTimeAsync(0);
     expect(spy).not.toHaveBeenCalledWith({ queryKey: ["capabilities"] });
     stop();
   });

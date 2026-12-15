@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Capabilities, Peer } from "../../lib/api";
+import type { StreamStatus } from "../../lib/stream";
 import { PageHeader } from "../../ui/PageHeader";
 import { CommandPalette } from "./CommandPalette";
 import { PeerDownBanner } from "./PeerDownBanner";
@@ -159,7 +160,9 @@ describe("HostSwitch in Sidebar", () => {
       </QueryClientProvider>,
     );
 
-    expect(screen.getByText("Configure")).toBeTruthy();
+    const sectionLabel = screen.getByText("Configure");
+    expect(sectionLabel.className).toContain("text-[11px]");
+    expect(sectionLabel.className).toContain("text-fg-3");
     const routingLink = screen.getByRole("link", { name: /Routing/i });
     expect(routingLink.getAttribute("href")).toBe("/routing");
     await waitFor(() => expect(routingLink.textContent).toContain("2"));
@@ -311,6 +314,9 @@ describe("HostSwitch in Sidebar", () => {
     );
 
     await waitFor(() => expect(screen.getByText("2 of 3 healthy")).toBeTruthy());
+    const upstreamsLabel = screen.getByText("Upstreams");
+    expect(upstreamsLabel.className).toContain("text-[11px]");
+    expect(upstreamsLabel.className).toContain("text-fg-3");
     expect(screen.getByText("2/3")).toBeTruthy();
     expect(screen.getByTitle("Command Code · Down")).toBeTruthy();
     expect(screen.getByTitle("FreePi · Healthy")).toBeTruthy();
@@ -440,6 +446,82 @@ describe("PeerDownBanner", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Switch to mac/i }));
     expect(selectHost).toHaveBeenCalledWith(null);
+  });
+});
+
+describe("phone touch targets", () => {
+  it("gives the menu, drawer close, header actions and drawer nav rows 44 px targets on phones without changing desktop", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonReply([]));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{
+            caps: LOCAL_CAPS,
+            localCaps: LOCAL_CAPS,
+            stream: "live",
+            openDrawer: () => {},
+            openCommand: () => {},
+          }}
+        >
+          <PageHeader title="Overview" actions={<button type="button">Action</button>} />
+          <Sidebar collapsed={false} onClose={() => {}} pathname="/" />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByRole("button", { name: "Open menu" }).className).toContain("size-11");
+    expect(screen.getByRole("button", { name: "Close menu" }).className).toContain("size-11");
+    const actionsWrapper = screen.getByRole("button", { name: "Action" }).parentElement;
+    expect(actionsWrapper?.className).toContain("[&>button]:min-h-11");
+    const logsLink = container.querySelector('a[href="/logs"]') as HTMLElement;
+    expect(logsLink.className).toContain("h-11");
+    expect(logsLink.className).toContain("lg:h-[38px]");
+  });
+});
+
+describe("stream status", () => {
+  function renderSidebar(stream: StreamStatus, collapsed = false) {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonReply([]));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{
+            caps: LOCAL_CAPS,
+            localCaps: LOCAL_CAPS,
+            stream,
+            openDrawer: () => {},
+            openCommand: () => {},
+          }}
+        >
+          <Sidebar collapsed={collapsed} pathname="/" />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+  }
+
+  it("exposes streamLabel as a status and shows visible text while reconnecting or offline", () => {
+    renderSidebar("down");
+    let status = screen.getByRole("status");
+    expect(status.textContent).toBe("Offline");
+    expect(status.className).not.toContain("sr-only");
+    cleanup();
+
+    renderSidebar("reconnecting");
+    status = screen.getByRole("status");
+    expect(status.textContent).toBe("Reconnecting");
+    expect(status.className).not.toContain("sr-only");
+    cleanup();
+
+    renderSidebar("live");
+    status = screen.getByRole("status");
+    expect(status.textContent).toBe("Live");
+    expect(status.className).toContain("sr-only");
+    cleanup();
+
+    renderSidebar("down", true);
+    expect(screen.getByRole("status").textContent).toBe("Offline");
   });
 });
 

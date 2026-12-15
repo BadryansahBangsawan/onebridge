@@ -2,7 +2,8 @@
 @import "@fontsource-variable/geist";
 
 /* Tokens from design/onebridge-dashboard.fig, page "v2 — Modern".
-   fg-3 is lifted from the comp's #71717A to #7C7C85 so small secondary text clears 4.5:1 on panels. */
+   fg-3 is lifted from the comp's #71717A to #8F8F99 so small secondary text clears 4.5:1 on every
+   surface it sits on (bg through line-2), while staying visibly dimmer than fg-2. */
 @theme {
   --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
   --color-bg: #09090b;
@@ -17,7 +18,7 @@
   --color-ring-off: #3a3a40;
   --color-fg: #f4f4f5;
   --color-fg-2: #a1a1aa;
-  --color-fg-3: #7c7c85;
+  --color-fg-3: #8f8f99;
   --color-fg-4: #52525b;
   --color-lime: #d4ff3a;
   --color-lime-hover: #e0ff6b;

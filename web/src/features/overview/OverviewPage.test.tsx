@@ -14,12 +14,16 @@ vi.mock("@tanstack/react-router", () => ({
   ),
 }));
 
+const dialogOpeners = new WeakMap<HTMLDialogElement, HTMLElement | null>();
+
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal = function showModal() {
+    dialogOpeners.set(this, document.activeElement as HTMLElement | null);
     this.setAttribute("open", "");
   };
   HTMLDialogElement.prototype.close = function close() {
     this.removeAttribute("open");
+    dialogOpeners.get(this)?.focus();
   };
 });
 
@@ -409,5 +413,119 @@ describe("OverviewPage", () => {
     expect(screen.queryByText(/built-in/i)).toBeNull();
     expect(screen.getByRole("link", { name: /Manage/i })).toBeTruthy();
     expect(screen.getAllByText("Healthy").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("sends a first-time user to the API keys page from the empty state", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "/api/admin/overview") {
+          return jsonReply({
+            today: { requests: 0, tokens: 0, error_rate: 0, ttft_p50_ms: null },
+            per_minute: [],
+            providers: [],
+            attention: [],
+            activity: [],
+          });
+        }
+        return jsonReply([]);
+      }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <OverviewPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("No traffic yet")).toBeTruthy();
+    expect(screen.getByText(/with a key from API keys/i)).toBeTruthy();
+    const link = screen.getByRole("link", { name: "API keys" });
+    expect(link.getAttribute("href")).toBe("/keys");
+  });
+
+  it("returns focus to the Re-login button after closing the dialog", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "/api/admin/overview") {
+          return jsonReply({
+            today: { requests: 10, tokens: 1000, error_rate: 0, ttft_p50_ms: 200 },
+            per_minute: [],
+            providers: [],
+            attention: [
+              {
+                kind: "account_expired",
+                provider: "gemini",
+                account_id: "acc-1",
+                account_name: "main",
+                message: "main needs a new sign-in",
+                ts_ms: Date.now() - 60_000,
+              },
+            ],
+            activity: [],
+          });
+        }
+        if (input === "/api/admin/accounts") {
+          return jsonReply([
+            {
+              id: "acc-1",
+              provider: "gemini",
+              name: "main",
+              label: "",
+              group: "",
+              plan: "",
+              priority: 0,
+              status: "expired",
+              status_reason: "",
+              quota: [],
+              details: {},
+              proxy_url_set: false,
+              secret_hint: "1234",
+              created_at_ms: 1,
+            },
+          ]);
+        }
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply({
+            totals: {
+              requests: 10,
+              tokens_in: 500,
+              tokens_out: 500,
+              tokens_cached: 0,
+              tokens_reasoning: 0,
+              error_rate: 0,
+              ttft_p50_ms: 200,
+            },
+            daily: [],
+            by_provider: [],
+            by_model: [],
+          });
+        }
+        return jsonReply([]);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <OverviewPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    const reloginButton = await screen.findByRole("button", { name: "Re-login" });
+    reloginButton.focus();
+    fireEvent.click(reloginButton);
+    const closeButton = await screen.findByRole("button", { name: "Close" });
+    fireEvent.click(closeButton);
+    await waitFor(() => expect(document.activeElement).toBe(reloginButton));
   });
 });
