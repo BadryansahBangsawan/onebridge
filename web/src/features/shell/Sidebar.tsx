@@ -356,7 +356,7 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
         </span>
       </div>
       <div className="flex items-center justify-between gap-1 py-0.5">
-        {list.slice(0, list.length > 6 ? 5 : 6).map((p) => (
+        {list.slice(0, list.length > 5 ? 4 : 5).map((p) => (
           <Link
             key={p.id}
             to="/providers"
@@ -371,14 +371,14 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
             />
           </Link>
         ))}
-        {list.length > 6 && (
+        {list.length > 5 && (
           <Link
             to="/providers"
             onClick={onNavigate}
             title={`View all ${list.length} upstreams`}
             className="grid size-11 shrink-0 place-items-center rounded-[8px] border border-line bg-panel-2 text-[11px] font-semibold text-fg-2 num transition-colors hover:border-line-2 hover:text-fg lg:size-8"
           >
-            +{list.length - 5}
+            +{list.length - 4}
           </Link>
         )}
       </div>

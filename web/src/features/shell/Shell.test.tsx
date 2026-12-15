@@ -525,6 +525,48 @@ describe("stream status", () => {
   });
 });
 
+describe("Upstreams strip", () => {
+  function renderWith(count: number) {
+    const list = Array.from({ length: count }, (_, i) => ({
+      id: `p${i}`,
+      kind: "custom",
+      display: `Provider ${i}`,
+      enabled: true,
+      health: "healthy",
+    }));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      String(input) === "/api/admin/providers" ? jsonReply(list) : new Response("{}", { status: 404 }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{
+            caps: LOCAL_CAPS,
+            localCaps: LOCAL_CAPS,
+            stream: "live",
+            openDrawer: () => {},
+            openCommand: () => {},
+          }}
+        >
+          <Sidebar collapsed={false} pathname="/" />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+  }
+
+  it("shows at most five tiles, which is what the sidebar and the phone drawer have room for", async () => {
+    renderWith(8);
+    expect((await screen.findByTitle("View all 8 upstreams")).textContent).toBe("+4");
+    expect(screen.getAllByTitle(/^Provider \d/)).toHaveLength(4);
+    cleanup();
+
+    renderWith(5);
+    expect(await screen.findAllByTitle(/^Provider \d/)).toHaveLength(5);
+    expect(screen.queryByTitle(/^View all/)).toBeNull();
+  });
+});
+
 describe("PageHeader host indicator", () => {
   it("shows the active host in document.title and renders a host pill when viewing a peer", async () => {
     const host: ActiveHost = {
