@@ -7,6 +7,7 @@ import {
   requestLabel,
   requestTone,
   safeShare,
+  successTone,
   totalTokens,
 } from "./observe";
 
@@ -60,5 +61,17 @@ describe("observe", () => {
     expect(safeShare(0, 0)).toBe(0);
     expect(safeShare(1, 100_000)).toBe(0.5);
     expect(safeShare(25, 100)).toBe(25);
+  });
+});
+
+describe("successTone", () => {
+  it("is green only for a healthy rate and neutral without one", () => {
+    expect(successTone(1)).toBe("text-ok");
+    expect(successTone(0.95)).toBe("text-ok");
+    expect(successTone(0.8)).toBe("text-warn");
+    expect(successTone(0.446)).toBe("text-bad");
+    expect(successTone(0)).toBe("text-bad");
+    expect(successTone(Number.NaN)).toBe("text-fg");
+    expect(successTone(null)).toBe("text-fg");
   });
 });

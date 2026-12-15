@@ -12,7 +12,7 @@ import {
 } from "../../lib/api";
 import { accountTitle, formatMs, kindLabel } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
-import { formatPercent } from "../../lib/observe";
+import { formatPercent, successTone } from "../../lib/observe";
 import { benchQuery } from "../../lib/queries";
 import { useProviderProfile } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
@@ -113,15 +113,6 @@ export function ModelInspector({
       ? accountTitle(servedAccount)
       : testResult?.account_id || "auto";
 
-  const successTone =
-    usage == null
-      ? "text-fg"
-      : usage.success_rate >= 0.95
-        ? "text-ok"
-        : usage.success_rate >= 0.8
-          ? "text-warn"
-          : "text-bad";
-
   const benchTone =
     latestBench == null ? "text-fg-3" : latestBench.score_total >= 86 ? "text-lime" : "text-fg";
 
@@ -186,7 +177,7 @@ export function ModelInspector({
         <MetricBox
           label="Success"
           value={usage ? formatPercent(usage.success_rate) : "—"}
-          tone={successTone}
+          tone={successTone(usage?.success_rate)}
         />
       </div>
 

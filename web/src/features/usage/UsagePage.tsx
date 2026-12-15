@@ -3,7 +3,15 @@ import { ChartSpline, KeyRound, TrendingDown, TrendingUp } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { UsageDay } from "../../lib/api";
 import { formatMs, kindColor, kindLabel } from "../../lib/entities";
-import { compact, exact, formatDay, formatPercent, safeShare, totalTokens } from "../../lib/observe";
+import {
+  compact,
+  exact,
+  formatDay,
+  formatPercent,
+  safeShare,
+  successTone,
+  totalTokens,
+} from "../../lib/observe";
 import { keysQuery, providersQuery } from "../../lib/queries";
 import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Heatmap, HeatmapLegend } from "../../ui/Chart";
@@ -782,13 +790,9 @@ export function UsagePage() {
                         {m.tok_s == null ? "—" : Math.round(m.tok_s)}
                       </span>
                       <span
-                        className={`text-right font-semibold whitespace-nowrap num ${
-                          m.success_rate >= 0.95
-                            ? "text-ok"
-                            : m.success_rate >= 0.8
-                              ? "text-warn"
-                              : "text-bad"
-                        }`}
+                        className={`text-right font-semibold whitespace-nowrap num ${successTone(
+                          m.success_rate,
+                        )}`}
                       >
                         {formatSuccessPct(m.success_rate)}
                       </span>
@@ -832,9 +836,9 @@ export function UsagePage() {
                       {k.tok_s == null ? "—" : Math.round(k.tok_s)}
                     </span>
                     <span
-                      className={`text-right font-semibold whitespace-nowrap num ${
-                        k.success_rate >= 0.95 ? "text-ok" : k.success_rate >= 0.8 ? "text-warn" : "text-bad"
-                      }`}
+                      className={`text-right font-semibold whitespace-nowrap num ${successTone(
+                        k.success_rate,
+                      )}`}
                     >
                       {formatSuccessPct(k.success_rate)}
                     </span>

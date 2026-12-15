@@ -15,7 +15,7 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { type Account, type Attention, api } from "../../lib/api";
 import { formatMs, HEALTH_LABEL, HEALTH_TONE, kindColor, STRATEGY_LABEL } from "../../lib/entities";
 import { formatAgo } from "../../lib/format";
-import { compact, exact, formatClock, formatPercent, totalTokens } from "../../lib/observe";
+import { compact, exact, formatClock, formatPercent, successTone, totalTokens } from "../../lib/observe";
 import { accountsQuery, overviewQuery, providersQuery, usageQuery } from "../../lib/queries";
 import { Button } from "../../ui/Button";
 import { AreaChart } from "../../ui/Chart";
@@ -258,7 +258,7 @@ export function OverviewPage() {
         : kpis?.success_rate !== undefined && kpis.success_rate !== null
           ? kpis.success_rate
           : Math.max(0, 1 - o.today.error_rate);
-  const successTone = Number.isFinite(heroSuccessRate) ? "text-ok" : "text-fg";
+  const heroTone = successTone(heroSuccessRate);
   const heroErrors = kpis?.errors_today;
   const heroTtft = rangeUsage ? rangeUsage.totals.ttft_p50_ms : (kpis?.ttft_p50_ms ?? o.today.ttft_p50_ms);
   const heroFailovers = kpis?.failovers_today;
@@ -338,7 +338,7 @@ export function OverviewPage() {
                 <div>
                   <p className="text-xs text-fg-3">Success</p>
                   <p
-                    className={`mt-1 flex items-baseline gap-1.5 text-xl leading-none font-semibold tracking-[-0.02em] num ${successTone}`}
+                    className={`mt-1 flex items-baseline gap-1.5 text-xl leading-none font-semibold tracking-[-0.02em] num ${heroTone}`}
                   >
                     <span>{formatPercent(heroSuccessRate)}</span>
                     {heroErrors !== undefined && (
@@ -390,7 +390,7 @@ export function OverviewPage() {
               </div>
               <div className="rounded-[12px] border border-line bg-panel-2 p-2.5">
                 <p className="text-[11px] text-fg-3">Success</p>
-                <p className={`mt-1 text-base leading-none font-semibold num ${successTone}`}>
+                <p className={`mt-1 text-base leading-none font-semibold num ${heroTone}`}>
                   {formatPercent(heroSuccessRate)}
                 </p>
               </div>
