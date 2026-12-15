@@ -286,6 +286,23 @@ describe("AccountActionsDialog", () => {
     expect(onRelogin).toHaveBeenCalledWith(gem);
   });
 
+  it("never offers Command Code the sign-in that cannot finish: its key is replaced instead", () => {
+    const cc = makeAccount("a-cc", "CCMain", "commandcode");
+    const onRelogin = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <AccountActionsDialog account={cc} onClose={() => {}} onDelete={() => {}} onRelogin={onRelogin} />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.queryByRole("button", { name: "Log in again" })).toBeNull();
+    expect(onRelogin).not.toHaveBeenCalled();
+  });
+
   it("changes per-account egress route via PATCH /api/admin/accounts/{id} and sends null for Provider default", async () => {
     const acc: Account = { ...makeAccount("a-route", "RouteAcc", "gemini"), egress_route: "mac-tunnel" };
     const patches: Record<string, unknown>[] = [];

@@ -552,7 +552,6 @@ export function AddAccountDialog({
           )}
           <SessionStep
             start={session}
-            browserLogin={caps.browser_login}
             targetHostName={hostNameFor(session.target_peer ?? (targetPeer || null))}
             isPeerTarget={Boolean(session.target_peer ?? targetPeer)}
             reloginLabel={reloginAccount ? accountTitle(reloginAccount) : null}
@@ -741,11 +740,7 @@ export function AddAccountDialog({
                 icon={<ExternalLink size={18} />}
                 title="Login with Command Code"
                 badge="Recommended"
-                description={
-                  caps.browser_login
-                    ? "Sign in on commandcode.ai in your browser. If an account for the same user already exists, its key is replaced."
-                    : "Sign in on commandcode.ai in any browser, then paste the address it lands on."
-                }
+                description="Sign in on commandcode.ai in your browser. If an account for the same user already exists, its key is replaced."
               />
               <MethodCard
                 selected={method === "apikey"}
@@ -812,6 +807,21 @@ export function AddAccountDialog({
                 </div>
               )}
             </Field>
+          )}
+
+          {method === "apikey" && selectedKind === "commandcode" && (
+            <p className="px-1 text-xs leading-relaxed text-fg-3">
+              The Go plan works only inside Command Code. Use a key from GOAT or above.{" "}
+              <a
+                href="https://commandcode.ai/settings/keys"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 font-medium text-lime hover:underline"
+              >
+                Create an API key
+                <ExternalLink size={12} />
+              </a>
+            </p>
           )}
 
           {method === "paste" && (
@@ -1093,6 +1103,9 @@ function formatRedirectError(err: unknown): string {
     ) {
       return "Sign-in was denied. Start again if you want to try once more.";
     }
+    if (code === "plan_not_supported") {
+      return "This Command Code plan works only inside Command Code. OneBridge needs the GOAT plan or above.";
+    }
     if (code === "credential_rejected") {
       return "Command Code rejected that API key. Try signing in again or paste an API key instead.";
     }
@@ -1114,7 +1127,6 @@ function formatRedirectError(err: unknown): string {
 
 function SessionStep({
   start,
-  browserLogin,
   targetHostName,
   isPeerTarget,
   reloginLabel,
@@ -1123,7 +1135,6 @@ function SessionStep({
   onInvalidate,
 }: {
   start: LoginStart;
-  browserLogin: boolean;
   targetHostName: string;
   isPeerTarget: boolean;
   reloginLabel: string | null;
@@ -1182,23 +1193,25 @@ function SessionStep({
               ? "Different account signed in"
               : errCode === "state_mismatch"
                 ? "Sign-in link is from an older attempt"
-                : errCode === "login_denied" || errCode === "denied" || errCode === "access_denied"
-                  ? "Sign-in was denied"
-                  : errCode === "login_expired"
-                    ? "This attempt expired"
-                    : errCode === "login_finished"
-                      ? "Sign-in already completed"
-                      : errCode === "credential_rejected"
-                        ? "API key rejected"
-                        : errCode === "account_name_taken"
-                          ? "Account name already taken"
-                          : errCode === "identity_in_use"
-                            ? "User already connected"
-                            : errCode === "peer_unreachable"
-                              ? `Could not reach ${targetHostName}`
-                              : errCode === "peer_rejected"
-                                ? `${targetHostName} rejected the credentials`
-                                : "Sign-in failed";
+                : errCode === "plan_not_supported"
+                  ? "Plan not supported"
+                  : errCode === "login_denied" || errCode === "denied" || errCode === "access_denied"
+                    ? "Sign-in was denied"
+                    : errCode === "login_expired"
+                      ? "This attempt expired"
+                      : errCode === "login_finished"
+                        ? "Sign-in already completed"
+                        : errCode === "credential_rejected"
+                          ? "API key rejected"
+                          : errCode === "account_name_taken"
+                            ? "Account name already taken"
+                            : errCode === "identity_in_use"
+                              ? "User already connected"
+                              : errCode === "peer_unreachable"
+                                ? `Could not reach ${targetHostName}`
+                                : errCode === "peer_rejected"
+                                  ? `${targetHostName} rejected the credentials`
+                                  : "Sign-in failed";
       const mismatchSuffix = "Nothing was changed — sign in with the same account and try again.";
       const detail =
         errCode === "identity_mismatch"
@@ -1214,21 +1227,23 @@ function SessionStep({
                 ? "Your details were kept. Start again whenever you're ready."
                 : errCode === "state_mismatch"
                   ? "Open the latest sign-in link instead of an older tab."
-                  : errCode === "login_denied" || errCode === "denied" || errCode === "access_denied"
-                    ? "Access was denied on the sign-in page. Try again or paste an API key instead."
-                    : errCode === "login_finished"
-                      ? "This sign-in was already completed. Start again if you need a new attempt."
-                      : errCode === "credential_rejected"
-                        ? "Command Code rejected the key. Try again or paste an API key instead."
-                        : errCode === "account_name_taken"
-                          ? "A pasted-key account already has this name. Use Log in again from that account's menu instead."
-                          : errCode === "identity_in_use"
-                            ? "Another account on OneBridge already holds this Command Code user."
-                            : errCode === "peer_unreachable"
-                              ? `Check that ${targetHostName} is online in Settings → Peers and try again.`
-                              : errCode === "peer_rejected"
-                                ? "Try setting a Proxy URL under Proxy and egress, then start again."
-                                : "Start again to get a new code or link."));
+                  : errCode === "plan_not_supported"
+                    ? "This Command Code plan works only inside Command Code. OneBridge needs the GOAT plan or above."
+                    : errCode === "login_denied" || errCode === "denied" || errCode === "access_denied"
+                      ? "Access was denied on the sign-in page. Try again or paste an API key instead."
+                      : errCode === "login_finished"
+                        ? "This sign-in was already completed. Start again if you need a new attempt."
+                        : errCode === "credential_rejected"
+                          ? "Command Code rejected the key. Try again or paste an API key instead."
+                          : errCode === "account_name_taken"
+                            ? "A pasted-key account already has this name. Use Log in again from that account's menu instead."
+                            : errCode === "identity_in_use"
+                              ? "Another account on OneBridge already holds this Command Code user."
+                              : errCode === "peer_unreachable"
+                                ? `Check that ${targetHostName} is online in Settings → Peers and try again.`
+                                : errCode === "peer_rejected"
+                                  ? "Try setting a Proxy URL under Proxy and egress, then start again."
+                                  : "Start again to get a new code or link."));
       onEnd({ state, title, detail, openProxy: errCode === "peer_rejected" });
     }
   }, [
@@ -1335,12 +1350,7 @@ function SessionStep({
         </div>
 
         {start.flow === "redirect" ? (
-          <RedirectStep
-            loginId={start.id}
-            provider={start.provider}
-            authUrl={start.auth_url ?? ""}
-            showPaste={!browserLogin || start.provider !== "commandcode"}
-          />
+          <RedirectStep loginId={start.id} authUrl={start.auth_url ?? ""} />
         ) : start.flow === "popup" ? (
           <div className="flex flex-col gap-1.5 rounded-xl border border-line-2 bg-well px-4 py-3">
             <p className="text-[13px] leading-relaxed text-fg-2">
@@ -1455,20 +1465,9 @@ function SessionStep({
   );
 }
 
-/** Redirect sign-in (Antigravity Google or Command Code): open the sign-in link, and on a
- * headless host paste back the loopback callback address so OneBridge can finish the exchange. */
-function RedirectStep({
-  loginId,
-  provider,
-  authUrl,
-  showPaste,
-}: {
-  loginId: string;
-  provider: string;
-  authUrl: string;
-  showPaste: boolean;
-}) {
-  const isCommandCode = provider === "commandcode";
+/** Redirect sign-in (Antigravity Google): open the sign-in link, and on a headless host paste
+ * back the loopback callback address so OneBridge can finish the exchange. */
+function RedirectStep({ loginId, authUrl }: { loginId: string; authUrl: string }) {
   const [pasted, setPasted] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
@@ -1483,14 +1482,10 @@ function RedirectStep({
   });
   const send = useOnce(async () => {
     const address = pasted.trim();
-    const hasCallbackParam = isCommandCode
-      ? /[?&](apiKey|error)=/.test(address)
-      : /[?&](code|error)=/.test(address);
+    const hasCallbackParam = /[?&](code|error)=/.test(address);
     if (!/^https?:\/\/(127\.0\.0\.1|localhost)[:/]/i.test(address) || !hasCallbackParam) {
       setError(
-        isCommandCode
-          ? "Paste the whole address from the browser bar. It starts with http://127.0.0.1 and contains apiKey=."
-          : "Paste the whole address from the browser bar. It starts with http://127.0.0.1 and contains code=.",
+        "Paste the whole address from the browser bar. It starts with http://127.0.0.1 and contains code=.",
       );
       inputRef.current?.focus();
       return;
@@ -1501,25 +1496,14 @@ function RedirectStep({
 
   return (
     <div className="flex flex-col gap-3">
-      {showPaste ? (
-        <ol className="flex flex-col gap-1.5 pl-5 text-[13px] leading-relaxed text-fg-2 list-decimal">
-          <li>
-            {isCommandCode
-              ? "Open the Command Code sign-in link and approve access."
-              : "Open Google sign-in and choose the account. Use a private window for a second account."}
-          </li>
-          <li>
-            After you allow access, the tab shows a page that cannot be reached. That is expected: copy the
-            whole address from its address bar.
-          </li>
-          <li>Paste it below and finish.</li>
-        </ol>
-      ) : (
-        <p className="text-[13px] leading-relaxed text-fg-2">
-          Open the sign-in link in your browser and approve access. OneBridge captures the callback
-          automatically once you finish.
-        </p>
-      )}
+      <ol className="flex flex-col gap-1.5 pl-5 text-[13px] leading-relaxed text-fg-2 list-decimal">
+        <li>Open Google sign-in and choose the account. Use a private window for a second account.</li>
+        <li>
+          After you allow access, the tab shows a page that cannot be reached. That is expected: copy the
+          whole address from its address bar.
+        </li>
+        <li>Paste it below and finish.</li>
+      </ol>
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <a
           href={authUrl}
@@ -1528,7 +1512,7 @@ function RedirectStep({
           className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-lime px-4 text-[13px] font-semibold text-ink transition-colors hover:bg-lime-hover"
         >
           <ExternalLink size={14} />
-          {isCommandCode ? "Open sign-in link" : "Open Google sign-in"}
+          Open Google sign-in
         </a>
         <CopyButton
           text={authUrl}
@@ -1537,42 +1521,34 @@ function RedirectStep({
           className="h-10 w-full justify-center rounded-xl bg-panel-2 text-[13px]"
         />
       </div>
-      {showPaste && (
-        <>
-          <Field label="Address after sign-in" error={error ?? undefined}>
-            {(ids) => (
-              <TextArea
-                ref={inputRef}
-                {...ids}
-                value={pasted}
-                onChange={(e) => {
-                  setPasted(e.target.value);
-                  if (error) setError(null);
-                }}
-                rows={3}
-                spellCheck={false}
-                autoComplete="off"
-                className="font-mono text-xs"
-                placeholder={
-                  isCommandCode
-                    ? "http://127.0.0.1:…/callback?state=…&apiKey=…"
-                    : "http://127.0.0.1:…/callback?state=…&code=…"
-                }
-                disabled={sent}
-              />
-            )}
-          </Field>
-          <Button
-            variant="primary"
-            onClick={() => void send()}
-            disabled={complete.isPending || sent || !pasted.trim()}
-            busy={complete.isPending}
-            className="h-10 rounded-[12px] px-4 text-sm"
-          >
-            {sent ? "Checking the account…" : complete.isPending ? "Finishing…" : "Finish sign-in"}
-          </Button>
-        </>
-      )}
+      <Field label="Address after sign-in" error={error ?? undefined}>
+        {(ids) => (
+          <TextArea
+            ref={inputRef}
+            {...ids}
+            value={pasted}
+            onChange={(e) => {
+              setPasted(e.target.value);
+              if (error) setError(null);
+            }}
+            rows={3}
+            spellCheck={false}
+            autoComplete="off"
+            className="font-mono text-xs"
+            placeholder="http://127.0.0.1:…/callback?state=…&code=…"
+            disabled={sent}
+          />
+        )}
+      </Field>
+      <Button
+        variant="primary"
+        onClick={() => void send()}
+        disabled={complete.isPending || sent || !pasted.trim()}
+        busy={complete.isPending}
+        className="h-10 rounded-[12px] px-4 text-sm"
+      >
+        {sent ? "Checking the account…" : complete.isPending ? "Finishing…" : "Finish sign-in"}
+      </Button>
     </div>
   );
 }

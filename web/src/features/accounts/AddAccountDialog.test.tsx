@@ -745,7 +745,7 @@ describe("AddAccountDialog", () => {
     );
 
     const onClose = vi.fn();
-    renderDialog({ browserLogin: true, reloginAccount: expiredCc, onClose });
+    renderDialog({ browserLogin: false, reloginAccount: expiredCc, onClose });
 
     expect(screen.getByRole("heading", { name: "Update API key" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Sign in/i })).toBeNull();
@@ -864,10 +864,7 @@ describe("AddAccountDialog", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1), { timeout: 3000 });
   });
 
-  it("shows Login with Command Code only when capabilities list commandcode, handles headless paste errors and done state", async () => {
-    let completeAttempt = 0;
-    let pollCount = 0;
-    let completed = false;
+  it("offers Command Code sign-in only with the capability and finishes the popup flow without a paste field", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (path: string, init?: RequestInit) => {
@@ -876,53 +873,34 @@ describe("AddAccountDialog", () => {
           return jsonReply(200, {
             id: "cc-1",
             provider: "commandcode",
-            flow: "redirect",
-            auth_url:
-              "https://commandcode.ai/studio/auth/cli?callback=http://127.0.0.1:54321/callback&state=st1&mode=redirect",
+            flow: "popup",
+            message: "A Chrome window opened on the machine running OneBridge; finish signing in there.",
             expires_at_ms: Date.now() + 300_000,
             interval_ms: 500,
           });
         }
-        if (path === "/api/admin/login/cc-1/complete" && init?.method === "POST") {
-          completeAttempt += 1;
-          if (completeAttempt === 1) {
-            return jsonReply(400, { error: { code: "state_mismatch", message: "Invalid state" } });
-          }
-          if (completeAttempt === 2) {
-            return jsonReply(400, { error: { code: "login_denied", message: "Access denied" } });
-          }
-          if (completeAttempt === 3) {
-            return jsonReply(409, { error: { code: "login_finished", message: "Already finished" } });
-          }
-          if (completeAttempt === 4) {
-            return jsonReply(400, { error: { code: "credential_rejected", message: "Bad key" } });
-          }
-          completed = true;
-          return jsonReply(204);
-        }
         if (path === "/api/admin/login/cc-1") {
-          pollCount += 1;
           return jsonReply(200, {
             id: "cc-1",
-            state: completed && pollCount > 1 ? "done" : "pending",
-            account_id: completed ? "acc-cc-1" : undefined,
+            state: "done",
+            account_id: "acc-cc-1",
+            identity: "cc-main",
+            identity_bound: true,
           });
         }
         return jsonReply(404);
       }),
     );
 
-    // Without capability: no Login with Command Code card.
+    // Without the capability the sign-in card never appears.
     const first = renderDialog({ browserLogin: false, initialProvider: "commandcode" });
     expect(screen.queryByRole("button", { name: /Login with Command Code/i })).toBeNull();
     first.unmount();
 
-    // With capability on headless host: Login with Command Code appears above API key.
     const onClose = vi.fn();
     renderDialog({
-      browserLogin: false,
+      browserLogin: true,
       loginProviders: ["commandcode"],
-      hostName: "bbserver",
       initialProvider: "commandcode",
       onClose,
     });
@@ -931,47 +909,72 @@ describe("AddAccountDialog", () => {
     expect(methodButtons[0]?.textContent).toMatch(/Login with Command Code/);
     expect(methodButtons[0]?.textContent).toMatch(/Recommended/);
 
-    // Start login.
     fireEvent.click(screen.getByRole("button", { name: "Login with Command Code" }));
-    const link = await screen.findByRole("link", { name: /Open sign-in link/i });
-    expect(link.getAttribute("href")).toContain("commandcode.ai/studio/auth/cli");
-    expect(screen.getByText(/remaining/i)).toBeTruthy();
+    expect(await screen.findByText(/A Chrome window opened/i)).toBeTruthy();
+    expect(screen.queryByLabelText("Address after sign-in")).toBeNull();
 
-    // Headless paste-back: address without apiKey= or error= is rejected client-side without echoing the pasted value.
-    const box = screen.getByLabelText("Address after sign-in") as HTMLTextAreaElement;
-    fireEvent.change(box, { target: { value: "http://127.0.0.1:54321/callback?state=st1&code=nope" } });
-    fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
-    const clientErr = await screen.findByText(/contains apiKey=/i);
-    expect(clientErr.textContent).not.toContain("code=nope");
-
-    // State mismatch error shown inline.
-    fireEvent.change(box, { target: { value: "http://127.0.0.1:54321/callback?state=old&apiKey=user_1" } });
-    fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
-    expect(await screen.findByText(/older sign-in attempt/i)).toBeTruthy();
-
-    // Denied error shown inline.
-    fireEvent.change(box, { target: { value: "http://127.0.0.1:54321/callback?error=access_denied" } });
-    fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
-    expect(await screen.findByText(/Sign-in was denied/i)).toBeTruthy();
-
-    // 409 login_finished and credential_rejected shown inline.
-    fireEvent.change(box, { target: { value: "http://127.0.0.1:54321/callback?state=st1&apiKey=user_2" } });
-    fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
-    expect(await screen.findByText(/already completed/i)).toBeTruthy();
-
-    fireEvent.change(box, { target: { value: "http://127.0.0.1:54321/callback?state=st1&apiKey=user_bad" } });
-    fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
-    const keyErr = await screen.findByText(/rejected that API key/i);
-    expect(keyErr.textContent).not.toContain("user_bad");
-
-    // Valid callback finishes -> shows "Account added" mentioning existing key replacement.
-    fireEvent.change(box, { target: { value: "http://127.0.0.1:54321/callback?state=st1&apiKey=user_ok" } });
-    fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
     expect(await screen.findByRole("heading", { name: "Account added" })).toBeTruthy();
     expect(screen.getByText(/existing API key was replaced/i)).toBeTruthy();
-
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("explains a Go plan refusal from the Command Code sign-in instead of a generic failure", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        if (path === "/api/admin/login/start" && init?.method === "POST") {
+          return jsonReply(200, {
+            id: "cc-plan",
+            provider: "commandcode",
+            flow: "popup",
+            expires_at_ms: Date.now() + 300_000,
+            interval_ms: 500,
+          });
+        }
+        if (path === "/api/admin/login/cc-plan") {
+          return jsonReply(200, {
+            id: "cc-plan",
+            state: "failed",
+            error: {
+              code: "plan_not_supported",
+              message:
+                "This Command Code plan works only inside Command Code. OneBridge needs the GOAT plan or above.",
+            },
+          });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    renderDialog({ browserLogin: true, loginProviders: ["commandcode"], initialProvider: "commandcode" });
+    fireEvent.click(screen.getByRole("button", { name: "Login with Command Code" }));
+    expect(await screen.findByText("Plan not supported")).toBeTruthy();
+    expect(screen.getByText(/needs the GOAT plan or above/i)).toBeTruthy();
+    expect(screen.queryByText(/^Sign-in failed$/)).toBeNull();
+  });
+
+  it("offers the API key method alone with a Go plan note and key link when the host cannot sign in", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        return jsonReply(404);
+      }),
+    );
+
+    renderDialog({ browserLogin: false, initialProvider: "commandcode" });
+
+    expect(screen.queryByRole("button", { name: /Login with Command Code/i })).toBeNull();
+    expect(screen.getByLabelText("API key")).toBeTruthy();
+    expect(
+      screen.getByText(/The Go plan works only inside Command Code\. Use a key from GOAT or above\./i),
+    ).toBeTruthy();
+    const link = screen.getByRole("link", { name: /Create an API key/i });
+    expect(link.getAttribute("href")).toBe("https://commandcode.ai/settings/keys");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
   });
 
   it("offers Paste API key instead and Try again when Command Code login fails or expires", async () => {
@@ -984,9 +987,7 @@ describe("AddAccountDialog", () => {
           return jsonReply(200, {
             id: "cc-fail",
             provider: "commandcode",
-            flow: "redirect",
-            auth_url:
-              "https://commandcode.ai/studio/auth/cli?callback=http://127.0.0.1:54321/callback&state=st2&mode=redirect",
+            flow: "popup",
             expires_at_ms: Date.now() + 300_000,
             interval_ms: 500,
           });
@@ -1007,7 +1008,7 @@ describe("AddAccountDialog", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Login with Command Code" }));
-    expect(await screen.findByRole("link", { name: /Open sign-in link/i })).toBeTruthy();
+    expect(await screen.findByText(/A Chrome window opened/i)).toBeTruthy();
 
     // Poll returns expired -> alert has Try again and Paste API key instead.
     expect(await screen.findByRole("button", { name: "Try again" }, { timeout: 2500 })).toBeTruthy();
@@ -1017,9 +1018,12 @@ describe("AddAccountDialog", () => {
     expect(screen.getByLabelText("API key")).toBeTruthy();
   });
 
-  it("maps account_name_taken, identity_mismatch, identity_in_use and shows Now signed in as on Command Code re-login", async () => {
-    let completeAttempt = 0;
+  it("maps Command Code refusals from the waiting session and shows Now signed in as on re-login", async () => {
     let pollCount = 0;
+    let failure: { code: string; message: string } | null = {
+      code: "account_name_taken",
+      message: "Name taken",
+    };
     let completed = false;
     const reloginAcc: Account = {
       id: "acc-cc-old",
@@ -1042,68 +1046,65 @@ describe("AddAccountDialog", () => {
       vi.fn(async (path: string, init?: RequestInit) => {
         if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
         if (path === "/api/admin/login/start" && init?.method === "POST") {
+          pollCount = 0;
           return jsonReply(200, {
             id: "cc-relogin",
             provider: "commandcode",
-            flow: "redirect",
+            flow: "popup",
             account_id: "acc-cc-old",
-            auth_url:
-              "https://commandcode.ai/studio/auth/cli?callback=http://127.0.0.1:54321/callback&state=st3&mode=redirect",
             expires_at_ms: Date.now() + 300_000,
             interval_ms: 500,
           });
         }
-        if (path === "/api/admin/login/cc-relogin/complete" && init?.method === "POST") {
-          completeAttempt += 1;
-          if (completeAttempt === 1) {
-            return jsonReply(409, { error: { code: "account_name_taken", message: "Name taken" } });
-          }
-          if (completeAttempt === 2) {
-            return jsonReply(409, { error: { code: "identity_mismatch", message: "Wrong user" } });
-          }
-          if (completeAttempt === 3) {
-            return jsonReply(409, { error: { code: "identity_in_use", message: "User in use" } });
-          }
-          completed = true;
-          return jsonReply(204);
-        }
         if (path === "/api/admin/login/cc-relogin") {
           pollCount += 1;
-          return jsonReply(200, {
-            id: "cc-relogin",
-            state: completed && pollCount > 1 ? "done" : "pending",
-            account_id: "acc-cc-old",
-            identity: completed ? "badry@example.com" : undefined,
-            identity_bound: completed ? true : undefined,
-          });
+          if (completed && pollCount > 1) {
+            return jsonReply(200, {
+              id: "cc-relogin",
+              state: "done",
+              account_id: "acc-cc-old",
+              identity: "badry@example.com",
+              identity_bound: true,
+            });
+          }
+          if (failure) {
+            const error = failure;
+            failure = null;
+            return jsonReply(200, { id: "cc-relogin", state: "failed", error });
+          }
+          return jsonReply(200, { id: "cc-relogin", state: "pending" });
         }
         return jsonReply(404);
       }),
     );
 
-    renderDialog({
-      browserLogin: false,
+    const first = renderDialog({
+      browserLogin: true,
       loginProviders: ["commandcode"],
       reloginAccount: reloginAcc,
     });
-
     fireEvent.click(screen.getByRole("button", { name: "Login with Command Code" }));
-    const box = (await screen.findByLabelText("Address after sign-in")) as HTMLTextAreaElement;
+    expect(await screen.findByText("Account name already taken")).toBeTruthy();
+    first.unmount();
 
-    fireEvent.change(box, { target: { value: "http://127.0.0.1:54321/callback?state=st3&apiKey=user_1" } });
-    fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
-    expect(await screen.findByText(/Log in again from that account's menu/i)).toBeTruthy();
+    failure = { code: "identity_in_use", message: "User in use" };
+    const second = renderDialog({
+      browserLogin: true,
+      loginProviders: ["commandcode"],
+      reloginAccount: reloginAcc,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Login with Command Code" }));
+    expect(await screen.findByText("User already connected")).toBeTruthy();
+    second.unmount();
 
-    fireEvent.change(box, { target: { value: "http://127.0.0.1:54321/callback?state=st3&apiKey=user_2" } });
-    fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
-    expect(await screen.findByText(/belongs to another Command Code user/i)).toBeTruthy();
-
-    fireEvent.change(box, { target: { value: "http://127.0.0.1:54321/callback?state=st3&apiKey=user_3" } });
-    fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
-    expect(await screen.findByText(/Another account already holds this Command Code user/i)).toBeTruthy();
-
-    fireEvent.change(box, { target: { value: "http://127.0.0.1:54321/callback?state=st3&apiKey=user_ok" } });
-    fireEvent.click(screen.getByRole("button", { name: "Finish sign-in" }));
+    // A finished re-login reports the identity bound to the existing account.
+    completed = true;
+    renderDialog({
+      browserLogin: true,
+      loginProviders: ["commandcode"],
+      reloginAccount: reloginAcc,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Login with Command Code" }));
     expect(await screen.findByText(/Now signed in as/i)).toBeTruthy();
     expect(screen.getByText("badry@example.com")).toBeTruthy();
   });
