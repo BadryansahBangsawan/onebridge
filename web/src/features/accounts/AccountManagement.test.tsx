@@ -994,4 +994,29 @@ describe("AccountsPage", () => {
     await waitFor(() => expect((screen.getByLabelText("Status") as HTMLSelectElement).value).toBe("paused"));
     expect((screen.getByLabelText("Sort") as HTMLSelectElement).value).toBe("name");
   });
+
+  it("names a one-account bulk delete in the singular", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/accounts") {
+          return jsonReply(200, [makeAccount("a1", "Alpha"), makeAccount("a2", "Beta")]);
+        }
+        if (path === "/api/admin/providers") return jsonReply(200, []);
+        return jsonReply(404);
+      }),
+    );
+    renderAccountsPage();
+    await waitFor(() => expect(screen.getByLabelText("Select Alpha")).toBeTruthy());
+
+    fireEvent.click(screen.getByLabelText("Select Alpha"));
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(await screen.findByRole("heading", { name: "Delete 1 account" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Delete 1 account" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(screen.getByLabelText("Select Beta"));
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(await screen.findByRole("heading", { name: "Delete 2 accounts" })).toBeTruthy();
+  });
 });

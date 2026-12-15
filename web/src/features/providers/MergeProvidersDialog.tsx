@@ -223,7 +223,7 @@ function MergeForm({
         </Field>
       </div>
 
-      <fieldset className="flex flex-col gap-2">
+      <fieldset className="flex min-w-0 flex-col gap-2">
         <legend className="text-[13px] font-medium text-fg-2">Providers to merge</legend>
         <div className="divide-y divide-line rounded-xl border border-line-2 bg-panel-2/60">
           {group.providers.map((p) => {
@@ -231,7 +231,7 @@ function MergeForm({
             return (
               <label
                 key={p.id}
-                className="flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-[13px] transition-colors hover:bg-panel-2"
+                className="flex min-w-0 cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-[13px] transition-colors hover:bg-panel-2"
               >
                 <span className="flex min-w-0 items-center gap-2.5">
                   <input

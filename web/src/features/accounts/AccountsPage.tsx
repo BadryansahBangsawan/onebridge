@@ -308,6 +308,7 @@ export function AccountsPage() {
 
   const selectedAccounts = all.filter((a) => selected.has(a.id));
   const hasPausedSelected = selectedAccounts.some((a) => a.status === "paused" || a.status === "quarantined");
+  const bulkDeleteLabel = selected.size === 1 ? "Delete 1 account" : `Delete ${selected.size} accounts`;
 
   const providerOptions = [
     { value: "", label: "All", badge: all.length },
@@ -790,12 +791,15 @@ export function AccountsPage() {
       <ConfirmDialog
         open={bulkDelete}
         onClose={() => setBulkDelete(false)}
-        title={`Delete ${selected.size} accounts`}
-        confirmLabel={`Delete ${selected.size} accounts`}
+        title={bulkDeleteLabel}
+        confirmLabel={bulkDeleteLabel}
         body={
           <>
-            Remove <span className="font-semibold text-fg">{selected.size}</span> selected accounts and stop
-            using their quota right away? This can't be undone.
+            Remove <span className="font-semibold text-fg">{selected.size}</span>{" "}
+            {selected.size === 1
+              ? "selected account and stop using its quota"
+              : "selected accounts and stop using their quota"}{" "}
+            right away? This can't be undone.
           </>
         }
         onConfirm={() => bulk.mutateAsync("delete")}
