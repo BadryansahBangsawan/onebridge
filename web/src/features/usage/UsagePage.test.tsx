@@ -269,4 +269,35 @@ describe("UsagePage", () => {
     expect(rows[1]).toMatch(/bb40<1%$/);
     expect(rows[2]).toMatch(/Command Code00%$/);
   });
+
+  it("labels requests that never reached a provider with their request count", async () => {
+    const usage: UsageReport = {
+      ...USAGE_LEGACY,
+      by_provider: [
+        { provider: "freepi", requests: 60, tokens: 5_000 },
+        { provider: "", requests: 30, tokens: 0 },
+      ],
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      const body = url.includes("/api/admin/providers")
+        ? PROVIDERS
+        : url.includes("/api/admin/keys")
+          ? KEYS
+          : usage;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    renderUsage();
+
+    const share = await screen.findByRole("list", { name: "Provider share by provider" });
+    const rows = within(share)
+      .getAllByRole("listitem")
+      .map((row) => row.textContent ?? "");
+    expect(rows[1]).toMatch(/No provider30 req$/);
+    expect(rows[1]).not.toContain("%");
+  });
 });

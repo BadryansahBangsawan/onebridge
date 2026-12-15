@@ -485,25 +485,43 @@ export function UsagePage() {
                 className="mt-3.5 flex flex-col gap-1.5 sm:mt-4 sm:gap-2"
                 aria-label="Provider share by provider"
               >
-                {shareRows.map((p) => (
-                  <li key={p.provider} className="flex items-center gap-2.5 py-0.5 text-[13px]">
-                    <ProviderLogo
-                      kind={providerKind(p.provider)}
-                      name={providerName(p.provider)}
-                      profile={profileFor(p.provider)}
-                      size={24}
-                    />
-                    <span className="min-w-0 flex-1 truncate font-medium text-fg">
-                      {providerName(p.provider)}
-                    </span>
-                    <span className="text-xs text-fg-3 num">
-                      {shareByTokens ? compact(p.tokens) : `${compact(p.requests)} req`}
-                    </span>
-                    <span className="w-11 text-right text-xs font-semibold text-fg num">
-                      {shareLabel(shareValue(p))}
-                    </span>
-                  </li>
-                ))}
+                {shareRows.map((p) => {
+                  // Requests refused before any provider served them carry no provider id;
+                  // they have no token share, so the row names them and counts the requests.
+                  const noProvider = p.provider === "";
+                  return (
+                    <li key={p.provider} className="flex items-center gap-2.5 py-0.5 text-[13px]">
+                      {noProvider ? (
+                        <span
+                          aria-hidden
+                          className="grid size-6 shrink-0 place-items-center rounded-[7px] border border-line bg-panel-2 text-xs text-fg-3"
+                        >
+                          –
+                        </span>
+                      ) : (
+                        <ProviderLogo
+                          kind={providerKind(p.provider)}
+                          name={providerName(p.provider)}
+                          profile={profileFor(p.provider)}
+                          size={24}
+                        />
+                      )}
+                      <span className="min-w-0 flex-1 truncate font-medium text-fg">
+                        {noProvider ? "No provider" : providerName(p.provider)}
+                      </span>
+                      <span className="text-xs text-fg-3 num">
+                        {noProvider || !shareByTokens
+                          ? `${compact(p.requests)} req`
+                          : compact(p.tokens)}
+                      </span>
+                      {!noProvider && (
+                        <span className="w-11 text-right text-xs font-semibold text-fg num">
+                          {shareLabel(shareValue(p))}
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             </>
           )}
