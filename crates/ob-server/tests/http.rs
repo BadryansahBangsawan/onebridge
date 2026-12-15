@@ -4493,7 +4493,10 @@ async fn peer_test_keeps_the_last_successful_contact_time_when_it_fails() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     let harness = build_harness(provider, HarnessOptions::default()).await;
     let id = peer_with_mode(&harness, mode.clone(), "flaky").await;
-    harness.store.set_peer_status(&id, "ok", Some(1_000)).unwrap();
+    harness
+        .store
+        .set_peer_status(&id, "ok", Some(1_000))
+        .unwrap();
 
     let (status, value) = admin_call(
         &harness,
@@ -4503,7 +4506,10 @@ async fn peer_test_keeps_the_last_successful_contact_time_when_it_fails() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
-    assert_eq!(value["ok"], false, "a 500 answer is not a healthy peer: {value}");
+    assert_eq!(
+        value["ok"], false,
+        "a 500 answer is not a healthy peer: {value}"
+    );
 
     let row = peer_row(&harness, &id).await;
     assert_eq!(row["status"], "down");
@@ -4520,7 +4526,10 @@ async fn peer_test_stamps_the_contact_time_when_it_succeeds() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     let harness = build_harness(provider, HarnessOptions::default()).await;
     let id = peer_with_mode(&harness, mode, "healthy").await;
-    harness.store.set_peer_status(&id, "down", Some(1_000)).unwrap();
+    harness
+        .store
+        .set_peer_status(&id, "down", Some(1_000))
+        .unwrap();
 
     let (status, value) = admin_call(
         &harness,
