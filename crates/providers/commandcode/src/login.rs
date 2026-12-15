@@ -41,6 +41,9 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// One loopback request is read and answered within this time.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// After the one result, the callback answers a repeat submit with 410 for this long, then
+/// closes the loopback port instead of holding it until the attempt expires.
+const RESULT_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(crate) struct LoginStore {
@@ -414,11 +417,14 @@ impl Loginer for CommandcodeProvider {
 }
 
 /// Serves the loopback callback until the attempt expires. A POST form with the right state
-/// records the one result; every other request is answered and ignored. Nothing is logged.
+/// records the one result; every other request is answered and ignored. Once the attempt has
+/// its result, repeat submits are answered for [`RESULT_GRACE`] and then the port is closed.
+/// Nothing is logged.
 async fn serve_callback(listener: TcpListener, attempts: Attempts, id: String, deadline: Instant) {
     let deadline = tokio::time::Instant::from_std(deadline);
+    let mut close_at = deadline;
     loop {
-        let Ok(Ok((mut stream, _))) = tokio::time::timeout_at(deadline, listener.accept()).await
+        let Ok(Ok((mut stream, _))) = tokio::time::timeout_at(close_at, listener.accept()).await
         else {
             return;
         };
@@ -453,8 +459,9 @@ async fn serve_callback(listener: TcpListener, attempts: Attempts, id: String, d
                     "Signed in to Command Code. You can close this window."
                 };
                 respond(&mut stream, 200, message).await;
-                // Keep listening until the deadline so a repeat submit is answered 410 and
-                // can never replace the one result.
+                // Answer a repeat submit with 410 for a short grace (it can never replace the
+                // one result), then close the port rather than wait for the attempt to expire.
+                close_at = close_at.min(tokio::time::Instant::now() + RESULT_GRACE);
             }
             Err(error) if error.code.as_deref() == Some("login_state_mismatch") => {
                 respond(

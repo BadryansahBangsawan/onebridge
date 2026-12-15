@@ -200,6 +200,56 @@ async fn local_sign_in_opens_the_url_and_takes_the_posted_form_callback() {
 }
 
 #[tokio::test]
+async fn a_finished_sign_in_closes_the_loopback_callback_after_a_short_grace() {
+    let (provider, dir) = local_provider(Duration::from_secs(60));
+    let (attempt, auth_url) = start_local(&provider, &dir).await;
+    let callback = query_param(&auth_url, "callback").unwrap();
+    let state = query_param(&auth_url, "state").unwrap();
+    let ok = send(
+        &callback,
+        &post_form(&format!(
+            "state={state}&apiKey={KEY}&userId=u_42&userName=badry&keyName=onebridge"
+        )),
+    )
+    .await;
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    assert!(wait_done(&provider, &attempt.id).await.is_some());
+
+    // The port closes once the result is delivered and a short repeat-submit grace passed;
+    // it is not held until the attempt expires a minute from now.
+    let started = std::time::Instant::now();
+    let mut closed_after = None;
+    for _ in 0..100 {
+        if try_send(
+            &callback,
+            &post_form(&format!("state={state}&apiKey={KEY}&userId=u_42")),
+        )
+        .await
+        .is_none()
+        {
+            closed_after = Some(started.elapsed());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let closed_after = closed_after.expect("the loopback callback must close after the result");
+    assert!(
+        closed_after < Duration::from_secs(10),
+        "the callback held its port for {closed_after:?}"
+    );
+    assert!(
+        try_send(
+            &callback,
+            &post_form(&format!("state={state}&apiKey={KEY}"))
+        )
+        .await
+        .is_none(),
+        "the closed callback must refuse new connections"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn a_callback_for_another_state_is_refused_and_the_attempt_stays_open() {
     let (provider, dir) = local_provider(Duration::from_secs(60));
     let (attempt, auth_url) = start_local(&provider, &dir).await;
