@@ -217,12 +217,14 @@ A check of every page at 1440×900 and 390×844 against what users expect of a f
 
 - **Can't reach OneBridge.** Retry loads the page that was asked for once the server answers; no browser reload (`routes/-_app.test.tsx`). The OneBridge mark shows while the first request runs.
 - **Live stream.** After an HTTP error the stream opens again after 1 s, then 2 s, 4 s … up to 30 s, and checks the session first, so a 401 leads to sign-in instead of a loop (`lib/stream.test.ts`). The sidebar says Reconnecting or Offline in words.
-- **Expired session.** Sign-in says "Your session expired. Sign in again." and returns to the page afterwards.
+- **Expired session.** When a signed-in tab loses its session, sign-in says "Your session expired. Sign in again." and returns to the page afterwards. A first visit gets no such note (`lib/redirect.test.ts`).
 
 **Pages**
 
 - **URL state.** Accounts keeps search, status and sort in the address (`?q=&status=&sort=`), Settings keeps the open tab (`#system`); reload and Back restore them.
 - **Overview.** Needs attention shows four items and "Show all N". Links for a first key go to API keys.
+- **Success rates** are green from 95 %, amber from 80 % and red below, on every page (`successTone` in `lib/observe.ts`).
+- **Sidebar.** The Upstreams strip shows up to five tiles; with more providers the fifth is "+N".
 - **Usage.** The daily chart and the heatmap take one Tab stop each; the arrow keys, Home and End move between days, a tap selects one, and its text shows below. Requests refused before a provider was chosen are the "No provider" row with their count.
 - **Logs.** Only Load older requests pages the list; newer ones arrive live.
 - **Models.** Sort by name, bench score, TTFT or status, over the whole filtered list; unmeasured models come last.
