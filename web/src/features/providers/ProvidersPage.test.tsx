@@ -779,4 +779,35 @@ describe("ProvidersPage", () => {
     expect((within(dialog).getByLabelText("Display name") as HTMLInputElement).value).toBe("FreePi All");
     expect(dialog.textContent).toContain("Used as the model prefix: fpall/*");
   });
+
+  it("shows each custom provider's real auth kind on its card", async () => {
+    const custom = (id: string, auth: "bearer" | "header" | "none") =>
+      makeProvider({
+        id,
+        kind: "openai-compat",
+        display: id,
+        removable: true,
+        base_url: `https://${id}.example/v1`,
+        auth,
+      } as Partial<Provider> & { id: string });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/providers") {
+          return jsonReply(200, [
+            custom("bearerco", "bearer"),
+            custom("hdrco", "header"),
+            custom("noauthco", "none"),
+          ]);
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    renderProviders();
+    await waitFor(() => expect(screen.getByText("bearerco")).toBeTruthy());
+    expect(screen.getByText(/bearerco\/\* .*· Bearer key$/)).toBeTruthy();
+    expect(screen.getByText(/hdrco\/\* .*· Custom header$/)).toBeTruthy();
+    expect(screen.getByText(/noauthco\/\* .*· No auth$/)).toBeTruthy();
+  });
 });
