@@ -656,41 +656,44 @@ impl Router {
         let mut budget = self.failover_policy().max_attempts.max(1);
         let requested = target.clone();
         let mut timing = Timing::default();
-        if target.provider == COMBO_PROVIDER {
-            return self
-                .chat_combo(
-                    &target.model,
-                    filter,
-                    request,
-                    &mut budget,
-                    &requested,
-                    &mut timing,
-                )
-                .await;
-        }
-        if target.provider == AUTO_PROVIDER {
-            return self
-                .chat_auto(
-                    &target.model,
-                    filter,
-                    request,
-                    &mut budget,
-                    &requested,
-                    &mut timing,
-                )
-                .await;
-        }
         let mut attempts = 0usize;
-        self.chat_target(
-            target,
-            filter,
-            request,
-            &mut budget,
-            &requested,
-            &mut attempts,
-            &mut timing,
-        )
-        .await
+        let result = if target.provider == COMBO_PROVIDER {
+            self.chat_combo(
+                &target.model,
+                filter,
+                request,
+                &mut budget,
+                &requested,
+                &mut timing,
+                &mut attempts,
+            )
+            .await
+        } else if target.provider == AUTO_PROVIDER {
+            self.chat_auto(
+                &target.model,
+                filter,
+                request,
+                &mut budget,
+                &requested,
+                &mut timing,
+                &mut attempts,
+            )
+            .await
+        } else {
+            self.chat_target(
+                target,
+                filter,
+                request,
+                &mut budget,
+                &requested,
+                &mut attempts,
+                &mut timing,
+            )
+            .await
+        };
+        // Every error out of `chat` names the accounts it tried, the same count `Routed`
+        // carries on success: the server stores `attempts - 1` failovers from it.
+        result.map_err(|error| error.with_attempts(attempts))
     }
 
     /// Walk one combo chain (PRD §5.9 combo row). Nested combos are flattened; a step whose
@@ -704,6 +707,7 @@ impl Router {
         budget: &mut usize,
         requested: &Target,
         timing: &mut Timing,
+        attempts: &mut usize,
     ) -> Result<Routed, ChatError> {
         let combos = self.combos.load_full();
         let Some(combo) = combos.iter().find(|combo| combo.name == name) else {
@@ -731,6 +735,7 @@ impl Router {
             budget,
             requested,
             timing,
+            attempts,
         )
         .await
     }
@@ -746,6 +751,7 @@ impl Router {
         budget: &mut usize,
         requested: &Target,
         timing: &mut Timing,
+        attempts: &mut usize,
     ) -> Result<Routed, ChatError> {
         if !self
             .auto_profiles
@@ -776,6 +782,7 @@ impl Router {
             budget,
             requested,
             timing,
+            attempts,
         )
         .await
     }
@@ -908,6 +915,7 @@ impl Router {
         budget: &mut usize,
         requested: &Target,
         timing: &mut Timing,
+        attempts: &mut usize,
     ) -> Result<Routed, ChatError> {
         let combos = self.combos.load_full();
         let gone = self.gone.load();
@@ -919,7 +927,6 @@ impl Router {
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
         let mut last_error: Option<ChatError> = None;
-        let mut attempts = 0usize;
         let total = ordered.len();
         for (index, step) in ordered.iter().enumerate() {
             let step_target = match resolve::resolve(
@@ -967,7 +974,7 @@ impl Router {
                     request.clone(),
                     budget,
                     requested,
-                    &mut attempts,
+                    attempts,
                     timing,
                 )
                 .await;

@@ -768,11 +768,9 @@ async fn build_harness(provider: Arc<TestProvider>, options: HarnessOptions) -> 
         host_name: options.host_name.clone(),
         public_api: options.public_api,
     };
-    // The handlers, the surface and the router share one bus, as the binary wires them;
-    // a second bus would hide every router event from the handler that just failed.
     let app = ob_server::app(AppState {
         store: store.clone(),
-        events: (*events).clone(),
+        events: EventBus::new(store.clone(), 64),
         config: Arc::new(config),
         ready: Arc::new(AtomicBool::new(true)),
         surface: surface.clone(),

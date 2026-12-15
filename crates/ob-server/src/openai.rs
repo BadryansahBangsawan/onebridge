@@ -557,7 +557,6 @@ pub(crate) async fn responses(
         crate::surface::REQUEST_ID_EXTRA.to_string(),
         json!(request_id.clone()),
     );
-    let mut attempts_seen = ctx.events.subscribe();
     let routed = match ctx
         .surface
         .router()
@@ -576,7 +575,7 @@ pub(crate) async fn responses(
                 chat_error_status(&error),
                 &error.envelope_code(),
                 started.elapsed(),
-                failed_attempts(&mut attempts_seen, &request_id),
+                failovers_of(&error),
             );
             return chat_error_response(&error);
         }
@@ -1378,7 +1377,6 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
         crate::surface::REQUEST_ID_EXTRA.to_string(),
         json!(request_id.clone()),
     );
-    let mut attempts_seen = ctx.events.subscribe();
     let routed = match router.chat(&target, &principal.filter, request).await {
         Ok(routed) => routed,
         Err(error) => {
@@ -1392,7 +1390,7 @@ async fn chat_with(ctx: &Ctx, entry: Entry, principal: Principal, body: Bytes) -
                 chat_error_status(&error),
                 &error.envelope_code(),
                 started.elapsed(),
-                failed_attempts(&mut attempts_seen, &request_id),
+                failovers_of(&error),
             );
             return chat_error_response(&error);
         }
@@ -2161,30 +2159,13 @@ fn unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Failed attempts behind one request: the tracking provider emits a `request.attempt` event
-/// before every account try, and the router's error carries no attempt count, so a request
-/// that dies before the commit point counts its own timeline. Returns what the row stores as
-/// `failovers`, the same `attempts - 1` the success path takes from `Routed::attempts`.
-fn failed_attempts(
-    tap: &mut tokio::sync::broadcast::Receiver<ob_core::Event>,
-    request_id: &str,
-) -> u8 {
-    let mut attempts = 0u8;
-    loop {
-        match tap.try_recv() {
-            Ok(event) => {
-                if event.kind == "request.attempt"
-                    && event.request_id.as_deref() == Some(request_id)
-                {
-                    attempts = attempts.saturating_add(1);
-                }
-            }
-            // A lagged receiver skipped events; the count is a best effort under load.
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
-            Err(_) => break,
-        }
-    }
-    attempts.saturating_sub(1)
+/// Failed attempts behind one request: the router's error carries every account try it made,
+/// so the row stores `attempts - 1`, as the commit path does from `Routed::attempts`. An
+/// error that never reached routing (a parse or resolve refusal) stores none.
+fn failovers_of(error: &ChatError) -> u8 {
+    error.attempts.map_or(0, |attempts| {
+        attempts.saturating_sub(1).min(u8::MAX as usize) as u8
+    })
 }
 
 #[expect(
