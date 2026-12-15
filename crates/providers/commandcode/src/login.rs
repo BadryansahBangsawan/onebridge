@@ -1,10 +1,12 @@
 //! Login with Command Code, copied from the CLI (1.96.1): the browser opens
 //! `studio/auth/cli?callback=http://127.0.0.1:<port>/callback&state=<state>&mode=redirect`
-//! and Command Code redirects to the callback with `apiKey`, `userId`, `userName`, `keyName`
-//! (or `error`). On a host without a display the operator pastes that address back instead.
+//! and Command Code's page submits a hidden POST form (`application/x-www-form-urlencoded`)
+//! to the callback with `apiKey`, `userId`, `userName`, `keyName` (or `error`,
+//! `error_description`). The key never appears in the address bar. On a host without a
+//! display the operator pastes that address back instead.
 //!
-//! The callback address carries the API key, so it never appears in a log line, an error or
-//! an event; the state is compared in constant time, each attempt accepts one callback, and
+//! The callback form carries the API key, so it never appears in a log line, an error or
+//! an event; the state is compared in constant time, each attempt accepts one result, and
 //! attempts expire after `login_ttl`. The key is verified by the server (the same check as a
 //! pasted key) before it is stored sealed.
 
@@ -32,6 +34,13 @@ use crate::CommandcodeProvider;
 
 /// How many ports from `callback_port` upward the local flow tries, like the CLI.
 const PORT_TRIES: u16 = 20;
+
+/// Largest callback form body accepted; anything larger is refused without reading it.
+const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Largest request head read before giving up.
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// One loopback request is read and answered within this time.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(crate) struct LoginStore {
@@ -461,8 +470,8 @@ impl Loginer for CommandcodeProvider {
     }
 }
 
-/// Serves the loopback callback until one request finishes the attempt or it expires.
-/// Requests with another state or path are answered and ignored; nothing is logged.
+/// Serves the loopback callback until the attempt expires. A POST form with the right state
+/// records the one result; every other request is answered and ignored. Nothing is logged.
 async fn serve_callback(listener: TcpListener, attempts: Attempts, id: String, deadline: Instant) {
     let deadline = tokio::time::Instant::from_std(deadline);
     loop {
@@ -470,15 +479,27 @@ async fn serve_callback(listener: TcpListener, attempts: Attempts, id: String, d
         else {
             return;
         };
-        let Some((path, query)) = read_request(&mut stream).await else {
-            respond(&mut stream, 400, "Bad request").await;
-            continue;
+        let request = match read_request(&mut stream).await {
+            Ok(request) => request,
+            Err(failure) => {
+                respond(&mut stream, failure.status, failure.message).await;
+                continue;
+            }
         };
-        if path != "/callback" {
+        if request.path != "/callback" {
             respond(&mut stream, 404, "Not found").await;
             continue;
         }
-        match accept(&attempts, &id, &parse_query(&query), false) {
+        if request.method != "POST" {
+            respond(&mut stream, 405, "Method not allowed").await;
+            continue;
+        }
+        if !is_form(&request.content_type) {
+            respond(&mut stream, 415, "Unsupported media type").await;
+            continue;
+        }
+        let form = String::from_utf8_lossy(&request.body);
+        match accept(&attempts, &id, &parse_query(&form), false) {
             Ok(()) => {
                 let denied = lock(&attempts)
                     .get(&id)
@@ -489,7 +510,8 @@ async fn serve_callback(listener: TcpListener, attempts: Attempts, id: String, d
                     "Signed in to Command Code. You can close this window."
                 };
                 respond(&mut stream, 200, message).await;
-                return;
+                // Keep listening until the deadline so a repeat submit is answered 410 and
+                // can never replace the one result.
             }
             Err(error) if error.code.as_deref() == Some("login_state_mismatch") => {
                 respond(
@@ -499,10 +521,13 @@ async fn serve_callback(listener: TcpListener, attempts: Attempts, id: String, d
                 )
                 .await;
             }
+            Err(error) if error.code.as_deref() == Some("login_finished") => {
+                respond(&mut stream, 410, "This sign-in already ended.").await;
+            }
             Err(error)
                 if matches!(
                     error.code.as_deref(),
-                    Some("login_finished" | "login_timeout" | "login_not_found")
+                    Some("login_timeout" | "login_not_found")
                 ) =>
             {
                 respond(&mut stream, 410, "This sign-in already ended.").await;
@@ -515,39 +540,134 @@ async fn serve_callback(listener: TcpListener, attempts: Attempts, id: String, d
     }
 }
 
-async fn read_request(stream: &mut TcpStream) -> Option<(String, String)> {
+struct CallbackRequest {
+    method: String,
+    path: String,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+struct ReadFailure {
+    status: u16,
+    message: &'static str,
+}
+
+fn bad_request() -> ReadFailure {
+    ReadFailure {
+        status: 400,
+        message: "Bad request",
+    }
+}
+
+fn too_large() -> ReadFailure {
+    ReadFailure {
+        status: 413,
+        message: "Payload too large",
+    }
+}
+
+/// Reads one HTTP request within [`REQUEST_TIMEOUT`], capping the body at [`MAX_BODY_BYTES`].
+async fn read_request(stream: &mut TcpStream) -> Result<CallbackRequest, ReadFailure> {
+    match tokio::time::timeout(REQUEST_TIMEOUT, read_http(stream)).await {
+        Ok(result) => result,
+        Err(_) => Err(ReadFailure {
+            status: 408,
+            message: "Request timed out",
+        }),
+    }
+}
+
+async fn read_http(stream: &mut TcpStream) -> Result<CallbackRequest, ReadFailure> {
     let mut buffer = Vec::new();
-    let mut chunk = [0u8; 1024];
-    loop {
-        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
-            .await
-            .ok()?
-            .ok()?;
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position;
+        }
+        if buffer.len() > MAX_HEADER_BYTES {
+            return Err(bad_request());
+        }
+        let read = stream.read(&mut chunk).await.map_err(|_| bad_request())?;
+        if read == 0 {
+            return Err(bad_request());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().ok_or_else(bad_request)?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or_else(bad_request)?.to_string();
+    let target = parts.next().ok_or_else(bad_request)?;
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    let mut content_type = None;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-type") {
+            content_type = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let length = value.parse::<u64>().map_err(|_| bad_request())?;
+            if length > MAX_BODY_BYTES as u64 {
+                return Err(too_large());
+            }
+            content_length = Some(length as usize);
+        }
+    }
+    let mut body = buffer[header_end + 4..].to_vec();
+    if body.len() > MAX_BODY_BYTES {
+        return Err(too_large());
+    }
+    let expected = content_length.unwrap_or(body.len());
+    while body.len() < expected {
+        let read = stream.read(&mut chunk).await.map_err(|_| bad_request())?;
         if read == 0 {
             break;
         }
-        buffer.extend_from_slice(&chunk[..read]);
-        if buffer.windows(4).any(|window| window == b"\r\n\r\n") || buffer.len() > 16 * 1024 {
-            break;
+        body.extend_from_slice(&chunk[..read]);
+        if body.len() > MAX_BODY_BYTES {
+            return Err(too_large());
         }
     }
-    let request = String::from_utf8_lossy(&buffer);
-    let line = request.lines().next()?;
-    let mut parts = line.split_whitespace();
-    let method = parts.next()?;
-    if method != "GET" {
-        return None;
-    }
-    let target = parts.next()?;
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    Some((path.to_string(), query.to_string()))
+    body.truncate(expected);
+    Ok(CallbackRequest {
+        method,
+        path: path.to_string(),
+        content_type,
+        body,
+    })
+}
+
+fn is_form(content_type: &Option<String>) -> bool {
+    content_type
+        .as_deref()
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| {
+            media
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
 }
 
 async fn respond(stream: &mut TcpStream, status: u16, message: &str) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        410 => "Gone",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        _ => "Error",
+    };
     let body =
         format!("<!doctype html><meta charset=\"utf-8\"><title>OneBridge</title><p>{message}</p>");
     let response = format!(
-        "HTTP/1.1 {status} OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes()).await;
