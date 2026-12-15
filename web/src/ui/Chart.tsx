@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { type KeyboardEvent, useId, useState } from "react";
 import { areaGeometry, HEAT_CLASS, heatLevel } from "../lib/observe";
 import { easeOutExpo, motion, useReducedMotion } from "./motion";
 
@@ -303,10 +303,12 @@ export function Heatmap({
   days,
   format,
   showLegend = false,
+  label = "Activity by day",
 }: {
   days: { day: string; value: number }[];
   format: (n: number) => string;
   showLegend?: boolean;
+  label?: string;
 }) {
   const max = Math.max(0, ...days.map((d) => d.value));
   const columns: (typeof days)[] = [];
@@ -324,6 +326,37 @@ export function Heatmap({
       lastMonth = month;
     }
   });
+  const [active, setActive] = useState<number | null>(null);
+  // The same text every cell shows on hover, so a tap and the keyboard read what the mouse does.
+  const dayText = (index: number) => {
+    const day = days[index];
+    return day ? `${day.day}: ${format(day.value)}` : "";
+  };
+  const move = (event: KeyboardEvent) => {
+    const step =
+      event.key === "ArrowRight"
+        ? 1
+        : event.key === "ArrowLeft"
+          ? -1
+          : event.key === "ArrowDown"
+            ? 7
+            : event.key === "ArrowUp"
+              ? -7
+              : event.key === "Home"
+                ? -Infinity
+                : event.key === "End"
+                  ? Infinity
+                  : 0;
+    if (step === 0 || days.length === 0) return;
+    event.preventDefault();
+    const current = active ?? (step > 0 ? -1 : days.length);
+    const next = Math.max(0, Math.min(days.length - 1, current + step));
+    setActive(next);
+    // Real roving focus: the day's own cell takes the focus, so the browser announces its
+    // label once instead of only a live caption.
+    const nextCell = event.currentTarget.querySelectorAll("button")[next];
+    nextCell?.focus();
+  };
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-stretch gap-2.5">
@@ -335,20 +368,39 @@ export function Heatmap({
           ))}
         </div>
         <div className="min-w-0 flex-1">
+          {/* biome-ignore lint/a11y/useSemanticElements: roving-tabindex day cells read by arrow keys and a live caption */}
           <div
             data-heatmap-grid=""
-            className="grid justify-between gap-1"
+            className="grid justify-between gap-1 rounded-[6px]"
             style={{ gridTemplateColumns: `repeat(${Math.max(1, columns.length)}, minmax(0, 22px))` }}
+            role="group"
+            aria-label={label}
+            onKeyDown={move}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                setActive(null);
+              }
+            }}
           >
             {columns.map((col, ci) => (
               <div key={col[0]?.day ?? `week-${ci}`} className="flex flex-col gap-1">
-                {col.map((d) => (
-                  <span
-                    key={d.day}
-                    title={`${d.day}: ${format(d.value)}`}
-                    className={`aspect-square w-full max-w-[22px] max-h-[22px] rounded-[4px] ${HEAT_CLASS[heatLevel(d.value, max)]}`}
-                  />
-                ))}
+                {col.map((d, ri) => {
+                  const index = ci * 7 + ri;
+                  return (
+                    <button
+                      type="button"
+                      key={d.day}
+                      tabIndex={(active ?? 0) === index ? 0 : -1}
+                      aria-label={dayText(index)}
+                      title={dayText(index)}
+                      onClick={() => setActive(index)}
+                      onFocus={() => setActive(index)}
+                      className={`aspect-square w-full max-w-[22px] max-h-[22px] cursor-pointer rounded-[4px] ${HEAT_CLASS[heatLevel(d.value, max)]} ${
+                        active === index ? "ring-2 ring-fg-2" : ""
+                      }`}
+                    />
+                  );
+                })}
               </div>
             ))}
           </div>
@@ -359,6 +411,11 @@ export function Heatmap({
               ))}
             </div>
           )}
+          {/* A visual echo of the focused cell's label, which the screen reader already
+              reads from the button itself. */}
+          <p className="mt-1 min-h-[1rem] text-[11px] text-fg-3 num" aria-hidden="true">
+            {active === null ? "" : dayText(active)}
+          </p>
         </div>
       </div>
       {showLegend && (

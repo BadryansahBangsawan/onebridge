@@ -133,7 +133,9 @@ export function KeysPanel({
                       <KeyRound size={14} />
                     </span>
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-[13.5px] font-semibold text-fg">{k.name}</p>
+                      <p className="truncate text-[13.5px] font-semibold text-fg" title={k.name}>
+                        {k.name}
+                      </p>
                       <p className="truncate text-[11.5px] text-fg-3">
                         <span className="font-mono num" title={`Created ${formatDate(k.created_at_ms)}`}>
                           ob_••••{k.id.slice(-4)}

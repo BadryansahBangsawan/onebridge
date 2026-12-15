@@ -1177,3 +1177,38 @@ async fn a_failover_commit_accounts_for_every_attempt() {
         route_ms
     );
 }
+
+/// A request that gives up reports how many accounts it tried, so the server can store the
+/// failovers of a failed request (`attempts - 1`) without reading the event bus.
+#[tokio::test(start_paused = true)]
+async fn a_failed_request_reports_the_attempts_it_made() {
+    // No account: the error never tried one.
+    let provider = Arc::new(Scripted::new("fake"));
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &[]);
+    let error = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.attempts, Some(0));
+
+    // One account failing: one attempt, so no failover.
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start(), Err(upstream("upstream_stalled"))]);
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a"]);
+    let error = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.attempts, Some(1));
+
+    // Two accounts failing: two attempts, one failover.
+    let provider = Arc::new(Scripted::new("fake"));
+    provider.script("a", vec![start(), Err(upstream("upstream_stalled"))]);
+    provider.script("b", vec![start(), Err(upstream("upstream_stalled"))]);
+    let (router, _) = router_for(RouterConfig::default(), Arc::clone(&provider), &["a", "b"]);
+    let error = router
+        .chat(&target(), &AccountFilter::Any, request())
+        .await
+        .unwrap_err();
+    assert_eq!(error.attempts, Some(2));
+}

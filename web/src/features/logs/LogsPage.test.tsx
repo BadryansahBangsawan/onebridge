@@ -244,4 +244,25 @@ describe("LogsPage", () => {
     expect(screen.getByLabelText("From")).toBeTruthy();
     expect(screen.getByLabelText("To")).toBeTruthy();
   });
+
+  it("offers only the older-requests control once the log has another page", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/providers") return jsonReply(200, []);
+        if (path === "/api/admin/requests/facets") {
+          return jsonReply(200, { accounts: [], keys: [], error_codes: [] });
+        }
+        if (path.startsWith("/api/admin/requests")) {
+          return jsonReply(200, { items: [SAMPLE_ROW], next_cursor: "cursor-2" });
+        }
+        return jsonReply(404);
+      }),
+    );
+
+    renderLogs();
+
+    expect(await screen.findByRole("button", { name: "Load older requests" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Newer requests" })).toBeNull();
+  });
 });
