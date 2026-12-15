@@ -46,7 +46,7 @@ Configuration comes from flags, then the environment, then `$ONEBRIDGE_HOME/conf
 | `ONEBRIDGE_ANTIGRAVITY_OAUTH_CLIENT_ID`, `_SECRET` | Antigravity OAuth client (public client values, kept out of the code). Release binaries since v0.1.26 carry the secret from the CI secret `ANTIGRAVITY_OAUTH_CLIENT_SECRET` (build variable `ONEBRIDGE_BUILD_ANTIGRAVITY_CLIENT_SECRET`), so they need neither; a value here still wins. A local `cargo build` has no built-in secret |
 | `ONEBRIDGE_SELF_UPDATE` | Default `true` (since v0.1.26): the dashboard may install a newer release (Settings → System). `false` turns the install off; the check and the "available" notice stay. CLI, environment or `config.env` only; a settings row cannot set it |
 | `ONEBRIDGE_HOST_NAME` | Short host label shown in the dashboard and the host selectors (default: the OS hostname) |
-| `ONEBRIDGE_BROWSER_LOGIN` | Default `true` on macOS, `false` elsewhere: Gemini/Antigravity Login with Google and Login with Command Code open a browser on this host. Where that is not allowed (a remote/tunnel dashboard, or the setting is off), Antigravity and Command Code hand back the sign-in link and take the pasted address the browser lands on (`flow: "redirect"`, `docs/behavior/antigravity.md`, `docs/behavior/commandcode.md`); Gemini gets `409 browser_login_unavailable` and takes a pasted credential |
+| `ONEBRIDGE_BROWSER_LOGIN` | Default `true` on macOS, `false` elsewhere: Gemini/Antigravity Login with Google and Login with Command Code open a browser on this host. Where that is not allowed (a remote/tunnel dashboard, or the setting is off), only Antigravity hands back the sign-in link and takes the pasted address the browser lands on (`flow: "redirect"`, `docs/behavior/antigravity.md`); Command Code offers its API key only, because its sign-in posts the key to this host's loopback address (since v0.1.28, `docs/behavior/commandcode.md`); Gemini gets `409 browser_login_unavailable` and takes a pasted credential |
 | `ONEBRIDGE_PUBLIC_API` | Default `false`. `true` lets `/v1` and `/p/<provider>/v1` answer requests that come through the Cloudflare tunnel, with an API key; a wrong key locks out only its own client address for a minute after 5 tries; `/mcp` stays loopback-only. Environment, CLI or `config.env` only (ADR 0008) |
 | `ONEBRIDGE_TZ` | Time zone for the scheduler |
 | `ONEBRIDGE_CF_ACCESS_TEAM`, `ONEBRIDGE_CF_ACCESS_AUD` | Validate Cloudflare Access JWTs on tunnel traffic |
@@ -119,7 +119,7 @@ Cells that did not answer after the deploy, and why:
 |---|---|---|
 | free lane `stealth/tinsel-alpha` (bbserver) | 502 `upstream_empty_stream`, 3 of 3 | The upstream sends an empty stream. Since v0.1.10 this fails over without cooling the account. |
 | free lane `opencode/*` (bbserver) | 429 "Free usage limit reached" | OpenCode's free quota for the account. |
-| Command Code | 502 `no_active_account` | No account yet: log in with Command Code or paste an API key. |
+| Command Code | 502 `no_active_account` | No account yet: paste an API key, or log in with Command Code on a host that can open a browser. The Go plan works only inside Command Code (`plan_not_supported`); OneBridge needs GOAT or above. |
 | Gemini | Not served | Off on bbserver while gemini-stealth-bridge uses the cookies; no account on the Mac. |
 | Antigravity (Mac) | Not served | No account imported on the Mac. |
 
