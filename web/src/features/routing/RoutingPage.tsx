@@ -12,6 +12,7 @@ import { Page } from "../../ui/Page";
 import { PageHeader } from "../../ui/PageHeader";
 import { Segmented } from "../../ui/Segmented";
 import { useDiscardGuard } from "../../ui/useDiscardGuard";
+import { useRouteDiscardGuard } from "../../ui/useRouteDiscardGuard";
 import { useShell } from "../shell/ShellContext";
 import { AliasesPanel } from "./AliasesPanel";
 import { AutoPanel } from "./AutoPanel";
@@ -42,6 +43,7 @@ export function RoutingPage() {
   const [comboDirty, setComboDirty] = useState(false);
   const [editorEpoch, setEditorEpoch] = useState(0);
   const comboDiscard = useDiscardGuard(comboDirty);
+  const routeDiscard = useRouteDiscardGuard(comboDirty);
 
   const comboList = (combos.data ?? []) as ComboV3[];
   const autoList = autoProfiles.data ?? [];
@@ -80,18 +82,40 @@ export function RoutingPage() {
   const modalEditorOpen = !wide && mobileEditorOpen && (editing === "new" || selectedCombo !== null);
 
   function openNewCombo() {
-    setTab("combos");
-    setMobileTab("combos");
-    setComboDirty(false);
-    setEditorEpoch((n) => n + 1);
-    setEditing("new");
-    setMobileEditorOpen(true);
+    comboDiscard.guard(() => {
+      setTab("combos");
+      setMobileTab("combos");
+      setComboDirty(false);
+      setEditorEpoch((n) => n + 1);
+      setEditing("new");
+      setMobileEditorOpen(true);
+    });
   }
 
   function openNewAuto() {
-    setTab("combos");
-    setMobileTab("auto");
-    setNewAutoOpen(true);
+    comboDiscard.guard(() => {
+      setComboDirty(false);
+      setEditorEpoch((n) => n + 1);
+      setTab("combos");
+      setMobileTab("auto");
+      setNewAutoOpen(true);
+    });
+  }
+
+  function changeTab(next: DesktopTab) {
+    if (next === tab) return;
+    comboDiscard.guard(() => {
+      setComboDirty(false);
+      setTab(next);
+    });
+  }
+
+  function changeMobileTab(next: MobileTab) {
+    if (next === mobileTab) return;
+    comboDiscard.guard(() => {
+      setComboDirty(false);
+      setMobileTab(next);
+    });
   }
 
   function selectCombo(c: ComboV3) {
@@ -150,7 +174,7 @@ export function RoutingPage() {
 
       {/* Desktop tabs + hint */}
       <div className="mb-4 hidden flex-wrap items-center justify-between gap-3 sm:flex">
-        <Segmented options={desktopTabs} value={tab} onChange={setTab} ariaLabel="Routing sections" />
+        <Segmented options={desktopTabs} value={tab} onChange={changeTab} ariaLabel="Routing sections" />
         <p className="text-xs text-fg-3">
           Clients call <span className="font-mono text-fg-2">combo:*</span> or{" "}
           <span className="font-mono text-fg-2">auto/*</span> just like any model ID on{" "}
@@ -163,7 +187,7 @@ export function RoutingPage() {
         <Segmented
           options={mobileTabs}
           value={mobileTab}
-          onChange={setMobileTab}
+          onChange={changeMobileTab}
           fullWidth
           ariaLabel="Routing sections"
         />
@@ -183,7 +207,7 @@ export function RoutingPage() {
                     onRequestNew={openNewCombo}
                     onRequestDelete={(c) => setDeletingCombo(c)}
                   />
-                  <AutoPanel embedded onOpenAliases={() => setTab("aliases")} />
+                  <AutoPanel embedded onOpenAliases={() => changeTab("aliases")} />
                 </div>
 
                 {(editing === "new" || selectedCombo) && (
@@ -269,7 +293,7 @@ export function RoutingPage() {
         >
           {modalEditorOpen && (
             <ComboEditorForm
-              key={`modal-${editing === "new" ? "new" : selectedCombo?.name}`}
+              key={`modal-${editing === "new" ? "new" : selectedCombo?.name}-${editorEpoch}`}
               initial={editing === "new" ? null : selectedCombo}
               models={models.data ?? []}
               supportsStepOver={supportsStepOver}
@@ -289,6 +313,7 @@ export function RoutingPage() {
       </div>
 
       {comboDiscard.dialog}
+      {routeDiscard}
 
       <AutoProfileDialog
         open={newAutoOpen}

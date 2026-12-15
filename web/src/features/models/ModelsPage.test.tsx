@@ -1,4 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Link,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Account, BenchRun, Model, Provider, SystemPrompt } from "../../lib/api";
@@ -158,27 +166,55 @@ function stubApi(overrides: Record<string, (init?: RequestInit) => Response> = {
   });
 }
 
+function ModelsShell() {
+  return (
+    <ShellContext.Provider
+      value={{
+        caps: {
+          browser_login: true,
+          version: "0.1.5",
+          auth: "loopback",
+          api_base: "http://127.0.0.1:20198/v1",
+        },
+        stream: "live",
+        openDrawer: () => {},
+        openCommand: () => {},
+      }}
+    >
+      <Link to="/keys">API keys</Link>
+      <ModelsPage />
+    </ShellContext.Provider>
+  );
+}
+
 function renderModels() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
-    <QueryClientProvider client={qc}>
-      <ShellContext.Provider
-        value={{
-          caps: {
-            browser_login: true,
-            version: "0.1.5",
-            auth: "loopback",
-            api_base: "http://127.0.0.1:20198/v1",
-          },
-          stream: "live",
-          openDrawer: () => {},
-          openCommand: () => {},
-        }}
-      >
-        <ModelsPage />
-      </ShellContext.Provider>
-    </QueryClientProvider>,
-  );
+  const rootRoute = createRootRoute();
+  const routeTree = rootRoute.addChildren([
+    createRoute({ getParentRoute: () => rootRoute, path: "/models", component: ModelsShell }),
+    createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/keys",
+      component: () => <div>API keys page</div>,
+    }),
+    createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/login",
+      component: () => <div>Login page</div>,
+    }),
+  ]);
+  const router = createRouter({
+    routeTree,
+    history: createMemoryHistory({ initialEntries: ["/models"] }),
+  });
+  return {
+    router,
+    ...render(
+      <QueryClientProvider client={qc}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    ),
+  };
 }
 
 describe("ModelsPage", () => {
@@ -873,5 +909,56 @@ describe("ModelsPage prompt discard guard", () => {
     confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
     fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
     await waitFor(() => expect(screen.queryByRole("region", { name: /^Inspect / })).toBeNull());
+  });
+
+  it("asks before leaving the route with a dirty prompt, keeps it on Cancel, and leaves on Discard", async () => {
+    stubApi();
+    const { router } = renderModels();
+    await screen.findByRole("region", { name: "Model catalog" });
+    const inspector = screen.getByRole("region", { name: /^Inspect / });
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Prompt" }));
+    const textarea = (await within(inspector).findByPlaceholderText(
+      /You are a coding assistant/,
+    )) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Unsaved route draft" } });
+
+    fireEvent.click(screen.getByRole("link", { name: "API keys" }));
+    let confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull());
+    expect(router.state.location.pathname).toBe("/models");
+    expect(textarea.value).toBe("Unsaved route draft");
+
+    fireEvent.click(screen.getByRole("link", { name: "API keys" }));
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    await screen.findByText("API keys page");
+    await waitFor(() => expect(router.state.location.pathname).toBe("/keys"));
+  });
+
+  it("leaves the route at once when the prompt form is clean", async () => {
+    stubApi();
+    const { router } = renderModels();
+    await screen.findByRole("region", { name: "Model catalog" });
+    const inspector = screen.getByRole("region", { name: /^Inspect / });
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Prompt" }));
+    await within(inspector).findByPlaceholderText(/You are a coding assistant/);
+    fireEvent.click(screen.getByRole("link", { name: "API keys" }));
+    await screen.findByText("API keys page");
+    expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull();
+    expect(router.state.location.pathname).toBe("/keys");
+  });
+
+  it("lets a redirect to /login through while the prompt form is dirty", async () => {
+    stubApi();
+    const { router } = renderModels();
+    await screen.findByRole("region", { name: "Model catalog" });
+    const inspector = screen.getByRole("region", { name: /^Inspect / });
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Prompt" }));
+    const textarea = await within(inspector).findByPlaceholderText(/You are a coding assistant/);
+    fireEvent.change(textarea, { target: { value: "Dirty before 401" } });
+    void router.navigate({ to: "/login" });
+    await screen.findByText("Login page");
+    expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull();
   });
 });

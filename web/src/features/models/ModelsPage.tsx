@@ -27,6 +27,7 @@ import { ProviderLogo } from "../../ui/ProviderLogo";
 import { Segmented, type SegmentOption } from "../../ui/Segmented";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
 import { useDiscardGuard } from "../../ui/useDiscardGuard";
+import { useRouteDiscardGuard } from "../../ui/useRouteDiscardGuard";
 import { paginate } from "../accounts/filter";
 import { type ModelTestResult, modelsApi } from "./api";
 import {
@@ -84,6 +85,7 @@ export function ModelsPage() {
   const [inspectorMode, setInspectorMode] = useState<InspectorMode>("test");
   const [promptDirty, setPromptDirty] = useState(false);
   const discard = useDiscardGuard(promptDirty);
+  const routeDiscard = useRouteDiscardGuard(promptDirty);
   const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>({});
   const [testingModel, setTestingModel] = useState<string | null>(null);
   const [testErrors, setTestErrors] = useState<Record<string, unknown>>({});
@@ -925,6 +927,7 @@ export function ModelsPage() {
       </Dialog>
 
       {discard.dialog}
+      {routeDiscard}
 
       <ConfirmDialog
         open={removing !== null}
