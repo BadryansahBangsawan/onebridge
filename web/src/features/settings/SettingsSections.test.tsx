@@ -618,6 +618,33 @@ describe("Settings sections", () => {
     expect(screen.getAllByRole("heading", { name: "Import from old bridges" })).toHaveLength(1);
   });
 
+  it("writes the open Settings tab into the URL and follows the hash on load and Back", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    window.history.replaceState(null, "", window.location.pathname);
+
+    wrap(<SettingsPage />);
+    fireEvent.click(await screen.findByRole("tab", { name: "System" }));
+
+    await waitFor(() => expect(window.location.hash).toBe("#system"));
+    expect(screen.getByRole("tab", { name: "System", selected: true })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Backups & data" }));
+    await waitFor(() => expect(window.location.hash).toBe("#backups"));
+
+    // Back lands on the previous hash, and the page follows it.
+    window.history.replaceState(null, "", "#system");
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "System", selected: true })).toBeTruthy(),
+    );
+  });
+
   it("offers Add tunnel when empty, shows share takeover warning, handles 400 keeping input, and PUTs share-20183", async () => {
     let tunnels: Array<Record<string, unknown>> = [];
     const putCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
