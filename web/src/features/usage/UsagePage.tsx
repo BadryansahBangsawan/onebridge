@@ -104,6 +104,7 @@ export function UsagePage() {
   const [keyId, setKeyId] = useState("");
   const [perfTab, setPerfTab] = useState<PerfTab>("model");
   const [hoveredDay, setHoveredDay] = useState<string | null>(null);
+  const [activeBar, setActiveBar] = useState<number | null>(null);
   const reduceMotion = useReducedMotion();
 
   const usage = useQuery(v3UsageQuery(days, provider || undefined, keyId || undefined));
@@ -331,6 +332,22 @@ export function UsagePage() {
   const fallbackMax = Math.max(1, ...fallbackTrend.map(dayTotal));
   const chartDays = providerStack ? providerStack.series.map((s) => s.day) : fallbackTrend.map((d) => d.day);
   const chartMax = providerStack ? providerStack.max : fallbackMax;
+  const barCount = chartDays.length;
+  // The text a bar shows on hover, reused by the caption a keyboard reader or a tap reads.
+  const barText = (index: number): string => {
+    if (providerStack) {
+      const d = providerStack.series[index];
+      if (!d) return "";
+      return `${formatDay(d.day)}: ${exact(d.total)} tokens (${d.segments
+        .map((seg) => `${providerName(seg.provider)} ${exact(seg.tokens)}`)
+        .join(", ")})`;
+    }
+    const d = fallbackTrend[index];
+    if (!d) return "";
+    return `${formatDay(d.day)}: ${exact(dayTotal(d))} tokens (${TOKEN_SERIES.map(
+      (s) => `${s.label} ${exact(d[s.key])}`,
+    ).join(", ")})`;
+  };
 
   const xTicks = (
     chartDays.length >= 5
@@ -439,7 +456,12 @@ export function UsagePage() {
               <HeatmapLegend />
             </div>
           </div>
-          <Heatmap days={heatmapDays} format={(n) => `${exact(n)} tokens`} showLegend={false} />
+          <Heatmap
+            days={heatmapDays}
+            format={(n) => `${exact(n)} tokens`}
+            showLegend={false}
+            label="Tokens per day"
+          />
         </section>
 
         <section className="panel flex h-full flex-col p-4 sm:p-[22px]" aria-labelledby="share-title">
@@ -510,9 +532,7 @@ export function UsagePage() {
                         {noProvider ? "No provider" : providerName(p.provider)}
                       </span>
                       <span className="text-xs text-fg-3 num">
-                        {noProvider || !shareByTokens
-                          ? `${compact(p.requests)} req`
-                          : compact(p.tokens)}
+                        {noProvider || !shareByTokens ? `${compact(p.requests)} req` : compact(p.tokens)}
                       </span>
                       {!noProvider && (
                         <span className="w-11 text-right text-xs font-semibold text-fg num">
@@ -574,15 +594,27 @@ export function UsagePage() {
               <span>0</span>
             </div>
             <div className="flex flex-1 flex-col">
+              {/* biome-ignore lint/a11y/useSemanticElements: roving-tabindex day bars read by arrow keys and a live caption */}
               <div
                 className="flex min-h-[220px] flex-1 items-end gap-[4px]"
-                role="img"
+                role="group"
                 aria-label={providerStack ? "Daily tokens stacked by provider" : "Daily token trend"}
+                onKeyDown={(event) => {
+                  const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+                  if (step === 0 || barCount === 0) return;
+                  event.preventDefault();
+                  const current = activeBar ?? (step > 0 ? -1 : barCount);
+                  setActiveBar(Math.max(0, Math.min(barCount - 1, current + step)));
+                }}
+                onBlur={() => setActiveBar(null)}
               >
                 {providerStack
                   ? providerStack.series.map((d, idx) => (
-                      <motion.div
+                      <motion.button
+                        type="button"
                         key={d.day}
+                        tabIndex={(activeBar ?? 0) === idx ? 0 : -1}
+                        aria-label={barText(idx)}
                         initial={reduceMotion ? false : { scaleY: 0 }}
                         animate={{ scaleY: 1 }}
                         transition={{
@@ -592,12 +624,11 @@ export function UsagePage() {
                         }}
                         onMouseEnter={() => setHoveredDay(d.day)}
                         onMouseLeave={() => setHoveredDay((cur) => (cur === d.day ? null : cur))}
-                        className={`flex h-full flex-1 origin-bottom flex-col-reverse justify-start gap-[2px] transition-opacity ${
+                        onClick={() => setActiveBar(idx)}
+                        className={`flex h-full flex-1 origin-bottom cursor-pointer flex-col-reverse justify-start gap-[2px] transition-opacity ${
                           hoveredDay && hoveredDay !== d.day ? "opacity-55" : "opacity-100"
                         }`}
-                        title={`${formatDay(d.day)}: ${exact(d.total)} tokens (${d.segments
-                          .map((seg) => `${providerName(seg.provider)} ${exact(seg.tokens)}`)
-                          .join(", ")})`}
+                        title={barText(idx)}
                       >
                         {[...d.segments].reverse().map((seg) => (
                           <div
@@ -611,13 +642,15 @@ export function UsagePage() {
                             }}
                           />
                         ))}
-                      </motion.div>
+                      </motion.button>
                     ))
                   : fallbackTrend.map((d, idx) => {
-                      const total = dayTotal(d);
                       return (
-                        <motion.div
+                        <motion.button
+                          type="button"
                           key={d.day}
+                          tabIndex={(activeBar ?? 0) === idx ? 0 : -1}
+                          aria-label={barText(idx)}
                           initial={reduceMotion ? false : { scaleY: 0 }}
                           animate={{ scaleY: 1 }}
                           transition={{
@@ -625,10 +658,9 @@ export function UsagePage() {
                             delay: Math.min(idx * 0.015, 0.35),
                             ease: easeOutExpo,
                           }}
-                          className="flex h-full flex-1 origin-bottom flex-col-reverse justify-start gap-[2px]"
-                          title={`${formatDay(d.day)}: ${exact(total)} tokens (${TOKEN_SERIES.map(
-                            (s) => `${s.label} ${exact(d[s.key])}`,
-                          ).join(", ")})`}
+                          onClick={() => setActiveBar(idx)}
+                          className="flex h-full flex-1 origin-bottom cursor-pointer flex-col-reverse justify-start gap-[2px]"
+                          title={barText(idx)}
                         >
                           {TOKEN_SERIES.map((s) =>
                             d[s.key] > 0 ? (
@@ -644,7 +676,7 @@ export function UsagePage() {
                               />
                             ) : null,
                           )}
-                        </motion.div>
+                        </motion.button>
                       );
                     })}
               </div>
@@ -655,6 +687,9 @@ export function UsagePage() {
                   ))}
                 </div>
               )}
+              <p className="mt-1.5 min-h-[1rem] text-[11px] text-fg-3 num" role="status" aria-live="polite">
+                {activeBar === null ? "" : barText(activeBar)}
+              </p>
             </div>
           </div>
         </section>

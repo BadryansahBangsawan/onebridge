@@ -300,4 +300,50 @@ describe("UsagePage", () => {
     expect(rows[1]).toMatch(/No provider30 req$/);
     expect(rows[1]).not.toContain("%");
   });
+
+  it("reaches the daily chart and the heatmap by keyboard, with the tooltip text shown", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      const body = url.includes("/api/admin/providers")
+        ? PROVIDERS
+        : url.includes("/api/admin/keys")
+          ? KEYS
+          : USAGE_V3;
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    renderUsage();
+
+    // Daily tokens: one Tab stop, arrow keys move between days.
+    const bars = await screen.findByRole("group", { name: "Daily tokens stacked by provider" });
+    const barButtons = within(bars).getAllByRole("button");
+    const firstBar = barButtons[0];
+    if (!firstBar) throw new Error("the daily chart renders no day bar");
+    expect(firstBar.getAttribute("tabindex")).toBe("0");
+    expect(barButtons[1]?.getAttribute("tabindex")).toBe("-1");
+    const barTitles = barButtons.map((bar) => bar.title);
+    fireEvent.keyDown(firstBar, { key: "ArrowRight" });
+    const trend = bars.closest("section") as HTMLElement;
+    const trendCaption = within(trend).getByRole("status");
+    expect(trendCaption.textContent).toBe(barTitles[0]);
+    fireEvent.keyDown(firstBar, { key: "ArrowRight" });
+    expect(trendCaption.textContent).toBe(barTitles[1]);
+
+    // Heatmap: one Tab stop, arrow keys move between days.
+    const heatmap = screen.getByRole("group", { name: "Tokens per day" });
+    const cells = within(heatmap).getAllByRole("button");
+    const firstCell = cells[0];
+    if (!firstCell) throw new Error("the heatmap renders no day cell");
+    expect(firstCell.getAttribute("tabindex")).toBe("0");
+    expect(cells[1]?.getAttribute("tabindex")).toBe("-1");
+    const cellTitles = cells.map((cell) => cell.title);
+    fireEvent.keyDown(firstCell, { key: "ArrowRight" });
+    const heatSection = heatmap.closest("section") as HTMLElement;
+    expect(within(heatSection).getByRole("status").textContent).toBe(cellTitles[0]);
+    fireEvent.keyDown(firstCell, { key: "ArrowDown" });
+    expect(within(heatSection).getByRole("status").textContent).toBe(cellTitles[7]);
+  });
 });
