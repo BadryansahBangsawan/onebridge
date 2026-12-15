@@ -689,6 +689,87 @@ describe("ModelsPage stable listing and bulk select", () => {
     ).toBeTruthy();
   });
 
+  it("sorts the whole filtered list, not just the current page", async () => {
+    const rows = Array.from({ length: 13 }, (_, i) =>
+      row(`m-${String(i).padStart(2, "0")}`, {
+        display: i === 12 ? "AAA Name" : `Model ${String(i).padStart(2, "0")}`,
+        status: i === 10 ? "ok" : "limited",
+      }),
+    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
+      if (url.endsWith("/api/admin/models")) return json(rows);
+      if (url.includes("/api/admin/bench")) {
+        return json([
+          {
+            id: "run-best",
+            model: "m-11",
+            provider: "prov-a",
+            started_ms: 1_700_000_000_000,
+            score_total: 99,
+            scores: {},
+            ttft_ms: null,
+            tokens_per_s: 0,
+            tokens_used: 0,
+          },
+        ]);
+      }
+      if (url.includes("/api/admin/usage")) {
+        return json({
+          totals: {},
+          daily: [],
+          by_provider: [],
+          by_model: [
+            {
+              model: "prov-a/m-10",
+              provider: "prov-a",
+              requests: 5,
+              tokens: 50,
+              success_rate: 1,
+              ttft_p50_ms: 50,
+            },
+            {
+              model: "prov-a/m-11",
+              provider: "prov-a",
+              requests: 5,
+              tokens: 50,
+              success_rate: 1,
+              ttft_p50_ms: 900,
+            },
+          ],
+        });
+      }
+      if (url.includes("/api/admin/providers")) return json(PROVIDERS);
+      if (url.includes("/api/admin/accounts")) return json(ACCOUNTS);
+      return json([]);
+    });
+
+    renderModels();
+    const catalog = await screen.findByRole("region", { name: "Model catalog" });
+    const firstRow = () => (within(catalog).getAllByRole("listitem")[0] as HTMLElement).textContent ?? "";
+    expect(firstRow()).toContain("Model 00");
+    // The best rows live on page 2, so sorting only the visible page would miss them.
+    expect(within(catalog).queryByText("AAA Name")).toBeNull();
+
+    const sort = screen.getByLabelText("Sort models");
+    fireEvent.change(sort, { target: { value: "name" } });
+    await waitFor(() => expect(firstRow()).toContain("AAA Name"));
+
+    fireEvent.change(sort, { target: { value: "bench" } });
+    await waitFor(() => expect(firstRow()).toContain("Model 11"));
+
+    fireEvent.change(sort, { target: { value: "ttft" } });
+    await waitFor(() => expect(firstRow()).toContain("Model 10"));
+
+    fireEvent.change(sort, { target: { value: "status" } });
+    await waitFor(() => expect(firstRow()).toContain("Model 10"));
+
+    fireEvent.change(sort, { target: { value: "" } });
+    await waitFor(() => expect(firstRow()).toContain("Model 00"));
+  });
+
   it("marks stable models, filters by them and switches what clients see", async () => {
     const calls = stubCatalog([row("steady", { stable: true }), row("shaky")]);
     renderModels();

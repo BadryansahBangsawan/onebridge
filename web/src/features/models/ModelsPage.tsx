@@ -33,11 +33,14 @@ import {
   EMPTY_MODEL_VIEW,
   filterModels,
   healthText,
+  MODEL_SORTS,
+  type ModelSort,
   type ModelView,
   matchesState,
   modelState,
   providerTabs,
   type StateFilter,
+  sortModels,
   syncSummary,
 } from "./catalog";
 import { type InspectorMode, ModelInspector } from "./ModelInspector";
@@ -69,6 +72,7 @@ export function ModelsPage() {
   const qc = useQueryClient();
 
   const [view, setView] = useState<ModelView>(EMPTY_MODEL_VIEW);
+  const [sort, setSort] = useState<ModelSort>("");
   const [page, setPage] = useState(1);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [inspectorDismissed, setInspectorDismissed] = useState(false);
@@ -161,7 +165,6 @@ export function ModelsPage() {
 
   const all = models.data ?? [];
   const filtered = filterModels(all, view);
-  const current = paginate(filtered, page, MODELS_PAGE_SIZE);
   const scoped = useMemo(() => all.filter((m) => matchesState(m, view.state)), [all, view.state]);
   const tabs = providerTabs(scoped);
 
@@ -195,6 +198,15 @@ export function ModelsPage() {
     }
     return map;
   }, [benchRuns.data]);
+  const ttftByModel = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const u of usage.data?.by_model ?? []) {
+      if (u.ttft_p50_ms != null) map.set(u.model, u.ttft_p50_ms);
+    }
+    return map;
+  }, [usage.data]);
+  const sorted = sortModels(filtered, sort, { bench: benchByModel, ttft: ttftByModel });
+  const current = paginate(sorted, page, MODELS_PAGE_SIZE);
 
   const promptByModel = useMemo(() => {
     const map = new Map<string, SystemPrompt>();
@@ -424,6 +436,24 @@ export function ModelsPage() {
               Not saved. {errorText(setListing.error)}
             </span>
           )}
+          <label className="ml-auto flex items-center gap-2 text-[13px] text-fg-2">
+            <span>Sort</span>
+            <select
+              aria-label="Sort models"
+              value={sort}
+              onChange={(e) => {
+                setSort(e.target.value as ModelSort);
+                setPage(1);
+              }}
+              className="h-[34px] rounded-[10px] border border-line bg-panel pr-8 pl-3 text-[13px] focus:border-lime/50 focus:outline-none"
+            >
+              {MODEL_SORTS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
       )}
 
