@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { createFileRoute, Outlet, redirect, useRouterState } from "@tanstack/react-router";
+import { createFileRoute, Outlet, redirect, useRouter, useRouterState } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { CommandPalette } from "../features/shell/CommandPalette";
 import { OfflineBanner } from "../features/shell/OfflineBanner";
@@ -251,6 +251,7 @@ function Booting() {
 
 function Unreachable({ error, onRetry }: { error: unknown; onRetry: () => void }) {
   const qc = useQueryClient();
+  const router = useRouter();
   useEffect(() => {
     document.title = "Can't reach OneBridge";
   }, []);
@@ -260,8 +261,8 @@ function Unreachable({ error, onRetry }: { error: unknown; onRetry: () => void }
         <ErrorState
           error={error}
           onRetry={() => {
-            void qc.resetQueries({ queryKey: ["capabilities"] });
             onRetry();
+            void qc.resetQueries({ queryKey: ["capabilities"] }).then(() => router.invalidate());
           }}
         />
       </div>
