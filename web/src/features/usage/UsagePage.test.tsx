@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiKey, Provider, UsageReport } from "../../lib/api";
 import { ShellContext } from "../shell/ShellContext";
@@ -301,7 +302,7 @@ describe("UsagePage", () => {
     expect(rows[1]).not.toContain("%");
   });
 
-  it("reaches the daily chart and the heatmap by keyboard, with the tooltip text shown", async () => {
+  it("moves the focus between chart days, with one tab stop per chart", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       const body = url.includes("/api/admin/providers")
@@ -317,33 +318,68 @@ describe("UsagePage", () => {
 
     renderUsage();
 
-    // Daily tokens: one Tab stop, arrow keys move between days.
+    // Daily tokens: one Tab stop; an arrow key moves the focus to the new day and shows its text.
     const bars = await screen.findByRole("group", { name: "Daily tokens stacked by provider" });
     const barButtons = within(bars).getAllByRole("button");
-    const firstBar = barButtons[0];
-    if (!firstBar) throw new Error("the daily chart renders no day bar");
-    expect(firstBar.getAttribute("tabindex")).toBe("0");
-    expect(barButtons[1]?.getAttribute("tabindex")).toBe("-1");
-    const barTitles = barButtons.map((bar) => bar.title);
-    fireEvent.keyDown(firstBar, { key: "ArrowRight" });
+    const barAt = (index: number): HTMLElement => {
+      const el = barButtons[index];
+      if (!el) throw new Error("the daily chart renders no day bar");
+      return el;
+    };
     const trend = bars.closest("section") as HTMLElement;
-    const trendCaption = within(trend).getByRole("status");
-    expect(trendCaption.textContent).toBe(barTitles[0]);
-    fireEvent.keyDown(firstBar, { key: "ArrowRight" });
-    expect(trendCaption.textContent).toBe(barTitles[1]);
+    expect(barAt(0).getAttribute("tabindex")).toBe("0");
+    expect(barAt(1).getAttribute("tabindex")).toBe("-1");
+    await act(async () => barAt(0).focus());
+    expect(document.activeElement).toBe(barAt(0));
+    expect(within(trend).getByText(barAt(0).title, { selector: "p" })).toBeTruthy();
 
-    // Heatmap: one Tab stop, arrow keys move between days.
+    fireEvent.keyDown(barAt(0), { key: "ArrowRight" });
+    expect(document.activeElement).toBe(barAt(1));
+    expect(barAt(1).getAttribute("tabindex")).toBe("0");
+    expect(barAt(0).getAttribute("tabindex")).toBe("-1");
+    expect(within(trend).getByText(barAt(1).title, { selector: "p" })).toBeTruthy();
+    // The focused button names the day; the caption is a visual echo, not a second announcement.
+    expect(within(trend).getByText(barAt(1).title, { selector: "p" }).getAttribute("aria-live")).toBeNull();
+
+    fireEvent.keyDown(barAt(1), { key: "End" });
+    expect(document.activeElement).toBe(barButtons.at(-1));
+    fireEvent.keyDown(barAt(barButtons.length - 1), { key: "Home" });
+    expect(document.activeElement).toBe(barAt(0));
+
+    // The caption clears only once the focus leaves the whole chart.
+    await act(async () => (document.activeElement as HTMLElement).blur());
+    expect(within(trend).queryByText(barAt(0).title, { selector: "p" })).toBeNull();
+
+    // Heatmap: one Tab stop; arrows (and Home/End) move the focus between days.
     const heatmap = screen.getByRole("group", { name: "Tokens per day" });
     const cells = within(heatmap).getAllByRole("button");
-    const firstCell = cells[0];
-    if (!firstCell) throw new Error("the heatmap renders no day cell");
-    expect(firstCell.getAttribute("tabindex")).toBe("0");
-    expect(cells[1]?.getAttribute("tabindex")).toBe("-1");
-    const cellTitles = cells.map((cell) => cell.title);
-    fireEvent.keyDown(firstCell, { key: "ArrowRight" });
+    const cellAt = (index: number): HTMLElement => {
+      const el = cells[index];
+      if (!el) throw new Error("the heatmap renders no day cell");
+      return el;
+    };
     const heatSection = heatmap.closest("section") as HTMLElement;
-    expect(within(heatSection).getByRole("status").textContent).toBe(cellTitles[0]);
-    fireEvent.keyDown(firstCell, { key: "ArrowDown" });
-    expect(within(heatSection).getByRole("status").textContent).toBe(cellTitles[7]);
+    expect(cellAt(0).getAttribute("tabindex")).toBe("0");
+    expect(cellAt(1).getAttribute("tabindex")).toBe("-1");
+    await act(async () => cellAt(0).focus());
+    expect(document.activeElement).toBe(cellAt(0));
+    expect(within(heatSection).getByText(cellAt(0).title, { selector: "p" })).toBeTruthy();
+
+    fireEvent.keyDown(cellAt(0), { key: "ArrowRight" });
+    expect(document.activeElement).toBe(cellAt(1));
+    expect(cellAt(1).getAttribute("tabindex")).toBe("0");
+    expect(cellAt(0).getAttribute("tabindex")).toBe("-1");
+    fireEvent.keyDown(cellAt(1), { key: "ArrowDown" });
+    expect(document.activeElement).toBe(cells[8]);
+    fireEvent.keyDown(cellAt(8), { key: "End" });
+    expect(document.activeElement).toBe(cells.at(-1));
+    fireEvent.keyDown(cellAt(cells.length - 1), { key: "Home" });
+    expect(document.activeElement).toBe(cellAt(0));
+    expect(
+      within(heatSection).getByText(cellAt(0).title, { selector: "p" }).getAttribute("aria-live"),
+    ).toBeNull();
+
+    await act(async () => (document.activeElement as HTMLElement).blur());
+    expect(within(heatSection).queryByText(cellAt(0).title, { selector: "p" })).toBeNull();
   });
 });

@@ -350,7 +350,12 @@ export function Heatmap({
     if (step === 0 || days.length === 0) return;
     event.preventDefault();
     const current = active ?? (step > 0 ? -1 : days.length);
-    setActive(Math.max(0, Math.min(days.length - 1, current + step)));
+    const next = Math.max(0, Math.min(days.length - 1, current + step));
+    setActive(next);
+    // Real roving focus: the day's own cell takes the focus, so the browser announces its
+    // label once instead of only a live caption.
+    const nextCell = event.currentTarget.querySelectorAll("button")[next];
+    nextCell?.focus();
   };
   return (
     <div className="flex flex-col gap-2">
@@ -371,7 +376,11 @@ export function Heatmap({
             role="group"
             aria-label={label}
             onKeyDown={move}
-            onBlur={() => setActive(null)}
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                setActive(null);
+              }
+            }}
           >
             {columns.map((col, ci) => (
               <div key={col[0]?.day ?? `week-${ci}`} className="flex flex-col gap-1">
@@ -385,6 +394,7 @@ export function Heatmap({
                       aria-label={dayText(index)}
                       title={dayText(index)}
                       onClick={() => setActive(index)}
+                      onFocus={() => setActive(index)}
                       className={`aspect-square w-full max-w-[22px] max-h-[22px] cursor-pointer rounded-[4px] ${HEAT_CLASS[heatLevel(d.value, max)]} ${
                         active === index ? "ring-2 ring-fg-2" : ""
                       }`}
@@ -401,7 +411,9 @@ export function Heatmap({
               ))}
             </div>
           )}
-          <p className="mt-1 min-h-[1rem] text-[11px] text-fg-3 num" role="status" aria-live="polite">
+          {/* A visual echo of the focused cell's label, which the screen reader already
+              reads from the button itself. */}
+          <p className="mt-1 min-h-[1rem] text-[11px] text-fg-3 num" aria-hidden="true">
             {active === null ? "" : dayText(active)}
           </p>
         </div>

@@ -600,13 +600,31 @@ export function UsagePage() {
                 role="group"
                 aria-label={providerStack ? "Daily tokens stacked by provider" : "Daily token trend"}
                 onKeyDown={(event) => {
-                  const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+                  const step =
+                    event.key === "ArrowRight"
+                      ? 1
+                      : event.key === "ArrowLeft"
+                        ? -1
+                        : event.key === "Home"
+                          ? -Infinity
+                          : event.key === "End"
+                            ? Infinity
+                            : 0;
                   if (step === 0 || barCount === 0) return;
                   event.preventDefault();
                   const current = activeBar ?? (step > 0 ? -1 : barCount);
-                  setActiveBar(Math.max(0, Math.min(barCount - 1, current + step)));
+                  const next = Math.max(0, Math.min(barCount - 1, current + step));
+                  setActiveBar(next);
+                  // Real roving focus: the day's own button takes the focus, so the browser
+                  // announces its label once instead of only a live caption.
+                  const nextBar = event.currentTarget.querySelectorAll("button")[next];
+                  nextBar?.focus();
                 }}
-                onBlur={() => setActiveBar(null)}
+                onBlur={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                    setActiveBar(null);
+                  }
+                }}
               >
                 {providerStack
                   ? providerStack.series.map((d, idx) => (
@@ -625,9 +643,10 @@ export function UsagePage() {
                         onMouseEnter={() => setHoveredDay(d.day)}
                         onMouseLeave={() => setHoveredDay((cur) => (cur === d.day ? null : cur))}
                         onClick={() => setActiveBar(idx)}
+                        onFocus={() => setActiveBar(idx)}
                         className={`flex h-full flex-1 origin-bottom cursor-pointer flex-col-reverse justify-start gap-[2px] transition-opacity ${
                           hoveredDay && hoveredDay !== d.day ? "opacity-55" : "opacity-100"
-                        }`}
+                        } ${activeBar === idx ? "rounded-[3px] ring-2 ring-fg-2" : ""}`}
                         title={barText(idx)}
                       >
                         {[...d.segments].reverse().map((seg) => (
@@ -659,7 +678,10 @@ export function UsagePage() {
                             ease: easeOutExpo,
                           }}
                           onClick={() => setActiveBar(idx)}
-                          className="flex h-full flex-1 origin-bottom cursor-pointer flex-col-reverse justify-start gap-[2px]"
+                          onFocus={() => setActiveBar(idx)}
+                          className={`flex h-full flex-1 origin-bottom cursor-pointer flex-col-reverse justify-start gap-[2px] ${
+                            activeBar === idx ? "rounded-[3px] ring-2 ring-fg-2" : ""
+                          }`}
                           title={barText(idx)}
                         >
                           {TOKEN_SERIES.map((s) =>
@@ -687,7 +709,9 @@ export function UsagePage() {
                   ))}
                 </div>
               )}
-              <p className="mt-1.5 min-h-[1rem] text-[11px] text-fg-3 num" role="status" aria-live="polite">
+              {/* A visual echo of the focused bar's label, which the screen reader already
+                  reads from the button itself. */}
+              <p className="mt-1.5 min-h-[1rem] text-[11px] text-fg-3 num" aria-hidden="true">
                 {activeBar === null ? "" : barText(activeBar)}
               </p>
             </div>
