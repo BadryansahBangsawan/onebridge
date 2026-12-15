@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AutoProfile, BenchRun, Model, Provider } from "../../lib/api";
 import { AliasesPanel } from "./AliasesPanel";
@@ -147,6 +147,25 @@ describe("Models sub-tabs", () => {
 
     expect(await screen.findByText("gpt-4o-mini")).toBeTruthy();
     expect(await screen.findByLabelText("Fake OpenAI")).toBeTruthy();
+  });
+
+  it("refuses an alias that points to itself in the add dialog without posting", async () => {
+    const fetchSpy = stubFetch();
+    wrap(<AliasesPanel />);
+    await screen.findByText(/No aliases yet/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /Add alias/i })[0] as HTMLElement);
+
+    const dialog = screen.getByRole("dialog", { name: "Add alias" });
+    fireEvent.change(within(dialog).getByLabelText("From"), { target: { value: "acme/alpha-chat" } });
+    fireEvent.change(within(dialog).getByLabelText("To"), { target: { value: "acme/alpha-chat" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add alias" }));
+
+    expect(await within(dialog).findByText(/itself/i)).toBeTruthy();
+    const posted = fetchSpy.mock.calls.some(
+      ([url, init]) =>
+        String(url) === "/api/admin/aliases" && (init as RequestInit | undefined)?.method === "POST",
+    );
+    expect(posted).toBe(false);
   });
 
   it("gives AddAliasDialog datalist a distinct id from its input", async () => {

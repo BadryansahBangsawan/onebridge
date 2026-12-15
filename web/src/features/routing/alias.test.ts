@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Alias } from "../../lib/api";
+import type { Alias, AliasKind } from "../../lib/api";
 import { aliasBody, aliasErrors, canDeleteAlias, EMPTY_ALIAS } from "./alias";
 
 describe("aliasErrors", () => {
@@ -17,6 +17,48 @@ describe("aliasErrors", () => {
 
   it("accepts a prefixed id and trims it", () => {
     expect(aliasErrors({ kind: "model", provider: "", from: " fp/x ", to: " freepi/x " })).toEqual({});
+  });
+
+  it("refuses a model or prefix alias that points to itself", () => {
+    expect(
+      aliasErrors({ kind: "model", provider: "", from: "acme/alpha-chat", to: "acme/alpha-chat" }).to,
+    ).toMatch(/itself/i);
+    expect(aliasErrors({ kind: "prefix", provider: "", from: "auditx/", to: "auditx/" }).to).toMatch(
+      /itself/i,
+    );
+  });
+
+  it("refuses a chain that closes a circle through existing aliases of the same kind", () => {
+    const alias = (kind: AliasKind, from: string, to: string, provider: string | null = null): Alias => ({
+      id: `${from}-${to}`,
+      kind,
+      provider,
+      from,
+      to,
+      source: "user",
+    });
+    const chain = [alias("model", "b", "c"), alias("model", "c", "a")];
+    expect(aliasErrors({ kind: "model", provider: "", from: "a", to: "b" }, chain).to).toMatch(/loop/i);
+    // Aliases of another kind do not close a model alias loop.
+    const prefixChain = [alias("prefix", "b", "c"), alias("prefix", "c", "a")];
+    expect(aliasErrors({ kind: "model", provider: "", from: "a", to: "b" }, prefixChain)).toEqual({});
+    // An open chain still saves.
+    expect(
+      aliasErrors({ kind: "model", provider: "", from: "a", to: "b" }, [alias("model", "b", "c")]),
+    ).toEqual({});
+  });
+
+  it("follows provider-qualified model targets when looking for a loop", () => {
+    const alias = (kind: AliasKind, from: string, to: string, provider: string | null = null): Alias => ({
+      id: `${from}-${to}`,
+      kind,
+      provider,
+      from,
+      to,
+      source: "user",
+    });
+    const chain = [alias("model", "x", "y", "fake"), alias("model", "fake/y", "z")];
+    expect(aliasErrors({ kind: "model", provider: "", from: "z", to: "x" }, chain).to).toMatch(/loop/i);
   });
 });
 

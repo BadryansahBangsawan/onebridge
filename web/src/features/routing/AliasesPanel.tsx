@@ -169,6 +169,7 @@ export function AliasesPanel() {
         key={adding ? "open" : "closed"}
         open={adding}
         providers={providers.data ?? []}
+        existing={all}
         onClose={() => setAdding(false)}
         onSaved={() => {
           setAdding(false);
@@ -196,17 +197,19 @@ export function AliasesPanel() {
 function AddAliasDialog({
   open,
   providers,
+  existing,
   onClose,
   onSaved,
 }: {
   open: boolean;
   providers: Provider[];
+  existing: Alias[];
   onClose: () => void;
   onSaved: () => void;
 }) {
   const [draft, setDraft] = useState(EMPTY_ALIAS);
   const [touched, setTouched] = useState(false);
-  const errors = aliasErrors(draft);
+  const errors = aliasErrors(draft, existing);
 
   const create = useMutation({
     mutationFn: (body: NewAlias) => api.aliases.create(body),

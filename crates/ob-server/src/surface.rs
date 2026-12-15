@@ -4676,6 +4676,45 @@ impl Surface {
                 "a model alias needs `provider` or a to of provider/model",
             ));
         }
+        let rows = self.inner.store.aliases()?;
+        let canonical = |value: &str, provider: Option<&str>| -> String {
+            if kind == "model" && !value.contains('/') {
+                if let Some(provider) = provider.map(str::trim).filter(|p| !p.is_empty()) {
+                    return format!("{provider}/{value}");
+                }
+            }
+            value.to_string()
+        };
+        let target = canonical(&to, body.provider.as_deref());
+        let mut closes_loop = from == to || target == from;
+        if !closes_loop {
+            let mut edges: HashMap<String, String> = HashMap::new();
+            for row in rows.iter().filter(|row| row.kind == kind) {
+                edges.insert(
+                    row.from.clone(),
+                    canonical(&row.to, row.provider.as_deref()),
+                );
+            }
+            let mut current = target;
+            let mut seen: HashSet<String> = HashSet::new();
+            while let Some(next) = edges.get(&current) {
+                if next == &from {
+                    closes_loop = true;
+                    break;
+                }
+                if !seen.insert(current.clone()) {
+                    break;
+                }
+                current = next.clone();
+            }
+        }
+        if closes_loop {
+            return Err(ApiError::new(
+                400,
+                "alias_loop",
+                format!("alias `{from}` cannot point to itself or close a loop"),
+            ));
+        }
         let id = self
             .inner
             .store
