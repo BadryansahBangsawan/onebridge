@@ -1113,4 +1113,41 @@ describe("AddAccountDialog", () => {
     expect(await screen.findByText(/Now signed in as/i)).toBeTruthy();
     expect(screen.getByText("badry@example.com")).toBeTruthy();
   });
+
+  it("closes at once when clean and asks before discarding typed or pasted values", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/providers") return jsonReply(200, DEFAULT_PROVIDERS);
+        return jsonReply(404);
+      }),
+    );
+    const onClose = vi.fn();
+    renderDialog({ onClose });
+
+    // Clean: Cancel closes immediately with no prompt.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("heading", { name: "Discard changes?" })).toBeNull();
+    onClose.mockClear();
+
+    // Paste a value -> closing asks first.
+    fireEvent.change(screen.getByLabelText("Cookies"), { target: { value: "SID=abc" } });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(await screen.findByRole("heading", { name: "Discard changes?" })).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Keep editing keeps the pasted value.
+    const cancelButtons = screen.getAllByRole("button", { name: "Cancel" });
+    fireEvent.click(cancelButtons[cancelButtons.length - 1] as HTMLButtonElement);
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Discard changes?" })).toBeNull());
+    expect((screen.getByLabelText("Cookies") as HTMLTextAreaElement).value).toBe("SID=abc");
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Confirm Discard closes.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("heading", { name: "Discard changes?" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
 });

@@ -26,6 +26,7 @@ export interface ProviderV3 extends Omit<Provider, "stats_24h"> {
   antigravity?: AntigravityProviderStats;
   unknown_models?: UnknownModelsMode;
   auth?: "bearer" | "header" | "none";
+  auth_header?: string;
 }
 
 export interface NewProviderV3 extends NewProvider {

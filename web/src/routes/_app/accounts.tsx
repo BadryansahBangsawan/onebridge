@@ -1,4 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { AccountsPage } from "../../features/accounts/AccountsPage";
+import { AccountsPage, validateAccountsSearch } from "../../features/accounts/AccountsPage";
 
-export const Route = createFileRoute("/_app/accounts")({ component: AccountsPage });
+export const Route = createFileRoute("/_app/accounts")({
+  validateSearch: validateAccountsSearch,
+  component: AccountsPage,
+});

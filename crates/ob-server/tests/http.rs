@@ -1480,6 +1480,82 @@ async fn admin_provider_crud_serves_an_instance_without_restart() {
 }
 
 #[tokio::test]
+async fn admin_providers_report_custom_auth_kind_and_header_without_the_secret() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    for create in [
+        json!({
+            "id": "bearerco",
+            "display": "Bearer Co",
+            "base_url": "https://bearer.example/v1",
+            "auth": "bearer",
+            "secret": "bearer-secret-1234",
+            "model_source": "static",
+            "models": ["inst-model"],
+        }),
+        json!({
+            "id": "hdrco",
+            "display": "Header Co",
+            "base_url": "https://hdr.example/v1",
+            "auth": "header",
+            "auth_header": "X-Api-Key",
+            "secret": "nexa-secret-5678", // gitleaks:allow (synthetic test secret)
+            "model_source": "static",
+            "models": ["inst-model"],
+        }),
+        json!({
+            "id": "noauthco",
+            "display": "No Auth Co",
+            "base_url": "https://noauth.example/v1",
+            "auth": "none",
+            "model_source": "static",
+            "models": ["inst-model"],
+        }),
+    ] {
+        let req = json_request(Method::POST, "/api/admin/providers", &create);
+        let (status, _, body) = call(&harness.router, req).await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    let req = request(Method::GET, "/api/admin/providers");
+    let (status, _, body) = call(&harness.router, req).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains("bearer-secret-1234"), "{text}");
+    assert!(!text.contains("nexa-secret-5678"), "{text}");
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    let by_id = |id: &str| {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap()
+            .clone()
+    };
+
+    let bearer = by_id("bearerco");
+    assert_eq!(bearer["auth"], "bearer", "{bearer}");
+    assert!(bearer.get("auth_header").is_none(), "{bearer}");
+    assert!(bearer.get("secret").is_none(), "{bearer}");
+
+    let header = by_id("hdrco");
+    assert_eq!(header["auth"], "header", "{header}");
+    assert_eq!(header["auth_header"], "X-Api-Key", "{header}");
+    assert!(header.get("secret").is_none(), "{header}");
+
+    let none = by_id("noauthco");
+    assert_eq!(none["auth"], "none", "{none}");
+    assert!(none.get("auth_header").is_none(), "{none}");
+}
+
+#[tokio::test]
 async fn provider_stats_cover_the_last_day() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     provider.behave(

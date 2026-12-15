@@ -1251,6 +1251,12 @@ impl Surface {
         );
         value["unknown_models"] = json!(row.mode);
         value["base_url"] = json!(row.base_url);
+        value["auth"] = json!(row.auth_kind);
+        if row.auth_kind == "header"
+            && let Some(header) = row.auth_header.as_deref()
+        {
+            value["auth_header"] = json!(header);
+        }
         value
     }
 

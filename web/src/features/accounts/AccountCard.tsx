@@ -132,7 +132,7 @@ export function AccountCard({
           <div className="shrink-0 sm:hidden">
             <Pill tone={STATUS_TONE[status]}>{STATUS_LABEL[status]}</Pill>
           </div>
-          <label className="relative hidden size-6 shrink-0 cursor-pointer place-items-center sm:grid">
+          <label className="relative grid size-11 shrink-0 cursor-pointer place-items-center sm:size-6">
             <input
               type="checkbox"
               checked={selected}
