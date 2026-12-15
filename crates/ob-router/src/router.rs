@@ -699,6 +699,10 @@ impl Router {
     /// Walk one combo chain (PRD §5.9 combo row). Nested combos are flattened; a step whose
     /// model is `gone` is skipped and logged; a step that fails before the commit point moves
     /// on only when [`ChatError::fails_over_step`] says so.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "request-wide budget, attempt count and timing are threaded through every step"
+    )]
     async fn chat_combo(
         &self,
         name: &str,
@@ -743,6 +747,10 @@ impl Router {
     /// Serve an `auto/<name>` request from its cached chain (PRD §5.16). The chain was computed
     /// from the account, catalog and stats snapshots by [`Self::auto_chains`], so the request
     /// path only reads it; a profile with no eligible model is `auto_not_available`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "request-wide budget, attempt count and timing are threaded through every step"
+    )]
     async fn chat_auto(
         &self,
         name: &str,
