@@ -18,7 +18,7 @@ export function AttentionCard({
   probeError,
 }: {
   attention: Attention[];
-  onRelogin?: (item: Attention) => void;
+  onRelogin?: (item: Attention, trigger: HTMLElement) => void;
   onProbe?: (item: Attention) => void;
   probingAccountId?: string | null;
   probedAccountIds?: Set<string>;
@@ -105,7 +105,7 @@ export function AttentionCard({
                   {isExpired && onRelogin && a.account_id ? (
                     <button
                       type="button"
-                      onClick={() => onRelogin(a)}
+                      onClick={(e) => onRelogin(a, e.currentTarget)}
                       className="inline-flex h-8 shrink-0 items-center rounded-[10px] bg-lime px-3 text-xs font-semibold text-ink transition-colors hover:bg-lime-hover"
                     >
                       Re-login
