@@ -482,39 +482,41 @@ export function AccountsPage() {
             </section>
           ) : (
             <>
-              <Stagger className="grid grid-cols-1 min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                {current.items.map((a) => (
-                  <StaggerItem key={a.id}>
-                    <AccountCard
-                      account={a}
-                      providerKind={kindFor(a.provider)}
-                      providerProfile={profileFor(a.provider)}
-                      now={now}
-                      selected={selected.has(a.id)}
-                      onSelect={(next) => toggle(a.id, next)}
-                      onManage={() => setManagingId(a.id)}
-                      onRelogin={() => openRelogin(a)}
-                      onResume={() => resumeAccount.mutate(a.id)}
-                      resuming={resumingId === a.id}
-                      onToggleAutoAd={
-                        a.provider === "freepi"
-                          ? (next) => toggleAutoAd.mutate({ id: a.id, next })
-                          : undefined
-                      }
-                      togglingAutoAd={togglingAutoAdId === a.id}
-                      autoAdError={autoAdErrors[a.id] ?? null}
-                    />
-                  </StaggerItem>
-                ))}
-              </Stagger>
-              <div className="mt-5">
-                <Pager
-                  page={current.page}
-                  pages={current.pages}
-                  total={current.total}
-                  pageSize={ACCOUNTS_PAGE_SIZE}
-                  onPage={setPage}
-                />
+              <div className={selected.size > 0 ? "pb-52 sm:pb-28" : undefined}>
+                <Stagger className="grid grid-cols-1 min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                  {current.items.map((a) => (
+                    <StaggerItem key={a.id}>
+                      <AccountCard
+                        account={a}
+                        providerKind={kindFor(a.provider)}
+                        providerProfile={profileFor(a.provider)}
+                        now={now}
+                        selected={selected.has(a.id)}
+                        onSelect={(next) => toggle(a.id, next)}
+                        onManage={() => setManagingId(a.id)}
+                        onRelogin={() => openRelogin(a)}
+                        onResume={() => resumeAccount.mutate(a.id)}
+                        resuming={resumingId === a.id}
+                        onToggleAutoAd={
+                          a.provider === "freepi"
+                            ? (next) => toggleAutoAd.mutate({ id: a.id, next })
+                            : undefined
+                        }
+                        togglingAutoAd={togglingAutoAdId === a.id}
+                        autoAdError={autoAdErrors[a.id] ?? null}
+                      />
+                    </StaggerItem>
+                  ))}
+                </Stagger>
+                <div className="mt-5">
+                  <Pager
+                    page={current.page}
+                    pages={current.pages}
+                    total={current.total}
+                    pageSize={ACCOUNTS_PAGE_SIZE}
+                    onPage={setPage}
+                  />
+                </div>
               </div>
             </>
           )}
@@ -528,7 +530,7 @@ export function AccountsPage() {
                 animate={{ opacity: 1, y: 0 }}
                 exit={reduce ? undefined : { opacity: 0, y: 12 }}
                 transition={{ duration: 0.24, ease: easeOutExpo }}
-                className="fixed bottom-5 left-1/2 z-20 flex max-w-[calc(100vw-24px)] -translate-x-1/2 flex-col items-center gap-2 rounded-[16px] border border-line-3 bg-elevated/95 px-3 py-2 shadow-[0_16px_40px_rgb(0_0_0/0.6)] backdrop-blur-md"
+                className="fixed bottom-5 left-1/2 z-20 flex w-[calc(100vw-24px)] -translate-x-1/2 flex-col items-center gap-2 rounded-[16px] border border-line-3 bg-elevated/95 px-3 py-2 shadow-[0_16px_40px_rgb(0_0_0/0.6)] backdrop-blur-md sm:w-auto sm:max-w-[calc(100vw-24px)]"
               >
                 <div className="flex flex-wrap items-center justify-center gap-1.5">
                   <span className="px-1.5 text-[13px] font-semibold num">{selected.size} selected</span>
