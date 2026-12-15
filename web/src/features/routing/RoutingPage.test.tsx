@@ -187,12 +187,15 @@ describe("RoutingPage", () => {
     );
 
     await waitFor(() => expect(screen.getAllByText("combo:coding-free").length).toBeGreaterThan(0));
+    await waitFor(() => expect(screen.getAllByText("auto/coding").length).toBeGreaterThan(0));
+    await waitFor(() => expect(screen.getAllByText("92").length).toBeGreaterThan(0));
     expect(screen.queryByText(/Failover only before first token/i)).toBeNull();
     expect(screen.getAllByText("GONE").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("auto/coding").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("92").length).toBeGreaterThan(0);
 
-    // Toggle off Capacity step-over chip and save combo in inline editor
+    // The inline editor appears with the combos; wait until the model catalog resolved
+    // so Save is not refused as missing catalog steps.
+    await screen.findByRole("button", { name: "Capacity" });
+    await waitFor(() => expect(screen.queryByText(/Not in the catalog/i)).toBeNull());
     fireEvent.click(screen.getByRole("button", { name: "Capacity" }));
     fireEvent.click(screen.getByRole("button", { name: /Save combo/i }));
     await waitFor(() =>

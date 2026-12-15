@@ -53,13 +53,6 @@ export function RoutingPage() {
     setNewAutoOpen(false);
   }, [hostKey]);
 
-  // Default desktop inline editor to the first combo once combos load.
-  useEffect(() => {
-    if (editing === null && comboList.length > 0 && comboList[0]) {
-      setEditing(comboList[0].name);
-    }
-  }, [comboList, editing]);
-
   const removeCombo = useMutation({
     mutationFn: (name: string) => api.combos.remove(name),
     onSuccess: (_data, name) => {
@@ -70,7 +63,11 @@ export function RoutingPage() {
   });
 
   const selectedCombo =
-    editing && editing !== "new" ? (comboList.find((c) => c.name === editing) ?? null) : null;
+    editing === "new"
+      ? null
+      : editing !== null
+        ? (comboList.find((c) => c.name === editing) ?? null)
+        : (comboList[0] ?? null);
   // Wide screens edit in the inline column. The modal is only for narrower screens: a modal
   // <dialog> makes the rest of the page inert even when CSS hides it.
   const wide = useMediaQuery("(min-width: 1280px)");
@@ -158,7 +155,7 @@ export function RoutingPage() {
                 <div className="flex min-w-0 flex-col gap-4">
                   <CombosPanel
                     embedded
-                    selectedName={editing === "new" ? null : editing}
+                    selectedName={editing === "new" ? null : (selectedCombo?.name ?? null)}
                     onSelect={selectCombo}
                     onRequestNew={openNewCombo}
                     onRequestDelete={(c) => setDeletingCombo(c)}
@@ -203,7 +200,7 @@ export function RoutingPage() {
             <TabPanel panelKey="m-combos" className="flex flex-col gap-4">
               <CombosPanel
                 embedded
-                selectedName={editing === "new" ? null : editing}
+                selectedName={editing === "new" ? null : (selectedCombo?.name ?? null)}
                 onSelect={selectCombo}
                 onRequestNew={openNewCombo}
                 onRequestDelete={(c) => setDeletingCombo(c)}
