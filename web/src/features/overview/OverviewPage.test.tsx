@@ -410,4 +410,37 @@ describe("OverviewPage", () => {
     expect(screen.getByRole("link", { name: /Manage/i })).toBeTruthy();
     expect(screen.getAllByText("Healthy").length).toBeGreaterThanOrEqual(2);
   });
+
+  it("sends a first-time user to the API keys page from the empty state", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "/api/admin/overview") {
+          return jsonReply({
+            today: { requests: 0, tokens: 0, error_rate: 0, ttft_p50_ms: null },
+            per_minute: [],
+            providers: [],
+            attention: [],
+            activity: [],
+          });
+        }
+        return jsonReply([]);
+      }),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <OverviewPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("No traffic yet")).toBeTruthy();
+    expect(screen.getByText(/with a key from API keys/i)).toBeTruthy();
+    const link = screen.getByRole("link", { name: "API keys" });
+    expect(link.getAttribute("href")).toBe("/keys");
+  });
 });

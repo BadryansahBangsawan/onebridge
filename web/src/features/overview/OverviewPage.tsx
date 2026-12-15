@@ -197,16 +197,16 @@ export function OverviewPage() {
                   Connect client
                 </Button>
                 <Link
-                  to="/settings"
+                  to="/keys"
                   className="inline-flex h-[38px] items-center gap-2 rounded-xl border border-line bg-panel px-4 text-[13px] font-medium text-fg hover:bg-panel-2"
                 >
                   <KeyRound size={15} />
-                  Create an API key
+                  API keys
                 </Link>
               </div>
             }
           >
-            Point an OpenAI-compatible client at your endpoint with a key from Settings. Requests, provider
+            Point an OpenAI-compatible client at your endpoint with a key from API keys. Requests, provider
             health and alerts show up here.
           </Empty>
         </section>

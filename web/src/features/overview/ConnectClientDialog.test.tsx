@@ -121,4 +121,26 @@ describe("ConnectClientDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("points a first-time user to the API keys page in both the link and the snippet placeholder", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonReply([])),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <ConnectClientDialog open onClose={() => {}} />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    const link = await screen.findByRole("link", { name: "API keys" });
+    expect(link.getAttribute("href")).toBe("/keys");
+    await waitFor(() => expect(screen.getByText(/<create-key-in-api-keys>/)).toBeTruthy());
+    expect(screen.queryByText(/settings/i)).toBeNull();
+  });
 });

@@ -110,8 +110,8 @@ export function ConnectClientDialog({ open, onClose }: { open: boolean; onClose:
             ) : (
               <div className="flex h-11 items-center justify-between gap-2 rounded-xl border border-line-2 bg-well px-3.5 text-xs text-fg-3">
                 <span>No keys yet</span>
-                <Link to="/settings" onClick={onClose} className="font-semibold text-lime hover:underline">
-                  Create key
+                <Link to="/keys" onClick={onClose} className="font-semibold text-lime hover:underline">
+                  API keys
                 </Link>
               </div>
             )}
