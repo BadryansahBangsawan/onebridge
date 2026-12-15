@@ -249,7 +249,7 @@ function Nav({
           {collapsed ? (
             <div className="mx-auto my-1 h-px w-6 bg-line-2" aria-hidden />
           ) : (
-            <p className="px-2.5 text-[10px] font-semibold tracking-[0.08em] text-fg-4 uppercase">
+            <p className="px-2.5 text-[11px] font-semibold tracking-[0.08em] text-fg-3 uppercase">
               {section}
             </p>
           )}
@@ -338,7 +338,7 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
   return (
     <div className="flex flex-col gap-2 px-1">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[10px] font-semibold tracking-[0.08em] text-fg-4 uppercase">Upstreams</span>
+        <span className="text-[11px] font-semibold tracking-[0.08em] text-fg-3 uppercase">Upstreams</span>
         <span className="text-[11px] text-fg-3 num">
           {healthy} of {list.length} healthy
         </span>

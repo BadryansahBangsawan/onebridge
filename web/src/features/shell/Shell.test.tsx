@@ -159,7 +159,9 @@ describe("HostSwitch in Sidebar", () => {
       </QueryClientProvider>,
     );
 
-    expect(screen.getByText("Configure")).toBeTruthy();
+    const sectionLabel = screen.getByText("Configure");
+    expect(sectionLabel.className).toContain("text-[11px]");
+    expect(sectionLabel.className).toContain("text-fg-3");
     const routingLink = screen.getByRole("link", { name: /Routing/i });
     expect(routingLink.getAttribute("href")).toBe("/routing");
     await waitFor(() => expect(routingLink.textContent).toContain("2"));
@@ -311,6 +313,9 @@ describe("HostSwitch in Sidebar", () => {
     );
 
     await waitFor(() => expect(screen.getByText("2 of 3 healthy")).toBeTruthy());
+    const upstreamsLabel = screen.getByText("Upstreams");
+    expect(upstreamsLabel.className).toContain("text-[11px]");
+    expect(upstreamsLabel.className).toContain("text-fg-3");
     expect(screen.getByText("2/3")).toBeTruthy();
     expect(screen.getByTitle("Command Code · Down")).toBeTruthy();
     expect(screen.getByTitle("FreePi · Healthy")).toBeTruthy();
