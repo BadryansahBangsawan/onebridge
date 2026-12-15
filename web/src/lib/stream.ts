@@ -1,6 +1,7 @@
 // Subscribes to GET /api/admin/stream (or the active peer's stream) and turns server events into TanStack Query invalidations.
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
-import { adminPath, getActivePeer, type RequestRow } from "./api";
+import { adminPath, getActivePeer, isUnauthorized, type RequestRow } from "./api";
+import { capabilitiesQuery } from "./queries";
 
 export type StreamStatus = "connecting" | "live" | "reconnecting" | "down";
 
@@ -43,42 +44,102 @@ export function queriesFor(kind: string): QueryKey[] {
   return STALE[kind.split(".")[0] ?? ""] ?? [];
 }
 
-/** Opens the stream; returns a function that closes it. EventSource reconnects on its own. */
+const RETRY_BASE_MS = 1_000;
+const RETRY_MAX_MS = 30_000;
+
+/**
+ * Opens the stream; returns a function that closes it. EventSource retries network drops on its own; when
+ * the browser gives up (non-200 response) we re-open with capped backoff, after checking the session so a
+ * 401 lands on sign-in instead of looping.
+ */
 export function connectStream(
   qc: QueryClient,
   onStatus: (s: StreamStatus) => void,
   peerId: string | null = getActivePeer(),
 ): () => void {
-  const es = new EventSource(adminPath("/api/admin/stream", peerId));
-  onStatus("connecting");
-  es.onopen = () => onStatus("live");
-  es.onerror = () => {
-    if (es.readyState === 2 /* CLOSED */) {
+  let es: EventSource | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+  let attempt = 0;
+  let checkingSession = false;
+
+  const open = () => {
+    if (stopped) return;
+    retryTimer = null;
+    es?.close();
+    const current = new EventSource(adminPath("/api/admin/stream", peerId));
+    es = current;
+    onStatus(attempt === 0 ? "connecting" : "reconnecting");
+    current.onopen = () => {
+      if (stopped || es !== current) return;
+      attempt = 0;
+      onStatus("live");
+    };
+    current.onerror = () => {
+      if (stopped || es !== current) return;
+      if (current.readyState !== 2 /* CLOSED */) {
+        onStatus("reconnecting");
+        return;
+      }
       // The browser stopped retrying (401 on local, or 502/503 on a down peer).
       onStatus("down");
       if (peerId) {
         void qc.invalidateQueries({ queryKey: ["peers"] });
         void qc.invalidateQueries({ queryKey: ["peer-capabilities", peerId] });
-      } else {
-        void qc.invalidateQueries({ queryKey: ["capabilities"] });
       }
-    } else {
-      onStatus("reconnecting");
-    }
+      void checkSessionAndRetry(current);
+    };
+    current.addEventListener("event", (e: MessageEvent) => {
+      if (stopped || es !== current) return;
+      let ev: ServerEvent;
+      try {
+        ev = JSON.parse(String(e.data));
+      } catch {
+        return;
+      }
+      if (typeof ev?.kind !== "string") return;
+      if (ev.kind === "request.logged") {
+        const row = ev.data as RequestRow | undefined;
+        if (row && typeof row.id === "string") for (const fn of requestListeners) fn(row);
+      }
+      for (const queryKey of queriesFor(ev.kind)) void qc.invalidateQueries({ queryKey });
+    });
   };
-  es.addEventListener("event", (e: MessageEvent) => {
-    let ev: ServerEvent;
+
+  const scheduleRetry = () => {
+    if (stopped || retryTimer) return;
+    attempt += 1;
+    const delay = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (attempt - 1));
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      open();
+    }, delay);
+  };
+
+  const checkSessionAndRetry = async (closed: EventSource) => {
+    if (checkingSession) return;
+    checkingSession = true;
     try {
-      ev = JSON.parse(String(e.data));
-    } catch {
-      return;
+      await qc.fetchQuery({ ...capabilitiesQuery, staleTime: 0, retry: false });
+    } catch (err) {
+      if (stopped || es !== closed) return;
+      if (isUnauthorized(err)) {
+        stopped = true;
+        return;
+      }
+    } finally {
+      checkingSession = false;
     }
-    if (typeof ev?.kind !== "string") return;
-    if (ev.kind === "request.logged") {
-      const row = ev.data as RequestRow | undefined;
-      if (row && typeof row.id === "string") for (const fn of requestListeners) fn(row);
-    }
-    for (const queryKey of queriesFor(ev.kind)) void qc.invalidateQueries({ queryKey });
-  });
-  return () => es.close();
+    if (stopped || es !== closed) return;
+    scheduleRetry();
+  };
+
+  open();
+  return () => {
+    stopped = true;
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
+    es?.close();
+    es = null;
+  };
 }
