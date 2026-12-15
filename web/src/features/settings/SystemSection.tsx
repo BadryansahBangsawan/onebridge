@@ -21,7 +21,7 @@ import { errorText, Skeleton } from "../../ui/States";
 import { useCopy } from "../shell/clipboard";
 import { useShell } from "../shell/ShellContext";
 import { type DoctorCheckItem, settingsApi } from "./api";
-import { formatBytes, formatUptime } from "./form";
+import { doctorCheckName, formatBytes, formatUptime } from "./form";
 import { LoadError, Section } from "./Section";
 
 const AUTH: Record<AuthMode, string> = {
@@ -134,8 +134,8 @@ export function SystemSection({
               {!allOk && (
                 <ul className="mt-2 flex flex-col gap-1 text-xs text-fg-2">
                   {failing.map((c) => (
-                    <li key={c.name} className="font-mono">
-                      {c.name}: {c.detail}
+                    <li key={c.name} title={c.name}>
+                      {doctorCheckName(c.name)}: {c.detail}
                     </li>
                   ))}
                 </ul>

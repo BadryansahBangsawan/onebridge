@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { Info, Play, Plus, Stethoscope } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { RunBenchDialog } from "../../features/models/RunBenchDialog";
 import { BenchSettingsSection } from "../../features/settings/BenchSettingsSection";
 import {
@@ -44,7 +44,7 @@ function tabFromHash(hash: string): SettingsTab | null {
 }
 
 export function SettingsPage() {
-  const [tab, setTab] = useState<SettingsTab>(() => tabFromHash(window.location.hash) ?? "network");
+  const [tab, setTabState] = useState<SettingsTab>(() => tabFromHash(window.location.hash) ?? "network");
   const [addingRoute, setAddingRoute] = useState(false);
   const [benchRunOpen, setBenchRunOpen] = useState(false);
   const [queued, setQueued] = useState<number | null>(null);
@@ -52,13 +52,23 @@ export function SettingsPage() {
   const models = useQuery({ ...modelsQuery, enabled: tab === "benchmark" });
   const providers = useQuery({ ...providersQuery, enabled: tab === "benchmark" });
 
+  /** Keep the open section in the hash, so reload and Back land on it. */
+  const setTab = useCallback((next: SettingsTab) => {
+    setTabState(next);
+    const url = `${window.location.pathname}${window.location.search}#${next}`;
+    if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== url) {
+      window.history.pushState(null, "", url);
+    }
+  }, []);
+
   useEffect(() => {
-    const onHash = () => {
-      const next = tabFromHash(window.location.hash);
-      if (next) setTab(next);
-    };
+    const onHash = () => setTabState(tabFromHash(window.location.hash) ?? "network");
     window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
+    window.addEventListener("popstate", onHash);
+    return () => {
+      window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("popstate", onHash);
+    };
   }, []);
 
   const headerActions =

@@ -5406,7 +5406,8 @@ impl Surface {
                 Ok(json!({"ok": true, "latency_ms": latency_ms}))
             }
             Ok(response) => {
-                let _ = self.inner.store.set_peer_status(id, "down", Some(now_ms()));
+                // A failure must not overwrite the last successful contact time.
+                let _ = self.inner.store.set_peer_status(id, "down", None);
                 Ok(json!({
                     "ok": false,
                     "latency_ms": started.elapsed().as_millis() as u64,
@@ -5414,7 +5415,7 @@ impl Surface {
                 }))
             }
             Err(error) => {
-                let _ = self.inner.store.set_peer_status(id, "down", Some(now_ms()));
+                let _ = self.inner.store.set_peer_status(id, "down", None);
                 Ok(json!({"ok": false, "error": error.to_string()}))
             }
         }

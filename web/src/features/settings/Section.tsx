@@ -84,23 +84,27 @@ export function SecretField({
   set,
   hint,
   value,
+  error,
   onChange,
 }: {
   label: string;
   set: boolean;
   hint?: string;
   value: string;
+  error?: string;
   onChange: (v: string) => void;
 }) {
   return (
     <Field
       label={label}
       hint={`${set ? `Stored${hint ? ` (•••${hint})` : ""}.` : "Not set."} Leave blank to keep it unchanged.`}
+      error={error}
     >
-      {({ id, described }) => (
+      {({ id, described, invalid }) => (
         <TextInput
           id={id}
           described={described}
+          invalid={invalid}
           type="password"
           autoComplete="new-password"
           spellCheck={false}

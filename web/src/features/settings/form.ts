@@ -128,7 +128,7 @@ export type NormalizedTelegramSettings = TelegramSettings & {
   events: TelegramEvents;
 };
 
-export type TelegramErrors = Partial<Record<"chat_id" | "quota_low_percent", string>>;
+export type TelegramErrors = Partial<Record<"chat_id" | "bot_token" | "quota_low_percent", string>>;
 
 export function normalizeTelegram(
   raw: Partial<TelegramSettingsV2> | undefined | null,
@@ -156,8 +156,11 @@ export function isTelegramConfigured(tg: NormalizedTelegramSettings): boolean {
   return tg.bot_token_set || Boolean(tg.chat_id.trim());
 }
 
-export function telegramErrors(d: NormalizedTelegramSettings): TelegramErrors {
+/** A save needs a chat to post to, and a token until one is stored. */
+export function telegramErrors(d: NormalizedTelegramSettings, token = ""): TelegramErrors {
   const errors: TelegramErrors = {};
+  if (!d.chat_id.trim()) errors.chat_id = "Paste the chat id the bot should post to.";
+  if (!d.bot_token_set && !token.trim()) errors.bot_token = "Paste the bot token from @BotFather.";
   const quota = intError(d.quota_low_percent, 1, 50);
   if (quota) errors.quota_low_percent = quota;
   return errors;
@@ -268,7 +271,48 @@ export function peerUrlError(value: string): string | null {
   return null;
 }
 
+// ---- Transport errors ----
+
+/**
+ * reqwest's text for the common failures reads like a stack trace to a person:
+ * "error sending request for url (…)" or "upstream connect failed: …". The outer
+ * sentence does not say why the connection failed, so a cause is named only when
+ * the text itself says it. The url is dropped first: a host called tls.example
+ * or timeout.example must not decide what the error means.
+ */
+export function transportText(raw: string | null | undefined): string {
+  const text = (raw ?? "").trim();
+  if (!text) return "Could not connect.";
+  const cause = text.replace(/url \([^)]*\)/gi, "");
+  if (/connection refused/i.test(cause)) return "Could not connect: connection refused.";
+  if (/timed? ?out|timeout/i.test(cause)) return "No answer in time.";
+  if (/dns|resolve|name or service not known|nodename/i.test(cause)) {
+    return "Could not find that host.";
+  }
+  if (/certificate|tls|ssl/i.test(cause)) return "The connection is not trusted.";
+  if (/connect failed|error sending request/i.test(cause)) return "Could not connect.";
+  return text;
+}
+
 // ---- System ----
+
+/** The server names each doctor check with a short id; the banner reads them as words. */
+const DOCTOR_CHECK_NAMES: Record<string, string> = {
+  backup: "Backup snapshot",
+  config: "Configuration",
+  home: "Home folder",
+  lock: "Home lock",
+  store: "Database",
+  "master key": "Master key",
+  "store close": "Database shutdown",
+};
+
+export function doctorCheckName(id: string): string {
+  const known = DOCTOR_CHECK_NAMES[id.toLowerCase()];
+  if (known) return known;
+  const words = id.replace(/[_-]+/g, " ").trim();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : id;
+}
 
 export function formatBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return "—";
