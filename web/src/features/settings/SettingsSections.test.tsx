@@ -620,6 +620,51 @@ describe("Settings sections", () => {
     expect(screen.getByText(/Peer Mac/)).toBeTruthy();
   });
 
+  it("names a doctor issue in words and keeps the check id in the title", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (String(input).includes("/api/admin/doctor") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            checks: [
+              { name: "backup", ok: false, detail: "no backup snapshot found" },
+              { name: "spare_peer", ok: false, detail: "unreachable" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          version: "0.1.21",
+          uptime_s: 1200,
+          home: "/Users/me/.onebridge",
+          db_size_bytes: 2048,
+          last_backup_ms: null,
+          doctor: [],
+          server: {
+            bind: "127.0.0.1",
+            port: 20140,
+            admin_key_set: false,
+            admin_key_origin: "unset",
+            master_key_source: "keychain",
+            master_key_file: null,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    wrap(<SystemSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "Run doctor" }));
+
+    const backup = await screen.findByText(/Backup snapshot/);
+    expect(backup.textContent).toBe("Backup snapshot: no backup snapshot found");
+    expect(backup.getAttribute("title")).toBe("backup");
+    const unknown = screen.getByText(/Spare peer/);
+    expect(unknown.textContent).toBe("Spare peer: unreachable");
+    expect(unknown.getAttribute("title")).toBe("spare_peer");
+  });
+
   it("switches across the 5 new Settings tabs, renders each section once, and omits Access & Keys and agy reserve", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);

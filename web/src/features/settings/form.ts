@@ -297,6 +297,24 @@ export function transportText(raw: string | null | undefined): string {
 
 // ---- System ----
 
+/** The server names each doctor check with a short id; the banner reads them as words. */
+const DOCTOR_CHECK_NAMES: Record<string, string> = {
+  backup: "Backup snapshot",
+  config: "Configuration",
+  home: "Home folder",
+  lock: "Home lock",
+  store: "Database",
+  "master key": "Master key",
+  "store close": "Database shutdown",
+};
+
+export function doctorCheckName(id: string): string {
+  const known = DOCTOR_CHECK_NAMES[id.toLowerCase()];
+  if (known) return known;
+  const words = id.replace(/[_-]+/g, " ").trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : id;
+}
+
 export function formatBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return "—";
   if (n < 1024) return `${n} B`;
