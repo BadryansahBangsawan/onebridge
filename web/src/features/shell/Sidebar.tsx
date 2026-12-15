@@ -135,7 +135,7 @@ function Pulse({ rpm }: { rpm: number }) {
       <button
         type="button"
         onClick={() => copy(caps.api_base)}
-        className="group flex h-[30px] items-center gap-2 rounded-[10px] bg-panel-2 px-2.5 text-left transition-colors hover:bg-raise"
+        className="group flex h-11 items-center gap-2 rounded-[10px] bg-panel-2 px-2.5 text-left transition-colors hover:bg-raise lg:h-[30px]"
         aria-label={`Copy endpoint ${caps.api_base}`}
       >
         <span className="min-w-0 flex-1 truncate text-xs text-fg-2 num">{endpointChip(caps.api_base)}</span>
@@ -277,7 +277,7 @@ function Nav({
                           : item.label
                         : undefined
                     }
-                    className={`group relative flex h-[38px] items-center gap-2.5 rounded-[11px] text-[13px] text-fg-2 transition-colors duration-150 hover:bg-panel-2 hover:text-fg data-[status=active]:font-semibold data-[status=active]:text-fg ${
+                    className={`group relative flex h-11 items-center gap-2.5 rounded-[11px] text-[13px] text-fg-2 transition-colors duration-150 hover:bg-panel-2 hover:text-fg data-[status=active]:font-semibold data-[status=active]:text-fg lg:h-[38px] ${
                       !pathname ? "data-[status=active]:bg-lime/[0.07]" : ""
                     } ${collapsed ? "justify-center" : "pr-2.5 pl-1"}`}
                   >
@@ -350,7 +350,7 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
             to="/providers"
             onClick={onNavigate}
             title={`${providerTitle(p)} · ${HEALTH_LABEL[p.health]}`}
-            className="relative grid size-8 shrink-0 place-items-center rounded-[8px] transition-transform hover:scale-105"
+            className="relative grid size-11 shrink-0 place-items-center rounded-[8px] transition-transform hover:scale-105 lg:size-8"
           >
             <ProviderLogo kind={p.kind} name={providerTitle(p)} profile={p.profile} size={30} />
             <span
@@ -364,7 +364,7 @@ function UpstreamsDock({ onNavigate }: { onNavigate?: () => void }) {
             to="/providers"
             onClick={onNavigate}
             title={`View all ${list.length} upstreams`}
-            className="grid size-8 shrink-0 place-items-center rounded-[8px] border border-line bg-panel-2 text-[11px] font-semibold text-fg-2 num transition-colors hover:border-line-2 hover:text-fg"
+            className="grid size-11 shrink-0 place-items-center rounded-[8px] border border-line bg-panel-2 text-[11px] font-semibold text-fg-2 num transition-colors hover:border-line-2 hover:text-fg lg:size-8"
           >
             +{list.length - 5}
           </Link>
@@ -416,7 +416,7 @@ function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
             to="/settings"
             hash="peers"
             onClick={onNavigate}
-            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-[9px] px-2 text-xs text-fg-3 transition-colors hover:bg-panel-2 hover:text-fg-2"
+            className="inline-flex h-11 shrink-0 items-center gap-1 rounded-[9px] px-2 text-xs text-fg-3 transition-colors hover:bg-panel-2 hover:text-fg-2 lg:h-8"
             title="Add peer host in Settings"
           >
             <Plus size={12} />
@@ -435,7 +435,7 @@ function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
             aria-pressed={activePeerId === null}
             onClick={() => choose(null)}
             title={localTitle}
-            className={`relative inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[9px] px-2 text-xs transition-colors ${
+            className={`relative inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[9px] px-2 text-xs transition-colors lg:h-8 ${
               activePeerId === null ? "font-semibold text-fg" : "font-medium text-fg-3 hover:text-fg-2"
             }`}
           >
@@ -462,7 +462,7 @@ function HostSwitch({ onNavigate }: { onNavigate?: () => void }) {
                 aria-pressed={active}
                 onClick={() => choose(peer.id)}
                 title={`${peer.name} (${peer.url})`}
-                className={`relative inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[9px] px-2 text-xs transition-colors ${
+                className={`relative inline-flex h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[9px] px-2 text-xs transition-colors lg:h-8 ${
                   active ? "font-semibold text-fg" : "font-medium text-fg-3 hover:text-fg-2"
                 }`}
               >
@@ -510,7 +510,7 @@ function SignOut({ compact }: { compact: boolean }) {
       }}
       title="Sign out"
       aria-label="Sign out"
-      className={`flex items-center gap-1.5 rounded-lg text-[11px] text-fg-3 hover:text-fg disabled:opacity-50 ${compact ? "mx-auto size-8 justify-center" : "px-1 py-0.5"}`}
+      className={`flex items-center gap-1.5 rounded-lg text-[11px] text-fg-3 hover:text-fg disabled:opacity-50 ${compact ? "mx-auto size-8 justify-center" : "min-h-11 px-1 py-0.5 lg:min-h-0"}`}
     >
       <LogOut size={13} />
       {!compact && "Sign out"}
@@ -542,7 +542,7 @@ export function Sidebar({
           <Link
             to="/"
             onClick={onNavigate}
-            className="flex items-center gap-2.5 rounded-[10px]"
+            className="flex min-h-11 items-center gap-2.5 rounded-[10px] lg:min-h-0"
             aria-label="OneBridge home"
           >
             <Mark />
@@ -565,7 +565,7 @@ export function Sidebar({
               type="button"
               onClick={onClose}
               aria-label="Close menu"
-              className="grid size-[34px] place-items-center rounded-[11px] bg-raise text-fg-3 transition-colors hover:text-fg"
+              className="grid size-11 place-items-center rounded-[11px] bg-raise text-fg-3 transition-colors hover:text-fg"
             >
               <X size={16} />
             </button>

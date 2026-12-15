@@ -26,7 +26,7 @@ export function PageHeader({
           type="button"
           onClick={openDrawer}
           aria-label="Open menu"
-          className="grid size-[38px] shrink-0 place-items-center rounded-xl border border-line bg-panel text-fg-2 hover:text-fg lg:hidden"
+          className="grid size-11 shrink-0 place-items-center rounded-xl border border-line bg-panel text-fg-2 hover:text-fg lg:hidden"
         >
           <Menu size={18} />
         </button>
@@ -52,7 +52,11 @@ export function PageHeader({
         )}
         {badge && <div className="hidden sm:block">{badge}</div>}
       </div>
-      {actions && <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">{actions}</div>}
+      {actions && (
+        <div className="flex shrink-0 items-center gap-2 sm:gap-2.5 [&>a]:min-h-11 [&>a]:min-w-11 [&>button]:min-h-11 [&>button]:min-w-11 sm:[&>a]:min-h-0 sm:[&>a]:min-w-0 sm:[&>button]:min-h-0 sm:[&>button]:min-w-0">
+          {actions}
+        </div>
+      )}
     </header>
   );
 }

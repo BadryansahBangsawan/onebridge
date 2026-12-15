@@ -448,6 +448,37 @@ describe("PeerDownBanner", () => {
   });
 });
 
+describe("phone touch targets", () => {
+  it("gives the menu, drawer close, header actions and drawer nav rows 44 px targets on phones without changing desktop", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonReply([]));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{
+            caps: LOCAL_CAPS,
+            localCaps: LOCAL_CAPS,
+            stream: "live",
+            openDrawer: () => {},
+            openCommand: () => {},
+          }}
+        >
+          <PageHeader title="Overview" actions={<button type="button">Action</button>} />
+          <Sidebar collapsed={false} onClose={() => {}} pathname="/" />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByRole("button", { name: "Open menu" }).className).toContain("size-11");
+    expect(screen.getByRole("button", { name: "Close menu" }).className).toContain("size-11");
+    const actionsWrapper = screen.getByRole("button", { name: "Action" }).parentElement;
+    expect(actionsWrapper?.className).toContain("[&>button]:min-h-11");
+    const logsLink = container.querySelector('a[href="/logs"]') as HTMLElement;
+    expect(logsLink.className).toContain("h-11");
+    expect(logsLink.className).toContain("lg:h-[38px]");
+  });
+});
+
 describe("PageHeader host indicator", () => {
   it("shows the active host in document.title and renders a host pill when viewing a peer", async () => {
     const host: ActiveHost = {
