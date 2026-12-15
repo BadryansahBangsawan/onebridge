@@ -607,6 +607,41 @@ describe("Settings sections", () => {
     expect(notice.getAttribute("title")).toBe("error sending request for url (http://127.0.0.1:9/health)");
   });
 
+  it("writes a failed route test as one plain sentence and keeps the raw error in the title", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      if (String(input).includes("/api/admin/egress/routes")) {
+        return json([
+          {
+            id: "proxy-sg",
+            name: "Residential SG",
+            kind: "proxy",
+            status: "down",
+            exit_ip_hint: null,
+            handshake_ms: null,
+            checked_at: Date.now(),
+            error: "error sending request for url (http://tls.example/health)",
+            proxy_url_hint: "1080",
+            used_by: [],
+          },
+        ]);
+      }
+      return json([]);
+    });
+
+    wrap(<EgressRoutesSection />);
+    const subtitle = await screen.findByTitle(/Proxy URL/);
+    expect(subtitle.textContent).toContain("Could not connect.");
+    expect(subtitle.textContent).not.toContain("error sending request");
+    expect(subtitle.getAttribute("title")).toContain(
+      "error sending request for url (http://tls.example/health)",
+    );
+  });
+
   it("renders benchmark toggle, steppers, last run link, and saves changes", async () => {
     const putBodies: unknown[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {

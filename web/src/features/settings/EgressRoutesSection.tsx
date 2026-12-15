@@ -266,7 +266,14 @@ function RouteRow({
           <RouteIcon kind={route.kind} />
           <div className="min-w-0 flex-1">
             <p className="truncate text-[13.5px] font-medium text-fg">{route.name}</p>
-            <p className="mt-0.5 truncate text-xs text-fg-3" title={routeSubtitle(route)}>
+            <p
+              className="mt-0.5 truncate text-xs text-fg-3"
+              title={
+                route.status === "down" && route.error
+                  ? `${routeSubtitle(route)} · ${route.error}`
+                  : routeSubtitle(route)
+              }
+            >
               {routeSubtitle(route)}
             </p>
           </div>
