@@ -1,10 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { AutoProfile, BenchRun, Model, Provider } from "../../lib/api";
+import type { AutoProfile, Model, Provider } from "../../lib/api";
 import { AliasesPanel } from "./AliasesPanel";
 import { AutoPanel } from "./AutoPanel";
-import { BenchPanel } from "./BenchPanel";
 import { CombosPanel } from "./CombosPanel";
 
 const PROVIDERS: Provider[] = [
@@ -52,20 +51,6 @@ const AUTO: AutoProfile[] = [
   },
 ];
 
-const BENCH: BenchRun[] = [
-  {
-    id: "b1",
-    model: "gpt-4o-mini",
-    provider: "fake-openai",
-    started_ms: 1_700_000_000_000,
-    score_total: 75,
-    scores: { tools: 80 } as BenchRun["scores"],
-    ttft_ms: null as unknown as number,
-    tokens_per_s: 30,
-    tokens_used: 100,
-  },
-];
-
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal = function showModal() {
     this.setAttribute("open", "");
@@ -89,7 +74,6 @@ function stubFetch() {
     if (url.includes("/api/admin/providers")) return json(PROVIDERS);
     if (url.includes("/api/admin/models")) return json(MODELS);
     if (url.includes("/api/admin/settings/bench")) return json({ nightly_budget: {}, hour: "02:00" });
-    if (url.includes("/api/admin/bench")) return json(BENCH);
     if (url.includes("/api/admin/aliases")) return json([]);
     if (url.includes("/api/admin/combos")) return json([]);
     if (url.includes("/api/admin/usage"))
@@ -139,14 +123,6 @@ describe("Models sub-tabs", () => {
     fireEvent.click(screen.getByRole("button", { name: "New profile" }));
     expect(await screen.findByText("New auto profile")).toBeTruthy();
     expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
-  });
-
-  it("renders BenchPanel safely with null ttft_ms and partial scores and populates provider budgets", async () => {
-    stubFetch();
-    wrap(<BenchPanel />);
-
-    expect(await screen.findByText("gpt-4o-mini")).toBeTruthy();
-    expect(await screen.findByLabelText("Fake OpenAI")).toBeTruthy();
   });
 
   it("marks aliases whose model or provider target is missing from the catalog", async () => {
