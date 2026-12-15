@@ -4442,6 +4442,104 @@ async fn the_peer_proxy_forwards_with_the_sealed_key_and_guards_ssrf() {
     assert_eq!(value["error"]["code"], "peer_circuit_open");
 }
 
+/// Adds a peer that points at the returned address, where `mode` picks the answer
+/// (200 or 500) of the stand-in peer's `/health`.
+async fn peer_with_mode(harness: &Harness, mode: Arc<AtomicUsize>, name: &str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let answer = axum::Router::new().fallback(move || {
+        let mode = mode.clone();
+        async move {
+            let status = match mode.load(Ordering::SeqCst) {
+                200 => StatusCode::OK,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, axum::Json(json!({"ok": true})))
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, answer).await;
+    });
+    let (status, value) = admin_call(
+        harness,
+        Method::POST,
+        "/api/admin/peers",
+        Some(&json!({
+            "name": name,
+            "url": format!("http://{addr}"),
+            "admin_key": "peer-secret",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    value["id"].as_str().unwrap().to_string()
+}
+
+async fn peer_row(harness: &Harness, id: &str) -> Value {
+    let (status, value) = admin_call(harness, Method::GET, "/api/admin/peers", None).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    value
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|peer| peer["id"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("peer {id} is missing from {value}"))
+}
+
+#[tokio::test]
+async fn peer_test_keeps_the_last_successful_contact_time_when_it_fails() {
+    let mode = Arc::new(AtomicUsize::new(500));
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let id = peer_with_mode(&harness, mode.clone(), "flaky").await;
+    harness.store.set_peer_status(&id, "ok", Some(1_000)).unwrap();
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        &format!("/api/admin/peers/{id}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["ok"], false, "a 500 answer is not a healthy peer: {value}");
+
+    let row = peer_row(&harness, &id).await;
+    assert_eq!(row["status"], "down");
+    assert_eq!(
+        row["last_seen_ms"].as_i64(),
+        Some(1_000),
+        "a failed test must keep the last successful contact: {row}"
+    );
+}
+
+#[tokio::test]
+async fn peer_test_stamps_the_contact_time_when_it_succeeds() {
+    let mode = Arc::new(AtomicUsize::new(200));
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+    let id = peer_with_mode(&harness, mode, "healthy").await;
+    harness.store.set_peer_status(&id, "down", Some(1_000)).unwrap();
+
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        &format!("/api/admin/peers/{id}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["ok"], true, "{value}");
+
+    let row = peer_row(&harness, &id).await;
+    assert_eq!(row["status"], "ok");
+    assert!(
+        row["last_seen_ms"].as_i64().unwrap_or_default() > 1_000,
+        "a successful test stamps the contact time: {row}"
+    );
+}
+
 // --- peer login and account import (PRD §5.6.3) -------------------------------------------
 
 async fn wait_login(harness: &Harness, id: &str) -> Value {
