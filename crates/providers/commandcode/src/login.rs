@@ -2,8 +2,8 @@
 //! `studio/auth/cli?callback=http://127.0.0.1:<port>/callback&state=<state>&mode=redirect`
 //! and Command Code's page submits a hidden POST form (`application/x-www-form-urlencoded`)
 //! to the callback with `apiKey`, `userId`, `userName`, `keyName` (or `error`,
-//! `error_description`). The key never appears in the address bar. On a host without a
-//! display the operator pastes that address back instead.
+//! `error_description`). The key never appears in the address bar, so this flow only runs
+//! where a browser can open on the OneBridge host.
 //!
 //! The callback form carries the API key, so it never appears in a log line, an error or
 //! an event; the state is compared in constant time, each attempt accepts one result, and
@@ -52,10 +52,8 @@ struct Attempt {
     expires: Instant,
     result: Option<NewCredential>,
     failed: Option<ChatError>,
-    /// Local flow: the loopback listener task.
+    /// The loopback listener task.
     task: Option<JoinHandle<()>>,
-    /// Paste-back flow: a pasted address is accepted; the local flow takes its own callback.
-    remote: bool,
 }
 
 type Attempts = Arc<Mutex<HashMap<String, Attempt>>>;
@@ -174,7 +172,6 @@ fn accept(
     attempts: &Attempts,
     id: &str,
     params: &HashMap<String, String>,
-    remote: bool,
 ) -> Result<(), ChatError> {
     let mut attempts = lock(attempts);
     let attempt = attempts.get_mut(id).ok_or_else(not_found)?;
@@ -183,12 +180,6 @@ fn accept(
     }
     if attempt.expires <= Instant::now() {
         return Err(timed_out());
-    }
-    if attempt.remote != remote {
-        return Err(login_error(
-            "unsupported",
-            "this sign-in finishes in its own browser window",
-        ));
     }
     if !states_match(&attempt.state, params.get("state")) {
         return Err(login_error(
@@ -201,18 +192,6 @@ fn accept(
         Outcome::Denied(error) => attempt.failed = Some(error),
     }
     Ok(())
-}
-
-/// The query of a pasted callback address: the whole address, or just its `?…` part.
-fn pasted_query(pasted: &str) -> Option<String> {
-    let text = pasted.trim();
-    let query = match text.split_once('?') {
-        Some((_, query)) => query,
-        None if text.contains("apiKey=") || text.contains("error=") => text,
-        None => return None,
-    };
-    let query = query.split('#').next().unwrap_or_default();
-    (!query.is_empty()).then(|| query.to_string())
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {
@@ -272,7 +251,7 @@ impl CommandcodeProvider {
         )
     }
 
-    fn new_attempt(&self, remote: bool) -> (String, String, Attempt, i64) {
+    fn new_attempt(&self) -> (String, String, Attempt, i64) {
         let id = uuid::Uuid::new_v4().to_string();
         let state = format!(
             "{}{}",
@@ -285,7 +264,6 @@ impl CommandcodeProvider {
             result: None,
             failed: None,
             task: None,
-            remote,
         };
         let expires_at_ms = now_ms() + self.config.login_ttl.as_millis() as i64;
         (id, state, attempt, expires_at_ms)
@@ -366,7 +344,7 @@ impl Loginer for CommandcodeProvider {
         let listener = self.bind_callback().await?;
         let port = listener.local_addr().map_err(port_error)?.port();
         let callback = format!("http://127.0.0.1:{port}/callback");
-        let (id, state, attempt, expires_at_ms) = self.new_attempt(false);
+        let (id, state, attempt, expires_at_ms) = self.new_attempt();
         let auth_url = self.auth_url(&callback, &state);
         let deadline = attempt.expires;
         lock(&self.login.attempts).insert(id.clone(), attempt);
@@ -387,41 +365,6 @@ impl Loginer for CommandcodeProvider {
             flow: LoginFlow::Popup,
             expires_at_ms,
         })
-    }
-
-    fn signs_in_remotely(&self) -> bool {
-        true
-    }
-
-    async fn start_remote(&self, _request: LoginStart) -> Result<LoginAttempt, ChatError> {
-        self.prune();
-        // Nothing listens on this port here: the browser elsewhere shows an error page whose
-        // address the operator copies back. The CLI's first port keeps the URL the one
-        // Command Code expects.
-        let port = if self.config.callback_port == 0 {
-            5959
-        } else {
-            self.config.callback_port
-        };
-        let callback = format!("http://127.0.0.1:{port}/callback");
-        let (id, state, attempt, expires_at_ms) = self.new_attempt(true);
-        let auth_url = self.auth_url(&callback, &state);
-        lock(&self.login.attempts).insert(id.clone(), attempt);
-        Ok(LoginAttempt {
-            id,
-            flow: LoginFlow::Redirect { auth_url },
-            expires_at_ms,
-        })
-    }
-
-    async fn complete(&self, attempt_id: &str, pasted: &str) -> Result<(), ChatError> {
-        let query = pasted_query(pasted).ok_or_else(|| {
-            login_error(
-                "login_paste_invalid",
-                "paste the whole address from the browser bar; it starts with http://127.0.0.1",
-            )
-        })?;
-        accept(&self.login.attempts, attempt_id, &parse_query(&query), true)
     }
 
     async fn poll(&self, attempt_id: &str) -> LoginState {
@@ -499,7 +442,7 @@ async fn serve_callback(listener: TcpListener, attempts: Attempts, id: String, d
             continue;
         }
         let form = String::from_utf8_lossy(&request.body);
-        match accept(&attempts, &id, &parse_query(&form), false) {
+        match accept(&attempts, &id, &parse_query(&form)) {
             Ok(()) => {
                 let denied = lock(&attempts)
                     .get(&id)
@@ -679,17 +622,6 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-
-    #[test]
-    fn pasted_addresses_and_bare_queries_parse() {
-        let query =
-            pasted_query("http://127.0.0.1:5959/callback?state=s&apiKey=user_x#frag").unwrap();
-        let params = parse_query(&query);
-        assert_eq!(params["state"], "s");
-        assert_eq!(params["apiKey"], "user_x");
-        assert!(pasted_query("state=s&apiKey=user_x").is_some());
-        assert!(pasted_query("hello").is_none());
-    }
 
     #[test]
     fn an_escape_at_the_very_end_of_a_value_is_decoded() {

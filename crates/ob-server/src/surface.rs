@@ -2645,12 +2645,17 @@ impl Surface {
     // Admin: login flows (PRD §5.6.3)
     // -------------------------------------------------------------------------------------
 
-    /// Providers that add accounts through a login flow (`/api/admin/capabilities`).
-    pub fn login_providers(&self) -> Vec<String> {
+    /// Providers that add accounts through a login flow (`/api/admin/capabilities`). A flow
+    /// that needs a browser window on this host is left out when `allow_browser` is false.
+    pub fn login_providers(&self, allow_browser: bool) -> Vec<String> {
         self.inner
             .builtin
             .iter()
-            .filter(|builtin| builtin.provider.login().is_some())
+            .filter(|builtin| {
+                builtin.provider.login().is_some_and(|loginer| {
+                    allow_browser || !loginer.opens_browser() || loginer.signs_in_remotely()
+                })
+            })
             .map(|builtin| builtin.provider.id().to_string())
             .collect()
     }

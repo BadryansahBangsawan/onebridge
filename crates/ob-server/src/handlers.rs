@@ -111,13 +111,14 @@ pub(crate) async fn capabilities(
 ) -> Response {
     // A window can only be opened on the host itself; a request through the Cloudflare
     // tunnel is remote even when it reaches the Mac (PRD §5.6.3).
+    let allow_browser = ctx.config.browser_login && !auth::has_tunnel_header(&headers);
     Json(json!({
-        "browser_login": ctx.config.browser_login && !auth::has_tunnel_header(&headers),
+        "browser_login": allow_browser,
         "host_name": ctx.config.host_name,
         "version": env!("CARGO_PKG_VERSION"),
         "auth": method.as_str(),
         "api_base": api_base(&ctx, &headers),
-        "login_providers": ctx.surface.login_providers(),
+        "login_providers": ctx.surface.login_providers(allow_browser),
     }))
     .into_response()
 }

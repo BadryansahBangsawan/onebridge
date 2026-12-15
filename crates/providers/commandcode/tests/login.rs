@@ -21,14 +21,6 @@ fn provider_with(config: CommandcodeConfig) -> CommandcodeProvider {
     CommandcodeProvider::new(config).expect("provider")
 }
 
-fn provider() -> CommandcodeProvider {
-    provider_with(CommandcodeConfig {
-        auth_url: "https://commandcode.test/studio/auth/cli".to_string(),
-        browser_command: Some("true".to_string()),
-        ..CommandcodeConfig::default()
-    })
-}
-
 fn query_param(url: &str, name: &str) -> Option<String> {
     let query = url.split_once('?')?.1;
     query.split('&').find_map(|pair| {
@@ -52,24 +44,6 @@ fn percent_decode(value: &str) -> String {
         }
     }
     String::from_utf8(out).unwrap()
-}
-
-async fn start_remote(provider: &CommandcodeProvider) -> (LoginAttempt, String) {
-    let attempt = provider
-        .start_remote(LoginStart::default())
-        .await
-        .expect("start_remote");
-    let LoginFlow::Redirect { auth_url } = &attempt.flow else {
-        panic!("expected a redirect flow, got {:?}", attempt.flow);
-    };
-    let auth_url = auth_url.clone();
-    (attempt, auth_url)
-}
-
-/// The address the browser lands on after Command Code approves the CLI.
-fn landed(auth_url: &str, state: &str, extra: &str) -> String {
-    let callback = query_param(auth_url, "callback").expect("callback");
-    format!("{callback}?state={state}&{extra}")
 }
 
 fn local_provider(ttl: Duration) -> (CommandcodeProvider, PathBuf) {
@@ -164,6 +138,7 @@ async fn local_sign_in_opens_the_url_and_takes_the_posted_form_callback() {
     );
     let loginer = provider.login().unwrap();
     assert!(loginer.opens_browser());
+    assert!(!loginer.signs_in_remotely());
 
     let (attempt, auth_url) = start_local(&provider, &dir).await;
     assert_eq!(attempt.flow, LoginFlow::Popup);
@@ -427,71 +402,6 @@ async fn a_callback_without_a_command_code_key_or_user_is_rejected_without_echoi
     assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
     assert!(wait_done(&provider, &attempt.id).await.is_some());
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn remote_sign_in_uses_the_cli_url_and_a_pasted_callback_becomes_a_credential() {
-    let provider = provider();
-    let (attempt, auth_url) = start_remote(&provider).await;
-    assert!(
-        auth_url.starts_with("https://commandcode.test/studio/auth/cli?"),
-        "{auth_url}"
-    );
-    let state = query_param(&auth_url, "state").unwrap();
-    provider
-        .complete(
-            &attempt.id,
-            &landed(
-                &auth_url,
-                &state,
-                &format!("apiKey={KEY}&userId=u_42&userName=badry&keyName=onebridge"),
-            ),
-        )
-        .await
-        .expect("complete");
-    let LoginState::Done(credential) = provider.poll(&attempt.id).await else {
-        panic!("expected Done");
-    };
-    assert_eq!(credential.identity, "u_42");
-    assert_eq!(credential.secret.expose(), KEY.as_bytes());
-}
-
-#[tokio::test]
-async fn the_same_callback_is_accepted_once() {
-    let provider = provider();
-    let (attempt, auth_url) = start_remote(&provider).await;
-    let state = query_param(&auth_url, "state").unwrap();
-    let address = landed(&auth_url, &state, &format!("apiKey={KEY}&userId=u_42"));
-    provider.complete(&attempt.id, &address).await.unwrap();
-    let replay = provider
-        .complete(&attempt.id, &address)
-        .await
-        .expect_err("replay");
-    assert_eq!(replay.code.as_deref(), Some("login_finished"));
-    assert_eq!(replay.upstream_status, Some(409));
-    assert!(!replay.message.contains(KEY));
-}
-
-#[tokio::test]
-async fn a_denied_sign_in_fails_the_attempt() {
-    let provider = provider();
-    let (attempt, auth_url) = start_remote(&provider).await;
-    let state = query_param(&auth_url, "state").unwrap();
-    provider
-        .complete(
-            &attempt.id,
-            &landed(
-                &auth_url,
-                &state,
-                "error=access_denied&error_description=User%20denied",
-            ),
-        )
-        .await
-        .unwrap();
-    let LoginState::Failed(error) = provider.poll(&attempt.id).await else {
-        panic!("expected Failed");
-    };
-    assert_eq!(error.code.as_deref(), Some("login_denied"));
 }
 
 fn uuid_like() -> String {
