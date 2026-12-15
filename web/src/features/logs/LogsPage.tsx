@@ -2,7 +2,6 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
   Calendar,
-  ChevronLeft,
   ChevronRight,
   Pause,
   Play,
@@ -602,14 +601,6 @@ export function LogsPage() {
                     : `Paused · Showing 1–${rows.length.toLocaleString("en")}${log.hasNextPage ? "+" : ""}`}
                 </span>
                 <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled
-                    aria-label="Newer requests"
-                    className="hidden size-8 place-items-center rounded-[10px] border border-line bg-panel text-fg-3 disabled:opacity-40 sm:grid"
-                  >
-                    <ChevronLeft size={15} />
-                  </button>
                   <button
                     type="button"
                     onClick={() => log.fetchNextPage()}
