@@ -1,4 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Account, Capabilities } from "../../lib/api";
@@ -642,6 +649,44 @@ describe("ConfirmDialog", () => {
   });
 });
 
+function renderAccountsPage({
+  initialEntry = "/accounts",
+  caps = CAPS,
+}: {
+  initialEntry?: string;
+  caps?: Capabilities;
+} = {}) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const rootRoute = createRootRoute();
+  const accountsRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/accounts",
+    validateSearch: (search: Record<string, unknown>) => search,
+    component: () => (
+      <ShellContext.Provider value={{ caps, stream: "live", openDrawer: () => {}, openCommand: () => {} }}>
+        <AccountsPage />
+      </ShellContext.Provider>
+    ),
+  });
+  const elsewhereRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/elsewhere",
+    component: () => <div>Elsewhere</div>,
+  });
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([accountsRoute, elsewhereRoute]),
+    history: createMemoryHistory({ initialEntries: [initialEntry] }),
+  });
+  render(
+    <QueryClientProvider client={qc}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+  return { qc, router };
+}
+
 describe("AccountsPage", () => {
   it("hides the mobile filter toggle when there are no accounts", async () => {
     vi.stubGlobal(
@@ -653,16 +698,7 @@ describe("AccountsPage", () => {
       }),
     );
 
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={qc}>
-        <ShellContext.Provider
-          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
-        >
-          <AccountsPage />
-        </ShellContext.Provider>
-      </QueryClientProvider>,
-    );
+    renderAccountsPage();
 
     await waitFor(() => expect(screen.getByText("No accounts yet")).toBeTruthy());
     expect(screen.queryByRole("button", { name: "Filter accounts" })).toBeNull();
@@ -683,16 +719,7 @@ describe("AccountsPage", () => {
       }),
     );
 
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={qc}>
-        <ShellContext.Provider
-          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
-        >
-          <AccountsPage />
-        </ShellContext.Provider>
-      </QueryClientProvider>,
-    );
+    renderAccountsPage();
 
     await waitFor(() => expect(screen.getByText("Alpha")).toBeTruthy());
     fireEvent.click(screen.getByLabelText("Select Alpha"));
@@ -753,21 +780,7 @@ describe("AccountsPage", () => {
       }),
     );
 
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={qc}>
-        <ShellContext.Provider
-          value={{
-            caps: { ...CAPS, host_name: "mac" },
-            stream: "live",
-            openDrawer: () => {},
-            openCommand: () => {},
-          }}
-        >
-          <AccountsPage />
-        </ShellContext.Provider>
-      </QueryClientProvider>,
-    );
+    renderAccountsPage({ caps: { ...CAPS, host_name: "mac" } });
 
     await waitFor(() => expect(screen.getByText("No accounts yet")).toBeTruthy());
     const openBtn = screen.getAllByRole("button", { name: "Add account" })[0];
@@ -802,18 +815,7 @@ describe("AccountsPage", () => {
       }),
     );
 
-    const qc = new QueryClient({
-      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-    });
-    render(
-      <QueryClientProvider client={qc}>
-        <ShellContext.Provider
-          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
-        >
-          <AccountsPage />
-        </ShellContext.Provider>
-      </QueryClientProvider>,
-    );
+    renderAccountsPage();
 
     await waitFor(() => expect(screen.getByText("PausedFC")).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "Resume" }));
@@ -852,16 +854,7 @@ describe("AccountsPage", () => {
       }),
     );
 
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={qc}>
-        <ShellContext.Provider
-          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
-        >
-          <AccountsPage />
-        </ShellContext.Provider>
-      </QueryClientProvider>,
-    );
+    renderAccountsPage();
 
     await waitFor(() => expect(screen.getByRole("button", { name: "Update key" })).toBeTruthy());
     expect(screen.queryByRole("button", { name: "Re-login" })).toBeNull();
@@ -887,18 +880,7 @@ describe("AccountsPage", () => {
       }),
     );
 
-    const qc = new QueryClient({
-      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-    });
-    render(
-      <QueryClientProvider client={qc}>
-        <ShellContext.Provider
-          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
-        >
-          <AccountsPage />
-        </ShellContext.Provider>
-      </QueryClientProvider>,
-    );
+    renderAccountsPage();
 
     await waitFor(() => expect(screen.getByLabelText("Select Alpha")).toBeTruthy());
     expect(screen.queryByText(/2 total · 1 ready/i)).toBeNull();
@@ -926,18 +908,7 @@ describe("AccountsPage", () => {
         return jsonReply(404);
       }),
     );
-    const qc = new QueryClient({
-      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-    });
-    render(
-      <QueryClientProvider client={qc}>
-        <ShellContext.Provider
-          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
-        >
-          <AccountsPage />
-        </ShellContext.Provider>
-      </QueryClientProvider>,
-    );
+    renderAccountsPage();
 
     await waitFor(() => expect(screen.getByLabelText("Select Account 01")).toBeTruthy());
     const selectAll = screen.getByLabelText("Select all 15 accounts in this view") as HTMLInputElement;
@@ -962,5 +933,65 @@ describe("AccountsPage", () => {
     // Filtering narrows select-all to the filtered set.
     fireEvent.change(screen.getByLabelText("Status"), { target: { value: "paused" } });
     await waitFor(() => expect(screen.getByLabelText("Select all 2 accounts in this view")).toBeTruthy());
+  });
+
+  it("keeps search, status and sort in the URL, clears search with a button, and survives reload and Back", async () => {
+    const list = [
+      makeAccount("b1", "Backup Alpha"),
+      { ...makeAccount("b2", "Backup Beta"), status: "paused" as const },
+      makeAccount("o1", "Other"),
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/accounts") return jsonReply(200, list);
+        if (path === "/api/admin/providers") return jsonReply(200, []);
+        return jsonReply(404);
+      }),
+    );
+
+    const { router } = renderAccountsPage();
+    await waitFor(() => expect(screen.getByText("Backup Alpha")).toBeTruthy());
+    const search = screen.getByLabelText("Search accounts") as HTMLInputElement;
+
+    fireEvent.change(search, { target: { value: "Backup" } });
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ q: "Backup" }));
+    expect(screen.getByRole("button", { name: "Clear search" })).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "paused" } });
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ q: "Backup", status: "paused" }),
+    );
+    fireEvent.change(screen.getByLabelText("Sort"), { target: { value: "name" } });
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({
+        q: "Backup",
+        status: "paused",
+        sort: "name",
+      }),
+    );
+
+    // Clear search keeps status and sort, and empties the field in one click.
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    await waitFor(() => expect(search.value).toBe(""));
+    await waitFor(() =>
+      expect(router.state.location.search).toMatchObject({ status: "paused", sort: "name" }),
+    );
+    expect(router.state.location.search.q).toBeUndefined();
+
+    // Reload: building the page from the current URL restores the filters.
+    const saved = `${router.state.location.pathname}${router.state.location.searchStr}`;
+    cleanup();
+    const reloaded = renderAccountsPage({ initialEntry: saved });
+    await waitFor(() => expect((screen.getByLabelText("Status") as HTMLSelectElement).value).toBe("paused"));
+    expect((screen.getByLabelText("Sort") as HTMLSelectElement).value).toBe("name");
+    expect(reloaded.router.state.location.search).toMatchObject({ status: "paused", sort: "name" });
+
+    // Back from another page restores the URL filters.
+    await reloaded.router.navigate({ to: "/elsewhere" as never });
+    await waitFor(() => expect(screen.getByText("Elsewhere")).toBeTruthy());
+    await reloaded.router.history.back();
+    await waitFor(() => expect((screen.getByLabelText("Status") as HTMLSelectElement).value).toBe("paused"));
+    expect((screen.getByLabelText("Sort") as HTMLSelectElement).value).toBe("name");
   });
 });
