@@ -911,4 +911,56 @@ describe("AccountsPage", () => {
 
     await waitFor(() => expect(priorityPatch).toEqual({ priority: 5 }));
   });
+
+  it("selects every account in the current filter across pages with a tri-state checkbox", async () => {
+    const list = Array.from({ length: 15 }, (_, i) =>
+      makeAccount(`a${i + 1}`, `Account ${String(i + 1).padStart(2, "0")}`),
+    );
+    list[13] = { ...(list[13] as Account), status: "paused" };
+    list[14] = { ...(list[14] as Account), status: "paused" };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string) => {
+        if (path === "/api/admin/accounts") return jsonReply(200, list);
+        if (path === "/api/admin/providers") return jsonReply(200, []);
+        return jsonReply(404);
+      }),
+    );
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <AccountsPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByLabelText("Select Account 01")).toBeTruthy());
+    const selectAll = screen.getByLabelText("Select all 15 accounts in this view") as HTMLInputElement;
+    expect(selectAll.indeterminate).toBe(false);
+
+    // Partial selection makes the select-all checkbox indeterminate.
+    fireEvent.click(screen.getByLabelText("Select Account 01"));
+    expect(selectAll.indeterminate).toBe(true);
+    expect(selectAll.checked).toBe(false);
+
+    // Select all covers the current filter across pages, not just the visible page.
+    fireEvent.click(selectAll);
+    expect(screen.getByText("15 of 15 selected")).toBeTruthy();
+    expect(screen.getByText("15 selected")).toBeTruthy();
+    expect(selectAll.checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    expect((screen.getByLabelText("Select Account 13") as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(selectAll);
+    expect(screen.queryByText("15 of 15 selected")).toBeNull();
+    expect(screen.queryByText("15 selected")).toBeNull();
+
+    // Filtering narrows select-all to the filtered set.
+    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "paused" } });
+    await waitFor(() => expect(screen.getByLabelText("Select all 2 accounts in this view")).toBeTruthy());
+  });
 });

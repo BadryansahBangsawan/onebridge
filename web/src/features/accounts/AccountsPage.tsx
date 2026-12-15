@@ -112,6 +112,8 @@ export function AccountsPage() {
   const filtered = filterAccounts(all, view);
   const current = paginate(filtered, page, ACCOUNTS_PAGE_SIZE);
   const tabs = providerCounts(all);
+  const selectedInView = filtered.filter((a) => selected.has(a.id));
+  const allSelected = filtered.length > 0 && selectedInView.length === filtered.length;
 
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ["accounts"] });
@@ -230,6 +232,10 @@ export function AccountsPage() {
       else copy.delete(id);
       return copy;
     });
+  }
+
+  function toggleAll() {
+    setSelected(allSelected ? new Set() : new Set(filtered.map((a) => a.id)));
   }
 
   function openAdd(provider?: string) {
@@ -481,44 +487,65 @@ export function AccountsPage() {
               </Empty>
             </section>
           ) : (
-            <>
-              <div className={selected.size > 0 ? "pb-52 sm:pb-28" : undefined}>
-                <Stagger className="grid grid-cols-1 min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                  {current.items.map((a) => (
-                    <StaggerItem key={a.id}>
-                      <AccountCard
-                        account={a}
-                        providerKind={kindFor(a.provider)}
-                        providerProfile={profileFor(a.provider)}
-                        now={now}
-                        selected={selected.has(a.id)}
-                        onSelect={(next) => toggle(a.id, next)}
-                        onManage={() => setManagingId(a.id)}
-                        onRelogin={() => openRelogin(a)}
-                        onResume={() => resumeAccount.mutate(a.id)}
-                        resuming={resumingId === a.id}
-                        onToggleAutoAd={
-                          a.provider === "freepi"
-                            ? (next) => toggleAutoAd.mutate({ id: a.id, next })
-                            : undefined
-                        }
-                        togglingAutoAd={togglingAutoAdId === a.id}
-                        autoAdError={autoAdErrors[a.id] ?? null}
-                      />
-                    </StaggerItem>
-                  ))}
-                </Stagger>
-                <div className="mt-5">
-                  <Pager
-                    page={current.page}
-                    pages={current.pages}
-                    total={current.total}
-                    pageSize={ACCOUNTS_PAGE_SIZE}
-                    onPage={setPage}
+            <div className={selected.size > 0 ? "pb-52 sm:pb-28" : undefined}>
+              <div className="mb-2 flex items-center px-1">
+                <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-[13px] text-fg-2 sm:min-h-0">
+                  <input
+                    type="checkbox"
+                    checked={allSelected}
+                    ref={(el) => {
+                      if (el) el.indeterminate = selectedInView.length > 0 && !allSelected;
+                    }}
+                    onChange={toggleAll}
+                    aria-label={`Select all ${filtered.length} accounts in this view`}
+                    className="size-4 cursor-pointer accent-lime"
                   />
-                </div>
+                  {selectedInView.length > 0 ? (
+                    <span className="font-semibold text-fg num">
+                      {selectedInView.length} of {filtered.length} selected
+                    </span>
+                  ) : (
+                    <span className="num">
+                      {filtered.length} {filtered.length === 1 ? "account" : "accounts"}
+                    </span>
+                  )}
+                </label>
               </div>
-            </>
+              <Stagger className="grid grid-cols-1 min-w-0 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                {current.items.map((a) => (
+                  <StaggerItem key={a.id}>
+                    <AccountCard
+                      account={a}
+                      providerKind={kindFor(a.provider)}
+                      providerProfile={profileFor(a.provider)}
+                      now={now}
+                      selected={selected.has(a.id)}
+                      onSelect={(next) => toggle(a.id, next)}
+                      onManage={() => setManagingId(a.id)}
+                      onRelogin={() => openRelogin(a)}
+                      onResume={() => resumeAccount.mutate(a.id)}
+                      resuming={resumingId === a.id}
+                      onToggleAutoAd={
+                        a.provider === "freepi"
+                          ? (next) => toggleAutoAd.mutate({ id: a.id, next })
+                          : undefined
+                      }
+                      togglingAutoAd={togglingAutoAdId === a.id}
+                      autoAdError={autoAdErrors[a.id] ?? null}
+                    />
+                  </StaggerItem>
+                ))}
+              </Stagger>
+              <div className="mt-5">
+                <Pager
+                  page={current.page}
+                  pages={current.pages}
+                  total={current.total}
+                  pageSize={ACCOUNTS_PAGE_SIZE}
+                  onPage={setPage}
+                />
+              </div>
+            </div>
           )}
 
           <AnimatePresence>
