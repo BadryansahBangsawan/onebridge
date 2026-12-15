@@ -277,6 +277,62 @@ describe("ProviderSettingsDialog", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
 
+  it("closes at once when clean, through Cancel, Close, Escape and backdrop", async () => {
+    for (const how of ["Cancel", "Close", "Escape", "backdrop"] as const) {
+      const onClose = vi.fn();
+      const { container } = renderDialog(makeProvider({ id: "gemini", display: "Gemini" }), onClose);
+      const dialogEl = container.querySelector("dialog") as HTMLDialogElement;
+      if (how === "Escape") {
+        fireEvent(dialogEl, new Event("cancel", { bubbles: true, cancelable: true }));
+      } else if (how === "backdrop") {
+        fireEvent.click(dialogEl);
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: how }));
+      }
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("heading", { name: "Discard changes?" })).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("asks to discard changes on Cancel, Close, Escape and backdrop when dirty", async () => {
+    for (const how of ["Cancel", "Close", "Escape", "backdrop"] as const) {
+      const onClose = vi.fn();
+      const { container } = renderDialog(makeProvider({ id: "gemini", display: "Gemini" }), onClose);
+      const dialogEl = container.querySelector("dialog") as HTMLDialogElement;
+      fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Gemini Edited" } });
+      if (how === "Escape") {
+        fireEvent(dialogEl, new Event("cancel", { bubbles: true, cancelable: true }));
+      } else if (how === "backdrop") {
+        fireEvent.click(dialogEl);
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: how }));
+      }
+      expect(await screen.findByRole("heading", { name: "Discard changes?" })).toBeTruthy();
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Cancel / keep editing keeps the open form and its typed value.
+      const cancelButtons = screen.getAllByRole("button", { name: "Cancel" });
+      fireEvent.click(cancelButtons[cancelButtons.length - 1] as HTMLButtonElement);
+      await waitFor(() => expect(screen.queryByRole("heading", { name: "Discard changes?" })).toBeNull());
+      expect((screen.getByLabelText("Display name") as HTMLInputElement).value).toBe("Gemini Edited");
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Confirm Discard closes the dialog.
+      if (how === "Escape") {
+        fireEvent(dialogEl, new Event("cancel", { bubbles: true, cancelable: true }));
+      } else if (how === "backdrop") {
+        fireEvent.click(dialogEl);
+      } else {
+        fireEvent.click(screen.getByRole("button", { name: how }));
+      }
+      expect(await screen.findByRole("heading", { name: "Discard changes?" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+      cleanup();
+    }
+  });
+
   it("asks to discard changes on close when dirty, and keeps edits if user cancels discard", async () => {
     const onClose = vi.fn();
     renderDialog(makeProvider({ id: "gemini", display: "Gemini" }), onClose);
