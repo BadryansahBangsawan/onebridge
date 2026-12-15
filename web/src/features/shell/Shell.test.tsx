@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Capabilities, Peer } from "../../lib/api";
+import type { StreamStatus } from "../../lib/stream";
 import { PageHeader } from "../../ui/PageHeader";
 import { CommandPalette } from "./CommandPalette";
 import { PeerDownBanner } from "./PeerDownBanner";
@@ -476,6 +477,51 @@ describe("phone touch targets", () => {
     const logsLink = container.querySelector('a[href="/logs"]') as HTMLElement;
     expect(logsLink.className).toContain("h-11");
     expect(logsLink.className).toContain("lg:h-[38px]");
+  });
+});
+
+describe("stream status", () => {
+  function renderSidebar(stream: StreamStatus, collapsed = false) {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonReply([]));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{
+            caps: LOCAL_CAPS,
+            localCaps: LOCAL_CAPS,
+            stream,
+            openDrawer: () => {},
+            openCommand: () => {},
+          }}
+        >
+          <Sidebar collapsed={collapsed} pathname="/" />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+  }
+
+  it("exposes streamLabel as a status and shows visible text while reconnecting or offline", () => {
+    renderSidebar("down");
+    let status = screen.getByRole("status");
+    expect(status.textContent).toBe("Offline");
+    expect(status.className).not.toContain("sr-only");
+    cleanup();
+
+    renderSidebar("reconnecting");
+    status = screen.getByRole("status");
+    expect(status.textContent).toBe("Reconnecting");
+    expect(status.className).not.toContain("sr-only");
+    cleanup();
+
+    renderSidebar("live");
+    status = screen.getByRole("status");
+    expect(status.textContent).toBe("Live");
+    expect(status.className).toContain("sr-only");
+    cleanup();
+
+    renderSidebar("down", true);
+    expect(screen.getByRole("status").textContent).toBe("Offline");
   });
 });
 

@@ -106,6 +106,8 @@ function Pulse({ rpm }: { rpm: number }) {
   const overview = useQuery(overviewQuery);
   const ttft = overview.data?.today.ttft_p50_ms;
   const spark = sparkValues(overview.data);
+  const streamVisible = stream === "reconnecting" || stream === "down";
+  const streamTone = stream === "down" ? "bg-bad/12 text-bad" : "bg-warn/12 text-warn";
 
   return (
     <div className="flex flex-col gap-2.5 rounded-[18px] border border-line bg-panel p-3.5 shadow-[inset_0_1px_0_rgb(255_255_255/0.03)]">
@@ -123,6 +125,16 @@ function Pulse({ rpm }: { rpm: number }) {
           {ttft == null ? "—" : `p50 ${formatMs(ttft)}`}
         </span>
       </div>
+      <p
+        role="status"
+        className={
+          streamVisible
+            ? `inline-flex w-fit items-center self-start rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${streamTone}`
+            : "sr-only"
+        }
+      >
+        {streamLabel(stream)}
+      </p>
       <div className="h-[28px]" aria-hidden>
         {spark.length > 1 ? (
           <Sparkline values={spark} width={180} height={28} className="w-full" />
@@ -531,12 +543,17 @@ export function Sidebar({
   onClose?: () => void;
   onNavigate?: () => void;
 }) {
-  const { caps, host } = useShell();
+  const { caps, host, stream } = useShell();
   const { rpm } = useLiveRpm();
   const system = useQuery(systemQuery);
 
   return (
     <div className={`flex h-full flex-col justify-between gap-5 py-5 ${collapsed ? "px-3" : "px-3.5"}`}>
+      {collapsed && (
+        <span role="status" className="sr-only">
+          {streamLabel(stream)}
+        </span>
+      )}
       <div className="flex flex-col gap-5">
         <div className={`flex items-center ${collapsed ? "flex-col gap-3" : "justify-between px-1.5"}`}>
           <Link
