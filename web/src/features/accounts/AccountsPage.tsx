@@ -342,13 +342,7 @@ export function AccountsPage() {
   const bulkDeleteLabel =
     selectedInView.length === 1 ? "Delete 1 account" : `Delete ${selectedInView.length} accounts`;
 
-  function runBulk(
-    action: "paused" | "active" | "probe" | "up" | "down" | "delete" | { kind: "priority"; value: number },
-  ) {
-    const ids = selectedInView.map((a) => a.id);
-    if (ids.length === 0) return Promise.resolve();
-    return bulk.mutateAsync({ action, ids });
-  }
+  const bulkIds = selectedInView.map((a) => a.id);
 
   const providerOptions = [
     { value: "", label: "All", badge: all.length },
@@ -681,7 +675,7 @@ export function AccountsPage() {
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => void runBulk("probe")}
+                    onClick={() => bulk.mutate({ action: "probe", ids: bulkIds })}
                     disabled={bulk.isPending}
                   >
                     <Activity size={13} />
@@ -690,7 +684,7 @@ export function AccountsPage() {
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => void runBulk("paused")}
+                    onClick={() => bulk.mutate({ action: "paused", ids: bulkIds })}
                     disabled={bulk.isPending}
                   >
                     <Pause size={13} />
@@ -700,7 +694,7 @@ export function AccountsPage() {
                     <Button
                       size="sm"
                       variant="ghost"
-                      onClick={() => void runBulk("active")}
+                      onClick={() => bulk.mutate({ action: "active", ids: bulkIds })}
                       disabled={bulk.isPending}
                     >
                       <Play size={13} />
@@ -744,7 +738,7 @@ export function AccountsPage() {
                     <Button
                       size="sm"
                       variant="secondary"
-                      onClick={() => void runBulk("up")}
+                      onClick={() => bulk.mutate({ action: "up", ids: bulkIds })}
                       disabled={bulk.isPending}
                     >
                       <ArrowUp size={13} />
@@ -753,7 +747,7 @@ export function AccountsPage() {
                     <Button
                       size="sm"
                       variant="secondary"
-                      onClick={() => void runBulk("down")}
+                      onClick={() => bulk.mutate({ action: "down", ids: bulkIds })}
                       disabled={bulk.isPending}
                     >
                       <ArrowDown size={13} />
@@ -778,7 +772,7 @@ export function AccountsPage() {
                         disabled={bulk.isPending}
                         onClick={() => {
                           const n = Math.max(0, Math.trunc(Number(bulkPriority) || 0));
-                          void runBulk({ kind: "priority", value: n });
+                          bulk.mutate({ action: { kind: "priority", value: n }, ids: bulkIds });
                         }}
                       >
                         Apply
@@ -844,7 +838,7 @@ export function AccountsPage() {
             right away? This can't be undone.
           </>
         }
-        onConfirm={() => runBulk("delete")}
+        onConfirm={() => bulk.mutateAsync({ action: "delete", ids: bulkIds })}
       />
     </Page>
   );

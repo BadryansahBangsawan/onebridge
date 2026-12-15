@@ -1126,6 +1126,22 @@ describe("AccountsPage", () => {
     expect(screen.getByText("1 selected")).toBeTruthy();
   });
 
+  it("reports a failed bulk action in the bar and leaves no unhandled rejection", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/api/admin/accounts") return jsonReply(200, [makeAccount("a1", "Alpha")]);
+        if (path === "/api/admin/providers") return jsonReply(200, []);
+        if (init?.method === "PATCH") return jsonReply(500);
+        return jsonReply(404);
+      }),
+    );
+    renderAccountsPage();
+    fireEvent.click(await screen.findByLabelText("Select Alpha"));
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    expect(await screen.findByText("1 of 1 accounts could not be updated.")).toBeTruthy();
+  });
+
   it("names a one-account bulk delete in the singular", async () => {
     vi.stubGlobal(
       "fetch",
