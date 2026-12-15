@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AutoProfile, BenchRun, Model, Provider } from "../../lib/api";
 import { AliasesPanel } from "./AliasesPanel";
@@ -147,6 +147,50 @@ describe("Models sub-tabs", () => {
 
     expect(await screen.findByText("gpt-4o-mini")).toBeTruthy();
     expect(await screen.findByLabelText("Fake OpenAI")).toBeTruthy();
+  });
+
+  it("marks aliases whose model or provider target is missing from the catalog", async () => {
+    const aliases = [
+      { id: "a1", kind: "model", provider: null, from: "gpt-test", to: "acme/alpha-chat", source: "user" },
+      {
+        id: "a2",
+        kind: "model",
+        provider: null,
+        from: "ok-alias",
+        to: "fake-openai/gpt-4o-mini",
+        source: "user",
+      },
+      { id: "a3", kind: "model", provider: null, from: "to-combo", to: "combo:fast", source: "user" },
+      { id: "a4", kind: "model", provider: null, from: "to-auto", to: "auto/coding", source: "user" },
+      { id: "a5", kind: "prefix", provider: null, from: "old", to: "ghost", source: "user" },
+      { id: "a6", kind: "prefix", provider: null, from: "fpi", to: "fake-openai", source: "user" },
+    ];
+    const combos = [{ name: "fast", mode: "fallback", stickiness: 0, steps: [], updated_at_ms: 1 }];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
+      if (url.includes("/api/admin/aliases")) return json(aliases);
+      if (url.includes("/api/admin/auto-profiles")) return json(AUTO);
+      if (url.includes("/api/admin/providers")) return json(PROVIDERS);
+      if (url.includes("/api/admin/models")) return json(MODELS);
+      if (url.includes("/api/admin/combos")) return json(combos);
+      return json([]);
+    });
+
+    wrap(<AliasesPanel />);
+    const missing = (await screen.findByText("acme/alpha-chat")).closest("li") as HTMLElement;
+    await waitFor(() => expect(within(missing).getByText("GONE")).toBeTruthy());
+    const ok = screen.getByText("fake-openai/gpt-4o-mini").closest("li") as HTMLElement;
+    expect(within(ok).queryByText("GONE")).toBeNull();
+    const toCombo = screen.getByText("combo:fast").closest("li") as HTMLElement;
+    expect(within(toCombo).queryByText("GONE")).toBeNull();
+    const toAuto = screen.getByText("auto/coding").closest("li") as HTMLElement;
+    expect(within(toAuto).queryByText("GONE")).toBeNull();
+    const ghost = screen.getByText("ghost").closest("li") as HTMLElement;
+    expect(within(ghost).getByText("GONE")).toBeTruthy();
+    const providerOk = screen.getByText("fake-openai").closest("li") as HTMLElement;
+    expect(within(providerOk).queryByText("GONE")).toBeNull();
   });
 
   it("refuses an alias that points to itself in the add dialog without posting", async () => {

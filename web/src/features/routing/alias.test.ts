@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { Alias, AliasKind } from "../../lib/api";
-import { aliasBody, aliasErrors, canDeleteAlias, EMPTY_ALIAS } from "./alias";
+import type { Alias, AliasKind, AutoProfile, Combo, Model, Provider } from "../../lib/api";
+import { aliasBody, aliasErrors, aliasTargetGone, canDeleteAlias, EMPTY_ALIAS } from "./alias";
 
 describe("aliasErrors", () => {
   it("requires both ids", () => {
@@ -93,5 +93,75 @@ describe("aliases", () => {
   it("only user aliases are deletable", () => {
     expect(canDeleteAlias(alias("user"))).toBe(true);
     expect(canDeleteAlias(alias("seed"))).toBe(false);
+  });
+});
+
+describe("aliasTargetGone", () => {
+  const model = (id: string, patch: Partial<Model> = {}): Model =>
+    ({
+      id,
+      provider: id.split("/")[0] ?? "p",
+      upstream_id: id.split("/")[1] ?? id,
+      status: "ok",
+      new: false,
+      gone: false,
+      removed: false,
+      last_seen_ms: 1,
+      ...patch,
+    }) as Model;
+  const provider = (id: string): Provider => ({ id }) as Provider;
+  const combo = (name: string): Combo => ({
+    name,
+    mode: "fallback",
+    stickiness: 0,
+    steps: [],
+    updated_at_ms: 1,
+  });
+  const auto = (name: string): AutoProfile => ({ name }) as AutoProfile;
+  const alias = (kind: AliasKind, from: string, to: string, patch: Partial<Alias> = {}): Alias => ({
+    id: `${from}-${to}`,
+    kind,
+    provider: null,
+    from,
+    to,
+    source: "user",
+    ...patch,
+  });
+  const catalog = {
+    models: [
+      model("acme/alpha-chat"),
+      model("acme/removed", { removed: true }),
+      model("acme/gone", { gone: true }),
+    ],
+    providers: [provider("acme")],
+    combos: [combo("fast")],
+    autoProfiles: [auto("auto/coding")],
+    aliases: [alias("model", "alias-step", "acme/alpha-chat")],
+  };
+
+  it("marks a model target that is not in the catalog", () => {
+    expect(aliasTargetGone(alias("model", "old", "acme/alpha-chat"), catalog)).toBe(false);
+    expect(aliasTargetGone(alias("model", "old", "acme/missing"), catalog)).toBe(true);
+    expect(aliasTargetGone(alias("model", "old", "acme/removed"), catalog)).toBe(true);
+    expect(aliasTargetGone(alias("model", "old", "acme/gone"), catalog)).toBe(true);
+  });
+
+  it("qualifies a model alias target with its provider field", () => {
+    const withProvider = alias("model", "gemini-auto", "gemini-adapts-to-your-needs", { provider: "gemini" });
+    expect(
+      aliasTargetGone(withProvider, { ...catalog, models: [model("gemini/gemini-adapts-to-your-needs")] }),
+    ).toBe(false);
+    expect(aliasTargetGone(withProvider, catalog)).toBe(true);
+  });
+
+  it("marks a prefix target provider that is not in the catalog", () => {
+    expect(aliasTargetGone(alias("prefix", "old/", "acme"), catalog)).toBe(false);
+    expect(aliasTargetGone(alias("prefix", "old/", "ghost"), catalog)).toBe(true);
+  });
+
+  it("does not mark a target that is a combo, an auto profile, or another alias", () => {
+    expect(aliasTargetGone(alias("model", "old", "combo:fast"), catalog)).toBe(false);
+    expect(aliasTargetGone(alias("model", "old", "auto/coding"), catalog)).toBe(false);
+    expect(aliasTargetGone(alias("model", "old", "alias-step"), catalog)).toBe(false);
   });
 });

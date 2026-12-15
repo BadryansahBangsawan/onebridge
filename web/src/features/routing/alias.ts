@@ -1,4 +1,4 @@
-import type { Alias, AliasKind, NewAlias } from "../../lib/api";
+import type { Alias, AliasKind, AutoProfile, Combo, Model, NewAlias, Provider } from "../../lib/api";
 
 export interface AliasDraft {
   kind: AliasKind;
@@ -71,4 +71,38 @@ export function canDeleteAlias(a: Alias): boolean {
 
 export function aliasRoute(a: Alias): string {
   return `${a.from} → ${a.to}`;
+}
+
+export interface AliasCatalog {
+  models: Pick<Model, "id" | "removed" | "gone">[];
+  providers: Pick<Provider, "id">[];
+  combos: Pick<Combo, "name">[];
+  autoProfiles: Pick<AutoProfile, "name">[];
+  aliases: Alias[];
+}
+
+/** Whether the alias target no longer resolves against the host catalog. */
+export function aliasTargetGone(a: Alias, catalog: AliasCatalog): boolean {
+  const to = a.to.trim();
+  const target = a.kind === "model" ? aliasTarget("model", to, a.provider) : to;
+  const special = (value: string) => {
+    if (catalog.aliases.some((other) => other.id !== a.id && other.from.trim() === value)) return true;
+    if (value.startsWith("combo:") && catalog.combos.some((c) => `combo:${c.name}` === value)) return true;
+    return catalog.autoProfiles.some((p) => p.name === value);
+  };
+  if (special(target) || (target !== to && special(to))) return false;
+  if (a.kind === "prefix") {
+    return !catalog.providers.some((p) => p.id === to);
+  }
+  const [head, ...rest] = target.split("/");
+  if (head && rest.length > 0) {
+    const mapped = catalog.aliases.find((other) => other.kind === "prefix" && other.from.trim() === head);
+    if (mapped) {
+      const provider = mapped.to.trim();
+      if (special(provider)) return false;
+      const resolved = `${provider}/${rest.join("/")}`;
+      return !catalog.models.some((m) => m.id === resolved && !m.removed && !m.gone);
+    }
+  }
+  return !catalog.models.some((m) => m.id === target && !m.removed && !m.gone);
 }

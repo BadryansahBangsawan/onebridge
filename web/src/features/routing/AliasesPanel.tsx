@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Route, Search, Trash2 } from "lucide-react";
 import { type FormEvent, useState } from "react";
 import { type Alias, type AliasKind, ApiError, api, type NewAlias, type Provider } from "../../lib/api";
-import { aliasesQuery, providersQuery } from "../../lib/queries";
+import { aliasesQuery, autoProfilesQuery, combosQuery, modelsQuery, providersQuery } from "../../lib/queries";
 import { useOnce } from "../../lib/useOnce";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
@@ -10,11 +10,14 @@ import { Dialog } from "../../ui/Dialog";
 import { Field, Select, TextInput } from "../../ui/Fields";
 import { Pill } from "../../ui/Pill";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
-import { aliasBody, aliasErrors, canDeleteAlias, EMPTY_ALIAS } from "./alias";
+import { aliasBody, aliasErrors, aliasTargetGone, canDeleteAlias, EMPTY_ALIAS } from "./alias";
 
 export function AliasesPanel() {
   const aliases = useQuery(aliasesQuery);
   const providers = useQuery(providersQuery);
+  const models = useQuery(modelsQuery);
+  const combos = useQuery(combosQuery);
+  const autoProfiles = useQuery(autoProfilesQuery);
   const qc = useQueryClient();
   const [adding, setAdding] = useState(false);
   const [deleting, setDeleting] = useState<Alias | null>(null);
@@ -26,6 +29,18 @@ export function AliasesPanel() {
   });
 
   const all = aliases.data ?? [];
+  const catalogReady =
+    models.data !== undefined &&
+    providers.data !== undefined &&
+    combos.data !== undefined &&
+    autoProfiles.data !== undefined;
+  const catalog = {
+    models: models.data ?? [],
+    providers: providers.data ?? [],
+    combos: combos.data ?? [],
+    autoProfiles: autoProfiles.data ?? [],
+    aliases: all,
+  };
   const needle = search.trim().toLowerCase();
   const filtered = needle
     ? all.filter(
@@ -120,47 +135,63 @@ export function AliasesPanel() {
             <span className="sr-only">Actions</span>
           </div>
           <ul>
-            {filtered.map((a) => (
-              <li
-                key={a.id}
-                className="flex flex-wrap items-center gap-3 border-b border-line/70 px-5 py-3 last:border-b-0 md:grid md:grid-cols-[minmax(0,1fr)_96px_120px_76px_44px]"
-              >
-                <p className="flex min-w-0 flex-[1_0_100%] items-baseline gap-2 md:flex-none">
-                  <span className="truncate font-mono text-[13px] text-fg-2 num" title={a.from}>
-                    {a.from}
-                  </span>
-                  <span aria-hidden className="text-fg-4">
-                    →
-                  </span>
-                  <span className="truncate font-mono text-[13px] font-semibold text-fg num" title={a.to}>
-                    {a.to}
-                  </span>
-                </p>
-                <Pill tone="neutral" dot={false}>
-                  {a.kind === "model" ? "Model" : "Prefix"}
-                </Pill>
-                <span className="font-mono text-xs text-fg-3 num">{a.provider ?? "—"}</span>
-                <Pill tone={a.source === "seed" ? "neutral" : "ok"} dot={false}>
-                  {a.source === "seed" ? "Seed" : "User"}
-                </Pill>
-                <div className="ml-auto md:ml-0 md:text-right">
-                  {canDeleteAlias(a) ? (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      aria-label={`Delete alias ${a.from}`}
-                      onClick={() => setDeleting(a)}
-                    >
-                      <Trash2 size={14} />
-                    </Button>
-                  ) : (
-                    <span className="text-[11px] text-fg-3" title="Seed aliases ship with OneBridge">
-                      fixed
+            {filtered.map((a) => {
+              const gone = catalogReady && aliasTargetGone(a, catalog);
+              return (
+                <li
+                  key={a.id}
+                  className="flex flex-wrap items-center gap-3 border-b border-line/70 px-5 py-3 last:border-b-0 md:grid md:grid-cols-[minmax(0,1fr)_96px_120px_76px_44px]"
+                >
+                  <p className="flex min-w-0 flex-[1_0_100%] items-baseline gap-2 md:flex-none">
+                    <span className="truncate font-mono text-[13px] text-fg-2 num" title={a.from}>
+                      {a.from}
                     </span>
-                  )}
-                </div>
-              </li>
-            ))}
+                    <span aria-hidden className="text-fg-4">
+                      →
+                    </span>
+                    <span
+                      className={`truncate font-mono text-[13px] font-semibold num ${
+                        gone ? "text-bad line-through" : "text-fg"
+                      }`}
+                      title={gone ? "This target is not in the catalog" : a.to}
+                    >
+                      {a.to}
+                    </span>
+                    {gone && (
+                      <span
+                        className="shrink-0 rounded border border-bad/40 bg-bad/20 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-bad uppercase"
+                        title="This target is not in the catalog"
+                      >
+                        GONE
+                      </span>
+                    )}
+                  </p>
+                  <Pill tone="neutral" dot={false}>
+                    {a.kind === "model" ? "Model" : "Prefix"}
+                  </Pill>
+                  <span className="font-mono text-xs text-fg-3 num">{a.provider ?? "—"}</span>
+                  <Pill tone={a.source === "seed" ? "neutral" : "ok"} dot={false}>
+                    {a.source === "seed" ? "Seed" : "User"}
+                  </Pill>
+                  <div className="ml-auto md:ml-0 md:text-right">
+                    {canDeleteAlias(a) ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`Delete alias ${a.from}`}
+                        onClick={() => setDeleting(a)}
+                      >
+                        <Trash2 size={14} />
+                      </Button>
+                    ) : (
+                      <span className="text-[11px] text-fg-3" title="Seed aliases ship with OneBridge">
+                        fixed
+                      </span>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}
