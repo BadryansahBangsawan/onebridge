@@ -4,7 +4,7 @@ import { type DragEvent, type FormEvent, useState } from "react";
 import { ApiError, api, type ComboMode, type Model } from "../../lib/api";
 import { formatMs, kindLabel } from "../../lib/entities";
 import { formatClock, formatPercent } from "../../lib/observe";
-import { systemPromptsQuery, usageQuery } from "../../lib/queries";
+import { combosQuery, systemPromptsQuery, usageQuery } from "../../lib/queries";
 import { useOnce } from "../../lib/useOnce";
 import { useProviderProfiles } from "../../lib/useProviderProfile";
 import { Button } from "../../ui/Button";
@@ -32,6 +32,7 @@ export function ComboEditorForm({
   initial,
   models,
   supportsStepOver,
+  existingNames = [],
   onSaved,
   onCancel,
   onDelete,
@@ -42,6 +43,7 @@ export function ComboEditorForm({
   initial: ComboV3 | null;
   models: Model[];
   supportsStepOver: boolean;
+  existingNames?: string[];
   onSaved: (savedName: string) => void;
   onCancel: () => void;
   onDelete?: (combo: ComboV3) => void;
@@ -63,6 +65,7 @@ export function ComboEditorForm({
   );
   const [pick, setPick] = useState("");
   const [pickerOpen, setPickerOpen] = useState(initial === null);
+  const [freshError, setFreshError] = useState<string | null>(null);
   const [force, setForce] = useState(false);
   const [touched, setTouched] = useState(false);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
@@ -72,7 +75,7 @@ export function ComboEditorForm({
   const modelsById = new Map(models.map((m) => [m.id, m]));
   const usageByModel = new Map((usage.data?.by_model ?? []).map((u) => [u.model, u]));
   const missing = missingFromCatalog(steps, known);
-  const nameError = comboNameError(name);
+  const nameError = comboNameError(name, initial ? [] : existingNames) ?? freshError;
   const showStepOver = initial ? initial.step_over !== undefined : supportsStepOver;
 
   const save = useMutation({
@@ -89,7 +92,21 @@ export function ComboEditorForm({
       onSaved(saved?.name || name.trim());
     },
   });
-  const send = useOnce(() => save.mutateAsync());
+  const send = useOnce(async () => {
+    if (!initial) {
+      try {
+        const latest = ((await qc.fetchQuery({ ...combosQuery, staleTime: 0 })) ?? []) as ComboV3[];
+        if (latest.some((c) => c.name === name.trim())) {
+          setFreshError(comboNameError(name, [name.trim()]));
+          return;
+        }
+      } catch (error) {
+        setFreshError(`Couldn't check existing combos. ${errorText(error)}`);
+        return;
+      }
+    }
+    await save.mutateAsync();
+  });
 
   const testCombo = useMutation({
     mutationFn: () => api.models.test(`combo:${initial?.name ?? name.trim()}`),
@@ -185,7 +202,10 @@ export function ComboEditorForm({
               described={described}
               invalid={invalid}
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                setName(e.target.value);
+                setFreshError(null);
+              }}
               onBlur={() => setTouched(true)}
               placeholder="coding-free"
               autoComplete="off"
@@ -518,6 +538,7 @@ export function InlineComboEditor(props: {
   initial: ComboV3 | null;
   models: Model[];
   supportsStepOver: boolean;
+  existingNames?: string[];
   onSaved: (savedName: string) => void;
   onCancel: () => void;
   onDelete?: (combo: ComboV3) => void;

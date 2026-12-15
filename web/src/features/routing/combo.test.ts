@@ -19,6 +19,11 @@ describe("comboNameError", () => {
     expect(comboNameError("a".repeat(48))).toBeNull();
   });
 
+  it("refuses a name another combo already uses", () => {
+    expect(comboNameError("fast", ["fast"])).toBe('A combo named "fast" already exists.');
+    expect(comboNameError("fast", ["other"])).toBeNull();
+  });
+
   it("rejects names the server would refuse", () => {
     expect(comboNameError("")).not.toBeNull();
     expect(comboNameError("-fast")).not.toBeNull();

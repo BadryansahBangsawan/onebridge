@@ -270,6 +270,82 @@ describe("RoutingPage", () => {
     await waitFor(() => expect(screen.getByText(/isn't exposed on this host version yet/i)).toBeTruthy());
   });
 
+  it("refuses a New combo name that already exists without sending a PUT", async () => {
+    let putCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        if (input === "/api/admin/combos") {
+          return jsonReply(200, [
+            {
+              name: "fast",
+              mode: "fallback",
+              stickiness: 0,
+              steps: [{ model: "acme/alpha-chat", gone: false }],
+              updated_at_ms: 1,
+            },
+          ]);
+        }
+        if (input === "/api/admin/models") {
+          return jsonReply(200, [
+            {
+              id: "acme/alpha-chat",
+              provider: "acme",
+              upstream_id: "alpha-chat",
+              display: "Alpha Chat",
+              context: 128_000,
+              caps: { tools: "yes", vision: "no", reasoning: "no" },
+              status: "ok",
+              new: false,
+              gone: false,
+              last_seen_ms: 1,
+            },
+          ]);
+        }
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply(200, {
+            totals: {
+              requests: 0,
+              tokens_in: 0,
+              tokens_out: 0,
+              tokens_cached: 0,
+              tokens_reasoning: 0,
+              error_rate: 0,
+            },
+            daily: [],
+            by_provider: [],
+            by_model: [],
+          });
+        }
+        if (init?.method === "PUT") putCalls += 1;
+        return jsonReply(200, []);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <RoutingPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getAllByText("combo:fast").length).toBeGreaterThan(0));
+    fireEvent.click(screen.getByRole("button", { name: "New combo" }));
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "fast" } });
+    fireEvent.change(screen.getByLabelText("Add a model from the catalog"), {
+      target: { value: "acme/alpha-chat" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Add step/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Save combo/i }));
+
+    expect(await screen.findByText(/already exists/i)).toBeTruthy();
+    expect(putCalls).toBe(0);
+  });
+
   it("opens the combo editor without a modal on wide screens, so the inline editor takes input", async () => {
     vi.stubGlobal(
       "matchMedia",

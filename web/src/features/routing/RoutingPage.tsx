@@ -171,6 +171,7 @@ export function RoutingPage() {
                       initial={editing === "new" ? null : selectedCombo}
                       models={models.data ?? []}
                       supportsStepOver={supportsStepOver}
+                      existingNames={comboList.map((c) => c.name)}
                       onSaved={(savedName) => setEditing(savedName)}
                       onCancel={() => setEditing(comboList[0]?.name ?? null)}
                       onDelete={(c) => setDeletingCombo(c)}
@@ -240,6 +241,7 @@ export function RoutingPage() {
               initial={editing === "new" ? null : selectedCombo}
               models={models.data ?? []}
               supportsStepOver={supportsStepOver}
+              existingNames={comboList.map((c) => c.name)}
               showHeader={false}
               onSaved={(savedName) => {
                 setEditing(savedName);
