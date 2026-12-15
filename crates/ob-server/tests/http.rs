@@ -3920,6 +3920,78 @@ async fn combo_step_over_is_stored_validated_and_returned() {
 }
 
 #[tokio::test]
+async fn aliases_refuse_self_and_cycles_but_save_a_chain() {
+    let provider = Arc::new(TestProvider::with_model("fake", "model"));
+    let harness = build_harness(provider, HarnessOptions::default()).await;
+
+    // A model alias cannot point to itself.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/aliases",
+        Some(&json!({"kind": "model", "from": "loop/self", "to": "loop/self"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "alias_loop");
+
+    // A prefix alias cannot point to itself either.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/aliases",
+        Some(&json!({"kind": "prefix", "from": "loopx/", "to": "loopx/"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "alias_loop");
+
+    // Build a model alias chain loop/a -> loop/b -> loop/c.
+    for (from, to) in [("loop/a", "loop/b"), ("loop/b", "loop/c")] {
+        let (status, value) = admin_call(
+            &harness,
+            Method::POST,
+            "/api/admin/aliases",
+            Some(&json!({"kind": "model", "from": from, "to": to})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+    }
+
+    // loop/c -> loop/a closes the circle and is refused.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/aliases",
+        Some(&json!({"kind": "model", "from": "loop/c", "to": "loop/a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"]["code"], "alias_loop");
+
+    // The same pair under another kind does not close the model loop.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/aliases",
+        Some(&json!({"kind": "prefix", "from": "loop/c", "to": "loop/a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+
+    // Extending the chain without closing it still saves.
+    let (status, value) = admin_call(
+        &harness,
+        Method::POST,
+        "/api/admin/aliases",
+        Some(&json!({"kind": "model", "from": "loop/d", "to": "loop/a"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{value}");
+    assert_eq!(value["from"], "loop/d");
+}
+
+#[tokio::test]
 async fn combos_and_aliases_round_trip_through_the_admin_api() {
     let provider = Arc::new(TestProvider::with_model("fake", "model"));
     provider.behave(

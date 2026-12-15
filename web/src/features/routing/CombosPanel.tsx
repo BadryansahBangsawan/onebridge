@@ -330,6 +330,7 @@ export function CombosPanel({
                 initial={modalEditor === "new" ? null : modalEditor}
                 models={models.data ?? []}
                 supportsStepOver={supportsStepOver}
+                existingNames={list.map((c) => c.name)}
                 showHeader={false}
                 onSaved={() => setModalEditor(null)}
                 onCancel={() => setModalEditor(null)}

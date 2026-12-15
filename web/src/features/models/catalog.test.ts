@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { Model } from "../../lib/api";
 import { capLabels } from "../../lib/entities";
-import { EMPTY_MODEL_VIEW, filterModels, healthText, modelState, providerTabs, syncSummary } from "./catalog";
+import {
+  EMPTY_MODEL_VIEW,
+  filterModels,
+  healthText,
+  modelState,
+  providerTabs,
+  sortModels,
+  syncSummary,
+} from "./catalog";
 
 function model(partial: Partial<Model> & Pick<Model, "id">): Model {
   return {
@@ -126,5 +134,64 @@ describe("modelState", () => {
     });
     expect(modelState(model({ status: "limited" }))).toEqual({ label: "Rate-limited", tone: "warn" });
     expect(modelState(model({}))).toEqual({ label: "Ready", tone: "ok" });
+  });
+});
+
+describe("sortModels", () => {
+  const rows = [
+    model({ id: "p/zeta", display: "Zeta", status: "down" }),
+    model({ id: "p/alpha", display: "Alpha", status: "limited" }),
+    model({ id: "p/beta", display: "Beta", gone: true }),
+    model({ id: "p/ready", display: "Ready", status: "ok" }),
+  ];
+  const ctx = {
+    bench: new Map([
+      ["p/zeta", 50],
+      ["p/alpha", 90],
+    ]),
+    ttft: new Map([
+      ["p/zeta", 1200],
+      ["p/beta", 300],
+    ]),
+  };
+
+  it("keeps catalog order by default", () => {
+    expect(sortModels(rows, "", ctx).map((m) => m.id)).toEqual(rows.map((m) => m.id));
+  });
+
+  it("sorts by name ascending", () => {
+    expect(sortModels(rows, "name", ctx).map((m) => m.id)).toEqual([
+      "p/alpha",
+      "p/beta",
+      "p/ready",
+      "p/zeta",
+    ]);
+  });
+
+  it("sorts by bench score descending with unscored models last", () => {
+    expect(sortModels(rows, "bench", ctx).map((m) => m.id)).toEqual([
+      "p/alpha",
+      "p/zeta",
+      "p/beta",
+      "p/ready",
+    ]);
+  });
+
+  it("sorts by TTFT ascending with models without a measurement last", () => {
+    expect(sortModels(rows, "ttft", ctx).map((m) => m.id)).toEqual([
+      "p/beta",
+      "p/zeta",
+      "p/alpha",
+      "p/ready",
+    ]);
+  });
+
+  it("sorts by status with ready first and failing states last", () => {
+    expect(sortModels(rows, "status", ctx).map((m) => m.id)).toEqual([
+      "p/ready",
+      "p/alpha",
+      "p/beta",
+      "p/zeta",
+    ]);
   });
 });

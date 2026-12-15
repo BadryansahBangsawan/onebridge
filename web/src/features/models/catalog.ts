@@ -19,6 +19,62 @@ export interface ModelView {
 
 export const EMPTY_MODEL_VIEW: ModelView = { search: "", provider: "", capability: "", state: "" };
 
+export type ModelSort = "" | "name" | "bench" | "ttft" | "status";
+
+export const MODEL_SORTS: { value: ModelSort; label: string }[] = [
+  { value: "", label: "Catalog order" },
+  { value: "name", label: "Name" },
+  { value: "bench", label: "Bench score" },
+  { value: "ttft", label: "TTFT" },
+  { value: "status", label: "Status" },
+];
+
+export interface ModelSortContext {
+  bench: ReadonlyMap<string, number>;
+  ttft: ReadonlyMap<string, number>;
+}
+
+const STATUS_TONE_RANK: Record<Tone, number> = { ok: 0, warn: 1, neutral: 2, bad: 3 };
+
+export function sortModels(models: Model[], sort: ModelSort, ctx: ModelSortContext): Model[] {
+  if (!sort) return models;
+  const out = [...models];
+  switch (sort) {
+    case "name":
+      return out.sort(
+        (a, b) =>
+          (a.display || a.upstream_id).localeCompare(b.display || b.upstream_id) || a.id.localeCompare(b.id),
+      );
+    case "bench":
+      return out.sort((a, b) => {
+        const av = ctx.bench.get(a.id);
+        const bv = ctx.bench.get(b.id);
+        if (av === undefined && bv === undefined) return 0;
+        if (av === undefined) return 1;
+        if (bv === undefined) return -1;
+        return bv - av;
+      });
+    case "ttft":
+      return out.sort((a, b) => {
+        const av = ctx.ttft.get(a.id);
+        const bv = ctx.ttft.get(b.id);
+        if (av === undefined && bv === undefined) return 0;
+        if (av === undefined) return 1;
+        if (bv === undefined) return -1;
+        return av - bv;
+      });
+    case "status": {
+      const state = (m: Model) => modelState(m);
+      return out.sort(
+        (a, b) =>
+          STATUS_TONE_RANK[state(a).tone] - STATUS_TONE_RANK[state(b).tone] ||
+          state(a).label.localeCompare(state(b).label) ||
+          a.id.localeCompare(b.id),
+      );
+    }
+  }
+}
+
 export function matchesState(m: Model, state: StateFilter): boolean {
   if (state === "removed") return m.removed === true;
   if (m.removed) return false;

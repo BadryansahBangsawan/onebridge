@@ -26,6 +26,8 @@ import { Pill } from "../../ui/Pill";
 import { ProviderLogo } from "../../ui/ProviderLogo";
 import { Segmented, type SegmentOption } from "../../ui/Segmented";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
+import { useDiscardGuard } from "../../ui/useDiscardGuard";
+import { useRouteDiscardGuard } from "../../ui/useRouteDiscardGuard";
 import { paginate } from "../accounts/filter";
 import { type ModelTestResult, modelsApi } from "./api";
 import {
@@ -33,11 +35,14 @@ import {
   EMPTY_MODEL_VIEW,
   filterModels,
   healthText,
+  MODEL_SORTS,
+  type ModelSort,
   type ModelView,
   matchesState,
   modelState,
   providerTabs,
   type StateFilter,
+  sortModels,
   syncSummary,
 } from "./catalog";
 import { type InspectorMode, ModelInspector } from "./ModelInspector";
@@ -69,6 +74,7 @@ export function ModelsPage() {
   const qc = useQueryClient();
 
   const [view, setView] = useState<ModelView>(EMPTY_MODEL_VIEW);
+  const [sort, setSort] = useState<ModelSort>("");
   const [page, setPage] = useState(1);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [inspectorDismissed, setInspectorDismissed] = useState(false);
@@ -77,6 +83,9 @@ export function ModelsPage() {
   const [benchDialogOpen, setBenchDialogOpen] = useState(false);
   const [benchQueued, setBenchQueued] = useState<number | null>(null);
   const [inspectorMode, setInspectorMode] = useState<InspectorMode>("test");
+  const [promptDirty, setPromptDirty] = useState(false);
+  const discard = useDiscardGuard(promptDirty);
+  const routeDiscard = useRouteDiscardGuard(promptDirty);
   const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>({});
   const [testingModel, setTestingModel] = useState<string | null>(null);
   const [testErrors, setTestErrors] = useState<Record<string, unknown>>({});
@@ -161,7 +170,6 @@ export function ModelsPage() {
 
   const all = models.data ?? [];
   const filtered = filterModels(all, view);
-  const current = paginate(filtered, page, MODELS_PAGE_SIZE);
   const scoped = useMemo(() => all.filter((m) => matchesState(m, view.state)), [all, view.state]);
   const tabs = providerTabs(scoped);
 
@@ -195,6 +203,15 @@ export function ModelsPage() {
     }
     return map;
   }, [benchRuns.data]);
+  const ttftByModel = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const u of usage.data?.by_model ?? []) {
+      if (u.ttft_p50_ms != null) map.set(u.model, u.ttft_p50_ms);
+    }
+    return map;
+  }, [usage.data]);
+  const sorted = sortModels(filtered, sort, { bench: benchByModel, ttft: ttftByModel });
+  const current = paginate(sorted, page, MODELS_PAGE_SIZE);
 
   const promptByModel = useMemo(() => {
     const map = new Map<string, SystemPrompt>();
@@ -250,11 +267,35 @@ export function ModelsPage() {
     setChecked(allChecked ? new Set() : new Set(filtered.map((m) => m.id)));
   }
 
+  function changeInspectorMode(next: InspectorMode) {
+    if (next === inspectorMode) return;
+    discard.guard(() => {
+      setPromptDirty(false);
+      setInspectorMode(next);
+    });
+  }
+
+  function openModel(m: Model) {
+    const proceed = () => {
+      setPromptDirty(false);
+      setSelectedId(m.id);
+      setInspectorDismissed(false);
+      if (window.innerWidth < 1280) setMobileSheet(true);
+    };
+    if (m.id !== selectedModel?.id) discard.guard(proceed);
+    else proceed();
+  }
+
   function runTest(modelId: string, opts?: { account_id?: string; prompt?: string }) {
-    setSelectedId(modelId);
-    setInspectorDismissed(false);
-    setInspectorMode("test");
-    testMutation.mutate({ modelId, account_id: opts?.account_id, prompt: opts?.prompt });
+    const proceed = () => {
+      setPromptDirty(false);
+      setSelectedId(modelId);
+      setInspectorDismissed(false);
+      setInspectorMode("test");
+      testMutation.mutate({ modelId, account_id: opts?.account_id, prompt: opts?.prompt });
+    };
+    if (modelId !== selectedModel?.id) discard.guard(proceed);
+    else proceed();
   }
 
   const headerActions = (
@@ -424,6 +465,24 @@ export function ModelsPage() {
               Not saved. {errorText(setListing.error)}
             </span>
           )}
+          <label className="ml-auto flex items-center gap-2 text-[13px] text-fg-2">
+            <span>Sort</span>
+            <select
+              aria-label="Sort models"
+              value={sort}
+              onChange={(e) => {
+                setSort(e.target.value as ModelSort);
+                setPage(1);
+              }}
+              className="h-[34px] rounded-[10px] border border-line bg-panel pr-8 pl-3 text-[13px] focus:border-lime/50 focus:outline-none"
+            >
+              {MODEL_SORTS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
       )}
 
@@ -640,11 +699,7 @@ export function ModelsPage() {
                       />
                       <button
                         type="button"
-                        onClick={() => {
-                          setSelectedId(m.id);
-                          setInspectorDismissed(false);
-                          if (window.innerWidth < 1280) setMobileSheet(true);
-                        }}
+                        onClick={() => openModel(m)}
                         className="flex min-w-0 flex-1 items-center gap-2.5 text-left md:grid md:grid-cols-[minmax(190px,2.4fr)_44px_126px_42px_50px_96px] md:gap-2"
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-3">
@@ -799,12 +854,18 @@ export function ModelsPage() {
                     combos={combos.data ?? []}
                     autoProfiles={autoProfiles.data ?? []}
                     mode={inspectorMode}
-                    onMode={setInspectorMode}
+                    onMode={changeInspectorMode}
+                    onPromptDirtyChange={setPromptDirty}
                     testResult={testResults[selectedModel.id] ?? null}
                     testError={testErrors[selectedModel.id] ?? null}
                     testing={testingModel === selectedModel.id}
                     onRunTest={runTest}
-                    onClose={() => setInspectorDismissed(true)}
+                    onClose={() =>
+                      discard.guard(() => {
+                        setPromptDirty(false);
+                        setInspectorDismissed(true);
+                      })
+                    }
                     onRemove={() => setRemoving(selectedModel)}
                     onRestore={() => restore.mutate(selectedModel)}
                     restoring={restore.isPending}
@@ -827,7 +888,12 @@ export function ModelsPage() {
 
       <Dialog
         open={mobileSheet && selectedModel !== null}
-        onClose={() => setMobileSheet(false)}
+        onClose={() =>
+          discard.guard(() => {
+            setPromptDirty(false);
+            setMobileSheet(false);
+          })
+        }
         title={selectedModel?.display || selectedModel?.upstream_id || "Model"}
         width={480}
       >
@@ -843,7 +909,8 @@ export function ModelsPage() {
             combos={combos.data ?? []}
             autoProfiles={autoProfiles.data ?? []}
             mode={inspectorMode}
-            onMode={setInspectorMode}
+            onMode={changeInspectorMode}
+            onPromptDirtyChange={setPromptDirty}
             testResult={testResults[selectedModel.id] ?? null}
             testError={testErrors[selectedModel.id] ?? null}
             testing={testingModel === selectedModel.id}
@@ -858,6 +925,9 @@ export function ModelsPage() {
           />
         )}
       </Dialog>
+
+      {discard.dialog}
+      {routeDiscard}
 
       <ConfirmDialog
         open={removing !== null}

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, BrainCircuit, Pencil, Plus, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { type AutoProfile, api } from "../../lib/api";
 import { formatContext, formatMs, kindLabel } from "../../lib/entities";
 import { formatPercent } from "../../lib/observe";
@@ -16,11 +16,9 @@ import { candidatePercent, weightShares } from "./auto";
 
 export function AutoPanel({
   embedded = false,
-  openNewSignal = 0,
   onOpenAliases,
 }: {
   embedded?: boolean;
-  openNewSignal?: number;
   onOpenAliases?: () => void;
 } = {}) {
   const profiles = useQuery(autoProfilesQuery);
@@ -30,10 +28,6 @@ export function AutoPanel({
   const qc = useQueryClient();
   const [editor, setEditor] = useState<AutoProfile | "new" | null>(null);
   const [deleting, setDeleting] = useState<AutoProfile | null>(null);
-
-  useEffect(() => {
-    if (openNewSignal > 0) setEditor("new");
-  }, [openNewSignal]);
 
   const remove = useMutation({
     mutationFn: (name: string) => api.autoProfiles.remove(name),
@@ -267,10 +261,21 @@ export function AutoPanel({
               Ranked every 60s from live success, TTFT &amp; bench
             </span>
           </div>
-          <span className="text-xs font-medium text-fg-3 sm:text-fg-3">
-            <span className="hidden sm:inline">Top 3 form fallback</span>
-            <span className="font-semibold text-lime sm:hidden">{all.length} active</span>
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-medium text-fg-3">
+              <span className="hidden sm:inline">Top 3 form fallback</span>
+              <span className="font-semibold text-lime sm:hidden">{all.length} active</span>
+            </span>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => setEditor("new")}
+              className="h-8 px-2.5 text-xs sm:hidden"
+            >
+              <Plus size={13} />
+              New profile
+            </Button>
+          </div>
         </div>
         {content}
       </section>

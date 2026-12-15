@@ -52,6 +52,7 @@ export function ModelInspector({
   onRemove,
   onRestore,
   restoring = false,
+  onPromptDirtyChange,
 }: {
   model: ModelWithOverride | null;
   providerDisplay: string;
@@ -73,6 +74,7 @@ export function ModelInspector({
   onRemove?: () => void;
   onRestore?: () => void;
   restoring?: boolean;
+  onPromptDirtyChange?: (dirty: boolean) => void;
 }) {
   const qc = useQueryClient();
   const { state: copyState, copy } = useCopy();
@@ -354,6 +356,7 @@ export function ModelInspector({
             modelId={model.id}
             provider={model.provider}
             providerDisplay={providerDisplay}
+            onDirtyChange={onPromptDirtyChange}
           />
         )}
 
