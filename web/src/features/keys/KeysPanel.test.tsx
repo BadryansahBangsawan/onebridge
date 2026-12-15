@@ -45,6 +45,26 @@ function renderKeys() {
   );
 }
 
+describe("KeysPanel names", () => {
+  it("keeps a truncated key name reachable in full", async () => {
+    const longName = "a key with a very long name that someone typed in a hurry";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      const body = url.includes("/api/admin/keys") ? [{ ...ACTIVE_KEY, name: longName }] : [];
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    renderKeys();
+
+    const name = await screen.findByText(longName);
+    expect(name.className).toContain("truncate");
+    expect(name.getAttribute("title")).toBe(longName);
+  });
+});
+
 describe("KeysPanel rotation", () => {
   it("confirms by key name, rotates active key via POST /api/admin/keys/{id}/rotate, and shows the new token once", async () => {
     let keysList: ApiKey[] = [ACTIVE_KEY, REVOKED_KEY];
