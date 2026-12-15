@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Check, Copy, GripVertical, Play, Plus, Trash2, X } from "lucide-react";
-import { type DragEvent, type FormEvent, useState } from "react";
+import { type DragEvent, type FormEvent, useEffect, useState } from "react";
 import { ApiError, api, type ComboMode, type Model } from "../../lib/api";
 import { formatMs, kindLabel } from "../../lib/entities";
 import { formatClock, formatPercent } from "../../lib/observe";
@@ -33,6 +33,7 @@ export function ComboEditorForm({
   models,
   supportsStepOver,
   existingNames = [],
+  onDirtyChange,
   onSaved,
   onCancel,
   onDelete,
@@ -44,6 +45,7 @@ export function ComboEditorForm({
   models: Model[];
   supportsStepOver: boolean;
   existingNames?: string[];
+  onDirtyChange?: (dirty: boolean) => void;
   onSaved: (savedName: string) => void;
   onCancel: () => void;
   onDelete?: (combo: ComboV3) => void;
@@ -78,6 +80,21 @@ export function ComboEditorForm({
   const missing = missingFromCatalog(steps, known);
   const nameError = comboNameError(name, initial ? [] : existingNames) ?? freshError;
   const showStepOver = initial ? initial.step_over !== undefined : supportsStepOver;
+  const initialSteps = initial ? comboStepModels(initial) : [];
+  const initialStepOver = initial?.step_over ?? DEFAULT_STEP_OVER;
+  const dirty =
+    (!initial && name.trim() !== "") ||
+    mode !== (initial?.mode ?? "fallback") ||
+    stickiness !== (initial?.stickiness ?? 0) ||
+    steps.length !== initialSteps.length ||
+    steps.some((s, i) => s !== initialSteps[i]) ||
+    (showStepOver &&
+      (stepOver.length !== initialStepOver.length || stepOver.some((c) => !initialStepOver.includes(c)))) ||
+    force;
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
 
   const save = useMutation({
     mutationFn: () =>
@@ -586,6 +603,7 @@ export function InlineComboEditor(props: {
   models: Model[];
   supportsStepOver: boolean;
   existingNames?: string[];
+  onDirtyChange?: (dirty: boolean) => void;
   onSaved: (savedName: string) => void;
   onCancel: () => void;
   onDelete?: (combo: ComboV3) => void;

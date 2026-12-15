@@ -429,6 +429,198 @@ describe("RoutingPage", () => {
     await waitFor(() => expect(document.querySelectorAll("dialog[open]")).toHaveLength(0));
   });
 
+  it("asks before discarding combo edits when switching combos", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "/api/admin/combos") {
+          return jsonReply(200, [
+            {
+              name: "fast",
+              mode: "fallback",
+              stickiness: 0,
+              steps: [{ model: "acme/alpha-chat", gone: false }],
+              step_over: ["quota"],
+              updated_at_ms: 1,
+            },
+            {
+              name: "mixed",
+              mode: "fallback",
+              stickiness: 0,
+              steps: [{ model: "acme/beta-flash", gone: false }],
+              step_over: ["quota"],
+              updated_at_ms: 1,
+            },
+          ]);
+        }
+        if (input === "/api/admin/models") {
+          return jsonReply(200, [
+            {
+              id: "acme/alpha-chat",
+              provider: "acme",
+              upstream_id: "alpha-chat",
+              display: "Alpha Chat",
+              context: 128_000,
+              caps: { tools: "yes", vision: "no", reasoning: "no" },
+              status: "ok",
+              new: false,
+              gone: false,
+              last_seen_ms: 1,
+            },
+            {
+              id: "acme/beta-flash",
+              provider: "acme",
+              upstream_id: "beta-flash",
+              display: "Beta Flash",
+              context: 128_000,
+              caps: { tools: "yes", vision: "no", reasoning: "no" },
+              status: "ok",
+              new: false,
+              gone: false,
+              last_seen_ms: 1,
+            },
+          ]);
+        }
+        if (input === "/api/admin/routing/policy") return jsonReply(404);
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply(200, {
+            totals: {
+              requests: 0,
+              tokens_in: 0,
+              tokens_out: 0,
+              tokens_cached: 0,
+              tokens_reasoning: 0,
+              error_rate: 0,
+            },
+            daily: [],
+            by_provider: [],
+            by_model: [],
+          });
+        }
+        return jsonReply(200, []);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <RoutingPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole("heading", { name: "combo:fast" });
+    await screen.findByRole("button", { name: "Capacity" });
+    await waitFor(() => expect(screen.queryByText(/Not in the catalog/i)).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Capacity" }));
+
+    fireEvent.click(screen.getAllByRole("button", { name: /combo:mixed/ })[0] as HTMLElement);
+    let dialog = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull());
+    expect(screen.getByRole("heading", { name: "combo:fast" })).toBeTruthy();
+
+    fireEvent.click(screen.getAllByRole("button", { name: /combo:mixed/ })[0] as HTMLElement);
+    dialog = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Discard" }));
+    expect(await screen.findByRole("heading", { name: "combo:mixed" })).toBeTruthy();
+  });
+
+  it("asks before closing the modal combo editor with edits", async () => {
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn((query: string) => ({
+        matches: query !== "(min-width: 1280px)",
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "/api/admin/combos") {
+          return jsonReply(200, [
+            {
+              name: "fast",
+              mode: "fallback",
+              stickiness: 0,
+              steps: [{ model: "acme/alpha-chat", gone: false }],
+              updated_at_ms: 1,
+            },
+          ]);
+        }
+        if (input === "/api/admin/models") {
+          return jsonReply(200, [
+            {
+              id: "acme/alpha-chat",
+              provider: "acme",
+              upstream_id: "alpha-chat",
+              display: "Alpha Chat",
+              context: 128_000,
+              caps: { tools: "yes", vision: "no", reasoning: "no" },
+              status: "ok",
+              new: false,
+              gone: false,
+              last_seen_ms: 1,
+            },
+          ]);
+        }
+        if (input === "/api/admin/routing/policy") return jsonReply(404);
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply(200, {
+            totals: {
+              requests: 0,
+              tokens_in: 0,
+              tokens_out: 0,
+              tokens_cached: 0,
+              tokens_reasoning: 0,
+              error_rate: 0,
+            },
+            daily: [],
+            by_provider: [],
+            by_model: [],
+          });
+        }
+        return jsonReply(200, []);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <ShellContext.Provider
+          value={{ caps: CAPS, stream: "live", openDrawer: () => {}, openCommand: () => {} }}
+        >
+          <RoutingPage />
+        </ShellContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getAllByText("combo:fast").length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit steps" })[0] as HTMLElement);
+    const editor = await screen.findByRole("dialog", { name: "Edit combo:fast" });
+    fireEvent.click(within(editor).getByRole("button", { name: "Remove acme/alpha-chat" }));
+
+    fireEvent.click(within(editor).getByRole("button", { name: "Cancel" }));
+    let confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull());
+    expect(screen.getByRole("dialog", { name: "Edit combo:fast" })).toBeTruthy();
+
+    fireEvent.click(within(editor).getByRole("button", { name: "Cancel" }));
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit combo:fast" })).toBeNull());
+  });
+
   it("refuses a New combo name that already exists without sending a PUT", async () => {
     let putCalls = 0;
     vi.stubGlobal(

@@ -188,6 +188,21 @@ describe("Models sub-tabs", () => {
     expect(posted).toBe(false);
   });
 
+  it("asks before closing the add alias form with edits", async () => {
+    stubFetch();
+    wrap(<AliasesPanel />);
+    await screen.findByText(/No aliases yet/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /Add alias/i })[0] as HTMLElement);
+    const dialog = screen.getByRole("dialog", { name: "Add alias" });
+    fireEvent.change(within(dialog).getByLabelText("From"), { target: { value: "old/model" } });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    const confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    expect(screen.getByRole("dialog", { name: "Add alias" })).toBeTruthy();
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add alias" })).toBeNull());
+  });
+
   it("gives AddAliasDialog datalist a distinct id from its input", async () => {
     stubFetch();
     const { container } = wrap(<AliasesPanel />);

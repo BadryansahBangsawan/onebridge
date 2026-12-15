@@ -293,6 +293,8 @@ describe("ModelsPage", () => {
     expect(textarea.value).toBe("Prompt for model 2 {{date}}");
 
     fireEvent.click(within(catalog).getByText("Provider 1 Model"));
+    const confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
     const nextTextarea = (await screen.findByPlaceholderText(
       /You are a coding assistant/,
     )) as HTMLTextAreaElement;
@@ -800,5 +802,76 @@ describe("ModelsPage stable listing and bulk select", () => {
         "true",
       ),
     );
+  });
+});
+
+describe("ModelsPage prompt discard guard", () => {
+  it("asks before switching prompt scope", async () => {
+    stubApi();
+    renderModels();
+    await screen.findByRole("region", { name: "Model catalog" });
+    const inspector = screen.getByRole("region", { name: /^Inspect / });
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Prompt" }));
+    const textarea = (await within(inspector).findByPlaceholderText(
+      /You are a coding assistant/,
+    )) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Draft prompt" } });
+
+    const scope = within(inspector).getByLabelText("Applies to") as HTMLSelectElement;
+    fireEvent.change(scope, { target: { value: "provider" } });
+    let confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull());
+    expect(scope.value).toBe("model");
+    expect(textarea.value).toBe("Draft prompt");
+
+    fireEvent.change(scope, { target: { value: "provider" } });
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    await waitFor(() =>
+      expect((within(inspector).getByLabelText("Applies to") as HTMLSelectElement).value).toBe("provider"),
+    );
+  });
+
+  it("asks before switching inspector tab, model or closing with prompt edits", async () => {
+    stubApi();
+    renderModels();
+    const catalog = await screen.findByRole("region", { name: "Model catalog" });
+    const inspector = screen.getByRole("region", { name: /^Inspect / });
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Prompt" }));
+    let textarea = await within(inspector).findByPlaceholderText(/You are a coding assistant/);
+    fireEvent.change(textarea, { target: { value: "Draft" } });
+
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Test" }));
+    let confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull());
+    expect(within(inspector).getByRole("tab", { name: "Prompt" }).getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Test" }));
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    expect(await within(inspector).findByRole("button", { name: /^Run$/ })).toBeTruthy();
+
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Prompt" }));
+    textarea = await within(inspector).findByPlaceholderText(/You are a coding assistant/);
+    fireEvent.change(textarea, { target: { value: "Draft again" } });
+    fireEvent.click(within(catalog).getByText("Provider 1 Model Two"));
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull());
+    expect(screen.getByRole("region", { name: "Inspect prov-a/model-1" })).toBeTruthy();
+
+    fireEvent.click(within(catalog).getByText("Provider 1 Model Two"));
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    const nextInspector = await screen.findByRole("region", { name: "Inspect prov-a/model-2" });
+
+    textarea = await within(nextInspector).findByPlaceholderText(/You are a coding assistant/);
+    fireEvent.change(textarea, { target: { value: "Close me" } });
+    fireEvent.click(within(nextInspector).getByRole("button", { name: "Close inspector" }));
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: /^Inspect / })).toBeNull());
   });
 });

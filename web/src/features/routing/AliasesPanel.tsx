@@ -10,6 +10,7 @@ import { Dialog } from "../../ui/Dialog";
 import { Field, Select, TextInput } from "../../ui/Fields";
 import { Pill } from "../../ui/Pill";
 import { Empty, ErrorState, errorText, Skeleton } from "../../ui/States";
+import { useDiscardGuard } from "../../ui/useDiscardGuard";
 import { aliasBody, aliasErrors, aliasTargetGone, canDeleteAlias, EMPTY_ALIAS } from "./alias";
 
 export function AliasesPanel() {
@@ -241,6 +242,21 @@ function AddAliasDialog({
   const [draft, setDraft] = useState(EMPTY_ALIAS);
   const [touched, setTouched] = useState(false);
   const errors = aliasErrors(draft, existing);
+  const dirty =
+    draft.kind !== EMPTY_ALIAS.kind ||
+    draft.provider !== EMPTY_ALIAS.provider ||
+    draft.from !== EMPTY_ALIAS.from ||
+    draft.to !== EMPTY_ALIAS.to;
+  const discard = useDiscardGuard(dirty);
+
+  function requestClose() {
+    discard.guard(() => {
+      create.reset();
+      setDraft(EMPTY_ALIAS);
+      setTouched(false);
+      onClose();
+    });
+  }
 
   const create = useMutation({
     mutationFn: (body: NewAlias) => api.aliases.create(body),
@@ -257,122 +273,126 @@ function AddAliasDialog({
   }
 
   return (
-    <Dialog
-      open={open}
-      onClose={() => {
-        create.reset();
-        setDraft(EMPTY_ALIAS);
-        setTouched(false);
-        onClose();
-      }}
-      title="Add alias"
-      width={520}
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose} disabled={create.isPending}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            type="submit"
-            form="add-alias-form"
-            disabled={create.isPending}
-            busy={create.isPending}
-          >
-            {create.isPending ? "Saving…" : "Add alias"}
-          </Button>
-        </>
-      }
-    >
-      <form id="add-alias-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
-        <Field label="Kind" hint="Model aliases map one model id to another; prefix aliases map a namespace.">
-          {({ id }) => (
-            <Select
-              id={id}
-              value={draft.kind}
-              onChange={(e) => setDraft({ ...draft, kind: e.target.value as AliasKind })}
+    <>
+      <Dialog
+        open={open}
+        onClose={requestClose}
+        title="Add alias"
+        width={520}
+        footer={
+          <>
+            <Button variant="ghost" onClick={requestClose} disabled={create.isPending}>
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              type="submit"
+              form="add-alias-form"
+              disabled={create.isPending}
+              busy={create.isPending}
             >
-              <option value="model">Model id</option>
-              <option value="prefix">Prefix</option>
-            </Select>
-          )}
-        </Field>
-
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              {create.isPending ? "Saving…" : "Add alias"}
+            </Button>
+          </>
+        }
+      >
+        <form id="add-alias-form" onSubmit={submit} noValidate className="flex flex-col gap-4">
           <Field
-            label="From"
-            error={touched ? errors.from : undefined}
-            hint={draft.kind === "prefix" ? "e.g. gsb/" : "e.g. deepseek-v4.1-flash-10-17"}
+            label="Kind"
+            hint="Model aliases map one model id to another; prefix aliases map a namespace."
           >
-            {({ id, described, invalid }) => (
-              <TextInput
+            {({ id }) => (
+              <Select
                 id={id}
-                described={described}
-                invalid={invalid}
-                value={draft.from}
-                onChange={(e) => {
-                  setDraft({ ...draft, from: e.target.value });
-                  create.reset();
-                }}
-                autoComplete="off"
-                spellCheck={false}
-                placeholder={draft.kind === "prefix" ? "fpi/" : "old-model-id"}
-                className="font-mono"
-              />
+                value={draft.kind}
+                onChange={(e) => setDraft({ ...draft, kind: e.target.value as AliasKind })}
+              >
+                <option value="model">Model id</option>
+                <option value="prefix">Prefix</option>
+              </Select>
             )}
           </Field>
-          <Field label="To" error={touched ? errors.to : undefined} hint="The current id or provider.">
-            {({ id, described, invalid }) => (
-              <TextInput
-                id={id}
-                described={described}
-                invalid={invalid}
-                value={draft.to}
-                onChange={(e) => {
-                  setDraft({ ...draft, to: e.target.value });
-                  create.reset();
-                }}
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="freepi/deepseek-v4.1-flash"
-                className="font-mono"
-              />
-            )}
-          </Field>
-        </div>
 
-        <Field label="Provider (optional)" hint="Only some prefix aliases need it; the server can infer it.">
-          {({ id }) => (
-            <>
-              <TextInput
-                id={id}
-                list={`${id}-providers`}
-                value={draft.provider}
-                onChange={(e) => setDraft({ ...draft, provider: e.target.value })}
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="gemini"
-              />
-              <datalist id={`${id}-providers`}>
-                {providers.map((p) => (
-                  <option key={p.id} value={p.kind} />
-                ))}
-              </datalist>
-            </>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field
+              label="From"
+              error={touched ? errors.from : undefined}
+              hint={draft.kind === "prefix" ? "e.g. gsb/" : "e.g. deepseek-v4.1-flash-10-17"}
+            >
+              {({ id, described, invalid }) => (
+                <TextInput
+                  id={id}
+                  described={described}
+                  invalid={invalid}
+                  value={draft.from}
+                  onChange={(e) => {
+                    setDraft({ ...draft, from: e.target.value });
+                    create.reset();
+                  }}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={draft.kind === "prefix" ? "fpi/" : "old-model-id"}
+                  className="font-mono"
+                />
+              )}
+            </Field>
+            <Field label="To" error={touched ? errors.to : undefined} hint="The current id or provider.">
+              {({ id, described, invalid }) => (
+                <TextInput
+                  id={id}
+                  described={described}
+                  invalid={invalid}
+                  value={draft.to}
+                  onChange={(e) => {
+                    setDraft({ ...draft, to: e.target.value });
+                    create.reset();
+                  }}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="freepi/deepseek-v4.1-flash"
+                  className="font-mono"
+                />
+              )}
+            </Field>
+          </div>
+
+          <Field
+            label="Provider (optional)"
+            hint="Only some prefix aliases need it; the server can infer it."
+          >
+            {({ id }) => (
+              <>
+                <TextInput
+                  id={id}
+                  list={`${id}-providers`}
+                  value={draft.provider}
+                  onChange={(e) => setDraft({ ...draft, provider: e.target.value })}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="gemini"
+                />
+                <datalist id={`${id}-providers`}>
+                  {providers.map((p) => (
+                    <option key={p.id} value={p.kind} />
+                  ))}
+                </datalist>
+              </>
+            )}
+          </Field>
+
+          {duplicate && (
+            <p role="alert" className="rounded-xl bg-warn/10 px-3 py-2 text-[13px] text-warn">
+              An alias for this id already exists. Delete the user alias first.
+            </p>
           )}
-        </Field>
-
-        {duplicate && (
-          <p role="alert" className="rounded-xl bg-warn/10 px-3 py-2 text-[13px] text-warn">
-            An alias for this id already exists. Delete the user alias first.
-          </p>
-        )}
-        {create.isError && !duplicate && (
-          <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
-            {errorText(create.error)}
-          </p>
-        )}
-      </form>
-    </Dialog>
+          {create.isError && !duplicate && (
+            <p role="alert" className="rounded-xl bg-bad/10 px-3 py-2 text-[13px] text-bad">
+              {errorText(create.error)}
+            </p>
+          )}
+        </form>
+      </Dialog>
+      {discard.dialog}
+    </>
   );
 }

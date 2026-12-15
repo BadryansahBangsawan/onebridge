@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AutoProfile, Model } from "../../lib/api";
 import { AutoProfileDialog } from "./AutoProfileDialog";
@@ -116,6 +116,43 @@ describe("AutoProfileDialog duplicate names", () => {
 
     expect(await screen.findByText("A profile with that name already exists.")).toBeTruthy();
     expect(puts).toHaveLength(0);
+  });
+});
+
+describe("AutoProfileDialog discard guard", () => {
+  it("asks before closing with unsaved edits and closes after confirming", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        if (input === "/api/admin/models") return jsonReply(MODELS);
+        if (input.startsWith("/api/admin/usage")) {
+          return jsonReply({ totals: {}, daily: [], by_provider: [], by_model: [] });
+        }
+        return jsonReply([]);
+      }),
+    );
+    const onClose = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AutoProfileDialog open profile={PROFILE} existing={[PROFILE]} onClose={onClose} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Vision" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    let confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull());
+    expect(screen.getByText("Edit auto profile")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    confirm = await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
 });
 

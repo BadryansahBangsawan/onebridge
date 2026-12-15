@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Check, Eye, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ApiError, api, type PromptMode, type PromptTargetKind, type SystemPrompt } from "../../lib/api";
 import { Button } from "../../ui/Button";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
@@ -39,6 +39,7 @@ export function PromptForm({
   onScopeChange,
   sources,
   onSaved,
+  onDirtyChange,
 }: {
   initial: SystemPrompt | null;
   fixedTarget?: { kind: PromptTargetKind; target: string };
@@ -47,20 +48,30 @@ export function PromptForm({
   onScopeChange?: (scope: "model" | "provider") => void;
   sources: PromptSources;
   onSaved?: (p: SystemPrompt) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const qc = useQueryClient();
-  const [draft, setDraft] = useState<PromptDraft>(() =>
-    fixedTarget
-      ? {
-          ...EMPTY_PROMPT,
-          ...(initial ? draftFromPrompt(initial) : {}),
-          target_kind: fixedTarget.kind,
-          target: fixedTarget.target,
-        }
-      : initial
-        ? draftFromPrompt(initial)
-        : EMPTY_PROMPT,
-  );
+  const baseline: PromptDraft = fixedTarget
+    ? {
+        ...EMPTY_PROMPT,
+        ...(initial ? draftFromPrompt(initial) : {}),
+        target_kind: fixedTarget.kind,
+        target: fixedTarget.target,
+      }
+    : initial
+      ? draftFromPrompt(initial)
+      : EMPTY_PROMPT;
+  const [draft, setDraft] = useState<PromptDraft>(() => ({ ...baseline }));
+  const dirty =
+    draft.target_kind !== baseline.target_kind ||
+    draft.target !== baseline.target ||
+    draft.mode !== baseline.mode ||
+    draft.text !== baseline.text ||
+    draft.enabled !== baseline.enabled;
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
   const [attempted, setAttempted] = useState(false);
   const [preview, setPreview] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
