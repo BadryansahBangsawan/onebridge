@@ -261,10 +261,21 @@ export function AutoPanel({
               Ranked every 60s from live success, TTFT &amp; bench
             </span>
           </div>
-          <span className="text-xs font-medium text-fg-3 sm:text-fg-3">
-            <span className="hidden sm:inline">Top 3 form fallback</span>
-            <span className="font-semibold text-lime sm:hidden">{all.length} active</span>
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-medium text-fg-3">
+              <span className="hidden sm:inline">Top 3 form fallback</span>
+              <span className="font-semibold text-lime sm:hidden">{all.length} active</span>
+            </span>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => setEditor("new")}
+              className="h-8 px-2.5 text-xs sm:hidden"
+            >
+              <Plus size={13} />
+              New profile
+            </Button>
+          </div>
         </div>
         {content}
       </section>

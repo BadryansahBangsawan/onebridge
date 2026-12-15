@@ -131,6 +131,16 @@ describe("Models sub-tabs", () => {
     expect(await screen.findByText(/Clients call auto\/coding;/)).toBeTruthy();
   });
 
+  it("offers New profile inside the embedded AutoPanel so phones can create one", async () => {
+    stubFetch();
+    wrap(<AutoPanel embedded />);
+
+    expect(await screen.findByText("auto/coding")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "New profile" }));
+    expect(await screen.findByText("New auto profile")).toBeTruthy();
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+  });
+
   it("renders BenchPanel safely with null ttft_ms and partial scores and populates provider budgets", async () => {
     stubFetch();
     wrap(<BenchPanel />);
